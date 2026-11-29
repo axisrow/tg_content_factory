@@ -238,6 +238,100 @@ async def test_resolve_channel_errors(mock_db, mock_auth):
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("method", ["resolve_channel", "resolve_any_entity"])
+async def test_resolve_failure_without_a_message_names_the_class(method, mock_db, mock_auth, caplog):
+    """``RuntimeError()`` prints as "": the warning still says what failed.
+
+    "failed to resolve '@t': " with nothing after the colon was the whole reason —
+    the defect #1994 fixed on the warm-up line; its review named these two sites.
+    """
+    acc = Account(phone="+7001", is_active=True, session_string="s1")
+    mock_db.get_accounts.return_value = [acc]
+    client = MagicMock()
+    client.is_connected = MagicMock(return_value=True)
+    client.get_entity = AsyncMock(side_effect=RuntimeError())
+    pool = ClientPool(mock_auth, mock_db)
+    pool.clients = {"+7001": TelegramTransportSession(client, disconnect_on_close=False)}
+
+    with caplog.at_level("WARNING", logger="tg_agent.telegram.pool_dialogs"):
+        assert await getattr(pool, method)("@t") is None
+
+    assert [r.getMessage() for r in caplog.records if "failed to resolve" in r.getMessage()] == [
+        f"{method}: failed to resolve '@t': RuntimeError"
+    ]
+
+
+@pytest.mark.anyio
+async def test_get_forum_topics_failure_without_a_message_names_the_class(mock_db, mock_auth, caplog):
+    """A live topics read that fails with a message-less exception raises a reason
+    that names the class — not "…for channel 1: " (same defect as #1994)."""
+    from telethon.tl.functions.messages import GetForumTopicsRequest
+
+    from tg_agent.telegram.pool_dialogs import ForumTopicsError
+
+    acc = Account(phone="+7001", is_active=True, session_string="s1")
+    mock_db.get_accounts.return_value = [acc]
+    client = AsyncMock()
+    client.is_connected = MagicMock(return_value=True)
+    client.get_entity = AsyncMock(return_value=MagicMock(id=1))
+
+    def _answer(request):
+        if isinstance(request, GetForumTopicsRequest):
+            raise RuntimeError()
+        return MagicMock(id=1)
+
+    client.side_effect = _answer
+    pool = ClientPool(mock_auth, mock_db)
+    pool.clients = {"+7001": TelegramTransportSession(client, disconnect_on_close=False)}
+
+    with caplog.at_level("WARNING", logger="tg_agent.telegram.pool_dialogs"):
+        with pytest.raises(ForumTopicsError, match=r"read failed for channel 1: RuntimeError$"):
+            await pool.get_forum_topics(1)
+
+    assert "get_forum_topics failed for channel 1: RuntimeError" in caplog.text
+
+
+@pytest.mark.anyio
+async def test_fetch_channel_meta_failure_without_a_message_names_the_class(mock_db, mock_auth, caplog):
+    """A meta fetch that fails with a message-less exception still names the class
+    in the warning — not "…channel_id 1: " (same defect as #1994, review follow-up)."""
+    acc = Account(phone="+7001", is_active=True, session_string="s1")
+    mock_db.get_accounts.return_value = [acc]
+    mock_db.repos.channels.get_preferred_phone = AsyncMock(return_value=None)
+    client = MagicMock()
+    client.is_connected = MagicMock(return_value=True)
+    client.get_entity = AsyncMock(side_effect=RuntimeError())
+    pool = ClientPool(mock_auth, mock_db)
+    pool.clients = {"+7001": TelegramTransportSession(client, disconnect_on_close=False)}
+
+    with caplog.at_level("WARNING", logger="tg_agent.telegram.pool_dialogs"):
+        assert await pool.fetch_channel_meta(1, "channel") is None
+
+    # records, not caplog.text: once a CLI test has run in this process, setup_logging()
+    # has wrapped pytest's capture handler in RedactingFormatter and the text masks phones
+    assert [r.getMessage() for r in caplog.records if "failed to fetch full meta" in r.getMessage()] == [
+        "fetch_channel_meta: failed to fetch full meta for channel_id 1: RuntimeError"
+    ]
+
+
+@pytest.mark.anyio
+async def test_sweep_state_read_failure_without_a_message_names_the_class(mock_db, mock_auth, caplog):
+    """A sweep-state read that fails with a message-less exception still names the
+    class in the warning — not "…for +7001: " (same defect as #1994, review follow-up)."""
+    mock_db.repos.dialog_cache.get_cached_at = AsyncMock(side_effect=RuntimeError())
+    pool = ClientPool(mock_auth, mock_db)
+
+    with caplog.at_level("WARNING", logger="tg_agent.telegram.pool_dialogs"):
+        assert await pool._sweep_already_completed("+7001") is False
+
+    # records, not caplog.text: once a CLI test has run in this process, setup_logging()
+    # has wrapped pytest's capture handler in RedactingFormatter and the text masks phones
+    assert [r.getMessage() for r in caplog.records if "cannot read sweep state" in r.getMessage()] == [
+        "warm_all_dialogs: cannot read sweep state for +7001: RuntimeError"
+    ]
+
+
+@pytest.mark.anyio
 async def test_get_users_info_with_avatar(mock_db, mock_auth):
     acc = Account(phone="+7001", is_active=True, is_primary=True, session_string="s1")
     mock_db.get_accounts.return_value = [acc]

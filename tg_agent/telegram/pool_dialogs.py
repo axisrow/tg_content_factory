@@ -389,8 +389,10 @@ class DialogsMixin:
             if age_sec > self._dialogs_db_cache_ttl_sec:
                 return False
             cached = await repo.list_dialogs(phone)
-        except Exception as exc:  # pragma: no cover - defensive: never block warming
-            logger.warning("warm_all_dialogs: cannot read sweep state for %s: %s", phone, exc, exc_info=True)
+        except Exception as exc:  # defensive: never block warming
+            logger.warning(
+                "warm_all_dialogs: cannot read sweep state for %s: %s", phone, error_text(exc), exc_info=True
+            )
             return False
         if not cached:
             return False
@@ -1236,7 +1238,7 @@ class DialogsMixin:
                 )
                 continue
             except Exception as e:
-                logger.warning("resolve_channel: failed to resolve '%s': %s", identifier, e, exc_info=True)
+                logger.warning("resolve_channel: failed to resolve '%s': %s", identifier, error_text(e), exc_info=True)
                 return None
             finally:
                 await self.release_client(phone)
@@ -1309,7 +1311,9 @@ class DialogsMixin:
                 )
                 continue
             except Exception as e:
-                logger.warning("resolve_any_entity: failed to resolve '%s': %s", identifier, e, exc_info=True)
+                logger.warning(
+                    "resolve_any_entity: failed to resolve '%s': %s", identifier, error_text(e), exc_info=True
+                )
                 return None
             finally:
                 await self.release_client(used_phone)
@@ -1553,7 +1557,7 @@ class DialogsMixin:
             logger.warning(
                 "fetch_channel_meta: failed to fetch full meta for channel_id %s: %s",
                 channel_id,
-                e,
+                error_text(e),
                 exc_info=True,
             )
             return None
@@ -1995,7 +1999,7 @@ class DialogsMixin:
                     )
                     outcomes[cid] = False
                 except Exception as e:
-                    logger.warning("leave_channels: failed for %d: %s", cid, e, exc_info=True)
+                    logger.warning("leave_channels: failed for %d: %s", cid, error_text(e), exc_info=True)
                     outcomes[cid] = False
         finally:
             await self.release_client(phone)
@@ -2072,7 +2076,7 @@ class DialogsMixin:
                     )
                     outcomes[cid] = False
                 except Exception as e:
-                    logger.warning("delete_dialogs: failed for %d: %s", cid, e, exc_info=True)
+                    logger.warning("delete_dialogs: failed for %d: %s", cid, error_text(e), exc_info=True)
                     outcomes[cid] = False
         finally:
             await self.release_client(phone)
@@ -2187,9 +2191,11 @@ class DialogsMixin:
             raise ForumTopicsError(f"Telegram flood wait: {exc.info.detail}") from exc
         except Exception as e:
             logger.warning(
-                "get_forum_topics failed for channel %d: %s", channel_id, e, exc_info=True
+                "get_forum_topics failed for channel %d: %s", channel_id, error_text(e), exc_info=True
             )
-            raise ForumTopicsError(f"Live forum-topics read failed for channel {channel_id}: {e}") from e
+            raise ForumTopicsError(
+                f"Live forum-topics read failed for channel {channel_id}: {error_text(e)}"
+            ) from e
         finally:
             await self.release_client(phone)
 

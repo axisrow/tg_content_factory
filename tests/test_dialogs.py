@@ -547,6 +547,41 @@ async def test_delete_dialogs_generic_failure_marks_failed_and_releases_client()
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("method", "cid", "ctype"), [("leave_channels", -100111, "channel"), ("delete_dialogs", 999, "dm")]
+)
+async def test_removal_failure_without_a_message_names_the_class(method, cid, ctype, caplog):
+    """A failure raised without a message still names the failure.
+
+    ``RuntimeError()`` prints as "": "failed for N: " with nothing after the colon was
+    the whole reason. Same defect as the warm-up line of #1994; its review named these
+    two sites.
+    """
+    from tg_agent.telegram.client_pool import ClientPool
+
+    pool = MagicMock(spec=ClientPool)
+    mock_client = MagicMock()
+    mock_client.delete_dialog = AsyncMock(side_effect=RuntimeError())
+    pool.resolve_entity_with_warm = AsyncMock(return_value=MagicMock())
+    pool.get_client_by_phone = AsyncMock(return_value=(mock_client, "+1234567890"))
+    pool.release_client = AsyncMock()
+    pool._db = MagicMock()
+    pool._db.repos.dialog_cache.clear_dialogs = AsyncMock()
+    pool.invalidate_dialogs_cache = MagicMock()
+
+    with (
+        patch("tg_agent.telegram.pool_dialogs.asyncio.sleep", AsyncMock()),
+        caplog.at_level("WARNING", logger="tg_agent.telegram.pool_dialogs"),
+    ):
+        result = await getattr(ClientPool, method)(pool, "+1234567890", [(cid, ctype)])
+
+    assert result == {cid: False}
+    assert [r.getMessage() for r in caplog.records if "failed for" in r.getMessage()] == [
+        f"{method}: failed for {cid}: RuntimeError"
+    ]
+
+
+@pytest.mark.anyio
 async def test_delete_dialogs_dm_resolves_peer_user_and_passes_resolved_entity():
     """The dm/bot/saved path resolves PeerUser(dialog_id) and hands the RESOLVED
     entity to delete_dialog — a mutant dropping the peer or the entity would
