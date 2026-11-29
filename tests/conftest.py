@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import sys
 from contextlib import ExitStack, contextmanager
@@ -49,6 +50,23 @@ def _hide_host_gateway_binding(monkeypatch):
         "tg_agent.gateway.project.read_binding", _host_blind_read_binding
     )
     yield
+
+
+@pytest.fixture(autouse=True)
+def _restore_log_handler_formatters():
+    """Put back what the root logger's handlers were formatting with.
+
+    The CLI entry point wraps every root handler in the redacting formatter
+    (``setup_logging``, tg_agent/cli/runtime.py) — in a test process pytest's own
+    capture handlers among them, and pytest 9 keeps one ``caplog`` handler for the
+    whole session. Without this restore ``caplog.text`` masked phones ("+7...")
+    for every later test in the process, so a test passed or failed by order
+    (#1998). The log records are never touched, only the handler output.
+    """
+    formatters = [(handler, handler.formatter) for handler in logging.getLogger().handlers]
+    yield
+    for handler, formatter in formatters:
+        handler.setFormatter(formatter)
 
 
 @pytest.fixture(scope="session", autouse=True)

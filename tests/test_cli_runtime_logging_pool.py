@@ -258,6 +258,32 @@ class TestRedactingFilter:
             root.handlers = original_handlers
             root.setLevel(original_level)
 
+    def test_cli_logging_setup_wraps_pytest_capture_handlers_too(self, tmp_path):
+        """First half of the order pair with the test below: the CLI entry point's
+        logging setup wraps every root handler, pytest's capture handlers included
+        (#1998). Only the app.log handler this test adds is removed here."""
+        root = logging.getLogger()
+        log_file = tmp_path / "app.log"
+        setup_logging(log_path=log_file)
+        try:
+            assert all(isinstance(h.formatter, RedactingFormatter) for h in root.handlers)
+        finally:
+            for h in root.handlers[:]:
+                if getattr(h, "baseFilename", None) == str(log_file):
+                    h.close()
+                    root.removeHandler(h)
+
+    def test_caplog_text_keeps_the_phone_after_a_cli_test(self, caplog):
+        """Second half: the test above left pytest's capture handlers wrapped, and
+        pytest 9 keeps one caplog handler for the whole session. The per-test
+        restore in tests/conftest.py is what keeps these two lines honest
+        (#1998): without it the handler still redacted and the text said "+7..."."""
+        assert not isinstance(caplog.handler.formatter, RedactingFormatter)
+        logger = logging.getLogger("tg_agent.tests.caplog")
+        with caplog.at_level("WARNING", logger=logger.name):
+            logger.warning("cannot read sweep state for %s: RuntimeError", "+7001")
+        assert "for +7001: RuntimeError" in caplog.text
+
 
 class TestInitPool:
     def test_init_pool_with_config_values(self, tmp_path):
