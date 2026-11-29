@@ -521,7 +521,7 @@ def test_history_hour_is_not_capped_by_the_resolve_sustained_tier() -> None:
     gate = TelegramRateLimitGate(
         category_limits={"history": HISTORY_CALIBRATED_SPEC}, time_func=clock
     )
-    for _ in range(75):  # the calibrated pace for seventy-five minutes
+    for _ in range(75):  # 75 windows x 30 s = 37.5 simulated minutes, 1800 calls
         for _ in range(HISTORY_CALIBRATED_SPEC.max_calls):
             assert gate.try_acquire("+7001", "history") == 0.0
         clock.now += HISTORY_CALIBRATED_SPEC.window_sec
