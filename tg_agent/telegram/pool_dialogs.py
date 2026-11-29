@@ -389,7 +389,7 @@ class DialogsMixin:
             if age_sec > self._dialogs_db_cache_ttl_sec:
                 return False
             cached = await repo.list_dialogs(phone)
-        except Exception as exc:  # pragma: no cover - defensive: never block warming
+        except Exception as exc:  # defensive: never block warming
             logger.warning(
                 "warm_all_dialogs: cannot read sweep state for %s: %s", phone, error_text(exc), exc_info=True
             )
