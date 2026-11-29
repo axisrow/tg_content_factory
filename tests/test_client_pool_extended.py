@@ -307,7 +307,10 @@ async def test_fetch_channel_meta_failure_without_a_message_names_the_class(mock
     with caplog.at_level("WARNING", logger="tg_agent.telegram.pool_dialogs"):
         assert await pool.fetch_channel_meta(1, "channel") is None
 
-    assert "fetch_channel_meta: failed to fetch full meta for channel_id 1: RuntimeError" in caplog.text
+    # records, not caplog.text: pytest >= 9.2 truncates long captured messages
+    assert [r.getMessage() for r in caplog.records if "failed to fetch full meta" in r.getMessage()] == [
+        "fetch_channel_meta: failed to fetch full meta for channel_id 1: RuntimeError"
+    ]
 
 
 @pytest.mark.anyio
@@ -320,7 +323,10 @@ async def test_sweep_state_read_failure_without_a_message_names_the_class(mock_d
     with caplog.at_level("WARNING", logger="tg_agent.telegram.pool_dialogs"):
         assert await pool._sweep_already_completed("+7001") is False
 
-    assert "warm_all_dialogs: cannot read sweep state for +7001: RuntimeError" in caplog.text
+    # records, not caplog.text: pytest >= 9.2 truncates long captured messages
+    assert [r.getMessage() for r in caplog.records if "cannot read sweep state" in r.getMessage()] == [
+        "warm_all_dialogs: cannot read sweep state for +7001: RuntimeError"
+    ]
 
 
 @pytest.mark.anyio
