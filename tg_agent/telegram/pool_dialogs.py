@@ -390,7 +390,9 @@ class DialogsMixin:
                 return False
             cached = await repo.list_dialogs(phone)
         except Exception as exc:  # pragma: no cover - defensive: never block warming
-            logger.warning("warm_all_dialogs: cannot read sweep state for %s: %s", phone, exc, exc_info=True)
+            logger.warning(
+                "warm_all_dialogs: cannot read sweep state for %s: %s", phone, error_text(exc), exc_info=True
+            )
             return False
         if not cached:
             return False
@@ -1555,7 +1557,7 @@ class DialogsMixin:
             logger.warning(
                 "fetch_channel_meta: failed to fetch full meta for channel_id %s: %s",
                 channel_id,
-                e,
+                error_text(e),
                 exc_info=True,
             )
             return None
