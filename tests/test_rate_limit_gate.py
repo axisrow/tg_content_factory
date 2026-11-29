@@ -486,6 +486,40 @@ def test_pool_applies_production_history_calibration() -> None:
     assert categories["send"] == default["send"]
 
 
+def test_default_bucket_keeps_room_for_routine_traffic() -> None:
+    """Follow-up to #1991: ``default`` is where the account's connect path
+    (``users.getUsers``) and the routine background RPCs are priced, and every
+    gate bucket inherited the username-resolve tier of 60 calls an hour. Two
+    gateway snapshots a day apart (2026-11-28/29) held 16-56 routine calls per
+    account per hour: four to forty-four calls from refusing the account's own
+    connect. The pool keeps the package burst and sets the sustained hour at
+    300 — above the observed background, below the ~530 fails/hour storm on
+    record (floodgate #29).
+    """
+    from tg_agent.telegram.client_pool import DEFAULT_CALIBRATED_SPEC, ClientPool
+
+    package_burst = TelegramRateLimitGate.DEFAULT_SPEC
+    assert (DEFAULT_CALIBRATED_SPEC.max_calls, DEFAULT_CALIBRATED_SPEC.window_sec) == (
+        package_burst.max_calls,
+        package_burst.window_sec,
+    )
+    hour = DEFAULT_CALIBRATED_SPEC.sustained_window_sec
+    assert hour is not None
+    clock = _Clock()
+    gate = TelegramRateLimitGate(
+        category_limits={"default": DEFAULT_CALIBRATED_SPEC}, time_func=clock
+    )
+    for _ in range(300):  # five times the busiest account on record, in one hour
+        assert gate.try_acquire("+7001", "default") == 0.0
+    assert gate.try_acquire("+7001", "default") > 60.0  # the 301st waits for the hour
+    clock.now += hour
+    assert gate.try_acquire("+7001", "default") == 0.0
+
+    # The pool's own gate is built from that spec.
+    pool_gate = ClientPool(MagicMock(api_id=1, api_hash="h"), MagicMock())._rate_limit_gate
+    assert pool_gate._limiters["default"]._sustained_max_calls == 300
+
+
 def test_history_calibration_stops_a_collector_burst_before_telegram() -> None:
     """A peak burst (p95 74-101 fetches/min in app.log) defers, not floods.
 
