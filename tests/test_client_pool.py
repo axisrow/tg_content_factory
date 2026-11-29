@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import cast
@@ -500,40 +501,78 @@ async def _setup_warm_harness(harness, phones_and_clients):
     return phones_and_clients
 
 
+def _stream(*items, delay: float = 0.0, hang: bool = False, on_read=None):
+    """An ``iter_dialogs`` factory: how a fake account's dialog list is read.
+
+    The warm-up reads the list through the snapshot sweep, i.e. page by page via
+    ``iter_dialogs``. Yields ``items`` (an exception item is raised instead),
+    after ``delay`` — or never returns when ``hang`` is set.
+    """
+    def _factory(*args, **kwargs):
+        async def _iter():
+            if on_read is not None:
+                on_read()
+            if hang:
+                await asyncio.Event().wait()
+            if delay:
+                await asyncio.sleep(delay)
+            for item in items:
+                if isinstance(item, BaseException):
+                    raise item
+                yield item
+        return _iter()
+    return _factory
+
+
+def _reads(client) -> int:
+    """How many times a fake account's dialog list was read."""
+    return client.iter_dialogs.call_count
+
+
+def _flood(seconds: int) -> FloodWaitError:
+    """A Telegram FloodWait of ``seconds`` (Telethon's error carries it in ``.seconds``)."""
+    error = FloodWaitError(request=None, capture=0)
+    error.seconds = seconds
+    return error
+
+
 @pytest.mark.anyio
 async def test_warm_logs_a_surfaced_flood_wait_without_a_traceback(
     real_pool_harness_factory, monkeypatch, caplog
 ):
-    """#1887: a FloodWait that surfaces as an exception (a relayed flood is rebuilt
-    on the client, relay.py:928) is a designed pace signal — the flood-family line
-    above already logged it; one WARNING line, no traceback."""
+    """#1887: a FloodWait during the sweep is a designed pace signal — the sweep
+    reports it once (the flood-family line) and stops; the warm-up says the sweep
+    is incomplete. No traceback."""
     import logging
 
     monkeypatch.setattr("tg_agent.telegram.pool_dialogs.WARM_STAGGER_DELAY_SEC", 0.0)
     harness = real_pool_harness_factory()
-    flood_client = FakeCliTelethonClient(dialogs=FloodWaitError(21))
+    flood_client = FakeCliTelethonClient(iter_dialogs_factory=_stream(_flood(3600)))
 
     await _setup_warm_harness(harness, {"+70000000001": flood_client})
 
     with caplog.at_level(logging.INFO, logger="tg_agent.telegram.pool_dialogs"):
         await harness.pool.warm_all_dialogs()
 
-    warnings = [r for r in caplog.records if "warm_all_dialogs: Flood wait" in r.getMessage()]
-    assert warnings, "the surfaced flood wait must keep its one WARNING line"
-    assert warnings[0].exc_info is None, "a routine flood must not render a traceback"
-    flood_client.get_dialogs.assert_awaited()
+    warm_lines = [r for r in caplog.records if r.getMessage().startswith("warm_all_dialogs:")]
+    assert [r.getMessage() for r in warm_lines] == [
+        "warm_all_dialogs: sweep of +70000000001 incomplete (0 dialogs kept); "
+        "the next start reads the list again"
+    ], "the flood is the sweep's to report: one line here, no failure"
+    assert warm_lines[0].exc_info is None, "a routine flood must not render a traceback"
+    assert _reads(flood_client) == 1
 
 
 @pytest.mark.anyio
-async def test_warm_flood_wait_fail_fast(real_pool_harness_factory, monkeypatch, caplog):
-    """FloodWait on one phone should NOT sleep+retry — fail fast, move to next."""
+async def test_warm_flood_on_one_phone_does_not_block_the_others(real_pool_harness_factory, monkeypatch):
+    """A blocking FloodWait on one phone leaves it for the next start; the other
+    phones are still processed, without a sleep."""
     import time
 
-    monkeypatch.setattr("tg_agent.telegram.pool_dialogs.WARM_SINGLE_PHONE_TIMEOUT_SEC", 5.0)
     monkeypatch.setattr("tg_agent.telegram.pool_dialogs.WARM_STAGGER_DELAY_SEC", 0.0)
 
     harness = real_pool_harness_factory()
-    fw_client = FakeCliTelethonClient(dialogs=FloodWaitError(24))
+    fw_client = FakeCliTelethonClient(iter_dialogs_factory=_stream(_flood(3600)))
     ok_client = FakeCliTelethonClient(dialogs=[])
 
     await _setup_warm_harness(harness, {
@@ -541,20 +580,19 @@ async def test_warm_flood_wait_fail_fast(real_pool_harness_factory, monkeypatch,
         "+70000000002": ok_client,
     })
 
-    caplog.clear()
     t0 = time.monotonic()
     await harness.pool.warm_all_dialogs()
     elapsed = time.monotonic() - t0
 
-    # Must complete quickly — no 24s sleep
-    assert elapsed < 5.0, f"warm took {elapsed:.1f}s, expected fail-fast < 5s"
-    # Second phone should still be processed
-    ok_client.get_dialogs.assert_awaited()
+    assert elapsed < 5.0, f"warm took {elapsed:.1f}s, a blocking flood must not be slept out"
+    assert _reads(ok_client) == 1
 
 
 @pytest.mark.anyio
 async def test_warm_rate_limit_gate_skips_phone_and_continues(real_pool_harness_factory, monkeypatch, caplog):
     """#1330: a proactive dialogs rejection must rotate without calling Telegram."""
+    from telethon_floodgate import TelegramRateLimitedError
+
     monkeypatch.setattr("tg_agent.telegram.pool_dialogs.WARM_STAGGER_DELAY_SEC", 0.0)
     harness = real_pool_harness_factory()
     limited_client = FakeCliTelethonClient(dialogs=[])
@@ -568,16 +606,22 @@ async def test_warm_rate_limit_gate_skips_phone_and_continues(real_pool_harness_
             "+70000000002": ok_client,
         },
     )
-    # Consume this phone's sole dialogs slot before the pool-wide warm pass.
-    await harness.pool.clients[limited_phone].warm_dialog_cache()
-    assert limited_client.get_dialogs.await_count == 1
+    # The gate refuses this phone's sweep before a page is requested.
+    real_sweep = harness.pool.get_dialogs_for_phone
+
+    async def _sweep(phone, *args, **kwargs):
+        if phone == limited_phone:
+            raise TelegramRateLimitedError(phone, "dialogs", 58.2)
+        return await real_sweep(phone, *args, **kwargs)
+
+    monkeypatch.setattr(harness.pool, "get_dialogs_for_phone", _sweep)
 
     caplog.clear()
     with caplog.at_level("INFO", logger="tg_agent.telegram.pool_dialogs"):
         await harness.pool.warm_all_dialogs()
 
-    assert limited_client.get_dialogs.await_count == 1
-    ok_client.get_dialogs.assert_awaited_once()
+    assert _reads(limited_client) == 0
+    assert _reads(ok_client) == 1
     assert "proactive dialogs rate limit" in caplog.text
 
 
@@ -608,8 +652,8 @@ async def test_warm_runs_despite_a_lookup_only_family_flood(
     with caplog.at_level("INFO", logger="tg_agent.telegram.pool_dialogs"):
         await harness.pool.warm_all_dialogs()
 
-    resolve_flooded.get_dialogs.assert_awaited()
-    ok.get_dialogs.assert_awaited()
+    assert _reads(resolve_flooded) == 1
+    assert _reads(ok) == 1
     assert "because active flood-wait is stored" not in caplog.text
 
 
@@ -635,28 +679,23 @@ async def test_warm_skips_phone_with_a_dialogs_family_flood(
     with caplog.at_level("INFO", logger="tg_agent.telegram.pool_dialogs"):
         await harness.pool.warm_all_dialogs()
 
-    dialogs_flooded.get_dialogs.assert_not_awaited()
-    ok.get_dialogs.assert_awaited()
+    assert _reads(dialogs_flooded) == 0
+    assert _reads(ok) == 1
     assert "because active flood-wait is stored" in caplog.text
 
 
 @pytest.mark.anyio
 async def test_warm_single_phone_timeout(real_pool_harness_factory, monkeypatch, caplog):
-    """A hanging get_dialogs should time out and not block other phones."""
-    import asyncio
+    """A hanging list read is cut off by the sweep's pass timeout and does not
+    block the other phones; the line names the phone and nothing claims a warm
+    (#2000)."""
     import time
 
-    monkeypatch.setattr("tg_agent.telegram.pool_dialogs.WARM_SINGLE_PHONE_TIMEOUT_SEC", 1.0)
+    monkeypatch.setattr("tg_agent.telegram.pool_dialogs.DIALOG_FETCH_PASS_TIMEOUT_SEC", 0.2)
     monkeypatch.setattr("tg_agent.telegram.pool_dialogs.WARM_STAGGER_DELAY_SEC", 0.0)
 
     harness = real_pool_harness_factory()
-
-    async def _hang_forever():
-        await asyncio.Event().wait()
-
-    hang_client = FakeCliTelethonClient()
-    hang_client.get_dialogs = AsyncMock(side_effect=_hang_forever)
-
+    hang_client = FakeCliTelethonClient(iter_dialogs_factory=_stream(hang=True))
     ok_client = FakeCliTelethonClient(dialogs=[])
 
     await _setup_warm_harness(harness, {
@@ -669,48 +708,58 @@ async def test_warm_single_phone_timeout(real_pool_harness_factory, monkeypatch,
         await harness.pool.warm_all_dialogs()
         elapsed = time.monotonic() - t0
 
-    # 1s timeout on first phone + near-instant on second
+    # The pass timeout on the first phone, near-instant on the second
     assert elapsed < 10.0, f"warm took {elapsed:.1f}s, expected < 10s"
-    ok_client.get_dialogs.assert_awaited()
-    # The failure must stay diagnosable: empty-str exceptions (asyncio.TimeoutError)
-    # render as "", so the warning must carry the traceback via exc_info.
-    failed = [record for record in caplog.records if "failed for" in record.getMessage()]
-    assert failed, "expected a warm failure warning for the hung phone"
-    assert failed[0].exc_info is not None, (
-        "warning must carry exc_info — TimeoutError() prints as an empty string"
-    )
-    assert failed[0].exc_info[0] is asyncio.TimeoutError
-    # … and the line itself names the failure: "failed for +…: " with nothing
-    # after the colon was the whole reason in the worker log (2026-11-28).
+    assert _reads(ok_client) == 1
+    incomplete = [r.getMessage() for r in caplog.records if "incomplete" in r.getMessage()]
+    assert incomplete, "the cut-off sweep must say so"
+    assert "+70000000001" in incomplete[0]
+    assert not harness.pool.is_dialogs_fetched("+70000000001")
+
+
+@pytest.mark.anyio
+async def test_warm_names_a_message_less_failure(real_pool_harness_factory, monkeypatch, caplog):
+    """#1994: a failure raised without a message still names its class.
+
+    "failed for +…: " with nothing after the colon was the whole reason in the
+    worker log (2026-11-28).
+    """
+    monkeypatch.setattr("tg_agent.telegram.pool_dialogs.WARM_STAGGER_DELAY_SEC", 0.0)
+    harness = real_pool_harness_factory()
+    client = FakeCliTelethonClient(dialogs=[])
+    await _setup_warm_harness(harness, {"+70000000001": client})
+
+    async def _lost(*args, **kwargs):
+        raise asyncio.TimeoutError()
+
+    monkeypatch.setattr(harness.pool, "get_dialogs_for_phone", _lost)
+
+    with caplog.at_level("WARNING", logger="tg_agent.telegram.pool_dialogs"):
+        await harness.pool.warm_all_dialogs()
+
+    failed = [r for r in caplog.records if "failed for" in r.getMessage()]
+    assert failed, "expected a warm failure warning"
+    assert failed[0].exc_info is not None
     assert failed[0].getMessage().rstrip().endswith(": TimeoutError")
 
 
 @pytest.mark.anyio
 async def test_warm_overall_budget_exhausted(real_pool_harness_factory, monkeypatch):
     """Overall budget stops processing remaining phones."""
-    import asyncio
     import time
 
-    # Timings scaled down 10× from 2.0/3.0s (#1091): the test only needs the
-    # *relative* shape — per-phone dialog work == single-phone timeout, and the
-    # overall budget between 1× and 2× that — so the first phone consumes the
-    # budget and the second is the last to start before it runs out. Smaller
-    # absolute values keep the same assertions while cutting ~4s → ~0.4s.
-    monkeypatch.setattr("tg_agent.telegram.pool_dialogs.WARM_SINGLE_PHONE_TIMEOUT_SEC", 0.2)
+    # The per-phone dialog work takes 0.2 s and the overall budget is 0.3 s:
+    # the first phone consumes most of it, the second is the last to start
+    # before it runs out.
     monkeypatch.setattr("tg_agent.telegram.pool_dialogs.WARM_ALL_PHONES_TOTAL_SEC", 0.3)
     monkeypatch.setattr("tg_agent.telegram.pool_dialogs.WARM_STAGGER_DELAY_SEC", 0.0)
 
     harness = real_pool_harness_factory()
 
-    async def _slow_dialogs():
-        await asyncio.sleep(0.2)
-        return []
-
-    clients = {}
-    for i in range(1, 5):
-        c = FakeCliTelethonClient(dialogs=[])
-        c.get_dialogs = AsyncMock(side_effect=_slow_dialogs)
-        clients[f"+7000000000{i}"] = c
+    clients = {
+        f"+7000000000{i}": FakeCliTelethonClient(iter_dialogs_factory=_stream(delay=0.2))
+        for i in range(1, 5)
+    }
 
     await _setup_warm_harness(harness, clients)
 
@@ -718,10 +767,9 @@ async def test_warm_overall_budget_exhausted(real_pool_harness_factory, monkeypa
     await harness.pool.warm_all_dialogs()
     elapsed = time.monotonic() - t0
 
-    # Budget 0.3s: first phone takes 0.2s, second starts but budget runs out.
     assert elapsed < 8.0, f"warm took {elapsed:.1f}s, budget should cap it"
     # Not all 4 phones should have been called
-    called_count = sum(1 for c in clients.values() if c.get_dialogs.await_count > 0)
+    called_count = sum(1 for c in clients.values() if _reads(c) > 0)
     assert called_count < 4, f"all {called_count} phones called, budget should have stopped early"
 
 
@@ -734,21 +782,17 @@ async def test_warm_stagger_between_phones(real_pool_harness_factory, monkeypatc
     # margin at 33% — robust on loaded CI runners without adding wall-clock.
     stagger = 0.15
     monkeypatch.setattr("tg_agent.telegram.pool_dialogs.WARM_STAGGER_DELAY_SEC", stagger)
-    monkeypatch.setattr("tg_agent.telegram.pool_dialogs.WARM_SINGLE_PHONE_TIMEOUT_SEC", 5.0)
 
     harness = real_pool_harness_factory()
 
     timestamps: list[float] = []
 
-    async def _record_and_return():
-        timestamps.append(time.monotonic())
-        return []
-
-    clients = {}
-    for i in range(1, 4):
-        c = FakeCliTelethonClient(dialogs=[])
-        c.get_dialogs = AsyncMock(side_effect=_record_and_return)
-        clients[f"+7000000000{i}"] = c
+    clients = {
+        f"+7000000000{i}": FakeCliTelethonClient(
+            iter_dialogs_factory=_stream(on_read=lambda: timestamps.append(time.monotonic()))
+        )
+        for i in range(1, 4)
+    }
 
     await _setup_warm_harness(harness, clients)
     await harness.pool.warm_all_dialogs()
@@ -797,8 +841,8 @@ async def test_warm_skips_phone_with_a_completed_sweep(real_pool_harness_factory
 
     await harness.pool.warm_all_dialogs(skip_already_swept=True)
 
-    swept_client.get_dialogs.assert_not_awaited()
-    fresh_client.get_dialogs.assert_awaited()
+    assert _reads(swept_client) == 0
+    assert _reads(fresh_client) == 1
     assert harness.pool.is_dialogs_fetched("+70000000001")
     # Skipping must not lose the channel->phone mapping the sweep would build:
     # it is replayed from the cache, without a Telegram call.
@@ -825,7 +869,7 @@ async def test_warm_runs_for_a_fresh_session_holding_only_its_self_entity(
     assert await db.repos.dialog_cache.get_cached_at("+70000000001") is None
 
     await harness.pool.warm_all_dialogs(skip_already_swept=True)
-    client.get_dialogs.assert_awaited()
+    assert _reads(client) == 1
 
 
 def test_startup_opts_into_the_skip_but_the_scheduler_does_not():
@@ -871,11 +915,11 @@ async def test_periodic_warm_never_skips_even_with_a_fresh_snapshot(
     )
     # Startup would skip this phone ...
     await harness.pool.warm_all_dialogs(skip_already_swept=True)
-    client.get_dialogs.assert_not_awaited()
+    assert _reads(client) == 0
 
     # ... but the periodic job (default args, as the scheduler calls it) must not.
     await harness.pool.warm_all_dialogs()
-    client.get_dialogs.assert_awaited()
+    assert _reads(client) == 1
 
 
 @pytest.mark.anyio
@@ -903,7 +947,151 @@ async def test_warm_runs_again_after_a_partial_sweep(real_pool_harness_factory, 
     )
 
     await harness.pool.warm_all_dialogs(skip_already_swept=True)
-    client.get_dialogs.assert_awaited()
+    assert _reads(client) == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("age", "swept_again"),
+    [(timedelta(hours=2), False), (timedelta(hours=25), True)],
+    ids=["two-hours-old", "a-day-old"],
+)
+async def test_startup_skips_a_completed_sweep_until_it_is_a_day_old(
+    real_pool_harness_factory, monkeypatch, db, age, swept_again
+):
+    """A restart hours after the last completed sweep must not sweep again.
+
+    The startup skip used the dialog cache's own staleness TTL (one hour), so
+    every restart later than that re-read the whole dialog list of every
+    account — about 24 pages on a large one — for a refresh the periodic job
+    already owns. A completed sweep counts as fresh at startup for as long as
+    that job waits between sweeps; older than that, it is swept again.
+    """
+    monkeypatch.setattr("tg_agent.telegram.pool_dialogs.WARM_STAGGER_DELAY_SEC", 0.0)
+
+    harness = real_pool_harness_factory()
+    client = FakeCliTelethonClient(dialogs=[])
+    await _setup_warm_harness(harness, {"+70000000001": client})
+
+    swept_at = datetime.now(timezone.utc) - age
+    await db.execute_write(
+        "INSERT INTO dialog_cache (phone, dialog_id, title, channel_type, cached_at) "
+        "VALUES (?, ?, ?, ?, ?)",
+        ("+70000000001", -100777, "A", "channel", swept_at.strftime("%Y-%m-%dT%H:%M:%S+00:00")),
+    )
+
+    await harness.pool.warm_all_dialogs(skip_already_swept=True)
+
+    assert _reads(client) == (1 if swept_again else 0)
+    if not swept_again:
+        # The skip keeps what the sweep would have built: the warm flag and the
+        # channel->phone map, replayed from the cache.
+        assert harness.pool.is_dialogs_fetched("+70000000001")
+        assert harness.pool._channel_phone_map.get(-100777) == "+70000000001"
+
+
+def _dialog_message() -> SimpleNamespace:
+    return SimpleNamespace(id=7, date=datetime(2026, 1, 1, tzinfo=timezone.utc))
+
+
+def _channel_dialog(channel_id: int, title: str = "Chan") -> SimpleNamespace:
+    return SimpleNamespace(
+        entity=make_channel_entity(channel_id, title=title),
+        title=title,
+        is_channel=True,
+        is_group=False,
+        is_user=False,
+        message=_dialog_message(),
+    )
+
+
+def _dm_dialog(user_id: int, title: str = "Ann") -> SimpleNamespace:
+    entity = SimpleNamespace(id=user_id, first_name=title, last_name="", username=None, bot=False)
+    return SimpleNamespace(
+        entity=entity, title=title, is_channel=False, is_group=False, is_user=True, message=_dialog_message()
+    )
+
+
+@pytest.mark.anyio
+async def test_startup_sweep_leaves_a_fresh_snapshot_and_makes_the_next_start_skip(
+    real_pool_harness_factory, monkeypatch, db
+):
+    """The warm-up's own sweep is what the startup skip reads (#2000).
+
+    The warm-up used to read the list without writing it anywhere, so the skip —
+    which reads the stored snapshot — never fired and every restart re-read every
+    account. One sweep now leaves the snapshot, maps its channels, and the next
+    start reads nothing.
+    """
+    monkeypatch.setattr("tg_agent.telegram.pool_dialogs.WARM_STAGGER_DELAY_SEC", 0.0)
+    harness = real_pool_harness_factory()
+    phone = "+70000000001"
+    client = FakeCliTelethonClient(
+        iter_dialogs_factory=_stream(_channel_dialog(4242, "Known"), _dm_dialog(555001, "Ann"))
+    )
+    await _setup_warm_harness(harness, {phone: client})
+
+    await harness.pool.warm_all_dialogs(skip_already_swept=True)
+
+    rows = await db.repos.dialog_cache.list_dialogs(phone)
+    assert [(row["channel_id"], row["channel_type"]) for row in rows] == [
+        (4242, "channel"),
+        (555001, "dm"),
+    ]
+    swept_at = await db.repos.dialog_cache.get_cached_at(phone)
+    assert swept_at is not None and datetime.now(timezone.utc) - swept_at < timedelta(minutes=1)
+    assert harness.pool._channel_phone_map.get(4242) == phone
+    assert 555001 not in harness.pool._channel_phone_map
+
+    # A restart within the day: the same call reads nothing.
+    await harness.pool.warm_all_dialogs(skip_already_swept=True)
+    assert _reads(client) == 1
+
+
+@pytest.mark.anyio
+async def test_startup_incomplete_sweep_is_not_a_sweep(
+    real_pool_harness_factory, monkeypatch, caplog
+):
+    """A sweep that stopped early must not read as done: nothing says "warmed",
+    the line says why, and the account is not marked warm."""
+    from tg_agent.telegram.pool_dialogs import DialogFetchResult
+
+    monkeypatch.setattr("tg_agent.telegram.pool_dialogs.WARM_STAGGER_DELAY_SEC", 0.0)
+    harness = real_pool_harness_factory()
+    client = FakeCliTelethonClient(dialogs=[])
+    await _setup_warm_harness(harness, {"+70000000001": client})
+
+    async def _cut_short(phone, *args, **kwargs):
+        return DialogFetchResult([{"channel_id": 1, "title": "A", "channel_type": "channel"}], partial=True)
+
+    monkeypatch.setattr(harness.pool, "get_dialogs_for_phone", _cut_short)
+
+    with caplog.at_level("WARNING", logger="tg_agent.telegram.pool_dialogs"):
+        await harness.pool.warm_all_dialogs()
+
+    assert not [r.getMessage() for r in caplog.records if "warmed" in r.getMessage()]
+    incomplete = [r.getMessage() for r in caplog.records if "incomplete" in r.getMessage()]
+    assert incomplete and "+70000000001" in incomplete[0]
+    assert not harness.pool.is_dialogs_fetched("+70000000001")
+
+
+@pytest.mark.anyio
+async def test_startup_sweep_is_not_cut_off_by_the_old_per_phone_timeout(
+    real_pool_harness_factory, monkeypatch, caplog
+):
+    """A list that needs longer than the old 30 s per-phone cap is finished, not
+    dropped: the snapshot sweep is resumable and has its own budgets (#2000)."""
+    monkeypatch.setattr("tg_agent.telegram.pool_dialogs.WARM_STAGGER_DELAY_SEC", 0.0)
+    monkeypatch.setattr("tg_agent.telegram.pool_dialogs.WARM_SINGLE_PHONE_TIMEOUT_SEC", 0.05)
+    harness = real_pool_harness_factory()
+    client = FakeCliTelethonClient(iter_dialogs_factory=_stream(_channel_dialog(4242), delay=0.15))
+    await _setup_warm_harness(harness, {"+70000000001": client})
+
+    with caplog.at_level("INFO", logger="tg_agent.telegram.pool_dialogs"):
+        await harness.pool.warm_all_dialogs()
+
+    assert _reads(client) == 1
+    assert [r.getMessage() for r in caplog.records if "warmed" in r.getMessage()]
 
 
 class _FakeGatewayRelay:
@@ -952,8 +1140,8 @@ async def test_warm_skips_accounts_the_gateway_holds_flooded(
     with caplog.at_level(logging.INFO, logger="tg_agent.telegram.pool_dialogs"):
         await harness.pool.warm_all_dialogs()
 
-    flooded.get_dialogs.assert_not_awaited()
-    ok.get_dialogs.assert_awaited()
+    assert _reads(flooded) == 0
+    assert _reads(ok) == 1
     assert "session owner holds flood windows" in caplog.text
 
 
@@ -983,8 +1171,8 @@ async def test_warm_skips_gateway_dialogs_family_flood_but_not_resolve(
 
     await harness.pool.warm_all_dialogs()
 
-    dialogs_flooded.get_dialogs.assert_not_awaited()
-    resolve_flooded.get_dialogs.assert_awaited()
+    assert _reads(dialogs_flooded) == 0
+    assert _reads(resolve_flooded) == 1
 
 
 @pytest.mark.anyio
@@ -1000,7 +1188,7 @@ async def test_warm_proceeds_when_the_gateway_status_fails(
 
     await harness.pool.warm_all_dialogs()
 
-    client.get_dialogs.assert_awaited()
+    assert _reads(client) == 1
 
 
 @pytest.mark.anyio
