@@ -305,6 +305,38 @@ def test_cli_dialogs_topics_live_failure_still_shows_stored_rows(cli_db, capsys)
     assert "flood wait" in captured.err
 
 
+def test_cli_dialogs_topics_live_failure_names_the_reason_once(cli_db, capsys):
+    """The pool's generic failure already says "Live forum-topics read failed for
+    channel …"; the CLI line prefixed it with the same words (review of #1996)."""
+    pool = _mock_pool()
+    reason = "Live forum-topics read failed for channel 100111: RuntimeError"
+    pool.get_forum_topics = AsyncMock(side_effect=ForumTopicsError(reason))
+    with pytest.raises(typer.Exit):
+        _run(_ns(dialogs_action="topics", channel_id=100111), pool, cli_db)
+    captured = capsys.readouterr()
+    assert captured.err.strip() == reason
+    assert "No forum topics" not in captured.out
+
+
+def test_cli_dialogs_topics_live_failure_with_stored_rows_names_the_reason_once(cli_db, capsys):
+    """Stored rows print under a header that says the live read failed; the reason
+    itself is on stderr — once."""
+    pool = _mock_pool()
+    reason = "Live forum-topics read failed for channel 100111: RuntimeError"
+    pool.get_forum_topics = AsyncMock(side_effect=ForumTopicsError(reason))
+
+    async def _seed():
+        await cli_db.upsert_forum_topics(100111, [{"id": 2, "title": "Ideas"}])
+
+    asyncio.run(_seed())
+    with pytest.raises(typer.Exit):
+        _run(_ns(dialogs_action="topics", channel_id=100111), pool, cli_db)
+    captured = capsys.readouterr()
+    assert "Forum topics for channel 100111 (stored — live read failed):" in captured.out
+    assert "Ideas" in captured.out
+    assert captured.err.strip() == reason
+
+
 def test_cli_dialogs_send_no_client(cli_db, capsys):
     """Test `dialogs send` when client unavailable."""
     pool = _mock_pool()

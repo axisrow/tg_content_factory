@@ -286,7 +286,9 @@ async def _dialogs_topics(args, db, pool) -> None:
 
     if not topics:
         if live_error is not None:
-            cli_error(f"Forum topics read failed for channel {channel_id}: {live_error}")
+            # Every ForumTopicsError text already names the failure; a prefix here
+            # said "…read failed for channel N" twice (review of #1996).
+            cli_error(live_error)
         print(
             f"No forum topics found for channel {channel_id}."
             " The channel may not be a forum or is not accessible."
@@ -294,7 +296,7 @@ async def _dialogs_topics(args, db, pool) -> None:
         return
 
     if live_error is not None:
-        source = f"stored — live read failed: {live_error}"
+        source = "stored — live read failed"
     else:
         source = "stored" if from_store else "live"
     print(f"Forum topics for channel {channel_id} ({source}):")
@@ -311,7 +313,7 @@ async def _dialogs_topics(args, db, pool) -> None:
             )
         )
     if live_error is not None:
-        cli_error(f"Live forum-topics read failed for channel {channel_id}: {live_error}")
+        cli_error(live_error)
 
 
 async def _dialogs_send(args, db, pool) -> None:
