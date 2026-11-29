@@ -49,7 +49,7 @@ import asyncio
 import logging
 import time
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any
 
@@ -125,6 +125,19 @@ HISTORY_CALIBRATED_SPEC = RateLimitSpec(max_calls=24, window_sec=30.0)
 # observed restart burst (656 calls in second 0, #1419) stretches over
 # ~2.7 min and a ten-account 300/min send volley is capped at ~4 calls/s.
 PROCESS_OUTGOING_SPEC = RateLimitSpec(max_calls=120, window_sec=30.0)
+
+# The ``default`` bucket is the catch-all: the connect path's users.getUsers,
+# the routine background RPCs and every RPC without a category of its own.  It
+# too inherited the package's sustained tier — 60 calls an hour, the
+# username-resolve calibration (floodgate #26).  Routine traffic alone held
+# 16-56 of the 60 slots per account per hour in the gateway snapshots of
+# 2026-11-28/29: an account a few calls from refusing its own connect
+# (#1985, #1991).  The burst stays the package's; the sustained hour is set at
+# 300 — above the observed background, below the ~530 fails/hour storm on
+# record (floodgate #29).
+DEFAULT_CALIBRATED_SPEC = replace(
+    TelegramRateLimitGate.DEFAULT_SPEC, sustained_max_calls=300, sustained_window_sec=3600.0
+)
 
 
 @dataclass(frozen=True)
@@ -248,12 +261,12 @@ class ClientPool(
         # resolve_guard (одна точка конфига на все места создания).
         self._resolve_rate_limiter = build_resolve_rate_limiter()
         # Central proactive gate.  ``history`` is calibrated from the
-        # production log sample (#1418); the remaining categories are the
-        # package's conservative operating defaults pending production
-        # signals — keep the registry injectable for future recalibration
-        # (#1331).
+        # production log sample (#1418) and ``default`` from the gateway
+        # snapshots (#1991); the remaining categories are the package's
+        # conservative operating defaults pending production signals — keep
+        # the registry injectable for future recalibration (#1331).
         self._rate_limit_gate = TelegramRateLimitGate(
-            category_limits={"history": HISTORY_CALIBRATED_SPEC},
+            category_limits={"history": HISTORY_CALIBRATED_SPEC, "default": DEFAULT_CALIBRATED_SPEC},
         )
         # Reactive counterpart to the gate (#1330/#1368): the gate paces calls
         # against guessed limits, the breaker stops an (operation, phone) pair
