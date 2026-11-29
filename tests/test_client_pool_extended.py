@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from telethon.errors import FloodWaitError, UsernameInvalidError
 
+from tests.helpers import AsyncIterEmpty
 from tg_agent.models import Account, Channel
 from tg_agent.telegram.backends import TelegramTransportSession
 from tg_agent.telegram.client_pool import ClientPool
@@ -414,6 +415,9 @@ async def test_get_forum_topics_cache_hit_and_miss(mock_db, mock_auth):
     client.is_connected = MagicMock(return_value=True)
     client.get_entity = AsyncMock()
     client.return_value = MagicMock(topics=[MagicMock(id=10, title="T1")])
+    # A miss on the id sends the resolver through one sweep of the list first:
+    # an empty stream lets that finish without a page.
+    client.iter_dialogs = MagicMock(return_value=AsyncIterEmpty())
     pool = ClientPool(mock_auth, mock_db)
     pool.clients = {"+7001": TelegramTransportSession(client, disconnect_on_close=False)}
 
@@ -422,7 +426,7 @@ async def test_get_forum_topics_cache_hit_and_miss(mock_db, mock_auth):
     topics = await pool.get_forum_topics(1)
     assert topics[0]["title"] == "T1"
 
-    # Cache miss (ValueError) then resolve by username
+    # Cache miss (ValueError), one empty sweep, then the retry by id succeeds
     client.get_entity.side_effect = [ValueError(), MagicMock(id=1)]
     mock_db.get_channel_by_channel_id.return_value = Channel(channel_id=1, username="u1")
     topics = await pool.get_forum_topics(1)

@@ -262,10 +262,10 @@ async def test_acquire_from_lease_keeps_warm_flag_on_successful_inplace_reconnec
 
 
 # ---------------------------------------------------------------------------
-# 4. End-to-end on the collector's hot path: an expired warm flag drives
-#    ``_acquire_collection_client`` to re-warm a no-username channel (so numeric
-#    PeerChannel resolves recover on a long-lived worker), while a fresh flag
-#    still skips the warm round-trip.
+# 4. End-to-end on the collector's hot path: the picker reads no dialog list,
+#    whatever the age of the warm flag (#2000). An expired flag used to make
+#    every no-username channel re-read the phone's whole list; a known peer is
+#    answered by the session store, and the list is read only for a real miss.
 # ---------------------------------------------------------------------------
 
 
@@ -301,10 +301,14 @@ def _real_pool_for_collector(mock_auth, mock_db, clock, ttl, *, session, phone):
 
 
 @pytest.mark.anyio
-async def test_acquire_rewarms_after_ttl_expiry(mock_auth, mock_db):
-    """After the warm flag ages past its TTL, the next collection re-warms the
-    phone — the core #1043 fix: numeric-channel resolves recover on a long-lived
-    worker instead of silently skipping the warm forever."""
+@pytest.mark.parametrize("aged", [50.0, 200.0], ids=["within-ttl", "past-ttl"])
+async def test_acquire_reads_no_dialog_list_whatever_the_warm_flag(mock_auth, mock_db, aged):
+    """The picker does not read the dialog list, fresh or aged flag alike.
+
+    Past the TTL it used to re-read the phone's whole list — the hourly sweep of
+    every account during collection. Numeric resolves recover through the
+    pool's resolver on a real miss instead (#2000).
+    """
     channel = Channel(channel_id=556001, title="Private")  # no username
     session = _warmable_session()
     clock = {"now": 1_000.0}
@@ -312,33 +316,11 @@ async def test_acquire_rewarms_after_ttl_expiry(mock_auth, mock_db):
         mock_auth, mock_db, clock, ttl=100.0, session=session, phone="+7000"
     )
     pool.mark_dialogs_fetched("+7000")  # warmed at t=1000
-    clock["now"] += 200.0  # past the 100s TTL → stale
+    clock["now"] += aged
 
     collector = Collector(pool, mock_db, SchedulerConfig())
     with patch("tg_agent.telegram.collector_mixins.collection.adapt_transport_session", _identity_adapt):
         result = await collector._acquire_collection_client(channel, set())
 
     assert result is not _ACQUIRE_RETRY
-    session.warm_dialog_cache.assert_awaited_once()  # re-warmed
-    assert pool.is_dialogs_fetched("+7000") is True  # freshly re-marked
-
-
-@pytest.mark.anyio
-async def test_acquire_skips_rewarm_within_ttl(mock_auth, mock_db):
-    """Within the TTL the collector must NOT re-warm — the warm-once-per-window
-    invariant (no perf regression / FloodWait risk on the hot path)."""
-    channel = Channel(channel_id=556002, title="Private")  # no username
-    session = _warmable_session()
-    clock = {"now": 1_000.0}
-    pool = _real_pool_for_collector(
-        mock_auth, mock_db, clock, ttl=100.0, session=session, phone="+7000"
-    )
-    pool.mark_dialogs_fetched("+7000")  # warmed at t=1000
-    clock["now"] += 50.0  # still inside the 100s TTL → fresh
-
-    collector = Collector(pool, mock_db, SchedulerConfig())
-    with patch("tg_agent.telegram.collector_mixins.collection.adapt_transport_session", _identity_adapt):
-        result = await collector._acquire_collection_client(channel, set())
-
-    assert result is not _ACQUIRE_RETRY
-    session.warm_dialog_cache.assert_not_awaited()  # no needless re-warm
+    session.warm_dialog_cache.assert_not_awaited()

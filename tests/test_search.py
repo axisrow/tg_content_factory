@@ -638,10 +638,15 @@ async def test_search_my_chats_returns_results(db, real_pool_harness_factory):
 
 
 @pytest.mark.anyio
-async def test_search_my_chats_skips_warm_dialog_cache_when_already_fetched(
+async def test_search_my_chats_reads_no_dialog_list(
     db,
     real_pool_harness_factory,
 ):
+    """A search does not read the dialog list first, on a cold phone too.
+
+    Every live search used to sweep the account's whole list unless the warm
+    flag was fresh (#2000).
+    """
     mock_msg = _make_resolved_message()
     harness = real_pool_harness_factory()
     phone = "+1234567890"
@@ -655,7 +660,6 @@ async def test_search_my_chats_skips_warm_dialog_cache_when_already_fetched(
         session_string="session-1",
         client=client,
     )
-    harness.pool.mark_dialogs_fetched(phone)
 
     engine = SearchEngine(db, pool=harness.pool)
     result = await engine.search_my_chats("resolved", limit=10)

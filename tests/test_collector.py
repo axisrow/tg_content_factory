@@ -1008,8 +1008,13 @@ async def test_collect_channel_defensive_backoff_when_guard_returns_none(db):
 
 
 @pytest.mark.anyio
-async def test_collect_no_username_channel_fetches_dialogs_once(db):
-    """For no-username channels get_dialogs() is called once per process to warm entity cache."""
+async def test_collect_no_username_channel_reads_no_dialog_list(db):
+    """Collecting a channel without a username does not read the dialog list (#2000).
+
+    The picker used to read a cold phone's whole list before resolving — about
+    one sweep an hour per account during collection. A known peer comes from the
+    session store; the list is read only for a real miss.
+    """
     ch = Channel(channel_id=123, title="No Username")
     await db.add_channel(ch)
 
@@ -1021,13 +1026,9 @@ async def test_collect_no_username_channel_fetches_dialogs_once(db):
     pool = make_mock_pool(get_available_client=AsyncMock(return_value=(mock_client, "+7000")))
 
     collector = Collector(pool, db, SchedulerConfig(delay_between_channels_sec=0, delay_between_requests_sec=0))
-    # First collection — cache is cold, get_dialogs() must be called
     await collector.collect_all_channels()
-    mock_client.get_dialogs.assert_awaited_once()
+    await collector.collect_all_channels()
 
-    # Second collection — cache is warm, get_dialogs() must NOT be called again
-    mock_client.get_dialogs.reset_mock()
-    await collector.collect_all_channels()
     mock_client.get_dialogs.assert_not_awaited()
 
 
@@ -1217,27 +1218,6 @@ async def test_collect_private_group_without_resolvable_entity_skips_for_review_
     assert channel.is_active is True
     assert channel.needs_review is True
     assert channel.review_reason == "resolve_account_unavailable"
-
-
-@pytest.mark.anyio
-async def test_collect_all_dialogs_timeout(db):
-    """Hanging get_dialogs() must not block collection (30s timeout)."""
-    ch = Channel(channel_id=123, title="Test", username="test")
-    await db.add_channel(ch)
-
-    mock_client = AsyncMock()
-    mock_client.get_dialogs = AsyncMock(side_effect=asyncio.TimeoutError)
-    mock_client.get_entity = AsyncMock(return_value=SimpleNamespace())
-    mock_client.iter_messages = MagicMock(return_value=_AsyncIterEmpty())
-
-    pool = make_mock_pool(get_available_client=AsyncMock(return_value=(mock_client, "+7000")))
-
-    collector = Collector(pool, db, SchedulerConfig(delay_between_channels_sec=0, delay_between_requests_sec=0))
-    stats = await collector.collect_all_channels()
-
-    # Collection should complete despite dialogs timeout
-    assert stats["channels"] == 1
-    assert stats["messages"] == 0
 
 
 def _make_mock_message(msg_id, text=None, media=None, sender_id=None):

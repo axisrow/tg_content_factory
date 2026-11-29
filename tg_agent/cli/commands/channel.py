@@ -679,18 +679,8 @@ async def refresh_types_impl(config_path: str) -> None:
         channels = await db.get_channels(active_only=True)
         null_type = [ch for ch in channels if ch.channel_type is None]
         print(f"Active channels to check: {len(channels)} (missing type: {len(null_type)})")
-        # Pre-fetch dialogs to populate entity cache for channels without username
-        prefetch = await pool.get_available_client()
-        if prefetch:
-            session, phone = prefetch
-            session = adapt_transport_session(session, disconnect_on_close=False)
-            try:
-                print("Pre-fetching dialogs to populate entity cache...")
-                await asyncio.wait_for(session.warm_dialog_cache(), timeout=30)
-            except Exception as e:
-                logging.warning("Failed to pre-fetch dialogs: %s", e)
-            finally:
-                await pool.release_client(phone)
+        # No dialog list up front (#2000): each resolve is answered from the
+        # session store, and a real miss goes through the pool's resolver.
         updated = failed = deactivated = quarantined = 0
         for ch in channels:
             if ch.id is None:  # rows read from the DB always carry their pk

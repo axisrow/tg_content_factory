@@ -21,7 +21,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from telethon.errors import FloodWaitError
-from telethon_floodgate import FloodWaitInfo, HandledFloodWaitError
 
 from tests.helpers import (
     AsyncIterMessages,
@@ -352,14 +351,15 @@ async def test_cancellation_mid_stream_breaks_at_ten_boundary_and_keeps_progress
 #     for warming before re-reading the channel→phone map;
 #   * fall back to get_available_client if the preferred phone is still unknown
 #     after warming;
-#   * warm the PeerChannel dialog cache at most once per phone (is_dialogs_fetched
-#     gate) — StringSession loses the entity cache between restarts, so a needless
-#     re-warm is a wasted round-trip and a FloodWait risk.
+#   * never read the dialog list itself: a known peer is answered by the session
+#     store and a real miss goes through the pool's resolver (#2000) — the
+#     re-read of a cold phone's whole list is what cost about one sweep an hour
+#     per account during collection.
 # ---------------------------------------------------------------------------
 
 
 def _warmable_session():
-    """A session double exposing the warm_dialog_cache coroutine the picker calls."""
+    """A session double for the picker; its list read is asserted never called."""
     session = MagicMock()
     session.warm_dialog_cache = AsyncMock()
     return session
@@ -388,7 +388,6 @@ async def test_acquire_waits_for_warming_then_uses_discovered_phone(db):
         warmed["done"] = True
 
     pool.wait_for_warm = AsyncMock(side_effect=_wait_for_warm)
-    pool.mark_dialogs_fetched("+7001")  # cache already warm for this phone
 
     collector = Collector(pool, db, SchedulerConfig())
     with patch("tg_agent.telegram.collector_mixins.collection.adapt_transport_session", _identity_adapt):
@@ -417,7 +416,6 @@ async def test_acquire_falls_back_to_available_when_phone_unknown_after_warm(db)
     pool = make_mock_pool(get_available_client=AsyncMock(return_value=(session, "+7009")))
     pool.is_warming = lambda: True
     pool.wait_for_warm = AsyncMock()  # warming completes but discovers nothing
-    pool.mark_dialogs_fetched("+7009")
 
     collector = Collector(pool, db, SchedulerConfig())
     with patch("tg_agent.telegram.collector_mixins.collection.adapt_transport_session", _identity_adapt):
@@ -432,17 +430,19 @@ async def test_acquire_falls_back_to_available_when_phone_unknown_after_warm(db)
 
 
 @pytest.mark.anyio
-async def test_acquire_does_not_rewarm_already_warmed_phone(db):
-    """A phone whose dialog cache is already warm must not be re-warmed.
+@pytest.mark.parametrize("warm", [True, False], ids=["warm-phone", "cold-phone"])
+async def test_acquire_reads_no_dialog_list_for_a_username_less_channel(db, warm):
+    """The picker does not read the dialog list, whatever the warm flag says.
 
-    is_dialogs_fetched(phone) gates the warm_dialog_cache() call; if it returns
-    True the picker must skip warming entirely (no duplicate round-trip).
+    It used to re-read a cold phone's whole list, about once an hour per account
+    during collection. A known peer is answered by the session store, and a real
+    miss goes through the pool's resolver (#2000).
     """
     channel = Channel(channel_id=555003, title="Private")  # no username
     session = _warmable_session()
-
     pool = make_mock_pool(get_available_client=AsyncMock(return_value=(session, "+7000")))
-    pool.mark_dialogs_fetched("+7000")  # already warm
+    if warm:
+        pool.mark_dialogs_fetched("+7000")
 
     collector = Collector(pool, db, SchedulerConfig())
     with patch("tg_agent.telegram.collector_mixins.collection.adapt_transport_session", _identity_adapt):
@@ -450,55 +450,6 @@ async def test_acquire_does_not_rewarm_already_warmed_phone(db):
 
     assert result is not _ACQUIRE_RETRY
     session.warm_dialog_cache.assert_not_awaited()
-
-
-@pytest.mark.anyio
-async def test_acquire_warms_cold_phone_exactly_once_and_marks_fetched(db):
-    """A cold phone is warmed once and then marked fetched so the next pass skips it."""
-    channel = Channel(channel_id=555004, title="Private")  # no username
-    session = _warmable_session()
-
-    pool = make_mock_pool(get_available_client=AsyncMock(return_value=(session, "+7000")))
-    # "+7000" starts cold (not in _dialogs_fetched).
-
-    collector = Collector(pool, db, SchedulerConfig())
-    with patch("tg_agent.telegram.collector_mixins.collection.adapt_transport_session", _identity_adapt):
-        result = await collector._acquire_collection_client(channel, set())
-
-    assert result is not _ACQUIRE_RETRY
-    session.warm_dialog_cache.assert_awaited_once()
-    assert pool.is_dialogs_fetched("+7000") is True
-
-
-@pytest.mark.anyio
-async def test_acquire_flood_during_warm_retries_without_marking_fetched(db):
-    """A FloodWait while warming must release the client and signal a retry, and
-    must NOT mark the phone as warmed (so the next pass tries warming again).
-    """
-    channel = Channel(channel_id=555005, title="Private")  # no username
-    session = _warmable_session()
-    # A long (non-transient, > 60s) flood propagates instead of being retried
-    # inside run_with_flood_wait_retry, so it reaches the picker's handler.
-    info = FloodWaitInfo(
-        operation="collect_channel_warm_dialog_cache",
-        phone="+7000",
-        wait_seconds=600,
-        next_available_at_utc=datetime(2026, 1, 1, tzinfo=timezone.utc),
-        detail="flood 600s",
-    )
-    session.warm_dialog_cache = AsyncMock(side_effect=HandledFloodWaitError(info))
-
-    pool = make_mock_pool(get_available_client=AsyncMock(return_value=(session, "+7000")))
-    pool.release_client = AsyncMock()
-
-    collector = Collector(pool, db, SchedulerConfig())
-    with patch("tg_agent.telegram.collector_mixins.collection.adapt_transport_session", _identity_adapt):
-        result = await collector._acquire_collection_client(channel, set())
-
-    assert result is _ACQUIRE_RETRY
-    pool.release_client.assert_awaited_once_with("+7000")
-    # Cache must remain cold so the retry re-warms.
-    assert pool.is_dialogs_fetched("+7000") is False
 
 
 @pytest.mark.anyio
@@ -713,34 +664,3 @@ async def test_all_accounts_flooded_after_multiple_rotations_preserves_cursor(db
     assert updated.last_collected_id == 7
     assert pool.report_family_flood.await_count == 2
     assert pool.report_flood.await_count == 0
-
-
-@pytest.mark.anyio
-async def test_transient_warm_dialog_flood_releases_phone_for_rotation(db):
-    """A transient FloodWait while warming must release the phone immediately.
-
-    Retrying in place repeatedly hit the same account and could escalate a
-    series of short waits into a long account ban. The pool's flood report makes
-    the account unavailable, so the outer collection loop can rotate instead.
-    """
-    channel = Channel(channel_id=606001, title="Private")  # no username
-    session = _warmable_session()
-    info = FloodWaitInfo(
-        operation="collect_channel_warm_dialog_cache",
-        phone="+7000",
-        wait_seconds=3,
-        next_available_at_utc=datetime(2026, 1, 1, tzinfo=timezone.utc),
-        detail="flood 3s",
-    )
-    session.warm_dialog_cache = AsyncMock(side_effect=HandledFloodWaitError(info))
-    pool = make_mock_pool(get_available_client=AsyncMock(return_value=(session, "+7000")))
-    pool.release_client = AsyncMock()
-
-    collector = Collector(pool, db, SchedulerConfig(delay_between_requests_sec=0))
-    with patch("tg_agent.telegram.collector_mixins.collection.adapt_transport_session", _identity_adapt):
-        result = await collector._acquire_collection_client(channel, set())
-
-    assert result is _ACQUIRE_RETRY
-    session.warm_dialog_cache.assert_awaited_once()
-    pool.release_client.assert_awaited_once_with("+7000")
-    assert pool.is_dialogs_fetched("+7000") is False

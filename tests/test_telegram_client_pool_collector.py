@@ -931,11 +931,13 @@ async def test_fetch_channel_meta_clears_stale_preferred_on_channel_private(pool
 
 
 @pytest.mark.anyio
-async def test_fetch_channel_meta_prewarms_when_dialogs_not_fetched(pool):
+async def test_fetch_channel_meta_reads_no_dialog_list_before_resolving(pool):
+    """No dialog-list read before the resolve, on a cold phone too (#2000): the
+    resolver reads the list only for a real miss."""
     session, entity, full_result = _meta_session_with_full()
     pool.clients["+7001"] = session
     pool.register_channel_phone(123, "+7001")
-    # dialogs NOT marked fetched → must warm first
+    # dialogs NOT marked fetched: the phone is cold.
 
     with patch.object(
         pool, "get_client_by_phone", AsyncMock(return_value=(session, "+7001"))
@@ -946,8 +948,7 @@ async def test_fetch_channel_meta_prewarms_when_dialogs_not_fetched(pool):
                     result = await pool.fetch_channel_meta(123, "channel")
 
     assert result is not None
-    warm.assert_awaited()
-    assert pool.is_dialogs_fetched("+7001")
+    warm.assert_not_awaited()
 
 
 @pytest.mark.anyio
@@ -2710,6 +2711,60 @@ async def test_discover_phone_for_channel_no_access():
     result = await collector._discover_phone_for_channel(123, "+7001")
 
     assert result is None
+
+
+@pytest.mark.anyio
+async def test_discover_phone_for_channel_fetches_a_missing_peer_by_id():
+    """A peer missing from the session store is fetched once by its bare id.
+
+    Discovery reads no dialog list (#2000): the one bounded fetch of #1772
+    answers a peer the account joined after its last sweep.
+    """
+    pool = make_mock_pool()
+
+    client = AsyncMock()
+    client.get_entity = AsyncMock(
+        side_effect=[ValueError("not in the session store"), SimpleNamespace()]
+    )
+    session = TelegramTransportSession(client, disconnect_on_close=False)
+    session.warm_dialog_cache = AsyncMock()
+    session.fetch_peer_by_id = AsyncMock(return_value=SimpleNamespace(id=123))
+
+    pool.get_client_by_phone = AsyncMock(return_value=(session, "+7002"))
+    pool.connected_phones = MagicMock(return_value={"+7002"})
+    pool.release_client = AsyncMock()
+
+    collector = Collector(pool, MagicMock(), SchedulerConfig())
+    result = await collector._discover_phone_for_channel(123, "+7001", channel_type="group")
+
+    assert result == "+7002"
+    session.fetch_peer_by_id.assert_awaited_once()
+    assert isinstance(session.fetch_peer_by_id.await_args.args[0], PeerChat)
+    session.warm_dialog_cache.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_discover_phone_for_channel_keeps_a_verified_miss():
+    """A fetch the server does not answer with the peer is a miss for this
+    account — no dialog-list read is spent on it (#2000)."""
+    pool = make_mock_pool()
+
+    client = AsyncMock()
+    client.get_entity = AsyncMock(side_effect=ValueError("no access"))
+    session = TelegramTransportSession(client, disconnect_on_close=False)
+    session.warm_dialog_cache = AsyncMock()
+    session.fetch_peer_by_id = AsyncMock(return_value=None)
+
+    pool.get_client_by_phone = AsyncMock(return_value=(session, "+7002"))
+    pool.connected_phones = MagicMock(return_value={"+7002"})
+    pool.release_client = AsyncMock()
+
+    collector = Collector(pool, MagicMock(), SchedulerConfig())
+    result = await collector._discover_phone_for_channel(123, "+7001")
+
+    assert result is None
+    session.fetch_peer_by_id.assert_awaited_once()
+    session.warm_dialog_cache.assert_not_awaited()
 
 
 @pytest.mark.anyio
