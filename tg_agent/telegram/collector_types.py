@@ -75,6 +75,9 @@ class CollectionPassState:
     schema_drift_exc: TypeNotFoundError | None = None
     stop_due_to_persistence_error: bool = False
     stream_idle_timeout: bool = False
+    # Why the read was blocked, when the idle timeout fired under a gate
+    # window / breaker suspension (#2004) — carried to the task note.
+    blocked_note: str | None = None
     stream_outcome: _StreamOutcome = field(default_factory=_StreamOutcome)
 
     def __post_init__(self) -> None:

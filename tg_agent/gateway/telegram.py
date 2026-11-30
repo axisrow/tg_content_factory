@@ -16,6 +16,7 @@ from tg_agent.gateway.owned_pool import GatewayClientPool
 from tg_agent.gateway.pool_storage import GatewayPoolStorage
 from tg_agent.gateway.store import GatewayStore
 from tg_agent.telegram.backends import TelegramTransportSession
+from tg_agent.telegram.block_state import log_block_transitions, read_block_state
 from tg_shared.auth import TelegramAuth
 
 if TYPE_CHECKING:
@@ -135,7 +136,21 @@ class LiveTelegramAccess:
                 # Which request earned the account-wide flood, while this
                 # process still remembers it (#1847; family floods carry their
                 # RPC class durably in account_family_floods).
-                "flood_cause": self._pool.flood_cause(account) if self._pool is not None else None}
+                "flood_cause": self._pool.flood_cause(account) if self._pool is not None else None,
+                # Blocked-read state per account (#2004): the gate window /
+                # breaker suspension the owner's guards hold right now, so a
+                # relayed project sees WHY reads stall instead of a bare idle.
+                "read_block": read_block_state(self._pool).get(account)}
+
+    def note_read_blocks(self) -> None:
+        """One line per blocked -> unblocked read transition (#2004).
+
+        Called from housekeeping at the flood-guard persist cadence; the
+        transition tracker dedupes, so nothing logs while a block persists.
+        """
+        if self._pool is None:
+            return
+        log_block_transitions(self._pool, read_block_state(self._pool))
 
     async def persist_flood_guards(self) -> None:
         """Save the shared pool's flood-guard state and channel keys (best-effort; housekeeping calls it)."""
