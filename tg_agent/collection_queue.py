@@ -590,14 +590,17 @@ class CollectionQueue:
             self._active_task_ids[task_id] = cancel_event
             failure = CollectionFailureOutcome()
             should_stop_workers = False
+            result_note: dict[str, str] = {}
             try:
                 await self._channels.update_collection_task(task_id, CollectionTaskStatus.RUNNING)
                 collect_kwargs = self._build_collect_kwargs(
-                    task_id, full=full, force=force, cancel_event=cancel_event
+                    task_id, full=full, force=force, cancel_event=cancel_event,
+                    result_note=result_note,
                 )
                 count = await self._collector.collect_single_channel(channel, **collect_kwargs)
                 await self._handle_collection_completion(
-                    task_id, channel, count, cancel_event=cancel_event, force=force
+                    task_id, channel, count, cancel_event=cancel_event, force=force,
+                    result_note=result_note,
                 )
                 self._retried_tasks.discard(task_id)
                 self._retry_pass.pop(task_id, None)
@@ -628,11 +631,13 @@ class CollectionQueue:
         logger.info("Collection queue progress: %d task(s) left to collect", left)
 
     def _build_collect_kwargs(
-        self, task_id: int, *, full: bool, force: bool, cancel_event: asyncio.Event
+        self, task_id: int, *, full: bool, force: bool, cancel_event: asyncio.Event,
+        result_note: dict[str, str] | None = None,
     ) -> dict:
         """Build the kwargs for ``collect_single_channel``, including a progress
         callback bound to ``task_id`` and a ``cancel_event`` only when the
         collector's signature accepts one. Split out of ``_run_single_worker`` (#922).
+        ``result_note`` rides along under the same signature guard (#2004).
         """
         async def _progress(count: int) -> None:
             await self._channels.update_collection_task_progress(task_id, count)
@@ -644,17 +649,22 @@ class CollectionQueue:
         }
         try:
             signature = inspect.signature(self._collector.collect_single_channel)
-            accepts_cancel_event = (
-                "cancel_event" in signature.parameters
-                or any(
-                    parameter.kind == inspect.Parameter.VAR_KEYWORD
-                    for parameter in signature.parameters.values()
-                )
+            parameters = signature.parameters
+            has_var_keyword = any(
+                parameter.kind == inspect.Parameter.VAR_KEYWORD
+                for parameter in parameters.values()
+            )
+            accepts_cancel_event = "cancel_event" in parameters or has_var_keyword
+            accepts_result_note = result_note is not None and (
+                "result_note" in parameters or has_var_keyword
             )
         except (TypeError, ValueError):
             accepts_cancel_event = True
+            accepts_result_note = result_note is not None
         if accepts_cancel_event:
             collect_kwargs["cancel_event"] = cancel_event
+        if accepts_result_note:
+            collect_kwargs["result_note"] = result_note
         return collect_kwargs
 
     async def _validate_task_pre_dispatch(
@@ -737,13 +747,16 @@ class CollectionQueue:
         return channel
 
     async def _handle_collection_completion(
-        self, task_id: int, channel: Channel, count: int, *, cancel_event: asyncio.Event, force: bool
+        self, task_id: int, channel: Channel, count: int, *, cancel_event: asyncio.Event, force: bool,
+        result_note: dict[str, str] | None = None,
     ) -> None:
         """Persist the terminal status of a finished collection.
 
         Requeues (on shutdown) or cancels when the run was cancelled, else marks
         it COMPLETED with an optional "skipped" note when the channel became
         filtered mid-run. Split out of ``_run_single_worker`` (#922).
+        A blocked read (#2004) surfaces in the note too: "stream idle,
+        0 messages" never stands alone.
         """
         # The collect run already succeeded here — messages are saved and
         # last_collected_id is advanced. A transient DatabaseBusyError on these
@@ -801,6 +814,11 @@ class CollectionQueue:
                 new_flags = after_flags - before_flags
                 reason = next(iter(new_flags), "low_subscriber_ratio")
                 note = f"Пропущен: {reason}"
+        blocked = str((result_note or {}).get("blocked") or "")
+        if blocked:
+            # #2004: the pass ended under a blocked read — the task note names
+            # the guard, the phone and the window instead of a bare idle.
+            note = f"Заблокировано: {blocked}" if note is None else f"{note}; Заблокировано: {blocked}"
         await self._channels.update_collection_task(
             task_id,
             CollectionTaskStatus.COMPLETED,

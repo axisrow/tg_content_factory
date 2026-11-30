@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -135,6 +136,38 @@ async def test_publish_snapshots_scheduler_status():
     payload = sched_call[0][0].payload
     assert payload["is_running"] is True
     assert payload["interval_minutes"] == 30
+
+
+async def test_publish_snapshots_accounts_status_carries_blocked_reads(caplog):
+    """#2004: a tripped breaker must show up in the snapshot, not stay silent."""
+    from types import SimpleNamespace
+
+    from telethon_floodgate import FloodCircuitBreaker, TelegramRateLimitGate
+
+    gate = TelegramRateLimitGate()
+    breaker = FloodCircuitBreaker()
+    for _ in range(3):
+        breaker.record_flood("rpc:GetHistoryRequest", "+111")
+    container = _make_container()
+    container.pool = SimpleNamespace(
+        clients={"+111": object(), "+222": object()},
+        _rate_limit_gate=gate,
+        _flood_breaker=breaker,
+    )
+    with patch("tg_agent.runtime.worker.NotificationService") as mock_notif_svc, caplog.at_level(
+        logging.WARNING, logger="tg_agent.telegram.block_state"
+    ):
+        mock_notif_svc.return_value.get_status = AsyncMock(return_value=None)
+        await _publish_snapshots(container)
+
+    calls = container.db.repos.runtime_snapshots.upsert_snapshot.call_args_list
+    accounts_call = [c for c in calls if c[0][0].snapshot_type == "accounts_status"][0]
+    blocked_reads = accounts_call[0][0].payload["blocked_reads"]
+    assert set(blocked_reads) == {"+111"}
+    assert "breaker" in blocked_reads["+111"]["reason"]
+    assert blocked_reads["+111"]["until"]
+    # One warn per transition, published with the snapshot that carries it.
+    assert any("+111" in r.getMessage() for r in caplog.records)
 
 
 class _StubScheduler:

@@ -1680,6 +1680,55 @@ async def test_collect_channel_hanging_stream_times_out_and_releases_client(db):
 
 
 @pytest.mark.anyio
+async def test_collect_channel_idle_while_blocked_names_the_block(db, caplog):
+    """#2004: "stream idle, 0 messages" must never be the only symptom of a
+    blocked account — the idle line names the guard, the phone and the window."""
+    from telethon_floodgate import FloodCircuitBreaker, TelegramRateLimitGate
+
+    ch = Channel(channel_id=-100138, title="Blocked Stream")
+    ch_id = await db.add_channel(ch)
+    stored = await db.get_channel_by_pk(ch_id)
+    assert stored is not None
+
+    async def _hanging_stream(*_args, **_kwargs):
+        await asyncio.Event().wait()
+        yield  # pragma: no cover - keeps this as an async generator
+
+    mock_client = AsyncMock()
+    mock_client.get_entity = AsyncMock(return_value=SimpleNamespace())
+    mock_client.iter_messages = MagicMock(return_value=_hanging_stream())
+
+    pool = make_mock_pool(get_available_client=AsyncMock(return_value=(mock_client, "+7000")))
+    breaker = FloodCircuitBreaker()
+    for _ in range(3):
+        breaker.record_flood("rpc:GetHistoryRequest", "+7000")
+    pool.clients = {"+7000": mock_client}
+    pool._rate_limit_gate = TelegramRateLimitGate()
+    pool._flood_breaker = breaker
+
+    config = SchedulerConfig(delay_between_requests_sec=0, collection_stream_timeout_sec=0.02)
+    collector = Collector(pool, db, config)
+
+    with caplog.at_level(logging.WARNING, logger="tg_agent.telegram.collector"):
+        count = await asyncio.wait_for(
+            collector._collect_channel(stored, force=True),
+            timeout=_HANG_GUARD_SEC,
+        )
+
+    assert count == 0
+    blocked_lines = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.WARNING and "blocked" in record.getMessage()
+    ]
+    assert blocked_lines, "a blocked idle must log its reason"
+    assert any("rpc:GetHistoryRequest" in line for line in blocked_lines)
+    # mask_phone("+7000") keeps the leading "+7" and ellipsizes the rest.
+    assert any("phone +7..." in line for line in blocked_lines)
+    assert any("window opens ~" in line for line in blocked_lines)
+
+
+@pytest.mark.anyio
 async def test_collect_channel_hanging_stream_close_times_out_and_releases_client(db, monkeypatch):
     ch = Channel(channel_id=-100137, title="Hanging Close")
     ch_id = await db.add_channel(ch)

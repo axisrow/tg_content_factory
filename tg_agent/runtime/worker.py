@@ -16,6 +16,7 @@ from tg_agent.runtime.bootstrap import build_worker_container, start_container, 
 from tg_agent.runtime.log_handler import LogBuffer
 from tg_agent.services.notification_service import NotificationService
 from tg_agent.services.runtime_diagnostics import HEARTBEAT_INTERVAL_SEC, resolve_snapshot_publish_timeout
+from tg_agent.telegram.block_state import log_block_transitions, read_block_state
 from tg_agent.telegram.flood_snapshot import FLOOD_GUARD_PERSIST_INTERVAL_SEC
 from tg_agent.telegram.utils import normalize_utc
 
@@ -134,6 +135,7 @@ async def _publish_accounts_status_snapshot(
     available_phones: list,
     flood_waits: dict,
     resolve_backoffs: dict[str, str],
+    blocked_reads: dict,
     is_warming: bool,
     now: datetime,
 ) -> None:
@@ -146,6 +148,10 @@ async def _publish_accounts_status_snapshot(
                 "available_phones": sorted(available_phones),
                 "flood_waits": flood_waits,
                 "resolve_backoffs": resolve_backoffs,
+                # Per-phone blocked-read state (#2004): the gate window / breaker
+                # suspension that silently throttles reads otherwise. Empty when
+                # every connected account can read.
+                "blocked_reads": blocked_reads,
                 "is_warming": is_warming,
                 "timestamp": now.isoformat(),
             },
@@ -338,6 +344,10 @@ async def _publish_snapshots(container, *, stop_event: asyncio.Event | None = No
     flood_waits, available_phones = _resolve_available_phones(active_accounts, connected_phones, now)
     is_warming = _resolve_pool_warming(container.pool)
     resolve_backoffs = _resolve_backoffs(container.pool, connected_phones)
+    # Blocked reads (#2004): state first, then the edge-triggered transition
+    # line, so the warn lands in the same heartbeat as the snapshot that
+    # carries it. A MagicMock/stub pool without guards yields {} here.
+    blocked_reads = read_block_state(container.pool)
     await _publish_worker_heartbeat_snapshot(container, now)
     await _publish_accounts_status_snapshot(
         container,
@@ -345,9 +355,11 @@ async def _publish_snapshots(container, *, stop_event: asyncio.Event | None = No
         available_phones=available_phones,
         flood_waits=flood_waits,
         resolve_backoffs=resolve_backoffs,
+        blocked_reads=blocked_reads,
         is_warming=is_warming,
         now=now,
     )
+    log_block_transitions(container.pool, blocked_reads)
     await _publish_pool_counters_snapshot(container)
     await _publish_collector_status_snapshot(container, connected_phones)
     await _publish_scheduler_status_snapshot(container)

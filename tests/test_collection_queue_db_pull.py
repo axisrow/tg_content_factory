@@ -137,6 +137,27 @@ class _RelayedUsernameBudgetCollector(_FakeCollector):
         raise relay.rebuild_error(json.loads(json.dumps(relay.error_payload(refusal))))
 
 
+class _BlockedIdleCollector(_FakeCollector):
+    """The stream idled out while the account's reads were blocked (#2004).
+
+    Collect completes with 0 messages and hands the block reason back through
+    ``result_note`` — the task note must carry it instead of a bare idle."""
+
+    BLOCK_NOTE = (
+        "blocked by gate: breaker open: rpc:GetHistoryRequest, "
+        "phone +7...0001, window opens ~2026-11-30T12:00:00+00:00"
+    )
+
+    async def collect_single_channel(
+        self, channel, *, full=False, progress_callback=None, force=False, cancel_event=None,
+        result_note=None,
+    ):
+        self.calls.append(channel.channel_id)
+        if result_note is not None:
+            result_note["blocked"] = self.BLOCK_NOTE
+        return 0
+
+
 class _BlockingCollector:
     def __init__(self):
         self.calls: list[int] = []
@@ -472,6 +493,42 @@ async def test_username_resolve_rate_limit_keeps_task_pending(tmp_path):
 
         assert task_id in queue._known_task_ids
         assert len(queue._delayed_requeues) == 1
+    finally:
+        if queue is not None:
+            await queue.shutdown()
+        await db.close()
+
+
+@pytest.mark.anyio
+async def test_blocked_idle_completion_writes_the_block_note(tmp_path):
+    """#2004: a stream that idled while blocked completes WITH the reason in
+    the task note — "stream idle, 0 messages" is never the only symptom."""
+    db = Database(str(tmp_path / "queue.db"))
+    await db.initialize()
+    queue: CollectionQueue | None = None
+    try:
+        await _seed_channel(db)
+
+        collector = _BlockedIdleCollector()
+        queue = _make_queue(collector, db)
+        channel = (await db.get_channels(active_only=True))[0]
+        task_id = await queue.enqueue(channel)
+        assert task_id is not None
+
+        deadline = asyncio.get_event_loop().time() + 2.0
+        while asyncio.get_event_loop().time() < deadline:
+            task = await _get_task(db, task_id)
+            if task.status == "completed":
+                break
+            await asyncio.sleep(0.05)
+
+        task = await _get_task(db, task_id)
+        assert task.status == "completed"
+        assert collector.calls == [-1001]
+        note = task.note or ""
+        assert "Заблокировано" in note
+        assert "rpc:GetHistoryRequest" in note
+        assert "window opens ~" in note
     finally:
         if queue is not None:
             await queue.shutdown()

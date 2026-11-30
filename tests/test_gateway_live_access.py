@@ -13,7 +13,12 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
-from telethon_floodgate import TelegramRateLimitedError, TelegramRpcDeferredError
+from telethon_floodgate import (
+    FloodCircuitBreaker,
+    TelegramRateLimitedError,
+    TelegramRateLimitGate,
+    TelegramRpcDeferredError,
+)
 
 from tg_agent.gateway import runtime
 from tg_agent.gateway.store import GatewayStore
@@ -125,6 +130,67 @@ async def test_housekeeping_reconnects_accounts_that_could_not_connect_at_startu
     finally:
         housekeeping.cancel()
         await asyncio.gather(housekeeping, return_exceptions=True)
+
+
+class _GuardedPool:
+    """Real floodgate guards over one gateway account (no Telegram)."""
+
+    def __init__(self):
+        self.clients = {"acc1": object(), "acc2": object()}
+        self._rate_limit_gate = TelegramRateLimitGate()
+        self._flood_breaker = FloodCircuitBreaker()
+
+    def get_resolve_username_backoff_remaining_sec(self, account: str) -> int:
+        return 0
+
+    def is_warming(self) -> bool:
+        return False
+
+    def flood_cause(self, account: str) -> None:
+        return None
+
+
+async def test_account_status_carries_the_blocked_read_state():
+    """#2004: the gateway status op shows WHY an account's reads stall."""
+    access = LiveTelegramAccess(cast(GatewayStore, SimpleNamespace(root=None)), cast(TelegramAuth, LocalAuth()))
+    pool = _GuardedPool()
+    cast(Any, access)._pool = pool
+    for _ in range(3):
+        pool._flood_breaker.record_flood("rpc:GetHistoryRequest", "acc1")
+    try:
+        blocked = access.account_status("acc1")["read_block"]
+        assert blocked is not None
+        assert "breaker" in blocked["reason"]
+        assert blocked["until"]
+        assert access.account_status("acc2")["read_block"] is None
+    finally:
+        cast(Any, access)._pool = None
+
+
+async def test_note_read_blocks_logs_one_line_per_transition(caplog):
+    access = LiveTelegramAccess(cast(GatewayStore, SimpleNamespace(root=None)), cast(TelegramAuth, LocalAuth()))
+    pool = _GuardedPool()
+    cast(Any, access)._pool = pool
+    for _ in range(3):
+        pool._flood_breaker.record_flood("rpc:GetHistoryRequest", "acc1")
+    with caplog.at_level(logging.INFO, logger="tg_agent.telegram.block_state"):
+        access.note_read_blocks()
+        access.note_read_blocks()
+        warnings = [
+            record for record in caplog.records
+            if record.name == "tg_agent.telegram.block_state" and record.levelno == logging.WARNING
+        ]
+        assert len(warnings) == 1  # deduped, never per poll
+
+        pool._flood_breaker.reset(phone="acc1")
+        access.note_read_blocks()
+        resumed = [
+            record for record in caplog.records
+            if record.name == "tg_agent.telegram.block_state" and record.levelno == logging.INFO
+        ]
+        assert len(resumed) == 1
+        assert "unblocked" in resumed[0].getMessage()
+    cast(Any, access)._pool = None
 
 
 async def test_a_repeated_account_failure_is_reported_once(tmp_path, monkeypatch, caplog):

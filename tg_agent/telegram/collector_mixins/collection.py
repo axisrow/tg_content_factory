@@ -43,6 +43,7 @@ from tg_agent.filters.criteria import (
 from tg_agent.models import Channel, Message
 from tg_agent.settings_utils import parse_int_setting
 from tg_agent.telegram.backends import adapt_transport_session
+from tg_agent.telegram.block_state import blocked_read_note
 from tg_agent.telegram.collector_message_parse import extract_forward_from_channel_id, get_media_type_for
 from tg_agent.telegram.collector_resolve import (
     RESOLVE_USERNAME_OPERATION,
@@ -326,6 +327,7 @@ class CollectionMixin:
         progress_callback: Callable[[int], Awaitable[None]] | None = None,
         force: bool = False,
         cancel_event: asyncio.Event | None = None,
+        result_note: dict[str, str] | None = None,
     ) -> int:
         """Collect messages from a single channel. If full=True, reset last_collected_id to 0.
 
@@ -333,6 +335,10 @@ class CollectionMixin:
         collection path.  Other callers (CollectionQueue, CLI, web routes)
         may also guard against filtered channels earlier for better UX,
         but this check is the authoritative gate.
+
+        ``result_note`` is an optional out-param: when the pass ends with a
+        blocked read (#2004), the reason lands in ``result_note["blocked"]``
+        so the caller's task surface can carry it.
         """
         if channel.is_filtered and not force:
             logger.info(
@@ -355,6 +361,7 @@ class CollectionMixin:
                 force=force,
                 min_subs=min_subs,
                 cancel_event=cancel_event,
+                result_note=result_note,
             )
         finally:
             self._active_collection_count = max(0, self._active_collection_count - 1)
@@ -809,8 +816,14 @@ class CollectionMixin:
         force: bool = False,
         min_subs: int = 0,
         cancel_event: asyncio.Event | None = None,
+        result_note: dict[str, str] | None = None,
     ) -> int:
-        """Collect new messages from a single channel. Returns count."""
+        """Collect new messages from a single channel. Returns count.
+
+        ``result_note`` mirrors :meth:`collect_single_channel`'s out-param
+        (#2004): a pass that idles out under a blocked read records the
+        reason under ``"blocked"``.
+        """
         total_collected = 0
         # Accounts that already failed a live resolve for this channel in this
         # pass (resolve backoff / limiter / fresh long flood). Used to rotate
@@ -942,13 +955,30 @@ class CollectionMixin:
                 state.flood_wait_sec = exc.info.wait_seconds
                 state.flood_wait_operation = state.flood_wait_operation or exc.info.operation
             except asyncio.TimeoutError:
-                logger.warning(
-                    "Channel %d (%s): no new message for %.1fs (stream idle); "
-                    "stopping this pass and releasing the client",
-                    channel_id,
-                    channel.username or channel.title or "",
-                    self._config.collection_stream_timeout_sec,
-                )
+                blocked = blocked_read_note(self._pool, state.phone)
+                if blocked is not None:
+                    # #2004: "stream idle, 0 messages" is never the only symptom
+                    # of a blocked account — name the guard, the phone and the
+                    # window, and hand the reason to the task surface.
+                    logger.warning(
+                        "Channel %d (%s): no new message for %.1fs (stream idle); "
+                        "the read was blocked: %s",
+                        channel_id,
+                        channel.username or channel.title or "",
+                        self._config.collection_stream_timeout_sec,
+                        blocked,
+                    )
+                    state.blocked_note = blocked
+                    if result_note is not None:
+                        result_note["blocked"] = blocked
+                else:
+                    logger.warning(
+                        "Channel %d (%s): no new message for %.1fs (stream idle); "
+                        "stopping this pass and releasing the client",
+                        channel_id,
+                        channel.username or channel.title or "",
+                        self._config.collection_stream_timeout_sec,
+                    )
                 state.stream_idle_timeout = True
             finally:
                 state.stop_due_to_persistence_error = await self._finalize_collection_pass(

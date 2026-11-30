@@ -204,6 +204,14 @@ async def _housekeeping(store: GatewayStore, access: Any) -> None:
         if callable(persist_flood_guards):
             # The shared accounts' spent flood budget survives a gateway restart.
             await persist_flood_guards()
+        note_blocks: Callable[[], None] | None = getattr(access, "note_read_blocks", None)
+        if callable(note_blocks):
+            # Blocked-read transitions surface once per edge (#2004); the
+            # housekeeping must never stop over a diagnostics read.
+            try:
+                note_blocks()
+            except Exception as exc:  # noqa: BLE001 - housekeeping must never stop the gateway
+                logger.warning("Gateway blocked-read surfacing failed: %s", type(exc).__name__)
         if callable(start):
             # An account that could not connect at startup (a flood wait, an outage)
             # connects once it can, so its DMs are journaled again.
