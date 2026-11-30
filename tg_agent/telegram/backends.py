@@ -794,12 +794,13 @@ class TelegramTransportSession:
         persists entities from every response into the session store, so a
         resolve retried right after this finds the peer. Returns None (a
         *verified* miss for this account) when: the peer is not numeric, the
-        client cannot serve raw requests, or Telegram answers
-        CHANNEL_INVALID / CHANNEL_PRIVATE — anything else (floods, transport
-        errors) propagates so the caller's flood machinery stays in charge.
+        client cannot serve raw requests, or Telegram answers CHANNEL_INVALID /
+        CHANNEL_PRIVATE — anything else (floods, server errors, transport
+        errors) propagates so the caller's machinery stays in charge: a
+        terminal verdict may rest on a miss, never on Telegram's bad hour.
         """
         try:
-            from telethon.errors import RPCError
+            from telethon.errors import BadRequestError
             from telethon.tl.functions.channels import GetChannelsRequest
             from telethon.tl.functions.messages import GetChatsRequest
             from telethon.tl.functions.users import GetUsersRequest
@@ -836,7 +837,7 @@ class TelegramTransportSession:
             return None
         try:
             response = await self._run("telegram_fetch_peer_by_id", self._client(request))
-        except RPCError:
+        except BadRequestError:
             # CHANNEL_INVALID / CHANNEL_PRIVATE / …: the server answered that
             # this account cannot see the peer. A verified miss, not a
             # transport failure (#1772) — the caller keeps its miss semantics.
