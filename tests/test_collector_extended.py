@@ -653,11 +653,11 @@ async def test_a_username_lookup_remembers_the_account(collector, mock_pool):
 
 
 @pytest.mark.anyio
-async def test_a_deliberate_pin_survives_a_resolve_on_another_account(collector, mock_pool):
+async def test_a_resolve_on_a_rotated_account_still_tries_the_self_heal(collector, mock_pool):
     """#2003: rotation may land a username resolve on an account other than the
-    operator's pinned one (the pin was busy). The #1327 self-heal must not
-    force-overwrite that human-set preferred_phone with the rotating resolver —
-    a deliberate override is not silently un-done by automation."""
+    stored preferred (that one was busy). The #1327 self-heal still reports the
+    working account to remember_channel_phone — which refuses to overwrite a
+    deliberate operator pin (origin 'human'), see the pool-level guard test."""
     channel = Channel(
         id=1,
         channel_id=123,
@@ -675,7 +675,7 @@ async def test_a_deliberate_pin_survives_a_resolve_on_another_account(collector,
     await collector._resolve_channel_entity(channel, MagicMock(), "+7999", 123, False, set())
 
     mock_pool.remember_channel_phone.assert_awaited_once_with(
-        123, "+7999", known_preferred="+7888", force=False
+        123, "+7999", known_preferred="+7888", force=True
     )
 
 

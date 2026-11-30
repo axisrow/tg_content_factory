@@ -1074,6 +1074,23 @@ class ChannelsRepository:
         row = await cur.fetchone()
         return row["preferred_phone"] if row else None
 
+    async def get_preferred_phone_with_origin(self, channel_id: int) -> tuple[str | None, str | None]:
+        """Return ``(preferred_phone, preferred_phone_origin)`` for a channel.
+
+        The origin tells a system writer whether the row is a deliberate
+        operator override ('human', #2003): automation never force-overwrites
+        one — the clear path (``forget_channel_phone``) is how a stale
+        override is retired.
+        """
+        cur = await self._db.execute(
+            "SELECT preferred_phone, preferred_phone_origin FROM channels WHERE channel_id = ?",
+            (channel_id,),
+        )
+        row = await cur.fetchone()
+        if row is None:
+            return None, None
+        return row["preferred_phone"], row["preferred_phone_origin"]
+
     async def clear_preferred_phone_if_matches(
         self, channel_id: int, expected_phone: str
     ) -> None:

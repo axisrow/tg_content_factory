@@ -440,14 +440,29 @@ class DialogsMixin:
         stale preferred with an account that just confirmably resolved the channel
         (e.g. a successful fallback when the stored preferred was unavailable).
         Best-effort: a failed DB write only means rediscovery repeats next pass.
+
+        One rule for every caller (#2003): a ``force`` write never lands on a
+        row whose origin is 'human' — a deliberate operator override is not
+        un-done by automation (warm sweep, resolve self-heal, meta refresh,
+        rediscovery fallbacks). The in-memory map still learns the working
+        account; retiring a stale override is ``forget_channel_phone``'s job.
         """
         self.register_channel_phone(channel_id, phone)
         if known_preferred and not force:
             return
         try:
-            existing = known_preferred
-            if existing is None:
-                existing = await self._db.repos.channels.get_preferred_phone(channel_id)
+            existing, existing_origin = await self._db.repos.channels.get_preferred_phone_with_origin(
+                channel_id
+            )
+            if existing is None and known_preferred is not None:
+                existing = known_preferred
+            if force and existing_origin == "human":
+                logger.info(
+                    "Channel %d: keeping the operator-set preferred_phone; not overwriting with %s",
+                    channel_id,
+                    phone,
+                )
+                force = False
             should_write = existing != phone if force else not existing
             if should_write:
                 await self._db.repos.channels.update_channel_preferred_phone(

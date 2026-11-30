@@ -11,7 +11,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import time
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock
@@ -353,11 +352,13 @@ async def test_the_gateway_saves_its_shared_pool_guards():
     pool.persist_session_entities.assert_awaited_once()  # channel keys on the same cadence (#1877)
 
 
-async def test_breaker_suspensions_reach_the_pick_from_live_state_and_snapshot(db):
+async def test_breaker_suspensions_reach_the_pick_from_live_state_and_owner(db):
     """#2003: the pool's suspension view for the account pick = its own live
-    breaker entries with a running cooldown, plus unexpired open entries from
-    the stored flood_guard_snapshot — in gateway mode the owner's breaker
-    gates relayed requests and only its snapshot reaches this process."""
+    breaker entries with a running cooldown, plus — on a relayed pool — the
+    session owner's view over the breaker.suspended relay op: the owner's
+    breaker gates relayed requests and its state never crosses the process
+    boundary otherwise (its flood_guard_snapshot lives in the gateway store,
+    not in the project DB a relayed pool reads)."""
     owner = ClientPool(TelegramAuth(1, "hash"), db)
     assert owner._lease_pool._suspended_phones is not None
     for _ in range(3):  # threshold floods open the pair for a cooldown
@@ -365,49 +366,29 @@ async def test_breaker_suspensions_reach_the_pick_from_live_state_and_snapshot(d
     suspended = await owner._breaker_suspended_phones()
     assert suspended.get("+1", 0.0) > 0.0
 
-    # A relayed pool has no flood evidence of its own; the owner's snapshot
-    # carries the suspension across the process boundary.
-    relayed = ClientPool(TelegramAuth(1, "hash"), db, relay=object())
-    payload = {
-        "version": 1,
-        "taken_at": time.time(),
-        "breaker": [
-            {"operation": "collect_channel_stream_messages", "phone": "+2",
-             "state": "open", "fails": 3, "open_for": 300.0},
-        ],
-    }
-    await db.execute_write(
-        "INSERT INTO settings (key, value) VALUES (?, ?) "
-        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        (FLOOD_GUARD_SNAPSHOT_SETTING, json.dumps(payload)),
-    )
+    # A relayed pool has no flood evidence of its own; it asks the owner.
+    remote = AsyncMock(return_value={"+2": 120.0})
+    relayed = ClientPool(TelegramAuth(1, "hash"), db, relay=SimpleNamespace(call=remote))
     suspended = await relayed._breaker_suspended_phones()
+    remote.assert_awaited_once_with("breaker.suspended")
     assert suspended.get("+2", 0.0) > 0.0
     assert "+1" not in suspended
 
-
-def test_snapshot_suspended_phones_names_running_suspensions_only():
-    """#2003: selection reads the owner's snapshot for "which phones are out
-    right now" — an open breaker entry counts while its cooldown runs; an
-    expired one and a half-open probe (a trial is due) do not."""
-    taken_at = time.time()
-    payload = {
-        "version": 1,
-        "taken_at": taken_at,
-        "breaker": [
-            {"operation": "collect_channel_stream_messages", "phone": "+1", "state": "open",
-             "fails": 3, "open_for": 300.0},
-            {"operation": "collect_channel_stream_messages", "phone": "+2", "state": "open",
-             "fails": 3, "open_for": 1.0},
-            {"operation": "warm", "phone": "+3", "state": "half_open", "fails": 2, "open_for": 0.0},
-            {"operation": "warm", "phone": "+4", "state": "closed", "fails": 0, "open_for": 0.0},
-        ],
-    }
-    suspended = flood_snapshot.snapshot_suspended_phones(payload, now=taken_at + 2.0)
-    assert suspended == {"+1": 298.0}
+    # An older owner without the op: degrade to the local view, no raise.
+    refusing = AsyncMock(side_effect=RuntimeError("unknown relay operation"))
+    relayed = ClientPool(TelegramAuth(1, "hash"), db, relay=SimpleNamespace(call=refusing))
+    assert await relayed._breaker_suspended_phones() == {}
 
 
-def test_snapshot_suspended_phones_empty_on_malformed_payload():
-    assert flood_snapshot.snapshot_suspended_phones(None) == {}
-    assert flood_snapshot.snapshot_suspended_phones({"version": 99}) == {}
-    assert flood_snapshot.snapshot_suspended_phones({"version": 1, "taken_at": "x", "breaker": "y"}) == {}
+async def test_the_worker_relay_serves_the_pools_breaker_view():
+    """#2003: breaker.suspended is a default relay op answered from the owner
+    pool's suspension view; an owner without the view answers {}."""
+    from tg_agent.telegram.relay import PoolRelayOwner, RelayServer
+
+    pool = SimpleNamespace(_breaker_suspended_phones=AsyncMock(return_value={"+9": 42.0}))
+    server = RelayServer(PoolRelayOwner(pool, "t"))
+    assert await server._ops["breaker.suspended"](None, {}, None) == {"+9": 42.0}
+
+    bare = RelayServer(PoolRelayOwner(SimpleNamespace(), "t"))
+    assert await bare._ops["breaker.suspended"](None, {}, None) == {}
+

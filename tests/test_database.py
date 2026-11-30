@@ -46,6 +46,37 @@ async def test_facade_preferred_phone_write_is_the_operator_path(db):
 
 
 @pytest.mark.anyio
+async def test_remember_channel_phone_never_force_overwrites_a_deliberate_pin(db):
+    """#2003 review root fix: every system caller (warm sweep, resolve
+    self-heal, meta refresh, rediscovery) funnels into remember_channel_phone,
+    so the origin guard lives there — a force write lands on 'auto' rows but
+    never on an operator's 'human' pin; forget_channel_phone stays the way a
+    stale override is retired."""
+    from tg_agent.telegram.client_pool import ClientPool
+    from tg_shared.auth import TelegramAuth
+
+    channel = Channel(channel_id=-100777, title="Pinned")
+    await db.add_channel(channel)
+    await db.update_channel_preferred_phone(channel.channel_id, "+7010")
+    pool = ClientPool(TelegramAuth(1, "hash"), db)
+
+    # A forced self-heal from a rotated account: the human pin survives.
+    await pool.remember_channel_phone(channel.channel_id, "+7011", known_preferred="+7010", force=True)
+    stored = await db.get_channel_by_channel_id(channel.channel_id)
+    assert stored.preferred_phone == "+7010"
+    assert stored.preferred_phone_origin == "human"
+    # The in-memory map still learned the working account.
+    assert pool.get_phone_for_channel(channel.channel_id) == "+7011"
+
+    # The same force write rotates an 'auto' row as before.
+    await db.repos.channels.update_channel_preferred_phone(channel.channel_id, "+7010", origin="auto")
+    await pool.remember_channel_phone(channel.channel_id, "+7011", known_preferred="+7010", force=True)
+    stored = await db.get_channel_by_channel_id(channel.channel_id)
+    assert stored.preferred_phone == "+7011"
+    assert stored.preferred_phone_origin == "auto"
+
+
+@pytest.mark.anyio
 async def test_account_upsert(db):
     acc = Account(phone="+71234567890", session_string="session1")
     await db.add_account(acc)

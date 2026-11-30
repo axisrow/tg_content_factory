@@ -21,7 +21,6 @@ the same methods run on the same single ``self``.
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import time
 from datetime import datetime, timedelta, timezone
@@ -40,10 +39,6 @@ from tg_agent.telegram.flood_scope import (
     LOOKUP_FAMILIES,
     family_floods_repo,
     is_read_family,
-)
-from tg_agent.telegram.flood_snapshot import (
-    FLOOD_GUARD_SNAPSHOT_SETTING,
-    snapshot_suspended_phones,
 )
 from tg_agent.telegram.tool_flood_scope import current_tool_flood_scope
 from tg_agent.telegram.utils import normalize_utc
@@ -459,12 +454,13 @@ class FloodRotationMixin:
         incident: a history breaker open on the workhorse silently blocked the
         whole night queue while other accounts idled). Two sources, one
         meaning — "this phone cannot serve a request right now": this pool's
-        live breaker entries with a running cooldown, and unexpired ``open``
-        entries in the stored ``flood_guard_snapshot`` — in gateway mode the
-        owner's breaker gates relayed requests and only that snapshot reaches
-        this process. Best-effort: an unreadable source reads as "nothing
-        suspended" and selection degrades to the flood-wait rule. This is
-        selection order only — no new limiter layer over the gate (#1331).
+        live breaker entries with a running cooldown, and — on a relayed pool
+        — the session owner's view over the ``breaker.suspended`` relay op,
+        since the owner's breaker gates every relayed request and its state
+        never crosses the process boundary otherwise. An owner without the op
+        (older build) degrades to the flood-wait rule with a debug note.
+        Best-effort: an unreadable source reads as "nothing suspended". This
+        is selection order only — no new limiter layer over the gate (#1331).
         """
         suspended: dict[str, float] = {}
         breaker: Any = getattr(self, "_flood_breaker", None)
@@ -479,19 +475,23 @@ class FloodRotationMixin:
                 if remaining > 0.0:
                     phone = str(key[1]) if isinstance(key, tuple) and len(key) == 2 else str(key)
                     suspended[phone] = max(suspended.get(phone, 0.0), remaining)
-        try:
-            stored = await self._db.get_setting(FLOOD_GUARD_SNAPSHOT_SETTING)
-        except Exception:
-            logger.debug("breaker-suspension view: flood_guard_snapshot unreadable", exc_info=True)
-            stored = None
-        if stored:
+        relay = vars(self).get("_relay")
+        if relay is not None:
             try:
-                payload = json.loads(stored)
-            except (TypeError, ValueError):
-                payload = None
-            if payload is not None:
-                for phone, remaining in snapshot_suspended_phones(payload).items():
-                    suspended[phone] = max(suspended.get(phone, 0.0), remaining)
+                remote = await relay.call("breaker.suspended")
+            except Exception:
+                logger.debug(
+                    "breaker-suspension view: the session owner answered no breaker view",
+                    exc_info=True,
+                )
+                remote = {}
+            if isinstance(remote, dict):
+                for phone, remaining in remote.items():
+                    try:
+                        remaining_f = float(remaining)
+                    except (TypeError, ValueError):
+                        continue
+                    suspended[str(phone)] = max(suspended.get(str(phone), 0.0), remaining_f)
         return suspended
 
     async def report_flood(
