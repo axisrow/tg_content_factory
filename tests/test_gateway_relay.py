@@ -352,26 +352,33 @@ async def test_the_project_event_consumer_stores_pushed_events_at_once(gateway, 
     # Only the push can deliver within the test: the safety-net poll is a minute away.
     monkeypatch.setattr(event_consumer, "_EVENT_POLL_SEC", 60.0)
     consumer = GatewayEventConsumer(None, db, TelegramGatewayClient(await gateway.connect(TOKEN_A)))
-    idle = asyncio.Event()
+    # A pass writes its rows and commits them, and this connection shows the rows
+    # before the commit: "a row is there" is not "the pass is over", and stopping
+    # the consumer in between rolls the pass back. So the test waits for passes.
+    pass_done = asyncio.Event()
     consume = consumer.consume
 
-    async def consume_then_idle():
+    async def consume_then_signal():
         await consume()
-        idle.set()
+        pass_done.set()
 
-    consumer.consume = consume_then_idle
+    consumer.consume = consume_then_signal
     await consumer.start()
     try:
         async with asyncio.timeout(5):
-            await idle.wait()
+            await pass_done.wait()
+        pass_done.clear()
         payload = {"kind": "dm", "dialog_id": 5, "message_id": 9, "text": "hi", "out": False,
                    "date": "2026-11-01T10:00:00+00:00"}
         await gateway.store.record_event(gateway.account, "5:9:0", payload, now=time.time())
         await gateway.access.on_event(gateway.account)
 
         async with asyncio.timeout(5):
-            while not await _rows(db, "SELECT 1 FROM incoming_dms"):
-                await asyncio.sleep(0.02)
+            while True:
+                await pass_done.wait()
+                pass_done.clear()
+                if await _rows(db, "SELECT 1 FROM incoming_dms"):
+                    break
     finally:
         await consumer.stop()
 
