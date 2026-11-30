@@ -840,8 +840,10 @@ class DialogsMixin:
             return await _resolve(operation)
         except (ValueError, TypeError):
             # A missing peer after a completed warm is not fixed by fetching
-            # every dialog again for each channel in a bulk read.
-            if reuse_warm_cache and self.is_dialogs_fetched(phone):
+            # every dialog again for each channel in a bulk read — whoever the
+            # caller is (#2000): the collector's by-id paths used to re-read the
+            # whole list for every dead row until the rate gate refused.
+            if self.is_dialogs_fetched(phone):
                 # A complete sweep ran inside the TTL, so re-warming would
                 # find nothing new — except a peer the account JOINED after
                 # it (#1772). One bounded server-side fetch by bare id
