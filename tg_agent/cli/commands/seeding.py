@@ -78,7 +78,7 @@ def _read_json(path: str) -> Any:
     except FileNotFoundError:
         cli_error(f"Файл не найден: {path}")
     except json.JSONDecodeError as exc:
-        cli_error(f"Файл {path} — не валидный JSON: {exc}")
+        cli_error(f"Файл {path} — не валидный JSON: {error_text(exc)}")
 
 
 def _schema_error(path: str, exc: ValidationError) -> NoReturn:
@@ -203,7 +203,7 @@ async def _fetch_live_chat_messages(
         except Exception as exc:
             # telethon errors (TypeNotFoundError on never-collected channels,
             # #1800 review) surface as a clean CLI error, not a traceback.
-            cli_error(f"Error reading chat {chat} live: {exc}")
+            cli_error(f"Error reading chat {chat} live: {error_text(exc)}")
     finally:
         if pool:
             await pool.disconnect_all()

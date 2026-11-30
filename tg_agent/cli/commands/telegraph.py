@@ -29,6 +29,7 @@ from tg_agent.services.telegraph_service import (
     create_page,
     markdown_to_telegraph_nodes,
 )
+from tg_agent.utils.errors import error_text
 
 
 class TelegraphFormat(str, Enum):
@@ -45,7 +46,7 @@ def _read_body(file: Path | None) -> str:
         try:
             return Path(file).read_text(encoding="utf-8")
         except OSError as exc:
-            cli_error(f"Error: cannot read --file {file}: {exc}")
+            cli_error(f"Error: cannot read --file {file}: {error_text(exc)}")
     return sys.stdin.read()
 
 
@@ -62,7 +63,7 @@ async def login_impl(
     try:
         result = await create_account(short_name, author_name=author_name, author_url=author_url)
     except RuntimeError as exc:
-        cli_error(f"Error: {exc}")
+        cli_error(f"Error: {error_text(exc)}")
     account = result.get("result") or {}
     token = account.get("access_token")
     if not token:
@@ -71,7 +72,7 @@ async def login_impl(
     try:
         await db.repos.settings.set_secret(ACCESS_TOKEN_SETTING, token)
     except RuntimeError as exc:
-        cli_error(f"Error: {exc}")
+        cli_error(f"Error: {error_text(exc)}")
     finally:
         await db.close()
     print(f"Telegraph account created for {account.get('short_name') or short_name!r}.")
@@ -115,7 +116,7 @@ async def create_impl(
             token, title, content, author_name=author_name, author_url=author_url
         )
     except RuntimeError as exc:
-        cli_error(f"Error: {exc}")
+        cli_error(f"Error: {error_text(exc)}")
     if output_format == TelegraphFormat.json.value:
         print(json.dumps(result, ensure_ascii=False, indent=2))
     else:

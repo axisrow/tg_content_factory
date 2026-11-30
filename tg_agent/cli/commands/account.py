@@ -34,6 +34,7 @@ from tg_agent.database.repositories.accounts import AccountSessionDecryptError
 from tg_agent.models import Account
 from tg_agent.services.notification_target_service import NotificationTargetService
 from tg_agent.settings_utils import parse_int_setting
+from tg_agent.utils.errors import error_text
 from tg_shared.auth import TelegramAuth, validate_session_string
 
 if TYPE_CHECKING:
@@ -49,7 +50,7 @@ def _require_session_encryption_key(db: Database) -> None:
     try:
         db.repos.accounts.require_session_encryption_key()
     except RuntimeError as exc:
-        print(f"ERROR: {exc} Set SESSION_ENCRYPTION_KEY in .env or config.yaml.", file=sys.stderr)
+        print(f"ERROR: {error_text(exc)} Set SESSION_ENCRYPTION_KEY in .env or config.yaml.", file=sys.stderr)
         raise typer.Exit(1) from None
 
 
@@ -268,7 +269,7 @@ async def send_code_impl(
             info = await auth.send_code(phone)
         except Exception as exc:
             await auth.cleanup()
-            cli_error(f"Error sending auth code: {exc}")
+            cli_error(f"Error sending auth code: {error_text(exc)}")
 
         await db.set_setting(_pending_key(phone), json.dumps(info))
         await auth.cleanup()
@@ -335,10 +336,10 @@ async def verify_code_impl(
                 await db.set_setting(_pending_key(phone), json.dumps(pending))
                 print(f"2FA required. Re-run with --code {code} --password YOUR_2FA_PASSWORD")
             else:
-                cli_error(f"Auth failed: {exc}")
+                cli_error(f"Auth failed: {error_text(exc)}")
             return
         except Exception as exc:
-            cli_error(f"Auth failed: {exc}")
+            cli_error(f"Auth failed: {error_text(exc)}")
 
         existing = await db.get_account_summaries(active_only=False)
         is_primary = len(existing) == 0
@@ -569,7 +570,7 @@ async def delete_impl(config_path: str, *, account_id: int, notify_to: str | Non
                 acc.phone, replacement, accounts=accounts
             )
         except ValueError as exc:
-            cli_error(f"ERROR: {exc}\nАккаунт не удалён.")
+            cli_error(f"ERROR: {error_text(exc)}\nАккаунт не удалён.")
         await db.delete_account(account_id)
         print(f"Deleted account id={account_id}")
         if reassignment.action == "reassigned":

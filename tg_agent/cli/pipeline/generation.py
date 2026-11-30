@@ -94,7 +94,7 @@ async def _pipeline_run(
         responses.render_pipeline_run_result(args, run_obj)
     except Exception as exc:
         await _close_pool(pool)
-        cli_error(f"Generation failed: {exc}")
+        cli_error(f"Generation failed: {error_text(exc)}")
 
     return pool
 
@@ -155,7 +155,7 @@ async def _pipeline_generate(
         responses.render_pipeline_generate_result(run)
     except Exception as exc:
         await _close_pool(pool)
-        cli_error(f"Generation failed: {exc}")
+        cli_error(f"Generation failed: {error_text(exc)}")
 
     return pool
 
@@ -279,7 +279,7 @@ async def _pipeline_select_variant(
     try:
         await ab_service.select_variant(args.run_id, args.index)
     except ValueError as exc:
-        cli_error(str(exc))
+        cli_error(error_text(exc))
     print(f"Selected variant {args.index} for run id={args.run_id}")
 
 

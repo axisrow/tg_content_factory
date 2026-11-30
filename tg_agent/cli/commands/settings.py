@@ -30,6 +30,7 @@ from tg_agent.filters.criteria import (
     SETTING_FILTER_MIN_UNIQUENESS,
 )
 from tg_agent.security.masking import CREDENTIALS_MASK, is_secret_setting_key
+from tg_agent.utils.errors import error_text
 
 
 async def get_impl(config_path: str, *, key: str | None = None) -> None:
@@ -103,7 +104,7 @@ async def set_impl(config_path: str, *, key: str, value: str) -> None:
             try:
                 await db.repos.settings.set_secret(key, value)
             except RuntimeError as exc:
-                cli_error(f"ERROR: {exc}")
+                cli_error(f"ERROR: {error_text(exc)}")
         elif key.startswith("scheduler_job_disabled:"):
             # A job toggle is the operator's decision: journal it so startup
             # canonicalization never re-enables it as legacy state (#1315).

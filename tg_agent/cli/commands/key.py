@@ -23,6 +23,7 @@ from tg_agent.security.secret_store import (
     read_stored_key,
     store_key,
 )
+from tg_agent.utils.errors import error_text
 
 key_app = typer.Typer(
     no_args_is_help=True,
@@ -61,7 +62,7 @@ def key_set(ctx: typer.Context) -> None:
     try:
         store_key(key)
     except SecretStoreError as exc:
-        cli_error(f"ERROR: failed to store the key: {exc}")
+        cli_error(f"ERROR: failed to store the key: {error_text(exc)}")
     print(f"Key stored in {_BACKEND_LABELS[backend_name()]}.")
     print("Restart any running worker/daemon in this project to pick it up.")
 
@@ -73,7 +74,7 @@ def key_clear(ctx: typer.Context) -> None:
     try:
         removed = delete_key()
     except SecretStoreError as exc:
-        cli_error(f"ERROR: failed to clear the key: {exc}")
+        cli_error(f"ERROR: failed to clear the key: {error_text(exc)}")
     if removed:
         print("Key removed from the secret store.")
         print("Restart any running worker/daemon in this project to pick up the change.")

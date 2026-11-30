@@ -20,6 +20,7 @@ from tg_agent.telegram.dm_catchup import (
     DmCatchupSettingsError,
     load_dm_catchup_settings,
 )
+from tg_agent.utils.errors import error_text
 
 
 async def list_impl(config_path: str, *, status: str | None, limit: int) -> None:
@@ -200,7 +201,7 @@ async def status_impl(config_path: str) -> None:
         try:
             settings = await load_dm_catchup_settings(db)
         except DmCatchupSettingsError as exc:
-            cli_error(f"Catch-up settings INVALID: {exc}")
+            cli_error(f"Catch-up settings INVALID: {error_text(exc)}")
         print(
             f"Catch-up settings: Mode: {settings.mode}, "
             f"staleness: {settings.staleness_sec}s, "

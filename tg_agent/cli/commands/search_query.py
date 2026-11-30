@@ -29,6 +29,7 @@ from tg_agent.cli.commands.common import (
 from tg_agent.database.bundles import SearchQueryBundle
 from tg_agent.models import SearchQueryDailyStat
 from tg_agent.services.search_query_service import SearchQueryService
+from tg_agent.utils.errors import error_text
 
 logger = logging.getLogger(__name__)
 
@@ -145,7 +146,7 @@ async def add_impl(
             cli_error(f"Error: {e.errors()[0]['msg']}")
         except ValueError as e:
             # e.g. invalid regex pattern (#1607)
-            cli_error(f"Error: {e}")
+            cli_error(f"Error: {error_text(e)}")
         print(f"Added search query id={sq_id}: {query}")
         warning = await _chat_filter_warning(svc, chats)
         if warning:
@@ -207,7 +208,7 @@ async def edit_impl(
             cli_error(f"Error: {e.errors()[0]['msg']}")
         except ValueError as e:
             # e.g. invalid regex pattern (#1607)
-            cli_error(f"Error: {e}")
+            cli_error(f"Error: {error_text(e)}")
         print(f"Updated search query id={query_id}")
         warning = await _chat_filter_warning(
             svc,

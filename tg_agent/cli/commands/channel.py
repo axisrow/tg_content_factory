@@ -1640,7 +1640,7 @@ async def collect_impl(
         except ChannelCollectionTerminalError as exc:
             await db.update_collection_task(task_id, CollectionTaskStatus.FAILED, error=error_text(exc))
             await stamp_terminal_verdict(db, ch, exc)
-            cli_error(f"Channel {ch.channel_id} cannot be collected: {exc}")
+            cli_error(f"Channel {ch.channel_id} cannot be collected: {error_text(exc)}")
         except Exception as exc:
             await db.update_collection_task(
                 task_id,
