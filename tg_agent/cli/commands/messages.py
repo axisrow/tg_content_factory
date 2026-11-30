@@ -39,6 +39,7 @@ from tg_agent.telegram.reactions import (
     parse_reactions_json,
 )
 from tg_agent.telegram.utils import chat_id_and_type, marked_peer_id
+from tg_agent.utils.errors import error_text
 from tg_agent.utils.text_safety import csv_safe_cell
 
 
@@ -327,7 +328,7 @@ async def messages_read_impl(
                     )
                 except Exception as exc:
                     cli_error(
-                        f"Cannot resolve '{identifier}' via account {phone}: {exc}. "
+                        f"Cannot resolve '{identifier}' via account {phone}: {error_text(exc)}. "
                         "The dialog may live on another account — retry with --phone."
                     )
                 # limit+1 detects has_more exactly (#1872): a page that
@@ -512,7 +513,7 @@ async def messages_wait_incoming_impl(
                 )
             except Exception as exc:
                 cli_error(
-                    f"Cannot resolve '{chat}' via account {phone}: {exc}. "
+                    f"Cannot resolve '{chat}' via account {phone}: {error_text(exc)}. "
                     "The dialog may live on another account — retry with --phone."
                 )
             target_chat_id = marked_peer_id(entity)

@@ -147,6 +147,16 @@ class TestMessagesLiveExitCodes:
             _run_live_impl(pool)
         _assert_exit(excinfo, capsys, f"Cannot resolve '@dlg' via account {PHONE}")
 
+    def test_resolve_failure_without_a_message_names_the_class(self, cli_env, capsys):
+        """``asyncio.TimeoutError()`` has an empty str(): the reason is its class, never ": ."."""
+        from tg_agent.models import Account
+
+        asyncio.run(cli_env.add_account(Account(phone=PHONE, session_string="s", is_primary=True)))
+        pool = _live_pool(resolve=asyncio.TimeoutError())
+        with pytest.raises(typer.Exit) as excinfo:
+            _run_live_impl(pool)
+        _assert_exit(excinfo, capsys, f"Cannot resolve '@dlg' via account {PHONE}: TimeoutError.")
+
     def test_flood_wait(self, cli_env, capsys):
         pool = _live_pool()
         fake_client = MagicMock()
