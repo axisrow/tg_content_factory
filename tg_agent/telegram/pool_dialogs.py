@@ -838,7 +838,13 @@ class DialogsMixin:
 
         try:
             return await _resolve(operation)
-        except (ValueError, TypeError):
+        except (ValueError, TypeError) as exc:
+            if isinstance(exc.__cause__, (UsernameNotOccupiedError, UsernameInvalidError)):
+                # Telegram's definitive "nobody owns this name" answer (the
+                # same cause collector_resolve._dead_username_code reads): the
+                # name is in no dialog list either, so neither a by-id fetch
+                # nor a sweep can find it.
+                raise
             # A missing peer after a completed warm is not fixed by fetching
             # every dialog again for each channel in a bulk read — whoever the
             # caller is (#2000): the collector's by-id paths used to re-read the

@@ -517,7 +517,14 @@ class TelegramTransportSession:
                 # #1549: TypeNotFoundError is a TL-schema mismatch, not a
                 # missing entity — re-raise as SchemaDriftError so it stops
                 # reading as "no such chat".
-                raise translate_schema_drift(untranslated, operation) from untranslated
+                drifted = translate_schema_drift(untranslated, operation)
+                if drifted is untranslated:
+                    # Unchanged: raise it as it is. `raise exc from exc` would
+                    # replace the error's own cause with itself, and callers
+                    # read that cause (Telethon's "nobody owns this name"
+                    # ValueError carries the RPC error).
+                    raise
+                raise drifted from untranslated
             if record_flood_breaker:
                 self._record_flood_breaker(
                     operation, flooded=isinstance(translated, HandledFloodWaitError)
