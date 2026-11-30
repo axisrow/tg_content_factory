@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -10,6 +11,8 @@ from tg_agent.database.live_accounts import load_live_usable_accounts
 from tg_agent.models import Account
 from tg_agent.telegram.flood_scope import family_floods_repo
 from tg_agent.telegram.utils import normalize_utc
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -58,6 +61,9 @@ class AccountLeasePool:
         try:
             suspended = await suspended_phones()
         except Exception:
+            # Selection degrades to the flood-wait rule; never silently — the
+            # cause lands in the log (#1968: no empty, silent failures).
+            logger.warning("breaker-suspension view for account selection failed", exc_info=True)
             return {}
         return suspended if isinstance(suspended, dict) else {}
 

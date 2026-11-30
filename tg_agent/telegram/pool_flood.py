@@ -482,6 +482,7 @@ class FloodRotationMixin:
         try:
             stored = await self._db.get_setting(FLOOD_GUARD_SNAPSHOT_SETTING)
         except Exception:
+            logger.debug("breaker-suspension view: flood_guard_snapshot unreadable", exc_info=True)
             stored = None
         if stored:
             try:
