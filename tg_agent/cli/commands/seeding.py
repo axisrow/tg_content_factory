@@ -60,6 +60,7 @@ from tg_agent.services.seeding_composer import (
 )
 from tg_agent.services.seeding_publisher import validate_schedule_rails
 from tg_agent.telegram.collector_message_parse import build_message_from_telethon
+from tg_agent.utils.errors import error_text
 
 
 def _parse_start_at(value: str) -> datetime:
@@ -178,7 +179,7 @@ async def _fetch_live_chat_messages(
                 )
             except Exception as exc:
                 cli_error(
-                    f"Cannot resolve chat {chat} via account {phone}: {exc}. "
+                    f"Cannot resolve chat {chat} via account {phone}: {error_text(exc)}. "
                     "The dialog may live on another account — retry with --phone."
                 )
             collected: list = []
