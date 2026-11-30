@@ -175,6 +175,19 @@ def test_adapter_level_operation_tags_classify_by_family():
     assert "telegram_send_message" not in entry["reason"]
 
 
+def test_unscoped_invoke_wildcard_never_surfaces_as_a_read_block():
+    """#2004 review round 2: telegram_invoke_request resolves to the gate's
+    "history" category, but its flood is account-wide by policy (it may hide a
+    write — flood_scope.UNSCOPED_OPERATIONS). The read-family check must run
+    BEFORE the family -> scope mapping, or the wildcard slips into
+    blocked_reads and the collector's note as a history read."""
+    pool = _pool()
+    for _ in range(3):
+        pool._flood_breaker.record_flood("telegram_invoke_request", PHONE)
+    assert read_block_state(pool) == {}
+    assert blocked_read_note(pool, PHONE) is None
+
+
 def test_blocked_read_note_names_reason_phone_window():
     pool = _pool()
     _trip_breaker(pool._flood_breaker)

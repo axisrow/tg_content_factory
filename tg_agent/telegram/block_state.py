@@ -92,11 +92,15 @@ def _breaker_entry_scope(operation: str, gate: Any) -> str | None:
             return "read"
         return None
     family = resolve_operation_family(operation, gate=gate)
+    # Read-family FIRST: it excludes write families AND unscoped wildcards
+    # (telegram_invoke_request resolves to the gate's "history" category, but
+    # its flood is account-wide by policy — it may hide a write), so the
+    # family -> scope mapping below never sees them.
+    if not is_read_family(operation, family):
+        return None
     if family == "history":
         return "history"
-    if is_read_family(operation, family):
-        return "read"
-    return None
+    return "read"
 
 
 def _blocked_state(
