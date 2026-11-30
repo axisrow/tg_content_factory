@@ -591,7 +591,10 @@ class TelegramTransportSession:
             try:
                 translated = await self._translate_flood_wait(exc, operation)
             except Exception as untranslated:
-                raise translate_schema_drift(untranslated, operation) from untranslated
+                drifted = translate_schema_drift(untranslated, operation)
+                if drifted is untranslated:
+                    raise
+                raise drifted from untranslated
             self._record_flood_breaker(
                 operation, flooded=isinstance(translated, HandledFloodWaitError)
             )

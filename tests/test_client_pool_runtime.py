@@ -442,6 +442,34 @@ async def test_an_ordinary_error_keeps_its_own_cause():
 
 
 @pytest.mark.anyio
+async def test_a_stream_error_keeps_its_own_cause():
+    """The stream path had the same self-cause clobber as _run (same choke point).
+
+    Same chain as the _run test: the stream readers of a cause (diagnostic
+    fields, wait_rpc_report) must see the RPC error, not the ValueError.
+    """
+    from telethon.errors import UsernameNotOccupiedError
+
+    async def invoke(_request):
+        try:
+            raise UsernameNotOccupiedError(request=None)
+        except UsernameNotOccupiedError as rpc:
+            raise ValueError('No user has "gone" as username') from rpc
+
+    async def iterator():
+        await invoke(None)
+        yield object()  # pragma: no cover - the raise happens on the first anext
+
+    session = TelegramTransportSession(invoke, phone="+7001")
+
+    with pytest.raises(ValueError) as caught:
+        async for _item in session._stream("telegram_stream_messages", iterator()):
+            pass
+
+    assert isinstance(caught.value.__cause__, UsernameNotOccupiedError)
+
+
+@pytest.mark.anyio
 async def test_fetch_peer_by_id_keeps_a_server_error_an_error():
     """A failing request (-500) says nothing about the peer.
 
