@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock
@@ -350,3 +351,63 @@ async def test_the_gateway_saves_its_shared_pool_guards():
 
     pool.persist_flood_guard_snapshot.assert_awaited_once()
     pool.persist_session_entities.assert_awaited_once()  # channel keys on the same cadence (#1877)
+
+
+async def test_breaker_suspensions_reach_the_pick_from_live_state_and_snapshot(db):
+    """#2003: the pool's suspension view for the account pick = its own live
+    breaker entries with a running cooldown, plus unexpired open entries from
+    the stored flood_guard_snapshot — in gateway mode the owner's breaker
+    gates relayed requests and only its snapshot reaches this process."""
+    owner = ClientPool(TelegramAuth(1, "hash"), db)
+    assert owner._lease_pool._suspended_phones is not None
+    for _ in range(3):  # threshold floods open the pair for a cooldown
+        owner._flood_breaker.record_flood("collect_channel_stream_messages", "+1")
+    suspended = await owner._breaker_suspended_phones()
+    assert suspended.get("+1", 0.0) > 0.0
+
+    # A relayed pool has no flood evidence of its own; the owner's snapshot
+    # carries the suspension across the process boundary.
+    relayed = ClientPool(TelegramAuth(1, "hash"), db, relay=object())
+    payload = {
+        "version": 1,
+        "taken_at": time.time(),
+        "breaker": [
+            {"operation": "collect_channel_stream_messages", "phone": "+2",
+             "state": "open", "fails": 3, "open_for": 300.0},
+        ],
+    }
+    await db.execute_write(
+        "INSERT INTO settings (key, value) VALUES (?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (FLOOD_GUARD_SNAPSHOT_SETTING, json.dumps(payload)),
+    )
+    suspended = await relayed._breaker_suspended_phones()
+    assert suspended.get("+2", 0.0) > 0.0
+    assert "+1" not in suspended
+
+
+def test_snapshot_suspended_phones_names_running_suspensions_only():
+    """#2003: selection reads the owner's snapshot for "which phones are out
+    right now" — an open breaker entry counts while its cooldown runs; an
+    expired one and a half-open probe (a trial is due) do not."""
+    taken_at = time.time()
+    payload = {
+        "version": 1,
+        "taken_at": taken_at,
+        "breaker": [
+            {"operation": "collect_channel_stream_messages", "phone": "+1", "state": "open",
+             "fails": 3, "open_for": 300.0},
+            {"operation": "collect_channel_stream_messages", "phone": "+2", "state": "open",
+             "fails": 3, "open_for": 1.0},
+            {"operation": "warm", "phone": "+3", "state": "half_open", "fails": 2, "open_for": 0.0},
+            {"operation": "warm", "phone": "+4", "state": "closed", "fails": 0, "open_for": 0.0},
+        ],
+    }
+    suspended = flood_snapshot.snapshot_suspended_phones(payload, now=taken_at + 2.0)
+    assert suspended == {"+1": 298.0}
+
+
+def test_snapshot_suspended_phones_empty_on_malformed_payload():
+    assert flood_snapshot.snapshot_suspended_phones(None) == {}
+    assert flood_snapshot.snapshot_suspended_phones({"version": 99}) == {}
+    assert flood_snapshot.snapshot_suspended_phones({"version": 1, "taken_at": "x", "breaker": "y"}) == {}

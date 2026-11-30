@@ -116,6 +116,37 @@ def snapshot_flood_guards(*, gate: Any = None, breaker: Any = None, ceiling: Any
     return payload
 
 
+def snapshot_suspended_phones(payload: Any, *, now: float | None = None) -> dict[str, float]:
+    """Phones with a running open-breaker suspension in a stored snapshot.
+
+    The account pick (#2003) reads this to skip phones the session owner's
+    breaker is currently suspending — in gateway mode that breaker lives in
+    the owner process and only this snapshot reaches a relayed pool. A phone
+    enters the result with its remaining seconds while an ``open`` entry's
+    cooldown still runs; an expired entry and a ``half_open`` probe (a trial
+    is due — skipping it would keep the breaker open forever) do not count.
+    Malformed payloads read as empty: selection may degrade, never crash.
+    """
+    if not isinstance(payload, dict) or payload.get("version") != _VERSION:
+        return {}
+    taken_at = payload.get("taken_at")
+    if not isinstance(taken_at, (int, float)) or isinstance(taken_at, bool):
+        return {}
+    now = time.time() if now is None else float(now)
+    elapsed = max(0.0, now - float(taken_at))
+    suspended: dict[str, float] = {}
+    for entry in payload.get("breaker") or ():
+        if not isinstance(entry, dict) or str(entry.get("state")) != "open":
+            continue
+        try:
+            remaining = float(entry.get("open_for") or 0.0) - elapsed
+        except (TypeError, ValueError):
+            continue
+        if remaining > 0.0:
+            suspended[str(entry["phone"])] = remaining
+    return suspended
+
+
 def _restore_gate(gate: Any, state: dict[str, Any]) -> tuple[int, int]:
     limiters = gate._limiters
     categories = 0

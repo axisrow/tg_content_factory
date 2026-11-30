@@ -545,10 +545,17 @@ async def test_collect_line_carries_the_key_source(collector, caplog):
 
 
 @pytest.mark.anyio
-async def test_username_channel_goes_to_the_account_that_holds_its_key(collector, mock_pool):
-    """#1877: a username channel is collected on its saved account, which holds its
-    access hash, not on whichever account is free — that one would look it up again."""
-    channel = Channel(id=1, channel_id=123, title="Ch", username="somech", preferred_phone="+7888")
+async def test_deliberate_preferred_phone_still_goes_first(collector, mock_pool):
+    """#2003: an operator-set preferred_phone (preferred_phone_origin='human')
+    remains a deliberate override — the channel's own account goes first."""
+    channel = Channel(
+        id=1,
+        channel_id=123,
+        title="Ch",
+        username="somech",
+        preferred_phone="+7888",
+        preferred_phone_origin="human",
+    )
     mock_pool.get_available_client.return_value = (MagicMock(), "+7888")
 
     await collector._acquire_collection_client(channel, set())
@@ -557,6 +564,22 @@ async def test_username_channel_goes_to_the_account_that_holds_its_key(collector
     # except a flood on username lookups alone (#1879).
     mock_pool.get_available_client.assert_awaited_once_with(
         prefer="+7888", allow_families=COLLECTION_ALLOWED_FAMILIES
+    )
+
+
+@pytest.mark.anyio
+async def test_username_channel_without_a_deliberate_pin_rotates(collector, mock_pool):
+    """#2003: an auto-discovered preferred_phone (warm sweep / self-heal —
+    origin 'auto') must not pin the pick: with several clean accounts a long
+    queue would otherwise route every task to the same phone. The pick passes
+    no preference, so the lease pool's round robin spreads the load."""
+    channel = Channel(id=1, channel_id=123, title="Ch", username="somech", preferred_phone="+7888")
+    mock_pool.get_available_client.return_value = (MagicMock(), "+7888")
+
+    await collector._acquire_collection_client(channel, set())
+
+    mock_pool.get_available_client.assert_awaited_once_with(
+        prefer=None, allow_families=COLLECTION_ALLOWED_FAMILIES
     )
 
 

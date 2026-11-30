@@ -490,10 +490,22 @@ class CollectionMixin:
                 block_families=LOOKUP_FAMILIES,
             )
         else:
-            # Any account can read a username channel; its own one, which holds
-            # its access hash (#1877), goes first while it is free and unflooded.
+            # Any account can read a username channel. A deliberately set
+            # preferred_phone (origin 'human') goes first while it is free and
+            # unflooded; an auto-discovered one (#1327 self-heal, warm sweep)
+            # does not pin the pick (#2003) — with several clean accounts a
+            # long queue must spread across them instead of concentrating on
+            # one workhorse until Telegram floods it, and the lease pool's
+            # round robin does exactly that when no preference is passed.
+            # (Post-#1829 the session store answers a known peer on any
+            # account, so an auto pin no longer saves a lookup.)
+            prefer = (
+                channel.preferred_phone
+                if channel.preferred_phone_origin == "human"
+                else None
+            )
             result = await self._pool.get_available_client(
-                prefer=channel.preferred_phone or self._pool.get_phone_for_channel(channel_id),
+                prefer=prefer,
                 allow_families=allowed,
             )
 

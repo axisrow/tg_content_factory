@@ -157,6 +157,9 @@ class ChannelsRepository:
             preferred_phone=(
                 row["preferred_phone"] if "preferred_phone" in keys else None
             ),
+            preferred_phone_origin=(
+                row["preferred_phone_origin"] if "preferred_phone_origin" in keys else None
+            ),
             needs_review=bool(row["needs_review"]) if "needs_review" in keys and row["needs_review"] else False,
             review_reason=(
                 row["review_reason"] if "review_reason" in keys and row["review_reason"] else None
@@ -1042,15 +1045,24 @@ class ChannelsRepository:
         )
 
     async def update_channel_preferred_phone(
-        self, channel_id: int, phone: str | None
+        self, channel_id: int, phone: str | None, *, origin: str = "auto"
     ) -> None:
-        """Set or clear the preferred Telegram account phone for collecting this channel."""
+        """Set or clear the preferred Telegram account phone for collecting this channel.
+
+        ``origin`` records who wrote it (#2003): 'auto' — the system
+        (warm sweep, resolve self-heal, rediscovery), 'human' — a deliberate
+        operator override via the facade. The collection pick honors only a
+        'human' pin; 'auto' routing rotates with the clean accounts. Clearing
+        resets the origin to NULL. Legacy rows keep their origin until the
+        next write — they read as not-a-override and rotate.
+        """
         assert self._database is not None, (
             "ChannelsRepository.update_channel_preferred_phone requires a Database reference"
         )
+        stored_origin = origin if phone is not None else None
         await self._database.execute_write(
-            "UPDATE channels SET preferred_phone = ? WHERE channel_id = ?",
-            (phone, channel_id),
+            "UPDATE channels SET preferred_phone = ?, preferred_phone_origin = ? WHERE channel_id = ?",
+            (phone, stored_origin, channel_id),
         )
 
     async def get_preferred_phone(self, channel_id: int) -> str | None:
@@ -1079,7 +1091,7 @@ class ChannelsRepository:
             "ChannelsRepository.clear_preferred_phone_if_matches requires a Database reference"
         )
         await self._database.execute_write(
-            "UPDATE channels SET preferred_phone = NULL "
+            "UPDATE channels SET preferred_phone = NULL, preferred_phone_origin = NULL "
             "WHERE channel_id = ? AND preferred_phone = ?",
             (channel_id, expected_phone),
         )

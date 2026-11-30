@@ -142,6 +142,9 @@ class Channel(BaseModel):
     has_comments: bool = False
     last_collected_id: int = 0
     preferred_phone: str | None = None
+    # Who wrote it (#2003): 'human' = deliberate override (honored by the
+    # collection pick), 'auto' = system-discovered routing (rotates instead).
+    preferred_phone_origin: str | None = None
     needs_review: bool = False
     review_reason: str | None = None
     terminal_code: str | None = None

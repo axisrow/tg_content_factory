@@ -21,10 +21,11 @@ the same methods run on the same single ``self``.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 from datetime import datetime, timedelta, timezone
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from telethon_floodgate import (
     FLOOD_WAIT_RETRY_BUFFER_SEC,
@@ -39,6 +40,10 @@ from tg_agent.telegram.flood_scope import (
     LOOKUP_FAMILIES,
     family_floods_repo,
     is_read_family,
+)
+from tg_agent.telegram.flood_snapshot import (
+    FLOOD_GUARD_SNAPSHOT_SETTING,
+    snapshot_suspended_phones,
 )
 from tg_agent.telegram.tool_flood_scope import current_tool_flood_scope
 from tg_agent.telegram.utils import normalize_utc
@@ -445,6 +450,48 @@ class FloodRotationMixin:
         note = getattr(getattr(self, "_rate_limit_gate", None), "note_flood", None)
         if callable(note):
             note(phone, float(wait_seconds))
+
+    async def _breaker_suspended_phones(self) -> dict[str, float]:
+        """Phones the floodgate breaker currently suspends, with seconds left (#2003).
+
+        The account pick consults this so collection rotates onto a clean
+        account instead of one Telegram is actively throttling (the 30.11
+        incident: a history breaker open on the workhorse silently blocked the
+        whole night queue while other accounts idled). Two sources, one
+        meaning — "this phone cannot serve a request right now": this pool's
+        live breaker entries with a running cooldown, and unexpired ``open``
+        entries in the stored ``flood_guard_snapshot`` — in gateway mode the
+        owner's breaker gates relayed requests and only that snapshot reaches
+        this process. Best-effort: an unreadable source reads as "nothing
+        suspended" and selection degrades to the flood-wait rule. This is
+        selection order only — no new limiter layer over the gate (#1331).
+        """
+        suspended: dict[str, float] = {}
+        breaker: Any = getattr(self, "_flood_breaker", None)
+        open_until = getattr(breaker, "_open_until", None)
+        if isinstance(open_until, dict) and callable(getattr(breaker, "_time", None)):
+            now = breaker._time()
+            for key, deadline in open_until.items():
+                try:
+                    remaining = float(deadline) - float(now)
+                except (TypeError, ValueError):
+                    continue
+                if remaining > 0.0:
+                    phone = str(key[1]) if isinstance(key, tuple) and len(key) == 2 else str(key)
+                    suspended[phone] = max(suspended.get(phone, 0.0), remaining)
+        try:
+            stored = await self._db.get_setting(FLOOD_GUARD_SNAPSHOT_SETTING)
+        except Exception:
+            stored = None
+        if stored:
+            try:
+                payload = json.loads(stored)
+            except (TypeError, ValueError):
+                payload = None
+            if payload is not None:
+                for phone, remaining in snapshot_suspended_phones(payload).items():
+                    suspended[phone] = max(suspended.get(phone, 0.0), remaining)
+        return suspended
 
     async def report_flood(
         self,

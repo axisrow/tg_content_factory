@@ -32,6 +32,20 @@ async def test_add_and_get_accounts(db):
 
 
 @pytest.mark.anyio
+async def test_facade_preferred_phone_write_is_the_operator_path(db):
+    """#2003: writes through the Database facade are operator actions, so the
+    origin stamps 'human' — while the pool/collector write to the repository
+    directly and stamp 'auto'. The collection pick honors only 'human'."""
+    channel = Channel(channel_id=-100555, title="Rotates")
+    await db.add_channel(channel)
+    await db.update_channel_preferred_phone(channel.channel_id, "+7111")
+
+    stored = await db.get_channel_by_channel_id(channel.channel_id)
+    assert stored.preferred_phone == "+7111"
+    assert stored.preferred_phone_origin == "human"
+
+
+@pytest.mark.anyio
 async def test_account_upsert(db):
     acc = Account(phone="+71234567890", session_string="session1")
     await db.add_account(acc)

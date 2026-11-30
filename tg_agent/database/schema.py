@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS channels (
     has_comments INTEGER DEFAULT 0,
     created_at TEXT,
     preferred_phone TEXT,
+    preferred_phone_origin TEXT,
     needs_review INTEGER DEFAULT 0,
     review_reason TEXT,
     terminal_code TEXT,

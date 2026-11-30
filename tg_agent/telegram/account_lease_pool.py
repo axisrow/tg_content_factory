@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from tg_agent.database import Database
 from tg_agent.database.live_accounts import load_live_usable_accounts
@@ -24,13 +25,41 @@ class AccountLeasePool:
     are allowed concurrently for pinned read paths. Callers must release every
     lease; ``ClientPool`` holds its lock before calling :meth:`release` so the
     exclusive marker is never half-released.
+
+    ``suspended_phones`` (#2003) is an optional async callable returning the
+    phones whose floodgate breaker currently suspends them (phone → remaining
+    seconds). It takes an account out of every pick and every availability
+    ruler of this pool — one rule for both, the #1879 lesson — so collection
+    rotates onto a clean account instead of one Telegram is already
+    throttling. ``ClientPool`` wires its live breaker and the stored
+    flood_guard_snapshot in; absent (or failing) it reads as "nothing
+    suspended" and selection degrades to the flood-wait rule only.
     """
 
-    def __init__(self, db: Database, in_use: set[str]):
+    def __init__(
+        self,
+        db: Database,
+        in_use: set[str],
+        suspended_phones: Callable[[], Awaitable[dict[str, float]]] | None = None,
+    ):
         self._db = db
         self._in_use = in_use
         self._lock = asyncio.Lock()
         self._last_phone: str | None = None
+        self._suspended_phones = suspended_phones
+
+    @staticmethod
+    async def _breaker_suspensions(
+        suspended_phones: Callable[[], Awaitable[dict[str, float]]] | None,
+    ) -> dict[str, float]:
+        """Best-effort read of the breaker-suspension view; never raises."""
+        if suspended_phones is None:
+            return {}
+        try:
+            suspended = await suspended_phones()
+        except Exception:
+            return {}
+        return suspended if isinstance(suspended, dict) else {}
 
     @staticmethod
     async def _family_floods(db: Database, now: datetime) -> dict[str, dict[str, datetime]]:
@@ -117,7 +146,10 @@ class AccountLeasePool:
         channel's access hash lives on the account that resolved it. A flood in
         one of ``allow_families`` does not take an account out of this pick
         (#1879). ``block_families`` narrows the ruler to those families only
-        (the lookup-retry pick, #1889).
+        (the lookup-retry pick, #1889). A phone the floodgate breaker currently
+        suspends stays out of the pick entirely (#2003) — a deliberate
+        ``prefer`` included: an account Telegram is already throttling cannot
+        serve the task now.
         """
         async with self._lock:
             now = datetime.now(timezone.utc)
@@ -131,6 +163,7 @@ class AccountLeasePool:
                     account.flood_wait_until = None
 
             family_floods = await self._family_floods(self._db, now)
+            suspended = await self._breaker_suspensions(self._suspended_phones)
             ordered_accounts = self._round_robin_accounts(accounts)
             if prefer is not None:
                 ordered_accounts = sorted(ordered_accounts, key=lambda account: account.phone != prefer)
@@ -138,6 +171,7 @@ class AccountLeasePool:
                 account
                 for account in ordered_accounts
                 if account.phone in connected_phones
+                and account.phone not in suspended
                 and self._blocked_until(account, family_floods, now, allow_families, block_families) is None
             ]
 
@@ -164,13 +198,18 @@ class AccountLeasePool:
             now = datetime.now(timezone.utc)
             accounts = await load_live_usable_accounts(self._db, active_only=True)
             family_floods = await self._family_floods(self._db, now)
+            suspended = await self._breaker_suspensions(self._suspended_phones)
             count = 0
             for account in accounts:
                 flood_until = normalize_utc(account.flood_wait_until)
                 if flood_until is not None and flood_until <= now:
                     await self._db.update_account_flood(account.phone, None)
                     account.flood_wait_until = None
-                if account.phone not in connected_phones or account.phone in self._in_use:
+                if (
+                    account.phone not in connected_phones
+                    or account.phone in self._in_use
+                    or account.phone in suspended
+                ):
                     continue
                 if self._blocked_until(account, family_floods, now, allow_families, block_families) is None:
                     count += 1
@@ -243,11 +282,11 @@ class AccountLeasePool:
     ) -> tuple[str, int | None, datetime | None, tuple[tuple[str, datetime, str], ...]]:
         """Whether some connected account is free now, else when the first frees up.
 
-        Judged by the pick's own rule (:meth:`_blocked_until`), with the same
-        ``allow_families`` the matching pick uses (#1879) — or the same
-        ``block_families`` for the lookup-retry pick and its report (#1889).
-        The fourth element carries per-account detail rows
-        (phone, blocked_until, sources) for diagnostics (#1847).
+        Judged by the pick's own rule (:meth:`_blocked_until` plus the breaker
+        suspensions, #2003), with the same ``allow_families`` the matching pick
+        uses (#1879) — or the same ``block_families`` for the lookup-retry pick
+        and its report (#1889). The fourth element carries per-account detail
+        rows (phone, blocked_until, sources) for diagnostics (#1847).
         """
         now = datetime.now(timezone.utc)
         accounts = await self.get_connected_accounts(connected_phones)
@@ -255,12 +294,18 @@ class AccountLeasePool:
             return "no_connected_active", None, None, ()
 
         family_floods = await self._family_floods(self._db, now)
+        suspended = await self._breaker_suspensions(self._suspended_phones)
         deadlines: list[datetime] = []
         rows: list[tuple[str, datetime, str]] = []
         for account in accounts:
             until, sources = self._account_block_sources(
                 account, family_floods, now, allow_families, block_families
             )
+            remaining = suspended.get(account.phone)
+            if remaining is not None:
+                breaker_until = now + timedelta(seconds=max(0.0, float(remaining)))
+                until = breaker_until if until is None else max(until, breaker_until)
+                sources = "breaker suspension" if sources == "unknown" else f"{sources}, breaker suspension"
             if until is None:
                 return "available", None, None, ()
             deadlines.append(until)
