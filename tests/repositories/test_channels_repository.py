@@ -772,6 +772,34 @@ async def test_clear_preferred_phone_if_matches_noop_when_different(channels_rep
     assert await channels_repo.get_preferred_phone(1) == "+7002"
 
 
+async def test_preferred_phone_origin_stamps_the_writer(channels_repo):
+    """#2003: the write origin distinguishes a deliberate operator override
+    ('human') from system-discovered routing ('auto', the warm sweep and the
+    resolve self-heal). The clear resets the origin too."""
+    await channels_repo.add_channel(make_channel(1))
+
+    await channels_repo.update_channel_preferred_phone(1, "+7001")
+    stored = await channels_repo.get_channel_by_channel_id(1)
+    assert stored.preferred_phone == "+7001"
+    assert stored.preferred_phone_origin == "auto"
+
+    await channels_repo.update_channel_preferred_phone(1, "+7002", origin="human")
+    stored = await channels_repo.get_channel_by_channel_id(1)
+    assert stored.preferred_phone == "+7002"
+    assert stored.preferred_phone_origin == "human"
+
+    await channels_repo.update_channel_preferred_phone(1, None)
+    stored = await channels_repo.get_channel_by_channel_id(1)
+    assert stored.preferred_phone is None
+    assert stored.preferred_phone_origin is None
+
+    await channels_repo.update_channel_preferred_phone(1, "+7003", origin="human")
+    await channels_repo.clear_preferred_phone_if_matches(1, "+7003")
+    stored = await channels_repo.get_channel_by_channel_id(1)
+    assert stored.preferred_phone is None
+    assert stored.preferred_phone_origin is None
+
+
 # ── Whitelist suspects: «авторский контент» tag vs filter flags (#1490) ──────
 
 

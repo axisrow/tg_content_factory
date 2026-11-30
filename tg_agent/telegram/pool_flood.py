@@ -24,7 +24,7 @@ import asyncio
 import logging
 import time
 from datetime import datetime, timedelta, timezone
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from telethon_floodgate import (
     FLOOD_WAIT_RETRY_BUFFER_SEC,
@@ -445,6 +445,54 @@ class FloodRotationMixin:
         note = getattr(getattr(self, "_rate_limit_gate", None), "note_flood", None)
         if callable(note):
             note(phone, float(wait_seconds))
+
+    async def _breaker_suspended_phones(self) -> dict[str, float]:
+        """Phones the floodgate breaker currently suspends, with seconds left (#2003).
+
+        The account pick consults this so collection rotates onto a clean
+        account instead of one Telegram is actively throttling (the 30.11
+        incident: a history breaker open on the workhorse silently blocked the
+        whole night queue while other accounts idled). Two sources, one
+        meaning — "this phone cannot serve a request right now": this pool's
+        live breaker entries with a running cooldown, and — on a relayed pool
+        — the session owner's view over the ``breaker.suspended`` relay op,
+        since the owner's breaker gates every relayed request and its state
+        never crosses the process boundary otherwise. An owner without the op
+        (older build) degrades to the flood-wait rule with a debug note.
+        Best-effort: an unreadable source reads as "nothing suspended". This
+        is selection order only — no new limiter layer over the gate (#1331).
+        """
+        suspended: dict[str, float] = {}
+        breaker: Any = getattr(self, "_flood_breaker", None)
+        open_until = getattr(breaker, "_open_until", None)
+        if isinstance(open_until, dict) and callable(getattr(breaker, "_time", None)):
+            now = breaker._time()
+            for key, deadline in open_until.items():
+                try:
+                    remaining = float(deadline) - float(now)
+                except (TypeError, ValueError):
+                    continue
+                if remaining > 0.0:
+                    phone = str(key[1]) if isinstance(key, tuple) and len(key) == 2 else str(key)
+                    suspended[phone] = max(suspended.get(phone, 0.0), remaining)
+        relay = vars(self).get("_relay")
+        if relay is not None:
+            try:
+                remote = await relay.call("breaker.suspended")
+            except Exception:
+                logger.debug(
+                    "breaker-suspension view: the session owner answered no breaker view",
+                    exc_info=True,
+                )
+                remote = {}
+            if isinstance(remote, dict):
+                for phone, remaining in remote.items():
+                    try:
+                        remaining_f = float(remaining)
+                    except (TypeError, ValueError):
+                        continue
+                    suspended[str(phone)] = max(suspended.get(str(phone), 0.0), remaining_f)
+        return suspended
 
     async def report_flood(
         self,

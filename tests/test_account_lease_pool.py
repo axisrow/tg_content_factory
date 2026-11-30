@@ -1,6 +1,7 @@
 """Tests for AccountLeasePool flood wait logic."""
 
 from datetime import datetime, timedelta, timezone
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -428,3 +429,48 @@ async def test_availability_agrees_with_the_pick_under_mixed_family_floods(db):
     )
     assert state == "all_flooded"
     assert earliest is not None and abs((earliest - (now + timedelta(minutes=30))).total_seconds()) < 5
+
+
+@pytest.mark.anyio
+async def test_acquire_available_skips_breaker_suspended(db):
+    """#2003: a phone whose floodgate breaker carries a running suspension is
+    out of the pick — a clean account collects instead of one Telegram is
+    actively throttling (the 30.11 incident: the whole queue sat on a phone
+    whose history breaker was open while other accounts idled)."""
+    for phone in ("+74001", "+74002"):
+        await db.add_account(Account(phone=phone, session_string=phone, is_active=True))
+    suspended = AsyncMock(return_value={"+74001": 300.0})
+    pool = AccountLeasePool(db, set(), suspended_phones=suspended)
+
+    lease = await pool.acquire_available({"+74001", "+74002"})
+    assert lease is not None and lease.account.phone == "+74002"
+
+    # Only suspended accounts: no pick — same verdict as all-flooded.
+    all_suspended = AsyncMock(return_value={"+74001": 300.0, "+74002": 120.0})
+    pool = AccountLeasePool(db, set(), suspended_phones=all_suspended)
+    assert await pool.acquire_available({"+74001", "+74002"}) is None
+
+
+@pytest.mark.anyio
+async def test_breaker_suspensions_in_pick_count_and_report_share_one_rule(db):
+    """#1879 lesson, #2003: the pick, the exclusive-count ruler and the
+    availability report must agree on what a breaker suspension does — the
+    report says all_flooded with the suspension's own deadline, never
+    'available' while the pick would return None."""
+    for phone in ("+74011", "+74012"):
+        await db.add_account(Account(phone=phone, session_string=phone, is_active=True))
+    connected = {"+74011", "+74012"}
+    pool = AccountLeasePool(db, set(), suspended_phones=AsyncMock(return_value={"+74011": 300.0}))
+
+    assert await pool.available_exclusive_count(connected) == 1
+    state, _retry, _earliest, _rows = await pool.snapshot_stats_availability(connected)
+    assert state == "available"
+
+    all_suspended = AsyncMock(return_value={"+74011": 300.0, "+74012": 120.0})
+    pool = AccountLeasePool(db, set(), suspended_phones=all_suspended)
+    assert await pool.available_exclusive_count(connected) == 0
+    state, retry_after_sec, earliest, rows = await pool.snapshot_stats_availability(connected)
+    assert state == "all_flooded"
+    assert retry_after_sec is not None and 119 <= retry_after_sec <= 120
+    assert {row[0] for row in rows} == connected
+    assert all("breaker" in row[2] for row in rows)

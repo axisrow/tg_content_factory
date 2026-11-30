@@ -207,7 +207,7 @@ class ClientPool(
         self._lock = asyncio.Lock()
         self._disconnecting = False
         self._in_use: set[str] = set()
-        self._lease_pool = AccountLeasePool(db, self._in_use)
+        self._lease_pool = AccountLeasePool(db, self._in_use, suspended_phones=self._breaker_suspended_phones)
         self._session_overrides: dict[str, str] = {}
         self._active_leases: dict[str, list[BackendClientLease]] = defaultdict(list)
         self._materializer = SessionMaterializer(self._runtime_config.session_cache_dir)

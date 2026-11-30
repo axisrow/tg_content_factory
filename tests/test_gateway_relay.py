@@ -743,3 +743,21 @@ async def test_botfather_runs_on_the_gateway_connection_of_a_granted_account(gat
     assert seen == [gateway.access.clients[gateway.account]]
     with pytest.raises(RelayAccountUnavailableError):
         await (await _telegram(connection, OTHER)).owner_create_bot("Name", "name_bot")
+
+
+async def test_the_gateway_reports_its_breaker_suspensions_to_the_granted_project(gateway):
+    """#2003: the project's account pick must skip phones the gateway's breaker
+    suspends; only accounts granted to the asking project are reported, and a
+    gateway build whose access has no view answers {}."""
+    from unittest.mock import AsyncMock
+
+    view = AsyncMock(return_value={PHONE: 60.0, OTHER: 30.0})
+    gateway.access._pool = SimpleNamespace(_breaker_suspended_phones=view)
+
+    connection_a = await gateway.connect(TOKEN_A)  # granted PHONE only
+    assert await connection_a.call("breaker.suspended") == {PHONE: 60.0}
+    connection_b = await gateway.connect(TOKEN_B)  # granted OTHER only
+    assert await connection_b.call("breaker.suspended") == {OTHER: 30.0}
+
+    del gateway.access._pool  # an access without a pool (or an older build)
+    assert await connection_a.call("breaker.suspended") == {}

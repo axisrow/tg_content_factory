@@ -677,11 +677,18 @@ class Database:
     async def update_channel_preferred_phone(
         self, channel_id: int, phone: str | None
     ) -> None:
+        """Operator write of the preferred collection phone (#2003).
+
+        A write through the facade is a deliberate operator action (the panel's
+        per-channel edit), so the origin stamps 'human' and the collection pick
+        honors it as an override; the pool/collector write to the repository
+        directly and stamp 'auto', which rotates instead.
+        """
         self._require()
         assert self._channels is not None, (
             "Database.update_channel_preferred_phone requires initialized ChannelsRepository"
         )
-        await self._channels.update_channel_preferred_phone(channel_id, phone)
+        await self._channels.update_channel_preferred_phone(channel_id, phone, origin="human")
 
     async def update_channel_meta(
         self, channel_id: int, *, username: str | None, title: str | None

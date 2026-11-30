@@ -61,6 +61,11 @@ SCHEMA_REPAIR_COLUMNS: Mapping[str, ColumnSpec] = {
         "has_comments": "has_comments INTEGER DEFAULT 0",
         "created_at": "created_at TEXT",
         "preferred_phone": "preferred_phone TEXT",
+        # Who wrote preferred_phone (#2003): 'human' = deliberate operator
+        # override, 'auto' = system-discovered routing (warm sweep, resolve
+        # self-heal). NULL = legacy row before the column. The collection pick
+        # honors only 'human'; everything else rotates.
+        "preferred_phone_origin": "preferred_phone_origin TEXT",
         "last_collected_id": "last_collected_id INTEGER DEFAULT 0",
         "needs_review": "needs_review INTEGER DEFAULT 0",
         "review_reason": "review_reason TEXT",

@@ -436,6 +436,7 @@ class RelayServer:
             "botfather.create_bot": self._botfather_create_bot,
             "botfather.delete_bot": self._botfather_delete_bot,
             "wait.messages": self._wait_messages,
+            "breaker.suspended": self._breaker_suspended,
             **(ops or {}),
         }
         self._server: asyncio.base_events.Server | None = None
@@ -674,6 +675,21 @@ class RelayServer:
     async def _entities(self, grant: Any, message: dict) -> list[list]:
         client = await self._owner.client(grant, str(message.get("phone") or ""))
         return entity_rows(getattr(client, "session", None))
+
+    async def _breaker_suspended(self, grant: Any, message: dict, peer: RelayPeer) -> dict:
+        """The owner's live breaker suspensions, phone → seconds left (#2003).
+
+        Account selection on a relayed pool must see which phones the owner's
+        floodgate is currently suspending — its breaker gates every relayed
+        request, and the suspension otherwise never crosses the process
+        boundary. An owner build without the view answers {} (selection then
+        degrades to the flood-wait rule; upgrade the owner per the relay
+        contract).
+        """
+        view: Any = getattr(getattr(self._owner, "_pool", None), "_breaker_suspended_phones", None)
+        if not callable(view):
+            return {}
+        return await view()
 
 
 class PoolRelayOwner:

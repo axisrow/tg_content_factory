@@ -78,6 +78,9 @@ def mock_db():
     db.repos.dialog_cache.clear_dialogs = AsyncMock()
     db.repos.dialog_cache.get_dialog = AsyncMock(return_value=None)
     db.repos.channels.get_preferred_phone = AsyncMock(return_value=None)
+    # #2003: remember_channel_phone reads the pin's origin to refuse force
+    # writes over a 'human' override.
+    db.repos.channels.get_preferred_phone_with_origin = AsyncMock(return_value=(None, None))
     # collect-пути зовут keep-эскроу (#1516): без тегов guard молчит.
     db.repos.channels.fetch_channels_with_tag = AsyncMock(return_value=[])
     db.repos.channels.update_channel_preferred_phone = AsyncMock()
@@ -3069,6 +3072,8 @@ async def test_resolve_by_numeric_success_on_random_account_persists_preferred_p
     pool.get_phone_for_channel = MagicMock(return_value=None)
     pool._db = MagicMock()
     pool._db.repos.channels.get_preferred_phone = AsyncMock(return_value=None)
+    # #2003: the self-heal consults the pin's origin (None here → not human).
+    pool._db.repos.channels.get_preferred_phone_with_origin = AsyncMock(return_value=(None, None))
     pool._db.repos.channels.update_channel_preferred_phone = AsyncMock()
 
     collector = Collector(pool, MagicMock(), SchedulerConfig())
@@ -3151,6 +3156,9 @@ async def test_resolve_by_numeric_fallback_success_overwrites_stale_preferred():
     pool.get_phone_for_channel = MagicMock(return_value=None)
     pool._db = MagicMock()
     pool._db.repos.channels.get_preferred_phone = AsyncMock(return_value="+7001")
+    # #2003: the self-heal consults the pin's origin (None here → not human,
+    # so the force overwrite of the stale preferred still applies).
+    pool._db.repos.channels.get_preferred_phone_with_origin = AsyncMock(return_value=("+7001", None))
     pool._db.repos.channels.update_channel_preferred_phone = AsyncMock()
 
     collector = Collector(pool, MagicMock(), SchedulerConfig())

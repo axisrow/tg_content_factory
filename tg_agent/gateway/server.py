@@ -79,6 +79,10 @@ class GatewayHub:
             "accounts": self._accounts,
             "account.update": self._update_account,
             "account.flood_clear": self._clear_flood,
+            # The name the relayed pool's account pick calls (pool_flood):
+            # its breaker.suspended must reach the gateway's own breaker view,
+            # not fall through to the RelayServer default ({} on a hub owner).
+            "breaker.suspended": self._breaker_suspended,
             "account.detach": self._detach,
             "account.export_session": self._export_session,
             "status": self._status,
@@ -211,6 +215,29 @@ class GatewayHub:
         """Operator flood-clear (#1845): the account-wide timer and every family."""
         account = await self._project_account(project, str(message.get("account_id")))
         return await self.store.clear_account_flood(account)
+
+    async def _breaker_suspended(self, project: str, message: dict, _peer) -> dict:
+        """Phones the gateway's breaker currently suspends, seconds left (#2003).
+
+        Account selection in the project's worker must skip phones the
+        gateway's floodgate suspends — the gateway gates every relayed
+        request, and its breaker state otherwise never crosses the process
+        boundary. Only the accounts granted to this project are reported.
+        """
+        view: Any = getattr(getattr(self.access, "_pool", None), "_breaker_suspended_phones", None)
+        if not callable(view):
+            return {}
+        granted = {
+            str(row["phone"])
+            for row in await self.store.accounts(project)
+            if row.get("active")
+        }
+        remote = await view()
+        return {
+            str(phone): remaining
+            for phone, remaining in (remote or {}).items()
+            if str(phone) in granted
+        }
 
     async def _detach(self, project: str, message: dict, _peer) -> bool:
         await self.store.revoke(project, str(message.get("account_id")))

@@ -545,10 +545,17 @@ async def test_collect_line_carries_the_key_source(collector, caplog):
 
 
 @pytest.mark.anyio
-async def test_username_channel_goes_to_the_account_that_holds_its_key(collector, mock_pool):
-    """#1877: a username channel is collected on its saved account, which holds its
-    access hash, not on whichever account is free — that one would look it up again."""
-    channel = Channel(id=1, channel_id=123, title="Ch", username="somech", preferred_phone="+7888")
+async def test_deliberate_preferred_phone_still_goes_first(collector, mock_pool):
+    """#2003: an operator-set preferred_phone (preferred_phone_origin='human')
+    remains a deliberate override — the channel's own account goes first."""
+    channel = Channel(
+        id=1,
+        channel_id=123,
+        title="Ch",
+        username="somech",
+        preferred_phone="+7888",
+        preferred_phone_origin="human",
+    )
     mock_pool.get_available_client.return_value = (MagicMock(), "+7888")
 
     await collector._acquire_collection_client(channel, set())
@@ -557,6 +564,22 @@ async def test_username_channel_goes_to_the_account_that_holds_its_key(collector
     # except a flood on username lookups alone (#1879).
     mock_pool.get_available_client.assert_awaited_once_with(
         prefer="+7888", allow_families=COLLECTION_ALLOWED_FAMILIES
+    )
+
+
+@pytest.mark.anyio
+async def test_username_channel_without_a_deliberate_pin_rotates(collector, mock_pool):
+    """#2003: an auto-discovered preferred_phone (warm sweep / self-heal —
+    origin 'auto') must not pin the pick: with several clean accounts a long
+    queue would otherwise route every task to the same phone. The pick passes
+    no preference, so the lease pool's round robin spreads the load."""
+    channel = Channel(id=1, channel_id=123, title="Ch", username="somech", preferred_phone="+7888")
+    mock_pool.get_available_client.return_value = (MagicMock(), "+7888")
+
+    await collector._acquire_collection_client(channel, set())
+
+    mock_pool.get_available_client.assert_awaited_once_with(
+        prefer=None, allow_families=COLLECTION_ALLOWED_FAMILIES
     )
 
 
@@ -627,6 +650,33 @@ async def test_a_username_lookup_remembers_the_account(collector, mock_pool):
 
     assert outcome.source == "live"
     mock_pool.remember_channel_phone.assert_awaited_once_with(123, "+7999", known_preferred=None, force=True)
+
+
+@pytest.mark.anyio
+async def test_a_resolve_on_a_rotated_account_still_tries_the_self_heal(collector, mock_pool):
+    """#2003: rotation may land a username resolve on an account other than the
+    stored preferred (that one was busy). The #1327 self-heal still reports the
+    working account to remember_channel_phone — which refuses to overwrite a
+    deliberate operator pin (origin 'human'), see the pool-level guard test."""
+    channel = Channel(
+        id=1,
+        channel_id=123,
+        title="Ch",
+        username="somech",
+        preferred_phone="+7888",
+        preferred_phone_origin="human",
+    )
+    collector._resolve_channel_input_entity = AsyncMock(
+        return_value=(types.InputPeerChannel(channel_id=123, access_hash=5), "live")
+    )
+    mock_pool.get_phone_for_channel = MagicMock(return_value=None)
+    mock_pool.remember_channel_phone = AsyncMock()
+
+    await collector._resolve_channel_entity(channel, MagicMock(), "+7999", 123, False, set())
+
+    mock_pool.remember_channel_phone.assert_awaited_once_with(
+        123, "+7999", known_preferred="+7888", force=True
+    )
 
 
 @pytest.mark.anyio
