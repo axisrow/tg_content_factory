@@ -486,14 +486,17 @@ async def _remember_resolver(collector: "Collector", channel: Channel, phone: st
     Mirrors fetch_channel_meta's same pattern (pool_dialogs.py, #808) — write only
     if preferred_phone is unset, or force an overwrite when the resolve happened
     on a DIFFERENT account than the stored preferred (that stored value was
-    stale/unavailable and this account just confirmably worked).
+    stale/unavailable and this account just confirmably worked) — but never over
+    a deliberate operator pin (#2003): rotation lands on a free clean account,
+    and one pass must not erase a preferred_phone_origin='human' override.
     """
     own_preferred = channel.preferred_phone or collector._pool.get_phone_for_channel(channel_id)
+    deliberate = channel.preferred_phone_origin == "human"
     await collector._pool.remember_channel_phone(
         channel_id,
         phone,
         known_preferred=own_preferred,
-        force=phone != own_preferred,
+        force=phone != own_preferred and not deliberate,
     )
 
 

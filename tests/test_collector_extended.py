@@ -653,6 +653,33 @@ async def test_a_username_lookup_remembers_the_account(collector, mock_pool):
 
 
 @pytest.mark.anyio
+async def test_a_deliberate_pin_survives_a_resolve_on_another_account(collector, mock_pool):
+    """#2003: rotation may land a username resolve on an account other than the
+    operator's pinned one (the pin was busy). The #1327 self-heal must not
+    force-overwrite that human-set preferred_phone with the rotating resolver —
+    a deliberate override is not silently un-done by automation."""
+    channel = Channel(
+        id=1,
+        channel_id=123,
+        title="Ch",
+        username="somech",
+        preferred_phone="+7888",
+        preferred_phone_origin="human",
+    )
+    collector._resolve_channel_input_entity = AsyncMock(
+        return_value=(types.InputPeerChannel(channel_id=123, access_hash=5), "live")
+    )
+    mock_pool.get_phone_for_channel = MagicMock(return_value=None)
+    mock_pool.remember_channel_phone = AsyncMock()
+
+    await collector._resolve_channel_entity(channel, MagicMock(), "+7999", 123, False, set())
+
+    mock_pool.remember_channel_phone.assert_awaited_once_with(
+        123, "+7999", known_preferred="+7888", force=False
+    )
+
+
+@pytest.mark.anyio
 async def test_resolve_channel_entity_numeric_rediscover_retry(collector, mock_pool, mock_db):
     """Numeric resolve ValueError → preferred_phone cleared, rediscovered on
     another account → 'retry' with the updated channel."""
