@@ -40,8 +40,7 @@ from telethon.errors import (
     UsernameInvalidError,
     UsernameNotOccupiedError,
 )
-from telethon.tl.types import Channel as TLChannel
-from telethon.tl.types import ChannelForbidden, Chat, PeerChannel, PeerChat, PeerUser, TypeInputPeer
+from telethon.tl.types import ChannelForbidden, PeerChannel, PeerChat, PeerUser, TypeInputPeer
 from telethon_floodgate import (
     TRANSIENT_FLOOD_WAIT_RETRY_BUDGET_SEC,
     HandledFloodWaitError,
@@ -72,6 +71,12 @@ logger = logging.getLogger(__name__)
 WARM_SINGLE_PHONE_TIMEOUT_SEC = 30.0
 WARM_ALL_PHONES_TOTAL_SEC = 150.0
 WARM_STAGGER_DELAY_SEC = 1.0
+# The startup skip counts a completed sweep as fresh for as long as the periodic
+# refresh job waits between sweeps by default (1440 minutes, scheduler/service.py).
+# It used to borrow the dialog cache's own staleness TTL (one hour), so a worker
+# restarted later than that re-read every account's whole dialog list — about 24
+# pages on a large account — for a refresh the periodic job already owns.
+STARTUP_SWEEP_FRESH_SEC = 24 * 3600.0
 # The flood family of the sweep itself (telegram_warm_dialog_cache): only an
 # active flood here skips an account's warm-up (#1832, #1879).
 WARM_DIALOG_FAMILY = "dialogs"
@@ -360,10 +365,13 @@ class DialogsMixin:
         self._channel_phone_map.pop(channel_id, None)
 
     async def _sweep_already_completed(self, phone: str) -> bool:
-        """Is there a recent, non-partial dialog snapshot cached for this account?
+        """Is there a completed dialog sweep cached for this account in the last day?
 
         A fact about a sweep that actually happened and was persisted, so it
         survives restarts -- unlike the in-process ``_dialogs_fetched`` flag.
+        The window is ``STARTUP_SWEEP_FRESH_SEC``, not the dialog cache's
+        staleness TTL: the periodic job refreshes the list, a restart does not
+        need to.
 
         Deliberately NOT inferred from the session's entity cache being
         non-empty: pool init calls ``fetch_me`` before the warm task and
@@ -386,7 +394,7 @@ class DialogsMixin:
             # so a fragment reads as stale here and is re-swept rather than
             # mistaken for a finished sweep.
             age_sec = (datetime.now(timezone.utc) - cached_at).total_seconds()
-            if age_sec > self._dialogs_db_cache_ttl_sec:
+            if age_sec > STARTUP_SWEEP_FRESH_SEC:
                 return False
             cached = await repo.list_dialogs(phone)
         except Exception as exc:  # defensive: never block warming
@@ -396,14 +404,25 @@ class DialogsMixin:
             return False
         if not cached:
             return False
-        for dialog in cached:
+        await self._remember_channels_from_snapshot(phone, cached)
+        return True
+
+    async def _remember_channels_from_snapshot(self, phone: str, rows: list[dict]) -> int:
+        """Replay a dialog snapshot into the channel→phone map.
+
+        Channels and groups only: a dm, bot or saved-messages row is a user. A
+        channel already mapped keeps its account. Returns how many were mapped.
+        """
+        mapped = 0
+        for dialog in rows:
             channel_id = dialog.get("channel_id")
             if not channel_id or channel_id in self._channel_phone_map:
                 continue
             if dialog.get("channel_type") in ("dm", "bot", "saved"):
                 continue
             await self.remember_channel_phone(int(channel_id), phone)
-        return True
+            mapped += 1
+        return mapped
 
     async def remember_channel_phone(
         self,
@@ -508,9 +527,11 @@ class DialogsMixin:
         private-group collection can target the right phone without guessing.
         Stores self._warming_task so the collector can wait during a race.
 
-        Uses run_with_flood_wait (single-shot) instead of the retry variant —
-        warm is a cache-preheating optimisation and should fail fast rather than
-        blocking on FloodWait sleep/retry loops.
+        The sweep is the snapshot sweep (``get_dialogs_for_phone``): its completed
+        result is written to ``dialog_cache``, and that snapshot is the record the
+        startup skip reads. It is resumable, so a list that needs more than half a
+        minute is finished rather than dropped. A sweep that stops early — a
+        flood, a timeout — leaves no record and is not logged as warmed (#2000).
 
         ``skip_already_swept`` is for the STARTUP call only: it skips accounts
         whose full sweep is already cached, which is what stops the warm-up from
@@ -568,10 +589,6 @@ class DialogsMixin:
             if phone in flood_waited:
                 logger.info("warm_all_dialogs: skip %s because active flood-wait is stored", phone)
                 continue
-            result = await self.get_client_by_phone(phone)
-            if result is None:
-                continue
-            session, p = result
             try:
                 # Skip the warm-up only when a PREVIOUS SWEEP ACTUALLY COMPLETED
                 # for this account, which dialog_cache records explicitly. The
@@ -586,38 +603,43 @@ class DialogsMixin:
                 # holds one entity. Treating that as "warm" would skip discovery
                 # exactly where it is needed most, and also skip the
                 # channel->phone mapping below.
-                if skip_already_swept and await self._sweep_already_completed(p):
-                    self.mark_dialogs_fetched(p)
+                if skip_already_swept and await self._sweep_already_completed(phone):
+                    self.mark_dialogs_fetched(phone)
                     logger.info(
-                        "warm_all_dialogs: skip %s, a full dialog sweep is already cached", p
+                        "warm_all_dialogs: skip %s, a full dialog sweep is already cached", phone
                     )
                     continue
-                dialogs = await run_with_flood_wait(
-                    session.warm_dialog_cache(),
-                    operation="telegram_warm_dialog_cache",
-                    phone=p,
-                    pool=self,
-                    logger_=logger,
-                    timeout=WARM_SINGLE_PHONE_TIMEOUT_SEC,
+                # The snapshot sweep is the one sweep that writes dialog_cache —
+                # the record the skip above reads. It acquires and releases the
+                # client itself.
+                dialogs = await self.get_dialogs_for_phone(
+                    phone, include_dm=True, mode="full", refresh=True
                 )
-                self.mark_dialogs_fetched(p)
-                for dialog in dialogs or []:
-                    entity = getattr(dialog, "entity", None)
-                    if entity is None:
-                        continue
-                    if not isinstance(entity, (TLChannel, Chat)):
-                        continue
-                    eid = getattr(entity, "id", None)
-                    if eid and eid not in self._channel_phone_map:
-                        await self.remember_channel_phone(eid, p)
+                if not isinstance(dialogs, DialogFetchResult):
+                    logger.warning(
+                        "warm_all_dialogs: no client for %s, its dialog list is not read", phone
+                    )
+                    continue
+                if dialogs.partial:
+                    logger.warning(
+                        "warm_all_dialogs: sweep of %s incomplete (%d dialogs kept); "
+                        "the next start reads the list again",
+                        phone,
+                        len(dialogs),
+                    )
+                    continue
+                mapped = await self._remember_channels_from_snapshot(phone, dialogs)
                 logger.info(
-                    "warm_all_dialogs: warmed %s (%d dialogs)", p, len(dialogs or [])
+                    "warm_all_dialogs: warmed %s (%d dialogs, %d channels mapped)",
+                    phone,
+                    len(dialogs),
+                    mapped,
                 )
             except TelegramRateLimitedError as exc:
                 logger.info(
                     "warm_all_dialogs: proactive %s rate limit on %s; retry in %.1fs, moving to next phone",
                     exc.category,
-                    p,
+                    phone,
                     exc.retry_after_sec,
                 )
             except (HandledFloodWaitError, FloodWaitError) as exc:
@@ -629,17 +651,15 @@ class DialogsMixin:
                     "warm_all_dialogs: Flood wait %ss on %s; moving to next phone",
                     getattr(exc, "seconds", None)
                     or getattr(getattr(exc, "info", None), "wait_seconds", "?"),
-                    p,
+                    phone,
                 )
             except Exception as e:
                 # The line names the failure even when ``str()`` is empty (a
                 # TimeoutError): "failed for +…: " was the whole reason in the
                 # worker log (2026-11-28); the traceback below it is the detail.
                 logger.warning(
-                    "warm_all_dialogs: failed for %s: %s", p, error_text(e), exc_info=True
+                    "warm_all_dialogs: failed for %s: %s", phone, error_text(e), exc_info=True
                 )
-            finally:
-                await self.release_client(p)
 
     def invalidate_dialogs_cache(self, phone: str | None = None) -> None:
         if phone is None:

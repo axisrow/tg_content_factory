@@ -17,7 +17,6 @@ from telethon.errors import (
     UsernameInvalidError,
     UsernameNotOccupiedError,
 )
-from telethon.tl.types import Channel as TLChannel
 from telethon.tl.types import (
     ChannelForbidden,
     DocumentAttributeAnimated,
@@ -59,7 +58,7 @@ from tg_agent.telegram.collector import (
 )
 from tg_agent.telegram.collector_mixins.collection import SampleChannelError
 from tg_agent.telegram.collector_resolve import _resolve_by_numeric
-from tg_agent.telegram.pool_dialogs import ForumTopicsError
+from tg_agent.telegram.pool_dialogs import DialogFetchResult, ForumTopicsError
 
 # ---------------------------------------------------------------------------
 # ClientPool fixtures
@@ -271,22 +270,24 @@ async def test_wait_for_warm_timeout(pool):
             pass
 
 
+def _snapshot_row(channel_id: int, channel_type: str = "channel") -> dict:
+    """One row of a dialog snapshot, as the sweep hands it to the warm-up."""
+    return {
+        "channel_id": channel_id,
+        "title": "Chan",
+        "channel_type": channel_type,
+        "deactivate": False,
+        "is_own": False,
+    }
+
+
 @pytest.mark.anyio
 async def test_warm_all_dialogs_registers_channel_phones(mock_auth, mock_db):
     pool = ClientPool(mock_auth, mock_db)
+    pool.clients["+7001"] = MagicMock()
+    swept = AsyncMock(return_value=DialogFetchResult([_snapshot_row(12345)]))
 
-    entity = MagicMock(spec=TLChannel)
-    entity.id = 12345
-    dialog = MagicMock()
-    dialog.entity = entity
-
-    raw_client = AsyncMock()
-    raw_client.get_dialogs = AsyncMock(return_value=[dialog])
-    session = TelegramTransportSession(raw_client, disconnect_on_close=False)
-
-    pool.clients["+7001"] = session
-
-    with patch.object(pool, "get_client_by_phone", return_value=(session, "+7001")):
+    with patch.object(pool, "get_dialogs_for_phone", swept):
         await pool.warm_all_dialogs()
 
     assert pool.get_phone_for_channel(12345) == "+7001"
@@ -299,24 +300,18 @@ async def test_warm_all_dialogs_logs_when_preferred_phone_persist_fails(
 ):
     """A failed DB persist must not crash warming and must be logged (#676)."""
     pool = ClientPool(mock_auth, mock_db)
-
-    entity = MagicMock(spec=TLChannel)
-    entity.id = 12345
-    dialog = MagicMock()
-    dialog.entity = entity
-
-    raw_client = AsyncMock()
-    raw_client.get_dialogs = AsyncMock(return_value=[dialog])
-    session = TelegramTransportSession(raw_client, disconnect_on_close=False)
-    pool.clients["+7001"] = session
-
+    pool.clients["+7001"] = MagicMock()
     mock_db.repos.channels.update_channel_preferred_phone = AsyncMock(
         side_effect=RuntimeError("db locked")
     )
 
-    with patch.object(pool, "get_client_by_phone", return_value=(session, "+7001")):
-        with caplog.at_level(logging.DEBUG, logger="tg_agent.telegram.pool_dialogs"):
-            await pool.warm_all_dialogs()
+    with (
+        patch.object(
+            pool, "get_dialogs_for_phone", AsyncMock(return_value=DialogFetchResult([_snapshot_row(12345)]))
+        ),
+        caplog.at_level(logging.DEBUG, logger="tg_agent.telegram.pool_dialogs"),
+    ):
+        await pool.warm_all_dialogs()
 
     # In-memory map is still updated despite the DB failure...
     assert pool.get_phone_for_channel(12345) == "+7001"
@@ -331,35 +326,24 @@ async def test_warm_all_dialogs_logs_when_preferred_phone_persist_fails(
 
 @pytest.mark.anyio
 async def test_warm_all_dialogs_skips_non_channel_entities(mock_auth, mock_db):
+    """A dm row is a user, not a channel the account could be routed by."""
     pool = ClientPool(mock_auth, mock_db)
+    pool.clients["+7001"] = MagicMock()
+    swept = AsyncMock(return_value=DialogFetchResult([_snapshot_row(999, "dm")]))
 
-    # Non-channel entity (e.g. a User)
-    entity = SimpleNamespace(id=999)  # not TLChannel or Chat
-    dialog = MagicMock()
-    dialog.entity = entity
-
-    raw_client = AsyncMock()
-    raw_client.get_dialogs = AsyncMock(return_value=[dialog])
-    session = TelegramTransportSession(raw_client, disconnect_on_close=False)
-
-    pool.clients["+7001"] = session
-
-    with patch.object(pool, "get_client_by_phone", return_value=(session, "+7001")):
+    with patch.object(pool, "get_dialogs_for_phone", swept):
         await pool.warm_all_dialogs()
+
     assert pool.get_phone_for_channel(999) is None
 
 
 @pytest.mark.anyio
 async def test_warm_all_dialogs_handles_failure(mock_auth, mock_db):
     pool = ClientPool(mock_auth, mock_db)
+    pool.clients["+7001"] = MagicMock()
+    lost = AsyncMock(side_effect=RuntimeError("connection lost"))
 
-    raw_client = AsyncMock()
-    raw_client.get_dialogs = AsyncMock(side_effect=RuntimeError("connection lost"))
-    session = TelegramTransportSession(raw_client, disconnect_on_close=False)
-
-    pool.clients["+7001"] = session
-
-    with patch.object(pool, "get_client_by_phone", return_value=(session, "+7001")):
+    with patch.object(pool, "get_dialogs_for_phone", lost):
         # Should not raise
         await pool.warm_all_dialogs()
 

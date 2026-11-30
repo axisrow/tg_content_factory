@@ -26,10 +26,9 @@ backoff (последний централизован в `run_with_flood_wait_r
 эти методы в настоящий hand-rolled retry-цикл:
 
 Что именно стережём (после cycle-review #1149, Codex + Claude; обновлено #1176):
-1. `warm_all_dialogs()` делегирует FloodWait ТОЛЬКО `run_with_flood_wait`
-   (single-shot) и НЕ `run_with_flood_wait_retry` — последний делает
-   `while True`+sleep+повтор callable (flood_wait.py:190), т.е. настоящий retry;
-   для warm это противоречит заявленной fail-fast-семантике (Codex п.2);
+1. `warm_all_dialogs()` не содержит собственной петли повторов: с #2000 обход
+   делегирован снимку списка (`get_dialogs_for_phone`), который сам держит
+   центральные хелперы и возобновляемые проходы;
 2. `leave_channels()` с #1176 НАОБОРОТ обязан делегировать transient-flood retry
    в централизованный `run_with_flood_wait_retry` (а не ручной цикл);
 3. НИ один из методов не содержит backoff-`sleep` внутри `except`-хендлера и не
@@ -56,9 +55,12 @@ from tg_agent.telegram.pool_dialogs import DialogsMixin
 _ALLOWED_FLOOD_HELPER = "run_with_flood_wait"  # single-shot, fail-fast
 _RETRY_FLOOD_HELPER = "run_with_flood_wait_retry"  # централизованная петля повторов
 
-# Методы, обязанные оставаться fail-fast single-shot: transient-flood НЕ
-# ретраится (Codex-ревью #1149 п.2). Появление retry-helper'а здесь — RED.
+# Методы без собственной петли повторов (Codex-ревью #1149 п.2): появление
+# retry-helper'а прямо в методе — RED.
 _SINGLE_SHOT_METHODS = ["warm_all_dialogs"]
+
+# Кому такой метод делегирует работу: сам делегат держит хелперы и повторы.
+_SINGLE_SHOT_DELEGATES = {"warm_all_dialogs": "get_dialogs_for_phone"}
 
 # Методы, сознательно ретраящие transient-flood через ЦЕНТРАЛИЗОВАННЫЙ helper
 # (#1176). Самописный while/sleep-retry всё ещё запрещён — см.
@@ -140,22 +142,24 @@ def _nested_loop_with_sleep(node: ast.AST) -> ast.AST | None:
 
 @pytest.mark.parametrize("method_name", _SINGLE_SHOT_METHODS)
 def test_single_shot_method_uses_only_single_shot_helper(method_name: str) -> None:
-    """Fail-fast single-shot метод делегирует FloodWait ТОЛЬКО `run_with_flood_wait`.
+    """Метод без собственной петли повторов делегирует работу одному делегату.
 
-    Делегирование single-shot helper'у = «не велосипед». Появление ручного
-    `while attempt<N: ... sleep` (нет вызова helper) ИЛИ переход на
-    `run_with_flood_wait_retry` (петля повторов внутри метода) краснит гард.
-    До #1176 сюда входил и leave_channels; теперь он retry-capable (см. ниже).
+    Делегирование = «не велосипед»: с #2000 `warm_all_dialogs()` отдаёт обход
+    снимку списка (`get_dialogs_for_phone`), который сам держит
+    `run_with_flood_wait*` и возобновляемые проходы. Вызов retry-helper'а прямо
+    в методе краснит гард. До #1176 сюда входил и leave_channels; теперь он
+    retry-capable (см. ниже).
     """
     called = _called_names(_method_ast(method_name))
-    assert _ALLOWED_FLOOD_HELPER in called, (
-        f"{method_name}() обязан делегировать FloodWait в "
-        f"`{_ALLOWED_FLOOD_HELPER}`; найдено вызовов: {sorted(called)}. "
+    delegate = _SINGLE_SHOT_DELEGATES[method_name]
+    assert delegate in called, (
+        f"{method_name}() обязан делегировать обход в `{delegate}`; "
+        f"найдено вызовов: {sorted(called)}. "
         "Самописный retry-цикл здесь запрещён — см. модульный docstring и #1114."
     )
     assert _RETRY_FLOOD_HELPER not in called, (
         f"{method_name}() не должен звать `{_RETRY_FLOOD_HELPER}` "
-        "(петля повторов): warm намеренно fail-fast single-shot. "
+        "(петля повторов): повторами владеет делегат. "
         "Это превратило бы метод в retry — см. cycle-review #1149 (Codex п.2)."
     )
 
