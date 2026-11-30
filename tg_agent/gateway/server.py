@@ -79,7 +79,10 @@ class GatewayHub:
             "accounts": self._accounts,
             "account.update": self._update_account,
             "account.flood_clear": self._clear_flood,
-            "account.breaker_suspended": self._breaker_suspended,
+            # The name the relayed pool's account pick calls (pool_flood):
+            # its breaker.suspended must reach the gateway's own breaker view,
+            # not fall through to the RelayServer default ({} on a hub owner).
+            "breaker.suspended": self._breaker_suspended,
             "account.detach": self._detach,
             "account.export_session": self._export_session,
             "status": self._status,

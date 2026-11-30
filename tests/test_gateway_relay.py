@@ -755,9 +755,9 @@ async def test_the_gateway_reports_its_breaker_suspensions_to_the_granted_projec
     gateway.access._pool = SimpleNamespace(_breaker_suspended_phones=view)
 
     connection_a = await gateway.connect(TOKEN_A)  # granted PHONE only
-    assert await connection_a.call("account.breaker_suspended") == {PHONE: 60.0}
+    assert await connection_a.call("breaker.suspended") == {PHONE: 60.0}
     connection_b = await gateway.connect(TOKEN_B)  # granted OTHER only
-    assert await connection_b.call("account.breaker_suspended") == {OTHER: 30.0}
+    assert await connection_b.call("breaker.suspended") == {OTHER: 30.0}
 
     del gateway.access._pool  # an access without a pool (or an older build)
-    assert await connection_a.call("account.breaker_suspended") == {}
+    assert await connection_a.call("breaker.suspended") == {}
