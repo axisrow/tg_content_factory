@@ -692,6 +692,55 @@ async def test_guarded_numeric_miss_stays_a_miss_after_verified_probe(mock_db, m
     session.warm_dialog_cache.assert_not_awaited()
 
 
+class _NobodyAnswers:
+    """A client answering an entity lookup the way Telethon reports a vacant name,
+    and counting what else is asked of it."""
+
+    def __init__(self):
+        self.dialog_reads = 0
+        self.requests = 0
+
+    async def __call__(self, request):
+        self.requests += 1
+        return None
+
+    async def get_entity(self, peer):
+        from telethon.errors import UsernameNotOccupiedError
+
+        try:
+            raise UsernameNotOccupiedError(request=None)
+        except UsernameNotOccupiedError as rpc:
+            raise ValueError('No user has "gone" as username') from rpc
+
+    async def get_dialogs(self, *args, **kwargs):
+        self.dialog_reads += 1
+        return []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("warm", [False, True], ids=["cold", "warm"])
+async def test_a_name_nobody_owns_is_not_searched_in_the_dialog_list(mock_db, mock_auth, warm):
+    """Telegram's "nobody owns this name" is final: no by-id fetch, no sweep.
+
+    Telethon reports a vacant name as a ValueError chained from the RPC error,
+    and the error crosses the session adapter on its way (a bare session double
+    hid that the adapter used to drop the cause). The chain read the whole
+    dialog list before asking the same question again — in every CLI process,
+    which always starts with a cold cache.
+    """
+    client = _NobodyAnswers()
+    pool = ClientPool(mock_auth, mock_db)
+    pool._dialogs_fetched = {"+7001"} if warm else set()
+
+    with pytest.raises(ValueError):
+        await pool.resolve_entity_with_warm(
+            TelegramTransportSession(client, phone="+7001"), "+7001", "@gone"
+        )
+
+    assert client.dialog_reads == 0
+    assert client.requests == 0
+
+
 @pytest.mark.anyio
 async def test_guarded_miss_without_fetcher_keeps_immediate_raise(mock_db, mock_auth):
     """Test doubles without the fetcher keep the pre-#1772 contract."""
