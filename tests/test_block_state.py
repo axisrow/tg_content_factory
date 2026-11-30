@@ -106,6 +106,75 @@ def test_peek_spends_no_budget():
     assert gate.peek_batch(PHONE, [("history", None)]) > 0
 
 
+def test_write_breaker_never_surfaces_as_a_read_block():
+    """#2004 review: a suspended write RPC does not block reads — the surfaced
+    guarantor must not lie by naming a write breaker as "read blocked"."""
+    pool = _pool()
+    for _ in range(3):
+        pool._flood_breaker.record_flood("rpc:SendMessageRequest", PHONE)
+    assert read_block_state(pool) == {}
+    assert blocked_read_note(pool, PHONE) is None
+
+
+def test_unrelated_read_breaker_surfaces_in_snapshot_not_in_history_note():
+    """A suspended GetParticipants is a read block for the snapshot, but the
+    collector's history stream never dispatches it — the idle note must not
+    blame it for a stream idle."""
+    pool = _pool()
+    for _ in range(3):
+        pool._flood_breaker.record_flood("rpc:GetParticipantsRequest", PHONE)
+    assert PHONE in read_block_state(pool)
+    assert blocked_read_note(pool, PHONE) is None
+
+
+def test_read_rpc_outside_the_get_prefix_still_classifies_by_the_table():
+    """Classification comes from floodgate's read-only table, not a name
+    heuristic: ResolveUsernameRequest is a read (snapshot scope) but not one
+    of the history stream's message-fetch reads (no idle-note scope)."""
+    pool = _pool()
+    for _ in range(3):
+        pool._flood_breaker.record_flood("rpc:ResolveUsernameRequest", PHONE)
+    assert PHONE in read_block_state(pool)
+    assert blocked_read_note(pool, PHONE) is None
+
+
+def test_history_breaker_surfaces_in_both():
+    pool = _pool()
+    for _ in range(3):
+        pool._flood_breaker.record_flood("rpc:GetHistoryRequest", PHONE)
+    assert PHONE in read_block_state(pool)
+    assert blocked_read_note(pool, PHONE) is not None
+
+
+def test_dialog_sweep_gate_window_stays_out_of_the_history_note():
+    """The collector stream prices "history", not the sweep bucket: a daily
+    sweep pause must not read as "the read was blocked" on a stream idle."""
+    pool = _pool()
+    sweep_max = pool._rate_limit_gate._limiters["dialog_sweep"]._max_calls
+    for _ in range(sweep_max):
+        pool._rate_limit_gate.try_acquire(PHONE, "dialog_sweep")
+
+    assert PHONE in read_block_state(pool)
+    assert "dialog_sweep" in read_block_state(pool)[PHONE]["reason"]
+    assert blocked_read_note(pool, PHONE) is None
+
+
+def test_adapter_level_operation_tags_classify_by_family():
+    """Breaker keys that carry an operation tag (adapter-level clients) classify
+    through the gate's family table: the stream tag is a history read, the send
+    tag is a write and never surfaces as a read block."""
+    pool = _pool()
+    for _ in range(3):
+        pool._flood_breaker.record_flood("telegram_stream_messages", PHONE)
+    assert PHONE in read_block_state(pool)
+    assert blocked_read_note(pool, PHONE) is not None
+
+    for _ in range(3):
+        pool._flood_breaker.record_flood("telegram_send_message", PHONE)
+    entry = read_block_state(pool)[PHONE]
+    assert "telegram_send_message" not in entry["reason"]
+
+
 def test_blocked_read_note_names_reason_phone_window():
     pool = _pool()
     _trip_breaker(pool._flood_breaker)

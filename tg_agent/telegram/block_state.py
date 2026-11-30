@@ -5,6 +5,18 @@ before. This module only READS their state and renders it for the surfaces
 that must never stay silent — a blocked read has to name its guard, the phone
 and the window estimate instead of surfacing as "stream idle, 0 messages".
 
+Two scopes, so the surfaced guarantor never lies (#2004 review):
+
+* the **snapshot** (:func:`read_block_state`) shows every guard that blocks
+  reads: both read gate categories and every breaker entry naming a READ
+  rpc/operation — a write suspension or an unattributed wildcard never
+  claims "read blocked" (writes surface via task deferrals and
+  ``account flood-status``);
+* the **collector note** (:func:`blocked_read_note`) narrows to the
+  history family — the reads the message stream itself dispatches — so a
+  daily sweep pause or a suspended GetParticipants cannot be blamed for a
+  stream idle.
+
 Three helpers, one contract:
 
 * :func:`read_block_state` — per-phone blocked state, peek-only: a status poll
@@ -24,27 +36,83 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from telethon_floodgate import FloodCircuitBreaker, TelegramRateLimitGate
+from telethon_floodgate import rpc_gate as _floodgate_rpc_gate
 
+from tg_agent.telegram.flood_scope import is_read_family, resolve_operation_family
 from tg_agent.utils.safe_logging import mask_phone
 
 logger = logging.getLogger(__name__)
 
-# The read categories a blocked account must surface: collection streams price
-# "history" (#1418), dialog warm-ups price the sweep bucket. Writes have their
-# own surfaces (task deferrals, `account flood-status`).
+# The read gate categories a blocked account must surface: collection streams
+# price "history" (#1418), dialog warm-ups price the sweep bucket. Writes have
+# their own surfaces (task deferrals, `account flood-status`).
 _BLOCKED_READ_CATEGORIES = ("history", "dialog_sweep")
 _BREAKER_BLOCKING_STATES = frozenset({"open", "half_open"})
 
+# Read-RPC names, straight from floodgate's dispatch classification (the
+# package is pinned <0.2; flood_snapshot reads the same internals). A missing
+# table cannot degrade silently: no breaker entry may then claim a read block,
+# and the boot log says so once.
+_READ_ONLY_RPCS: frozenset[str] = getattr(_floodgate_rpc_gate, "_READ_ONLY_NAMES", frozenset())
+if not _READ_ONLY_RPCS:
+    logger.warning(
+        "floodgate exposes no read-only RPC names; breaker blocks surface via "
+        "the gate windows only"
+    )
 
-def read_block_state(pool: Any) -> dict[str, dict[str, Any]]:
-    """Per-phone blocked-read state from the pool's gate and breaker.
+# The message-fetch RPCs the collector's history stream dispatches (the same
+# set floodgate's gate prices under "history"). Only a suspension on these may
+# read as "the read was blocked" on a stream idle.
+_HISTORY_READ_RPCS = frozenset(
+    {
+        "GetHistoryRequest",
+        "SearchRequest",
+        "SearchGlobalRequest",
+        "GetRepliesRequest",
+        "GetScheduledHistoryRequest",
+        "GetMessagesRequest",
+    }
+)
 
-    Returns ``{phone: {"reason": str, "until": iso-or-None}}`` for the
-    connected phones whose reads are blocked or delayed right now. ``until``
-    is the guard's own window estimate (ISO UTC); a guard that cannot estimate
-    reports ``None`` and the renderer says "unknown" explicitly. Only the
-    breaker entries of *connected* phones surface: a stale entry of an
-    account this pool no longer holds cannot block a read.
+
+def _breaker_entry_scope(operation: str, gate: Any) -> str | None:
+    """How this breaker key blocks reads, or ``None`` when it must never be
+    surfaced as one.
+
+    ``rpc:<Name>`` keys classify by floodgate's own read-only table;
+    adapter-level operation tags classify through the project's family table
+    (``flood_scope``): a send/admin/lifecycle tag is a write, an unattributed
+    wildcard is account-wide — both have their own surfaces.
+    """
+    if operation.startswith("rpc:"):
+        name = operation[4:]
+        if name in _HISTORY_READ_RPCS:
+            return "history"
+        if name in _READ_ONLY_RPCS:
+            return "read"
+        return None
+    family = resolve_operation_family(operation, gate=gate)
+    if family == "history":
+        return "history"
+    if is_read_family(operation, family):
+        return "read"
+    return None
+
+
+def _blocked_state(
+    pool: Any,
+    *,
+    categories: tuple[str, ...],
+    breaker_scopes: frozenset[str] | None,
+) -> dict[str, dict[str, Any]]:
+    """Peek-only blocked state for the given gate categories and breaker scopes.
+
+    ``breaker_scopes=None`` admits every read scope (snapshot); a set admits
+    only those scopes (the history note). Returns ``{phone: {"reason",
+    "until"}}`` for the connected phones whose reads are blocked or delayed
+    right now; ``until`` is ISO UTC or ``None`` when the guard cannot estimate
+    the window. Only breaker entries of *connected* phones surface: a stale
+    entry of an account this pool no longer holds cannot block a read.
     """
     clients = getattr(pool, "clients", None)
     if not isinstance(clients, dict) or not clients:
@@ -53,12 +121,13 @@ def read_block_state(pool: Any) -> dict[str, dict[str, Any]]:
     breaker = getattr(pool, "_flood_breaker", None)
     if not isinstance(gate, TelegramRateLimitGate) and not isinstance(breaker, FloodCircuitBreaker):
         return {}
+    live_gate = gate if isinstance(gate, TelegramRateLimitGate) else None
     now = datetime.now(timezone.utc)
     state: dict[str, dict[str, Any]] = {}
     for phone in clients:
         candidates: list[tuple[str, datetime]] = []
         if isinstance(gate, TelegramRateLimitGate):
-            for category in _BLOCKED_READ_CATEGORIES:
+            for category in categories:
                 try:
                     defer = gate.peek_batch(phone, [(category, None)])
                 except Exception:
@@ -70,6 +139,9 @@ def read_block_state(pool: Any) -> dict[str, dict[str, Any]]:
             if isinstance(states, dict):
                 for (operation, entry_phone), entry_state in states.items():
                     if entry_phone != phone or entry_state not in _BREAKER_BLOCKING_STATES:
+                        continue
+                    scope = _breaker_entry_scope(operation, live_gate)
+                    if scope is None or (breaker_scopes is not None and scope not in breaker_scopes):
                         continue
                     try:
                         remaining = breaker.peek(operation, entry_phone)
@@ -85,15 +157,30 @@ def read_block_state(pool: Any) -> dict[str, dict[str, Any]]:
     return state
 
 
-def blocked_read_note(pool: Any, phone: Any) -> str | None:
-    """One-line reason the phone's reads are blocked right now, else ``None``.
+def read_block_state(pool: Any) -> dict[str, dict[str, Any]]:
+    """Per-phone blocked-read state from the pool's gate and breaker.
 
-    Format: ``blocked by gate: <reason>, phone <short-id>, window opens ~<time>``
-    — the exact shape the collection task note and the idle log carry (#2004).
+    Every guard that blocks reads: the gate's read categories (history,
+    dialog_sweep) plus breaker entries naming a READ rpc/operation — the
+    longest window wins. A write suspension never appears here.
+    """
+    return _blocked_state(pool, categories=_BLOCKED_READ_CATEGORIES, breaker_scopes=None)
+
+
+def blocked_read_note(pool: Any, phone: Any) -> str | None:
+    """One-line reason the phone's *history* reads are blocked right now.
+
+    History scope on purpose: the collector's stream dispatches exactly these
+    reads, so the note never blames a sweep pause or an unrelated read RPC for
+    a stream idle (#2004 review). Format:
+    ``blocked by gate: <reason>, phone <short-id>, window opens ~<time>`` —
+    never an empty reason; a guard that cannot estimate says "unknown".
     """
     if not isinstance(phone, str) or not phone:
         return None
-    entry = read_block_state(pool).get(phone)
+    entry = _blocked_state(
+        pool, categories=("history",), breaker_scopes=frozenset({"history"})
+    ).get(phone)
     if entry is None:
         return None
     until = entry.get("until")
