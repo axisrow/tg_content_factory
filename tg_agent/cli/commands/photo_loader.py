@@ -35,6 +35,7 @@ from tg_agent.services.channel_service import ChannelService
 from tg_agent.services.photo_auto_upload_service import PhotoAutoUploadService
 from tg_agent.services.photo_publish_service import PhotoPublishService
 from tg_agent.services.photo_task_service import PhotoTarget, PhotoTaskService
+from tg_agent.utils.errors import error_text
 
 T = TypeVar("T")
 
@@ -70,7 +71,7 @@ async def _run_with_services(config_path: str, body: Callable[[_Services], Await
     try:
         return await body(services)
     except ValueError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        print(f"Error: {error_text(exc)}", file=sys.stderr)
         sys.exit(1)
     finally:
         await pool.disconnect_all()

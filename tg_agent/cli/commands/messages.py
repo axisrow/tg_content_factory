@@ -407,7 +407,7 @@ async def messages_read_impl(
                         # Local budget refusal (#1826): print what was fetched
                         # and say so — partial reaction data is not complete.
                         print(
-                            f"Reaction users incomplete: local rate limit ({exc}); "
+                            f"Reaction users incomplete: local rate limit ({error_text(exc)}); "
                             "retry later for the rest.",
                             file=sys.stderr,
                         )
@@ -417,7 +417,7 @@ async def messages_read_impl(
                 # "Error reading messages" by the broad handler below (#1486).
                 raise
             except Exception as exc:
-                cli_error(f"Error reading messages: {exc}")
+                cli_error(f"Error reading messages: {error_text(exc)}")
         else:
             if include_reaction_users:
                 print(
@@ -576,12 +576,12 @@ async def messages_wait_incoming_impl(
             except RelayRemoteError as exc:
                 if "unknown relay operation" in str(exc):
                     cli_error(
-                        f"The session owner does not serve the wait.messages relay op: {exc}. "
+                        f"The session owner does not serve the wait.messages relay op: {error_text(exc)}. "
                         "Restart it once: `tg-agent restart`."
                     )
-                cli_error(f"messages wait failed: {exc}")
+                cli_error(f"messages wait failed: {error_text(exc)}")
             except (RelayError, ConnectionError, OSError) as exc:
-                cli_error(f"messages wait failed: the session owner went away: {exc}")
+                cli_error(f"messages wait failed: the session owner went away: {error_text(exc)}")
         finally:
             if cleanup is not None:
                 cleanup()

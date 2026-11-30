@@ -25,6 +25,7 @@ from tg_agent.telegram.collector import (
 )
 from tg_agent.telegram.collector_mixins.collection import SampleChannelError
 from tg_agent.telegram.collector_types import ChannelCollectionTerminalError
+from tg_agent.utils.errors import error_text
 
 
 def print_resolve_backoff_warning(pool) -> None:
@@ -137,7 +138,7 @@ async def collect_impl(
                 return
             except ChannelCollectionTerminalError as exc:
                 await stamp_terminal_verdict(db, channel, exc)
-                cli_error(f"Channel {channel_id} cannot be collected: {exc}")
+                cli_error(f"Channel {channel_id} cannot be collected: {error_text(exc)}")
             print(f"Collected {count} messages from channel {channel_id}")
         else:
             channel_bundle = ChannelBundle.from_database(db)
@@ -178,7 +179,7 @@ async def collect_sample_impl(config_path: str, *, channel_id: int, limit: int =
         try:
             previews = await collector.sample_channel(channel_id, limit=limit)
         except SampleChannelError as exc:
-            cli_error(f"Sample failed for channel {channel_id}: {exc}")
+            cli_error(f"Sample failed for channel {channel_id}: {error_text(exc)}")
 
         if not previews:
             print("No messages found.")

@@ -181,3 +181,117 @@ _GREEN = {
 @pytest.mark.parametrize("body", _GREEN.values(), ids=_GREEN.keys())
 def test_raw_reason_lines_passes_the_guarded_spelling(body):
     assert _raw_reason_lines(_handler(body)) == []
+
+
+# ---------------------------------------------------------------------------
+# The CLI: a failure line the user reads shows the exception only through
+# error_text — cli_error, a usage error, a print to stderr
+# ---------------------------------------------------------------------------
+
+_CLI = _PACKAGE / "cli"
+
+
+def _shows_a_failure(call: ast.Call) -> bool:
+    name = getattr(call.func, "id", None) or getattr(call.func, "attr", None)
+    if name in {"cli_error", "BadParameter", "UsageError"}:
+        return True
+    return name in {"print", "echo", "secho"} and any(
+        keyword.arg in {"file", "err"}
+        and (
+            (isinstance(keyword.value, ast.Attribute) and keyword.value.attr == "stderr")
+            or (isinstance(keyword.value, ast.Constant) and keyword.value.value is True)
+        )
+        for keyword in call.keywords
+    )
+
+
+def _carries(expr: ast.AST, name: str, *, shown: bool) -> bool:
+    """``expr`` brings the exception ``name`` to what the user reads.
+
+    Not through :func:`error_text`, not as an attribute of it (``exc.info``),
+    and not inside a nested call: ``describe(exc)`` decides for itself.
+    """
+    if _is_str_of(expr, name):
+        return True
+    if _is_name(expr, name):
+        return True
+    if isinstance(expr, ast.Call):
+        if getattr(expr.func, "id", None) == "error_text" or shown:
+            return False
+        return any(_carries(part, name, shown=True) for part in [*expr.args, *(k.value for k in expr.keywords)])
+    if isinstance(expr, (ast.Attribute, ast.Subscript)) and _is_name(expr.value, name):
+        return False
+    return any(_carries(child, name, shown=shown) for child in ast.iter_child_nodes(expr))
+
+
+def _raw_cli_lines(handler: ast.ExceptHandler) -> list[int]:
+    """Lines of ``handler`` where its exception reaches a failure line raw:
+    the failure line itself, or the assignment that fed it a local."""
+    name = handler.name
+    if name is None:
+        return []
+    failures = [node for node in ast.walk(handler) if isinstance(node, ast.Call) and _shows_a_failure(node)]
+
+    def parts(call: ast.Call) -> list[ast.AST]:
+        return [*call.args, *(keyword.value for keyword in call.keywords)]
+
+    def raw(expr: ast.AST) -> bool:
+        return _carries(expr, name, shown=True)
+
+    lines = [node.lineno for node in failures if any(raw(part) for part in parts(node))]
+    printed = {
+        use.id
+        for node in failures
+        for part in parts(node)
+        for use in ast.walk(part)
+        if isinstance(use, ast.Name)
+    }
+    lines += [
+        node.lineno
+        for node in ast.walk(handler)
+        if isinstance(node, ast.Assign)
+        and raw(node.value)
+        and any(_is_name(target, local) for target in node.targets for local in printed)
+    ]
+    return sorted(lines)
+
+
+def test_a_cli_failure_line_shows_the_exception_only_through_error_text():
+    offenders = []
+    for path in sorted(_CLI.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ExceptHandler):
+                offenders += [f"{path.relative_to(_PACKAGE.parent)}:{line}" for line in _raw_cli_lines(node)]
+    assert offenders == [], "a CLI failure line shows the exception raw: " + ", ".join(offenders)
+
+
+_RED_CLI = {
+    "cli-error": "cli_error(f'failed: {exc}')",
+    "str": "cli_error(str(exc))",
+    "bare": "cli_error(exc)",
+    "stderr": "print(f'failed: {exc}', file=sys.stderr)",
+    "usage-error": "raise typer.BadParameter(f'--date: {exc}') from exc",
+    "local": "reason = str(exc)\ncli_error(reason)",
+}
+
+_GREEN_CLI = {
+    "helper": "cli_error(f'failed: {error_text(exc)}')",
+    "bare-helper": "cli_error(error_text(exc))",
+    "described": "cli_error(f'send refused: {describe(exc)}')",
+    "attribute": "cli_error(f'retry in {exc.retry_after_sec}s')",
+    "class-name": "cli_error(f'{type(exc).__name__}: {error_text(exc)}')",
+    "local-from-helper": "reason = error_text(exc)\ncli_error(reason)",
+    "not-shown": "logger.warning('failed: %s', exc)",
+}
+
+
+@pytest.mark.parametrize("body", _RED_CLI.values(), ids=_RED_CLI.keys())
+def test_raw_cli_lines_names_each_raw_form(body):
+    # The line the fix goes to: the failure line, or the assignment that fed it.
+    assert _raw_cli_lines(_handler(body)) == [_handler(body).lineno + 1]
+
+
+@pytest.mark.parametrize("body", _GREEN_CLI.values(), ids=_GREEN_CLI.keys())
+def test_raw_cli_lines_passes_the_guarded_spelling(body):
+    assert _raw_cli_lines(_handler(body)) == []

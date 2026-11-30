@@ -15,6 +15,7 @@ from tg_agent.services.pipeline_service import (
     PipelineValidationError,
     to_since_hours,
 )
+from tg_agent.utils.errors import error_text
 
 
 def _parse_target_refs(values: list[str]) -> list[PipelineTargetRef]:
@@ -76,7 +77,7 @@ def _build_pipeline_add_node_specs(node_specs_raw: list[str]) -> list:
         try:
             specs.append(parse_node_spec(raw))
         except NodeSpecError as exc:
-            cli_error(f"Invalid node spec '{raw}': {exc}")
+            cli_error(f"Invalid node spec '{raw}': {error_text(exc)}")
     return specs
 
 
@@ -98,7 +99,7 @@ def _apply_pipeline_add_node_configs(args: requests.PipelineAddCommand, builder)
             try:
                 config = _json.loads(json_str)
             except _json.JSONDecodeError as exc:
-                cli_error(f"Invalid JSON in --node-config for {node_id}: {exc}")
+                cli_error(f"Invalid JSON in --node-config for {node_id}: {error_text(exc)}")
             builder.set_node_config_override(node_id.strip(), config)
 
 
@@ -123,7 +124,7 @@ def _build_pipeline_add_graph(args: requests.PipelineAddCommand, node_specs_raw:
     try:
         return builder.build()
     except GraphBuilderError as exc:
-        cli_error(f"Graph build error: {exc}")
+        cli_error(f"Graph build error: {error_text(exc)}")
 
 
 async def _pipeline_add_from_nodes(
@@ -215,7 +216,7 @@ async def _pipeline_add(args: requests.PipelineAddCommand, db, config, svc: Pipe
     try:
         pipeline_id = await _pipeline_add_pipeline(args, svc)
     except PipelineValidationError as exc:
-        cli_error(str(exc))
+        cli_error(error_text(exc))
 
     print(f"Added pipeline id={pipeline_id}: {args.name}")
     if getattr(args, "run_after", False):
@@ -253,7 +254,7 @@ async def _pipeline_edit(args: requests.PipelineEditCommand, db, config, svc: Pi
             ),
         )
     except PipelineValidationError as exc:
-        cli_error(str(exc))
+        cli_error(error_text(exc))
     if not ok:
         cli_error(f"Pipeline id={args.id} not found")
     print(f"Updated pipeline id={args.id}")
@@ -284,7 +285,7 @@ async def _pipeline_refinement_steps(
         try:
             steps = json.loads(args.steps_json)
         except json.JSONDecodeError as exc:
-            cli_error(f"Invalid JSON: {exc}")
+            cli_error(f"Invalid JSON: {error_text(exc)}")
         if not isinstance(steps, list):
             cli_error("Refinement steps must be a JSON array.")
         await db.repos.content_pipelines.set_refinement_steps(args.id, steps)
@@ -325,7 +326,7 @@ async def _pipeline_import(args: requests.PipelineImportCommand, db, config, svc
         pipeline_id = await svc.import_json(data, name_override=getattr(args, "name", None))
         print(f"Imported pipeline (id={pipeline_id})")
     except PipelineValidationError as exc:
-        cli_error(f"Validation error: {exc}")
+        cli_error(f"Validation error: {error_text(exc)}")
 
 
 async def _pipeline_templates(args: requests.PipelineTemplatesCommand, db, config, svc: PipelineService) -> None:
@@ -347,7 +348,7 @@ async def _pipeline_from_template(args: requests.PipelineFromTemplateCommand, db
         )
         print(f"Created pipeline from template (id={pipeline_id})")
     except PipelineValidationError as exc:
-        cli_error(f"Validation error: {exc}")
+        cli_error(f"Validation error: {error_text(exc)}")
 
 
 async def _pipeline_ai_edit(args: requests.PipelineAiEditCommand, db, config, svc: PipelineService) -> None:

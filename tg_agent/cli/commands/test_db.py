@@ -14,6 +14,7 @@ import typer
 from tg_agent.cli.commands.common import apply_startup, cli_error, run_async
 from tg_agent.config import load_config
 from tg_agent.test_db import build_test_db, seed_dir, test_db_path
+from tg_agent.utils.errors import error_text
 
 
 async def build_impl(config_path: str) -> None:
@@ -25,7 +26,7 @@ async def build_impl(config_path: str) -> None:
     try:
         messages = await build_test_db(out)
     except FileNotFoundError as exc:
-        cli_error(f"Error: {exc}")
+        cli_error(f"Error: {error_text(exc)}")
     print(f"Test DB ready: {out} ({messages} messages; seeds: {seed_dir()})")
 
 

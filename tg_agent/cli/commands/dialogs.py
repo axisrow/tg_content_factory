@@ -45,6 +45,7 @@ from tg_agent.telegram.reactions import (
 from tg_agent.telegram.rpc_guard import describe_rpc_failure
 from tg_agent.telegram.transcription import default_engine
 from tg_agent.utils.datetime import parse_required_datetime
+from tg_agent.utils.errors import error_text
 from tg_agent.utils.text_safety import csv_safe_cell
 
 
@@ -164,9 +165,9 @@ async def _dialogs_resolve(args, db, pool) -> None:
     except RuntimeError as exc:
         if "no_client" in str(exc):
             cli_error("No connected accounts.")
-        cli_error(f"Error resolving entity: {exc}")
+        cli_error(f"Error resolving entity: {error_text(exc)}")
     except Exception as exc:
-        cli_error(f"Error resolving entity: {exc}")
+        cli_error(f"Error resolving entity: {error_text(exc)}")
     if not entity:
         cli_error(f"Entity '{args.identifier}' not found.")
     print(f"Title: {entity['title']}")
@@ -264,7 +265,7 @@ async def _dialogs_join(args, db, pool) -> None:
     except TelegramActionClientUnavailableError:
         cli_error(f"Client for {phone} unavailable (flood-wait or not connected).")
     except Exception as exc:
-        cli_error(f"Error joining channel/group: {exc}")
+        cli_error(f"Error joining channel/group: {error_text(exc)}")
 
 
 async def _dialogs_topics(args, db, pool) -> None:
@@ -364,9 +365,9 @@ async def _dialogs_send(args, db, pool) -> None:
         cli_error(f"Send refused: {describe_rpc_failure(exc)}")
     except TelegramActionMessageNotFoundError as exc:
         # The reply target is not in the chat: nothing was sent (#1940).
-        cli_error(str(exc))
+        cli_error(error_text(exc))
     except Exception as exc:
-        cli_error(f"Error sending message: {exc}")
+        cli_error(f"Error sending message: {error_text(exc)}")
     # Judged outside the handlers above: a refusal raised inside would be
     # caught by `except Exception` and reported a second time.
     if result.message_id is None:
@@ -412,7 +413,7 @@ async def _dialogs_forward(args, db, pool) -> None:
     except (HandledFloodWaitError, TelegramRateLimitedError) as exc:
         cli_error(f"Forward refused: {describe_rpc_failure(exc)}")
     except Exception as exc:
-        cli_error(f"Error forwarding messages: {exc}")
+        cli_error(f"Error forwarding messages: {error_text(exc)}")
     # Judged outside the handlers above: a refusal raised inside would be
     # caught by `except Exception` and reported a second time.
     id_suffix = ""
@@ -453,7 +454,7 @@ async def _dialogs_edit_message(args, db, pool) -> None:
     except (HandledFloodWaitError, TelegramRateLimitedError) as exc:
         cli_error(f"Edit refused: {describe_rpc_failure(exc)}")
     except Exception as exc:
-        cli_error(f"Error editing message: {exc}")
+        cli_error(f"Error editing message: {error_text(exc)}")
 
 
 async def _dialogs_edit_message_media(args, db, pool) -> None:
@@ -486,7 +487,7 @@ async def _dialogs_edit_message_media(args, db, pool) -> None:
     except TelegramActionClientUnavailableError:
         cli_error(f"Client for {phone} unavailable (flood-wait or not connected).")
     except Exception as exc:
-        cli_error(f"Error replacing message media: {exc}")
+        cli_error(f"Error replacing message media: {error_text(exc)}")
 
 
 def _print_drafts(drafts: list[dict], *, output_format: str) -> None:
@@ -536,7 +537,7 @@ async def _dialogs_draft_save(args, db, pool) -> None:
     except TelegramActionClientUnavailableError:
         cli_error(f"Client for {phone} unavailable (flood-wait or not connected).")
     except Exception as exc:
-        cli_error(f"Error saving draft: {exc}")
+        cli_error(f"Error saving draft: {error_text(exc)}")
 
 
 async def _dialogs_draft_list(args, db, pool) -> None:
@@ -549,7 +550,7 @@ async def _dialogs_draft_list(args, db, pool) -> None:
     except TelegramActionClientUnavailableError:
         cli_error(f"Client for {phone} unavailable (flood-wait or not connected).")
     except Exception as exc:
-        cli_error(f"Error listing drafts: {exc}")
+        cli_error(f"Error listing drafts: {error_text(exc)}")
 
 
 async def _dialogs_delete_message(args, db, pool) -> None:
@@ -572,7 +573,7 @@ async def _dialogs_delete_message(args, db, pool) -> None:
     except TelegramActionClientUnavailableError:
         cli_error(f"Client for {phone} unavailable (flood-wait or not connected).")
     except Exception as exc:
-        cli_error(f"Error deleting messages: {exc}")
+        cli_error(f"Error deleting messages: {error_text(exc)}")
 
 
 async def _dialogs_react(args, db, pool) -> None:
@@ -634,7 +635,7 @@ async def _dialogs_react(args, db, pool) -> None:
     except TelegramActionClientUnavailableError:
         cli_error(f"Client for {phone} unavailable (no lease could be acquired).")
     except Exception as exc:
-        cli_error(f"Error sending reaction: {type(exc).__name__}: {exc}")
+        cli_error(f"Error sending reaction: {type(exc).__name__}: {error_text(exc)}")
 
 
 async def _dialogs_pin_message(args, db, pool) -> None:
@@ -654,7 +655,7 @@ async def _dialogs_pin_message(args, db, pool) -> None:
     except TelegramActionClientUnavailableError:
         cli_error(f"Client for {phone} unavailable.")
     except Exception as exc:
-        cli_error(f"Error pinning message: {exc}")
+        cli_error(f"Error pinning message: {error_text(exc)}")
 
 
 async def _dialogs_unpin_message(args, db, pool) -> None:
@@ -674,7 +675,7 @@ async def _dialogs_unpin_message(args, db, pool) -> None:
     except TelegramActionClientUnavailableError:
         cli_error(f"Client for {phone} unavailable.")
     except Exception as exc:
-        cli_error(f"Error unpinning message: {exc}")
+        cli_error(f"Error unpinning message: {error_text(exc)}")
 
 
 async def _dialogs_download_media(args, db, pool) -> None:
@@ -699,7 +700,7 @@ async def _dialogs_download_media(args, db, pool) -> None:
     except HandledFloodWaitError as exc:
         cli_error(f"Flood wait: {exc.info.detail}")
     except Exception as exc:
-        cli_error(f"Error downloading media: {exc}")
+        cli_error(f"Error downloading media: {error_text(exc)}")
 
 
 async def _dialogs_transcribe(args, db, pool) -> None:
@@ -732,7 +733,7 @@ async def _dialogs_transcribe(args, db, pool) -> None:
     except HandledFloodWaitError as exc:
         cli_error(f"Flood wait: {exc.info.detail}")
     except Exception as exc:
-        cli_error(f"Error transcribing: {exc}")
+        cli_error(f"Error transcribing: {error_text(exc)}")
 
     status = result.get("status")
     if status == "ok":
@@ -821,7 +822,7 @@ async def _dialogs_read(args, db, pool) -> None:
     except TelegramActionClientUnavailableError:
         cli_error(f"Client for {phone} unavailable.")
     except Exception as exc:
-        cli_error(f"Error reading history: {exc}")
+        cli_error(f"Error reading history: {error_text(exc)}")
 
 
 async def _dialogs_archive_history(args, db, pool) -> None:
@@ -873,9 +874,9 @@ async def _dialogs_export_history(args, db, pool) -> None:
     except TelegramActionClientUnavailableError:
         cli_error(f"Client for {phone} unavailable.")
     except ValueError as exc:
-        cli_error(str(exc))
+        cli_error(error_text(exc))
     except Exception as exc:
-        cli_error(f"Error exporting history: {exc}")
+        cli_error(f"Error exporting history: {error_text(exc)}")
         return
     print(
         f"Exported {report.chats_processed} chat(s), "
@@ -922,7 +923,7 @@ async def _dialogs_participants(args, db, pool) -> None:
     except TelegramActionClientUnavailableError:
         cli_error(f"Client for {phone} unavailable.")
     except Exception as exc:
-        cli_error(f"Error fetching participants: {exc}")
+        cli_error(f"Error fetching participants: {error_text(exc)}")
 
 
 async def _dialogs_edit_admin(args, db, pool) -> None:
@@ -943,7 +944,7 @@ async def _dialogs_edit_admin(args, db, pool) -> None:
     except TelegramActionClientUnavailableError:
         cli_error(f"Client for {phone} unavailable.")
     except Exception as exc:
-        cli_error(f"Error editing admin: {exc}")
+        cli_error(f"Error editing admin: {error_text(exc)}")
 
 
 def _parse_permission_bool(value: str | bool | None, option: str) -> bool | None:
@@ -986,7 +987,7 @@ async def _dialogs_edit_permissions(args, db, pool) -> None:
     except TelegramActionClientUnavailableError:
         cli_error(f"Client for {phone} unavailable.")
     except Exception as exc:
-        cli_error(f"Error editing permissions: {exc}")
+        cli_error(f"Error editing permissions: {error_text(exc)}")
 
 
 async def _dialogs_kick(args, db, pool) -> None:
@@ -1005,7 +1006,7 @@ async def _dialogs_kick(args, db, pool) -> None:
     except TelegramActionClientUnavailableError:
         cli_error(f"Client for {phone} unavailable.")
     except Exception as exc:
-        cli_error(f"Error kicking participant: {exc}")
+        cli_error(f"Error kicking participant: {error_text(exc)}")
 
 
 async def _dialogs_broadcast_stats(args, db, pool) -> None:
@@ -1039,7 +1040,7 @@ async def _dialogs_broadcast_stats(args, db, pool) -> None:
     except TelegramActionClientUnavailableError:
         cli_error(f"Client for {phone} unavailable.")
     except Exception as exc:
-        cli_error(f"Error fetching broadcast stats: {exc}")
+        cli_error(f"Error fetching broadcast stats: {error_text(exc)}")
 
 
 async def _dialogs_archive(args, db, pool) -> None:
@@ -1056,7 +1057,7 @@ async def _dialogs_archive(args, db, pool) -> None:
     except TelegramActionClientUnavailableError:
         cli_error(f"Client for {phone} unavailable.")
     except Exception as exc:
-        cli_error(f"Error archiving: {exc}")
+        cli_error(f"Error archiving: {error_text(exc)}")
 
 
 async def _dialogs_unarchive(args, db, pool) -> None:
@@ -1073,7 +1074,7 @@ async def _dialogs_unarchive(args, db, pool) -> None:
     except TelegramActionClientUnavailableError:
         cli_error(f"Client for {phone} unavailable.")
     except Exception as exc:
-        cli_error(f"Error unarchiving: {exc}")
+        cli_error(f"Error unarchiving: {error_text(exc)}")
 
 
 async def _dialogs_mark_read(args, db, pool) -> None:
@@ -1090,7 +1091,7 @@ async def _dialogs_mark_read(args, db, pool) -> None:
     except TelegramActionClientUnavailableError:
         cli_error(f"Client for {phone} unavailable.")
     except Exception as exc:
-        cli_error(f"Error marking messages as read: {exc}")
+        cli_error(f"Error marking messages as read: {error_text(exc)}")
 
 
 async def _dialogs_cache_clear(args, db, pool) -> None:

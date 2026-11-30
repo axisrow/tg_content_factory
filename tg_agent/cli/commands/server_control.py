@@ -10,6 +10,7 @@ from tg_agent.cli.process_control import (
     pid_file_candidates,
     stop_server,
 )
+from tg_agent.utils.errors import error_text
 
 _GRACEFUL_STOP_NOTICE = (
     "Останавливаю сервер gracefully. Если сейчас идёт сбор канала, "
@@ -35,7 +36,7 @@ def _stop_managed_server(config_path: str, notice: str, *, force: bool = False) 
         print(notice)
         outcomes = [stop_server(path, force=force) for path in candidates]
     except ProcessControlError as exc:
-        print(str(exc), file=sys.stderr)
+        print(error_text(exc), file=sys.stderr)
         sys.exit(1)
     if all(outcome.result is StopResult.NOT_RUNNING for outcome in outcomes):
         paths = ", ".join(str(path) for path in candidates)

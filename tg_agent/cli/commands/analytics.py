@@ -25,6 +25,7 @@ from tg_agent.filters.authority import (
 )
 from tg_agent.filters.criteria import USEFULNESS_SAMPLE_SIZE
 from tg_agent.filters.usefulness import TIER_ORDER, score_channel
+from tg_agent.utils.errors import error_text
 
 # --------------------------------------------------------------------------- #
 # Per-action impls (epic #959, Wave 4 — issue #1124)
@@ -433,7 +434,7 @@ async def channel_rate_impl(
         try:
             provider_callable = provider_service.resolve_provider_callable(model)
         except ValueError as exc:
-            cli_error(str(exc))
+            cli_error(error_text(exc))
 
         svc = ChannelAnalysisService(db)
         # Guard against an empty channel before spending a provider call:
@@ -454,7 +455,7 @@ async def channel_rate_impl(
                 sample_size=sample_size,
             )
         except Exception as exc:  # provider/network/parse failure
-            cli_error(f"Judge failed for channel {channel_id}: {exc}")
+            cli_error(f"Judge failed for channel {channel_id}: {error_text(exc)}")
 
         name = rating.title or rating.username or str(rating.channel_id)
         print(f"Channel {rating.channel_id} ({name}):")

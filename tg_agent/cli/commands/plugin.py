@@ -11,6 +11,7 @@ from click.core import ParameterSource
 
 from tg_agent.cli import runtime
 from tg_agent.cli.typer_app import apply_startup, run_async
+from tg_agent.utils.errors import error_text
 
 # plugin_api/plugin_schema/plugin_tools are imported lazily in their call
 # sites: plugin_api pulls claude_agent_sdk, plugin_schema pulls jsonschema —
@@ -47,7 +48,7 @@ def parse_tool_flags(descriptor, flags):
     try:
         arguments = PluginSchema(descriptor.input_schema).arguments()
     except PluginSchemaError as exc:
-        raise click.UsageError(str(exc)) from exc
+        raise click.UsageError(error_text(exc)) from exc
     for index, (name, argument) in enumerate(arguments.items()):
         option = name.replace('_', '-')
         if not re.fullmatch(r'[A-Za-z][A-Za-z0-9-]*', option) or option in names or option in ('help', 'with-pool'):

@@ -11,6 +11,7 @@ import typer
 from tg_agent.cli.typer_app import apply_startup as _apply_startup
 from tg_agent.cli.typer_app import run_async as _run_async
 from tg_agent.utils.datetime import parse_date_bound, parse_datetime_bound
+from tg_agent.utils.errors import error_text
 
 _T = TypeVar("_T")
 
@@ -249,11 +250,11 @@ def resolve_date_bounds(
     try:
         first = bound(date_from)
     except ValueError as exc:
-        raise typer.BadParameter(f"--date-from: {exc}") from exc
+        raise typer.BadParameter(f"--date-from: {error_text(exc)}") from exc
     try:
         second = bound(date_to)
     except ValueError as exc:
-        raise typer.BadParameter(f"--date-to: {exc}") from exc
+        raise typer.BadParameter(f"--date-to: {error_text(exc)}") from exc
     return first, second
 
 

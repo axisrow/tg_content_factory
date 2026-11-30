@@ -10,6 +10,7 @@ from tg_agent.services.pipeline_service import (
     PipelineService,
     PipelineValidationError,
 )
+from tg_agent.utils.errors import error_text
 
 
 def _str_to_bool(value: str | None) -> bool | None:
@@ -155,7 +156,7 @@ async def _pipeline_filter(
         try:
             ok = await _upsert_filter_node(svc, args.id, config)
         except PipelineValidationError as exc:
-            cli_error(str(exc))
+            cli_error(error_text(exc))
         if not ok:
             cli_error(f"Failed to update filter for pipeline id={args.id}")
         print(f"Updated filter for pipeline id={args.id}")
@@ -189,7 +190,7 @@ async def _pipeline_node(
         try:
             spec = parse_node_spec(args.node_spec)
         except NodeSpecError as exc:
-            cli_error(f"Invalid node spec: {exc}")
+            cli_error(f"Invalid node spec: {error_text(exc)}")
         from tg_agent.cli.node_dsl import generate_node_id
 
         if spec.id:
@@ -219,7 +220,7 @@ async def _pipeline_node(
         try:
             spec = parse_node_spec(args.node_spec)
         except NodeSpecError as exc:
-            cli_error(f"Invalid node spec: {exc}")
+            cli_error(f"Invalid node spec: {error_text(exc)}")
         new_id = spec.id or args.node_id
         node = PipelineNode(id=new_id, type=spec.type, name=spec.type.value, config=spec.config)
         ok = await svc.replace_node(args.pipeline_id, args.node_id, node)
@@ -248,7 +249,7 @@ async def _pipeline_edge(
             ok = await svc.add_edge(args.pipeline_id, args.from_node, args.to_node)
         except PipelineValidationError as exc:
             # Fail-closed (#1077): a cycle-creating edge is rejected.
-            cli_error(str(exc))
+            cli_error(error_text(exc))
         if ok:
             print(f"Added edge {args.from_node} -> {args.to_node}")
         else:

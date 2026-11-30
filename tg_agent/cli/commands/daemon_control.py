@@ -17,6 +17,7 @@ from tg_agent.cli.process_control import (
     pid_file_path,
 )
 from tg_agent.config import load_config
+from tg_agent.utils.errors import error_text
 
 
 def status_impl(config_path: str) -> None:
@@ -64,4 +65,4 @@ def daemon_status(ctx: typer.Context) -> None:
     try:
         status_impl(ctx.obj.config)
     except ProcessControlError as exc:
-        cli_error(str(exc))
+        cli_error(error_text(exc))
