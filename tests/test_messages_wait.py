@@ -385,6 +385,27 @@ def test_an_unresolvable_chat_names_the_account_and_hints_phone(cli_env, cli_db,
     assert "retry with --phone" in err
 
 
+def test_an_unresolvable_chat_whose_failure_has_no_message_names_the_class(cli_env, cli_db, capsys):
+    """A bare ``RuntimeError()`` must not print "via account …: ." — the class is the reason."""
+    from tg_agent.cli.commands.messages import messages_wait_incoming_impl
+
+    pool, wait_client, fake_init_db, fake_init_pool = _wait_incoming_pool(cli_db)
+    pool.resolve_entity_with_warm = AsyncMock(side_effect=RuntimeError())
+
+    async def scenario():
+        await messages_wait_incoming_impl(
+            "config.yaml", chat="@nobody", phone=PHONE, timeout=1, settle_ms=50, json_output=True,
+        )
+
+    with patch("tg_agent.cli.runtime.init_db", side_effect=fake_init_db), \
+         patch("tg_agent.cli.runtime.init_pool", side_effect=fake_init_pool):
+        with pytest.raises(typer.Exit) as excinfo:
+            asyncio.run(scenario())
+
+    assert excinfo.value.exit_code == 1
+    assert "Cannot resolve '@nobody' via account +10000000001: RuntimeError." in capsys.readouterr().err
+
+
 # --- burst collector unit level ------------------------------------------- #
 
 def _item(message_id, text="x"):

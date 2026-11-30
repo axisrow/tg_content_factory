@@ -13,6 +13,7 @@ import asyncio
 import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 import typer
@@ -1128,3 +1129,17 @@ def test_samples_live_native_error_reported_cleanly(cli_db, capsys, monkeypatch)
         )
     err = capsys.readouterr().err
     assert "Error reading chat" in err and "TypeNotFoundError" in err
+
+
+def test_samples_live_unresolvable_chat_without_a_message_names_the_class(cli_db, capsys, monkeypatch):
+    """``asyncio.TimeoutError()`` имеет пустой str(): причина — имя класса, не «: .» (PR #2006)."""
+    pool = _FakeNativePool([])
+    pool.resolve_entity_with_warm = AsyncMock(side_effect=asyncio.TimeoutError())
+    _patch_live_pools(monkeypatch, cli_db, pool)
+
+    with pytest.raises(typer.Exit):
+        seeding_cli.run_async(
+            seeding_cli.samples_impl("cfg", chat=MARKED_CHAT_ID, days=1, live=True)
+        )
+    err = capsys.readouterr().err
+    assert f"Cannot resolve chat {MARKED_CHAT_ID} via account +79990000001: TimeoutError." in err
