@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from telethon.errors import UsernameNotOccupiedError
@@ -23,6 +23,8 @@ from tg_agent.collection_queue import CollectionQueue
 from tg_agent.config import SchedulerConfig
 from tg_agent.models import Account, Channel
 from tg_agent.telegram.collector import Collector
+from tg_agent.telegram.collector_resolve import _fall_back_to_the_id
+from tg_agent.telegram.collector_types import ChannelCollectionTerminalError
 
 STORED_ID = 123
 FOREIGN_ID = 999
@@ -193,9 +195,9 @@ async def test_vacant_username_with_an_unknown_id_is_terminal(db, real_pool_harn
 async def test_numeric_id_no_account_knows_is_terminal(db, real_pool_harness_factory):
     """No username to warm the entity from and the only account misses the id.
 
-    The account's dialog cache is already warm, as in a long-lived worker: a cold
-    account spends its one dialog sweep on the pre-warm, the resolver's own sweep
-    is then deferred by the rate gate, and the verdict arrives on the retry.
+    The account's dialog cache is already warm, as in a long-lived worker: the
+    bounded by-id fetch confirms the miss (#1772) and the verdict is terminal
+    at once — no second read of the whole list.
     """
     _, _, _, refusal = await _collect(
         db,
@@ -255,6 +257,52 @@ async def test_reoccupied_username_of_a_channel_whose_id_resolves_goes_to_review
     assert await _stored(db) == 0
     row = await db.repos.channels.get_channel_by_pk(channel.id)
     assert row is not None and row.username == "renamed"
+
+
+def _counting_session(reads: list[str]) -> MagicMock:
+    """A session that misses every id and notes each way of reading the dialog list."""
+    session = MagicMock()
+    session.resolve_entity = AsyncMock(side_effect=ValueError("Could not find the input entity"))
+
+    async def stream_dialogs(**kwargs):
+        reads.append("stream_dialogs")
+        return
+        yield
+
+    session.stream_dialogs = stream_dialogs
+    session.warm_dialog_cache = AsyncMock(side_effect=lambda: reads.append("warm_dialog_cache"))
+    # None: the server answered that this account cannot see the peer (#1772).
+    session.fetch_peer_by_id = AsyncMock(side_effect=lambda peer: reads.append("fetch_peer_by_id") or None)
+    return session
+
+
+@pytest.mark.anyio
+async def test_a_second_dead_row_within_the_warm_ttl_reads_no_dialog_list():
+    """The sweep an earlier miss already ran stands for the next row (#2000).
+
+    One account, two rows whose stored id it does not know: the first miss
+    sweeps the list once, the second is answered by the bounded by-id fetch.
+    A sweep per dead row is what an hourly bulk run spent on every account that
+    picked one — and the rate gate then refused the second sweep, so the row
+    never got its terminal verdict and came back every hour.
+    """
+    reads: list[str] = []
+    session = _counting_session(reads)
+    collector = MagicMock()
+    collector._pool = make_mock_pool()
+    collector._discover_phone_for_channel = AsyncMock(
+        side_effect=lambda *args, **kwargs: kwargs["verdict"].update(conclusive=True)
+    )
+    with patch("tg_agent.telegram.pool_dialogs.adapt_transport_session", lambda session, **_: session):
+        for channel_id in (STORED_ID, STORED_ID + 1):
+            channel = Channel(channel_id=channel_id, title="Tracked", username="ch")
+            with pytest.raises(ChannelCollectionTerminalError):
+                await _fall_back_to_the_id(
+                    collector, channel, session, PHONE, channel_id,
+                    terminal=("UsernameNotOccupiedError", "vacant"),
+                )
+
+    assert reads == ["warm_dialog_cache", "fetch_peer_by_id"]
 
 
 # ---------------------------------------------------------------------------

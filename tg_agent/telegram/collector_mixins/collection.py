@@ -439,13 +439,15 @@ class CollectionMixin:
         return get_media_type_for(msg)
 
     async def _acquire_collection_client(self: "Collector", channel: Channel, attempted_resolve_phones: set[str]):
-        """Pick a client for `channel`, adapt its session, decide cache-only resolve
-        mode, and warm the PeerChannel dialog cache once per phone.
+        """Pick a client for `channel`, adapt its session, and decide cache-only
+        resolve mode. No dialog-list read here (#2000): the session store answers
+        a known peer offline, and a real miss goes through resolve_entity_with_warm.
 
-        Returns ``(session, phone, resolve_cache_only)`` on success, or
+        Returns ``(session, phone, resolve_cache_only)`` on success — the caller
+        owns the release boundary (``_finalize_collection_pass``) — or
         ``_ACQUIRE_RETRY`` to tell the collection loop to retry (transient flood
-        wait or a dialog-prefetch flood). Raises the collection-unavailability
-        error when no client can be used.
+        wait). Raises the collection-unavailability error when no client can be
+        used.
         """
         channel_id = channel.channel_id
         # An account flooded on username lookups only still collects (#1879):
@@ -533,46 +535,6 @@ class CollectionMixin:
                     mask_phone(phone),
                     backoff_remaining_sec,
                 )
-        # Populate entity cache when using PeerChannel
-        # (StringSession loses cache between restarts).
-        # Only needed once per process lifetime per phone —
-        # the in-memory cache persists.
-        if not channel.username and not self._pool.is_dialogs_fetched(phone):
-            try:
-                await run_with_flood_wait(
-                    session.warm_dialog_cache(),
-                    operation="collect_channel_warm_dialog_cache",
-                    phone=phone,
-                    pool=self._pool,
-                    logger_=logger,
-                    timeout=30.0,
-                )
-                self._pool.mark_dialogs_fetched(phone)
-            except HandledFloodWaitError as exc:
-                logger.warning("Failed to prefetch dialogs for %s: %s", phone, exc.info.detail)
-                await self._pool.release_client(phone)
-                return _ACQUIRE_RETRY
-            except FloodWaitError as exc:
-                # A relayed flood surfaces as a raw exception (#1887): same
-                # handling as its direct sibling above — the flood family is
-                # already reported, so no traceback in the generic handler.
-                logger.warning(
-                    "Failed to prefetch dialogs for %s: Flood wait %ss",
-                    phone,
-                    getattr(exc, "seconds", "?"),
-                )
-                await self._pool.release_client(phone)
-                return _ACQUIRE_RETRY
-            except TelegramRateLimitedError as exc:
-                logger.info(
-                    "Proactive %s rate limit prefetching dialogs for %s; retry in %.1fs",
-                    exc.category,
-                    phone,
-                    exc.retry_after_sec,
-                )
-            except Exception as e:
-                logger.warning("Failed to prefetch dialogs for %s: %s", phone, e, exc_info=True)
-
         return session, phone, resolve_cache_only
 
     async def _handle_post_collection_flood(
@@ -1299,10 +1261,17 @@ class CollectionMixin:
             session, p = result
             session = adapt_transport_session(session, disconnect_on_close=False, phone=p, pool=self._pool)
             try:
-                if not self._pool.is_dialogs_fetched(p):
-                    await session.warm_dialog_cache()
-                    self._pool.mark_dialogs_fetched(p)
-                await session.resolve_entity(_peer_for_channel_type(channel_type, channel_id))
+                peer = _peer_for_channel_type(channel_type, channel_id)
+                try:
+                    await session.resolve_entity(peer)
+                except (ValueError, TypeError):
+                    # No dialog-list read in discovery (#2000): one bounded fetch
+                    # by bare id answers a peer the account joined after its last
+                    # sweep (#1772). None from it is a server-verified miss.
+                    fetcher = getattr(session, "fetch_peer_by_id", None)
+                    if fetcher is None or await fetcher(peer) is None:
+                        raise
+                    await session.resolve_entity(peer)
                 return p
             except HandledFloodWaitError as exc:
                 # Transport already reported the flood (phone+pool were bound on the
@@ -1476,39 +1445,15 @@ class CollectionMixin:
         session, phone = result
         session = adapt_transport_session(session, disconnect_on_close=False, phone=phone, pool=self._pool)
         try:
-            if not self._pool.is_dialogs_fetched(phone):
-                try:
-                    await run_with_flood_wait(
-                        session.warm_dialog_cache(),
-                        operation="sample_channel_warm_dialog_cache",
-                        phone=phone,
-                        pool=self._pool,
-                        logger_=logger,
-                        timeout=30.0,
-                    )
-                    self._pool.mark_dialogs_fetched(phone)
-                except HandledFloodWaitError as exc:
-                    raise SampleChannelError(f"Telegram flood wait: {exc.info.detail}") from exc
-                except TelegramRateLimitedError as exc:
-                    logger.info(
-                        "sample_channel: proactive %s rate limit prefetching dialogs for %s; retry in %.1fs",
-                        exc.category,
-                        phone,
-                        exc.retry_after_sec,
-                    )
-                    raise SampleChannelError(
-                        f"Telegram rate limit ({exc.category}); retry in {exc.retry_after_sec:.0f}s."
-                    ) from exc
-                except Exception as e:
-                    logger.warning("Failed to prefetch dialogs for %s: %s", phone, e, exc_info=True)
-
             try:
-                entity = await run_with_flood_wait(
-                    session.resolve_entity(PeerChannel(channel_id)),
+                # The pool's resolver: a real miss is one bounded fetch or, as
+                # the last resort, one sweep — not a list read before every
+                # sample (#2000).
+                entity = await self._pool.resolve_entity_with_warm(
+                    session,
+                    phone,
+                    PeerChannel(channel_id),
                     operation="sample_channel_resolve_entity",
-                    phone=phone,
-                    pool=self._pool,
-                    logger_=logger,
                     timeout=30.0,
                 )
             except (asyncio.TimeoutError, ValueError, LookupError) as exc:

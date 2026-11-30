@@ -68,7 +68,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-WARM_SINGLE_PHONE_TIMEOUT_SEC = 30.0
 WARM_ALL_PHONES_TOTAL_SEC = 150.0
 WARM_STAGGER_DELAY_SEC = 1.0
 # The startup skip counts a completed sweep as fresh for as long as the periodic
@@ -616,6 +615,8 @@ class DialogsMixin:
                     phone, include_dm=True, mode="full", refresh=True
                 )
                 if not isinstance(dialogs, DialogFetchResult):
+                    # With refresh=True a plain list comes back on one path only:
+                    # get_dialogs_for_phone found no client for this account.
                     logger.warning(
                         "warm_all_dialogs: no client for %s, its dialog list is not read", phone
                     )
@@ -839,8 +840,10 @@ class DialogsMixin:
             return await _resolve(operation)
         except (ValueError, TypeError):
             # A missing peer after a completed warm is not fixed by fetching
-            # every dialog again for each channel in a bulk read.
-            if reuse_warm_cache and self.is_dialogs_fetched(phone):
+            # every dialog again for each channel in a bulk read — whoever the
+            # caller is (#2000): the collector's by-id paths used to re-read the
+            # whole list for every dead row until the rate gate refused.
+            if self.is_dialogs_fetched(phone):
                 # A complete sweep ran inside the TTL, so re-warming would
                 # find nothing new — except a peer the account JOINED after
                 # it (#1772). One bounded server-side fetch by bare id
@@ -1444,39 +1447,6 @@ class DialogsMixin:
         session, phone = result
         session = adapt_transport_session(session, disconnect_on_close=False, phone=phone, pool=self)
         try:
-            # Pre-warm the entity cache when routing through a preferred account
-            # whose dialogs haven't been fetched this process (StringSession loses
-            # the cache between restarts). Mirrors Collector._collect_channel.
-            if used_preferred and not self.is_dialogs_fetched(phone) and not propagate_throttle:
-                try:
-                    await run_with_flood_wait(
-                        session.warm_dialog_cache(),
-                        operation="fetch_channel_meta_warm_dialog_cache",
-                        phone=phone,
-                        pool=self,
-                        logger_=logger,
-                        timeout=30.0,
-                    )
-                    self.mark_dialogs_fetched(phone)
-                except HandledFloodWaitError as exc:
-                    # The block only runs with propagate_throttle False — no raise here.
-                    logger.info(
-                        "fetch_channel_meta: flood wait warming %s for channel_id %s: %s",
-                        phone,
-                        channel_id,
-                        exc.info.detail,
-                    )
-                    return None
-                except TelegramRateLimitedError as exc:
-                    logger.info(
-                        "fetch_channel_meta: proactive %s rate limit warming %s for channel_id %s; retry in %.1fs",
-                        exc.category,
-                        phone,
-                        channel_id,
-                        exc.retry_after_sec,
-                    )
-                    return None
-
             entity = await self.resolve_entity_with_warm(
                 session,
                 phone,
@@ -2107,8 +2077,10 @@ class DialogsMixin:
     async def get_forum_topics(self, channel_id: int, *, prefer: str | None = None) -> list[dict]:
         """Fetch forum topics for a forum-type channel.
 
-        Uses entity-first approach: tries get_entity(PeerChannel) directly (fast, 10s timeout).
-        Falls back to get_dialogs() only if entity lookup fails with ValueError (cache miss).
+        Resolves the channel by id through the pool's resolver: a known peer is
+        answered from the session store, a real miss gets one bounded fetch or,
+        as the last resort, one sweep — no dialog-list read up front (#2000).
+        Falls back to the stored username when the id resolves to nothing.
         ``prefer`` is the account tried first while it is free (the CLI ``--phone``).
 
         Raises `ForumTopicsError` when the live read fails (#1927); an empty list
@@ -2121,59 +2093,32 @@ class DialogsMixin:
         session, phone = result
         session = adapt_transport_session(session, disconnect_on_close=False, phone=phone, pool=self)
         try:
-            # Try direct entity lookup first (works when entity is already cached)
             try:
-                entity = await run_with_flood_wait(
-                    session.resolve_entity(PeerChannel(channel_id)),
+                entity = await self.resolve_entity_with_warm(
+                    session,
+                    phone,
+                    PeerChannel(channel_id),
                     operation="get_forum_topics_resolve_channel_id",
-                    phone=phone,
-                    pool=self,
-                    logger_=logger,
                     timeout=10.0,
+                    reuse_warm_cache=True,
                 )
-            except (ValueError, asyncio.TimeoutError):
-                # Cache miss — populate cache via get_dialogs and retry
-                if not self.is_dialogs_fetched(phone):
-                    await run_with_flood_wait(
-                        session.warm_dialog_cache(),
-                        operation="get_forum_topics_warm_dialog_cache",
-                        phone=phone,
-                        pool=self,
-                        logger_=logger,
-                        timeout=60.0,
-                    )
-                    self.mark_dialogs_fetched(phone)
-                    try:
-                        entity = await run_with_flood_wait(
-                            session.resolve_entity(PeerChannel(channel_id)),
-                            operation="get_forum_topics_resolve_channel_id_after_warm",
-                            phone=phone,
-                            pool=self,
-                            logger_=logger,
-                            timeout=10.0,
-                        )
-                    except (ValueError, asyncio.TimeoutError):
-                        entity = None
-                else:
-                    entity = None
-
+            except (ValueError, TypeError, asyncio.TimeoutError):
                 # Last resort — resolve by username from DB
-                if entity is None:
-                    channel = await self._db.get_channel_by_channel_id(channel_id)
-                    if channel and channel.username:
-                        entity = await self.run_live_username_resolve(
-                            lambda: session.resolve_entity(channel.username),
-                            operation="get_forum_topics_resolve_username",
-                            phone=phone,
-                            username=str(channel.username),
-                            logger_=logger,
-                            timeout=10.0,
-                        )
-                    else:
-                        raise LookupError(
-                            f"Cannot resolve entity for channel {channel_id}: "
-                            "not in cache and no username in DB"
-                        ) from None
+                channel = await self._db.get_channel_by_channel_id(channel_id)
+                if channel and channel.username:
+                    entity = await self.run_live_username_resolve(
+                        lambda: session.resolve_entity(channel.username),
+                        operation="get_forum_topics_resolve_username",
+                        phone=phone,
+                        username=str(channel.username),
+                        logger_=logger,
+                        timeout=10.0,
+                    )
+                else:
+                    raise LookupError(
+                        f"Cannot resolve entity for channel {channel_id}: "
+                        "not in cache and no username in DB"
+                    ) from None
             response = await run_with_flood_wait(
                 session.fetch_forum_topics(entity, limit=100),
                 operation="get_forum_topics_fetch_topics",

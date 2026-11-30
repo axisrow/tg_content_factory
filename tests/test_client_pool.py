@@ -1075,25 +1075,6 @@ async def test_startup_incomplete_sweep_is_not_a_sweep(
     assert not harness.pool.is_dialogs_fetched("+70000000001")
 
 
-@pytest.mark.anyio
-async def test_startup_sweep_is_not_cut_off_by_the_old_per_phone_timeout(
-    real_pool_harness_factory, monkeypatch, caplog
-):
-    """A list that needs longer than the old 30 s per-phone cap is finished, not
-    dropped: the snapshot sweep is resumable and has its own budgets (#2000)."""
-    monkeypatch.setattr("tg_agent.telegram.pool_dialogs.WARM_STAGGER_DELAY_SEC", 0.0)
-    monkeypatch.setattr("tg_agent.telegram.pool_dialogs.WARM_SINGLE_PHONE_TIMEOUT_SEC", 0.05)
-    harness = real_pool_harness_factory()
-    client = FakeCliTelethonClient(iter_dialogs_factory=_stream(_channel_dialog(4242), delay=0.15))
-    await _setup_warm_harness(harness, {"+70000000001": client})
-
-    with caplog.at_level("INFO", logger="tg_agent.telegram.pool_dialogs"):
-        await harness.pool.warm_all_dialogs()
-
-    assert _reads(client) == 1
-    assert [r.getMessage() for r in caplog.records if "warmed" in r.getMessage()]
-
-
 class _FakeGatewayRelay:
     """Minimal RelayConnection double: serves the ``status`` op, records calls."""
 

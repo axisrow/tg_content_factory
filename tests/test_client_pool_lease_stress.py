@@ -34,6 +34,9 @@ _LEASE_OWNERSHIP_ALLOWLIST = {
     # seeding --live (#1800): one-shot read-only peek; `pool.disconnect_all()`
     # in its finally owns the release (same shape as messages_read_impl).
     "tg_agent/cli/commands/seeding.py:_fetch_live_chat_messages",
+    # The collection picker (#2000): hands the leased session to the pass in
+    # _collect_channel, whose finally (_finalize_collection_pass) releases it.
+    "tg_agent/telegram/collector_mixins/collection.py:_acquire_collection_client",
 }
 
 

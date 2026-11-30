@@ -250,6 +250,8 @@ async def test_leave_channels_cold_resolve_warms_then_succeeds():
     # Wire the real warm-then-retry resolver; its only `self` deps are mocked below.
     pool.resolve_entity_with_warm = DialogsMixin.resolve_entity_with_warm.__get__(pool, ClientPool)
     pool._is_live_username_peer = lambda peer: False
+    # Cold: no sweep ran inside the warm TTL, so a miss reads the list (#2000).
+    pool.is_dialogs_fetched = lambda phone: False
     pool.mark_dialogs_fetched = MagicMock()
     pool.report_flood = AsyncMock()
 

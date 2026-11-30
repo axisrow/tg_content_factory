@@ -7,7 +7,7 @@ import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
-from telethon_floodgate import HandledFloodWaitError, TelegramRateLimitedError, run_with_flood_wait
+from telethon_floodgate import HandledFloodWaitError, run_with_flood_wait
 
 from tg_agent.models import Channel, Message, SearchResult
 from tg_agent.search.persistence import SearchPersistence
@@ -68,29 +68,6 @@ class TelegramSearch:
                 )
         return collected, seen
 
-    async def _warm_dialog_cache_if_needed(self, session, phone: str) -> None:
-        cache_ready = False
-        cache_checker = getattr(self._pool, "is_dialogs_fetched", None)
-        if callable(cache_checker):
-            cache_ready = bool(cache_checker(phone))
-        if cache_ready:
-            return
-
-        await run_with_flood_wait(
-            session.warm_dialog_cache(),
-            operation="search_warm_dialog_cache",
-            phone=phone,
-            pool=self._pool,
-            logger_=logger,
-            timeout=30.0,
-        )
-
-        marker = getattr(self._pool, "mark_dialogs_fetched", None)
-        if callable(marker):
-            result = marker(phone)
-            if inspect.isawaitable(result):
-                await result
-
     @staticmethod
     def _error_result(query: str, error: str, flood_wait=None) -> SearchResult:
         """Build an empty SearchResult carrying an error (and optional flood wait)."""
@@ -101,9 +78,9 @@ class TelegramSearch:
         """Yield an adapted (session, phone) for a live search, or an error SearchResult.
 
         Handles the shared prelude (no pool / no available client / transport
-        adaptation / dialog-cache warm-up) and always releases the client on exit.
-        Consumers must check ``isinstance(acquired, SearchResult)`` to detect the
-        error path before using the tuple.
+        adaptation) and always releases the client on exit. Consumers must check
+        ``isinstance(acquired, SearchResult)`` to detect the error path before
+        using the tuple.
         """
         if not self._pool:
             yield self._error_result(query, "Нет подключённых Telegram-аккаунтов.")
@@ -117,35 +94,8 @@ class TelegramSearch:
         session, phone = result
         session = adapt_transport_session(session, disconnect_on_close=False, phone=phone, pool=self._pool)
         try:
-            try:
-                await self._warm_dialog_cache_if_needed(session, phone)
-            except HandledFloodWaitError as exc:
-                # Warm-up flood waits were converted to an error SearchResult by
-                # the per-method try/except before the prelude was extracted; keep
-                # that contract instead of letting the exception escape `async with`.
-                yield self._error_result(query, exc.info.detail, flood_wait=exc.info)
-                return
-            except TelegramRateLimitedError as exc:
-                logger.info(
-                    "Telegram dialog cache warm-up proactively rate-limited "
-                    "(%s, retry in %.1fs) query_hash=%s",
-                    exc.category,
-                    exc.retry_after_sec,
-                    query_log_fields(query)["query_hash"],
-                )
-                yield self._error_result(
-                    query, f"Telegram временно ограничил запросы, повторите через {exc.retry_after_sec:.0f}с."
-                )
-                return
-            except Exception as exc:
-                # Non-flood warm-up failures (RPC/network/timeout) were likewise
-                # caught per-method and returned as an error SearchResult on main.
-                logger.exception(
-                    "Telegram dialog cache warm-up failed query_hash=%s",
-                    query_log_fields(query)["query_hash"],
-                )
-                yield self._error_result(query, f"Ошибка поиска в Telegram: {exc}")
-                return
+            # No dialog-list read before a search (#2000): a search resolves its
+            # targets by username or link, which the session store answers.
             yield session, phone
         finally:
             await self._pool.release_client(phone)
@@ -603,12 +553,15 @@ class TelegramSearch:
                 entity = None
                 if channel_id:
                     try:
-                        entity = await run_with_flood_wait(
-                            session.resolve_entity(PeerChannel(channel_id)),
+                        # The pool's resolver: the dialog list is read only when
+                        # the peer is a real miss, not before every search (#2000).
+                        # No pool means _acquire_search_client yielded an error.
+                        assert self._pool is not None
+                        entity = await self._pool.resolve_entity_with_warm(
+                            session,
+                            phone,
+                            PeerChannel(channel_id),
                             operation="search_in_channel_resolve_entity",
-                            phone=phone,
-                            pool=self._pool,
-                            logger_=logger,
                             timeout=30.0,
                         )
                     except HandledFloodWaitError:

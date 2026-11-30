@@ -419,6 +419,26 @@ async def test_fetch_peer_by_id_verified_miss_on_rpc_error():
 
 
 @pytest.mark.anyio
+async def test_fetch_peer_by_id_keeps_a_server_error_an_error():
+    """A failing request (-500) says nothing about the peer.
+
+    Only the server's "this account cannot see it" answers (400) are a verified
+    miss; a terminal verdict may rest on a miss, never on Telegram's bad hour.
+    """
+    from telethon.errors import RPCError
+    from telethon.errors.rpcerrorlist import RpcCallFailError
+    from telethon.tl.types import PeerChannel
+
+    async def invoke(_request):
+        raise RpcCallFailError(request=None)
+
+    session = TelegramTransportSession(invoke, phone="+7001")
+
+    with pytest.raises(RPCError):
+        await session.fetch_peer_by_id(PeerChannel(999))
+
+
+@pytest.mark.anyio
 async def test_fetch_peer_by_id_skips_non_numeric_and_mute_clients():
     from telethon.tl.types import PeerChannel
 
