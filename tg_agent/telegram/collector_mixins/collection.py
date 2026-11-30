@@ -439,13 +439,15 @@ class CollectionMixin:
         return get_media_type_for(msg)
 
     async def _acquire_collection_client(self: "Collector", channel: Channel, attempted_resolve_phones: set[str]):
-        """Pick a client for `channel`, adapt its session, decide cache-only resolve
-        mode, and warm the PeerChannel dialog cache once per phone.
+        """Pick a client for `channel`, adapt its session, and decide cache-only
+        resolve mode. No dialog-list read here (#2000): the session store answers
+        a known peer offline, and a real miss goes through resolve_entity_with_warm.
 
-        Returns ``(session, phone, resolve_cache_only)`` on success, or
+        Returns ``(session, phone, resolve_cache_only)`` on success — the caller
+        owns the release boundary (``_finalize_collection_pass``) — or
         ``_ACQUIRE_RETRY`` to tell the collection loop to retry (transient flood
-        wait or a dialog-prefetch flood). Raises the collection-unavailability
-        error when no client can be used.
+        wait). Raises the collection-unavailability error when no client can be
+        used.
         """
         channel_id = channel.channel_id
         # An account flooded on username lookups only still collects (#1879):
@@ -533,10 +535,6 @@ class CollectionMixin:
                     mask_phone(phone),
                     backoff_remaining_sec,
                 )
-        # No dialog-list read before resolving (#2000): the session store
-        # answers a known peer offline, and a real miss goes through
-        # resolve_entity_with_warm.
-
         return session, phone, resolve_cache_only
 
     async def _handle_post_collection_flood(

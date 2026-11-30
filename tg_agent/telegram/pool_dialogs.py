@@ -2103,25 +2103,22 @@ class DialogsMixin:
                     reuse_warm_cache=True,
                 )
             except (ValueError, TypeError, asyncio.TimeoutError):
-                entity = None
-
-            # Last resort — resolve by username from DB
-                if entity is None:
-                    channel = await self._db.get_channel_by_channel_id(channel_id)
-                    if channel and channel.username:
-                        entity = await self.run_live_username_resolve(
-                            lambda: session.resolve_entity(channel.username),
-                            operation="get_forum_topics_resolve_username",
-                            phone=phone,
-                            username=str(channel.username),
-                            logger_=logger,
-                            timeout=10.0,
-                        )
-                    else:
-                        raise LookupError(
-                            f"Cannot resolve entity for channel {channel_id}: "
-                            "not in cache and no username in DB"
-                        ) from None
+                # Last resort — resolve by username from DB
+                channel = await self._db.get_channel_by_channel_id(channel_id)
+                if channel and channel.username:
+                    entity = await self.run_live_username_resolve(
+                        lambda: session.resolve_entity(channel.username),
+                        operation="get_forum_topics_resolve_username",
+                        phone=phone,
+                        username=str(channel.username),
+                        logger_=logger,
+                        timeout=10.0,
+                    )
+                else:
+                    raise LookupError(
+                        f"Cannot resolve entity for channel {channel_id}: "
+                        "not in cache and no username in DB"
+                    ) from None
             response = await run_with_flood_wait(
                 session.fetch_forum_topics(entity, limit=100),
                 operation="get_forum_topics_fetch_topics",
