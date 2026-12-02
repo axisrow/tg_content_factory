@@ -1507,11 +1507,14 @@ async def test_failed_passes_gate_blocks_enqueue_after_threshold(tmp_path, monke
         queue = _make_queue(collector, db)
         channel = (await db.get_channels(active_only=True))[0]
         assert channel.id is not None
-        for _ in range(CollectionQueue.FAILED_PASS_SKIP_THRESHOLD):
+        for passes in range(1, CollectionQueue.FAILED_PASS_SKIP_THRESHOLD + 1):
             task_id = await queue.enqueue(channel)
-            await _wait_for_status(db, task_id, "failed")
+            # FAILED is written on every retry pass and the task goes back to PENDING
+            # between them: the pass is over — and the next task can be created —
+            # only once the channel's failed-pass streak has grown.
+            await _wait_for_failed_pass_streak(queue, channel.id, passes)
+            assert (await _get_task(db, task_id)).status == "failed"
 
-        await _wait_for_failed_pass_streak(queue, channel.id, CollectionQueue.FAILED_PASS_SKIP_THRESHOLD)
         assert await queue.enqueue(channel) is None
         await asyncio.sleep(0.25)  # settle: a leaked task would surface as a new call
         expected_calls = CollectionQueue.FAILED_PASS_SKIP_THRESHOLD * CollectionQueue.RETRY_PASS_MAX_ATTEMPTS
