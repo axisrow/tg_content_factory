@@ -15,6 +15,7 @@ from tg_agent.cli.commands.test import (
     Status,
     TelegramLiveFloodDecision,
     TelegramLiveStepSkipError,
+    _abort_tg_live_step,
     _check_account_list,
     _check_channel_list,
     _check_collection_tasks,
@@ -424,3 +425,15 @@ class TestTelegramLiveStepSkipError:
         exc = TelegramLiveStepSkipError("detail msg")
         assert isinstance(exc, RuntimeError)
         assert str(exc) == "detail msg"
+
+    @pytest.mark.anyio
+    async def test_abort_of_a_message_less_skip_names_the_class(self):
+        """A bare ``TelegramLiveStepSkipError()`` aborting a step leaves a
+        reason on the SKIP result: its class name, not an empty string."""
+        state = SimpleNamespace(results=[], pool=MagicMock(), copy_db=MagicMock(), tmp_path=MagicMock())
+        with patch("tg_agent.cli.commands.test._cleanup_telegram", new=AsyncMock()):
+            await _abort_tg_live_step(state, "tg_operation", TelegramLiveStepSkipError())
+        assert len(state.results) == 1
+        result = state.results[0]
+        assert result.status == Status.SKIP
+        assert result.detail == "TelegramLiveStepSkipError"

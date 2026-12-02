@@ -890,7 +890,7 @@ def _skip_remaining_tg_checks(results: list, reason: str, names: list[str]) -> N
 
 
 async def _abort_tg_live_step(state: TelegramLiveCheckState, name: str, exc: BaseException) -> None:
-    state.results.append(CheckResult(name, Status.SKIP, str(exc)))
+    state.results.append(CheckResult(name, Status.SKIP, error_text(exc)))
     await _cleanup_telegram(state.pool, state.copy_db, state.tmp_path, state.results)
 
 
