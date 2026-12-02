@@ -15,6 +15,7 @@ from tg_agent.paths import data_root
 from tg_agent.settings_utils import parse_int_setting
 from tg_agent.telegram.client_pool import ClientPool
 from tg_agent.test_db import resolve_startup_db_path
+from tg_agent.utils.errors import error_text
 from tg_agent.utils.safe_logging import RedactingFormatter
 from tg_shared.auth import TelegramAuth
 
@@ -251,7 +252,7 @@ async def _daemon_relay(config):
         return await RelayConnection.open(endpoint)
     except (RelayError, OSError) as exc:
         raise DaemonRelayUnavailableError(
-            f"Cannot use the running tg-agent daemon ({holder}): {exc}. Restart it: `tg-agent restart`."
+            f"Cannot use the running tg-agent daemon ({holder}): {error_text(exc)}. Restart it: `tg-agent restart`."
         ) from exc
 
 

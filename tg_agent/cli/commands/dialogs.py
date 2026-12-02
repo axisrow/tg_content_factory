@@ -278,7 +278,7 @@ async def _dialogs_topics(args, db, pool) -> None:
         topics = await pool.get_forum_topics(channel_id, prefer=getattr(args, "phone", None) or None)
         from_store = False
     except ForumTopicsError as exc:
-        live_error = str(exc)
+        live_error = error_text(exc)
         topics = await db.get_forum_topics(channel_id)
         from_store = True
     if not topics and live_error is None:

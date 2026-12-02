@@ -1052,7 +1052,7 @@ async def refresh_card_impl(config_path: str, *, all_channels: bool, identifier:
                         delay = (exc.retry_after_sec if isinstance(exc, UsernameResolveRateLimitedError)
                                  else exc.wait_seconds)
                         if delay > TRANSIENT_FLOOD_WAIT_MAX_SEC:
-                            raise _stop_with_unprocessed(index, f"{ch.channel_id} — {exc}") from exc
+                            raise _stop_with_unprocessed(index, f"{ch.channel_id} — {error_text(exc)}") from exc
                         print(f"WAIT: {ch.channel_id} — username resolve budget; retry in {delay:.1f}s", flush=True)
                         await asyncio.sleep(delay + 1)
                     except TelegramRateLimitedError as exc:
@@ -1063,7 +1063,7 @@ async def refresh_card_impl(config_path: str, *, all_channels: bool, identifier:
                         delay = exc.info.wait_seconds if isinstance(exc, HandledFloodWaitError) else exc.retry_after_sec
                         wait_seconds = getattr(exc, "wait_seconds", delay)
                         if wait_seconds > TRANSIENT_FLOOD_WAIT_MAX_SEC:
-                            raise _stop_with_unprocessed(index, f"{ch.channel_id} — {exc}") from exc
+                            raise _stop_with_unprocessed(index, f"{ch.channel_id} — {error_text(exc)}") from exc
                         print(f"WAIT: {ch.channel_id} — retry in {delay:.1f}s", flush=True)
                         await asyncio.sleep(max(0.1, delay) + 1)
             except typer.Exit:
@@ -1076,7 +1076,7 @@ async def refresh_card_impl(config_path: str, *, all_channels: bool, identifier:
                     e,
                     exc_info=True,
                 )
-                print(f"FAILED: {ch.title} ({ch.channel_id}) — {e}; row untouched", flush=True)
+                print(f"FAILED: {ch.title} ({ch.channel_id}) — {error_text(e)}; row untouched", flush=True)
                 failed += 1
                 continue
             if status == "owner_unavailable":
