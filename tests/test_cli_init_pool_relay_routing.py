@@ -25,6 +25,7 @@ from tg_agent.cli.main import main
 from tg_agent.config import AppConfig
 from tg_agent.telegram.relay import (
     RELAY_PROTOCOL,
+    RelayConnection,
     RelayEndpoint,
     relay_endpoint_path,
     serve_pool_relay,
@@ -188,6 +189,24 @@ async def test_a_relay_of_another_version_is_a_hard_error(config, daemon, pool_s
         await runtime.init_pool(config, _db())
 
     assert "tg-agent restart" in excinfo.value.format_message()
+    pool_cls.assert_not_called()
+
+
+async def test_a_relay_that_cannot_be_opened_names_a_message_less_error(config, daemon, pool_spy, monkeypatch):
+    """``RelayConnection.open`` failed with a bare ``OSError()``: the error the
+    CLI shows names its class instead of an empty reason."""
+    pool_cls, _auth_cls, _pool = pool_spy
+    write_endpoint(
+        relay_endpoint_path(config.database.path),
+        RelayEndpoint(port=1, token="x", pid=daemon.pid, protocol=RELAY_PROTOCOL),
+    )
+    monkeypatch.setattr(RelayConnection, "open", AsyncMock(side_effect=OSError()))
+
+    with pytest.raises(runtime.DaemonRelayUnavailableError) as excinfo:
+        await runtime.init_pool(config, _db())
+
+    message = excinfo.value.format_message()
+    assert "Cannot use the running tg-agent daemon" in message and ": OSError." in message
     pool_cls.assert_not_called()
 
 

@@ -27,6 +27,7 @@ from tg_agent.database import Database
 from tg_agent.filters.analyzer import ChannelAnalyzer
 from tg_agent.models import Message, SearchQuery
 from tg_agent.telegram.backends import adapt_transport_session
+from tg_agent.utils.errors import error_text
 
 if TYPE_CHECKING:
     from tg_agent.config import AppConfig
@@ -875,7 +876,7 @@ async def _run_warm_dialog_cache_step(pool: ClientPool) -> CheckResult:
             try:
                 await _handle_live_flood_wait(pool, check_name, exc.info)
             except TelegramLiveStepSkipError as stop_exc:
-                return CheckResult(check_name, Status.SKIP, str(stop_exc))
+                return CheckResult(check_name, Status.SKIP, error_text(stop_exc))
             continue
         except Exception as exc:
             return CheckResult(check_name, Status.FAIL, _format_exception(exc))
@@ -994,7 +995,7 @@ async def _run_tg_resolve_channel_step(state: TelegramLiveCheckState, channels) 
                 )
             )
     except TelegramLiveStepSkipError as exc:
-        state.results.append(CheckResult("tg_resolve_channel", Status.SKIP, str(exc)))
+        state.results.append(CheckResult("tg_resolve_channel", Status.SKIP, error_text(exc)))
         await _cleanup_telegram(state.pool, state.copy_db, state.tmp_path, state.results)
         return False
     except Exception as exc:
@@ -1079,7 +1080,7 @@ async def _run_tg_iter_messages_for_channel(
             try:
                 await _handle_live_flood_wait(pool, "tg_iter_messages", exc.info)
             except TelegramLiveStepSkipError as stop_exc:
-                state.results.append(CheckResult("tg_iter_messages", Status.SKIP, str(stop_exc)))
+                state.results.append(CheckResult("tg_iter_messages", Status.SKIP, error_text(stop_exc)))
                 await _cleanup_telegram(state.pool, state.copy_db, state.tmp_path, state.results)
                 return False
             continue
@@ -1219,7 +1220,7 @@ async def _run_tg_search_quota_step(state: TelegramLiveCheckState) -> bool:
             state.results.append(CheckResult("tg_search_quota", Status.SKIP, window_detail))
             break
     except TelegramLiveStepSkipError as exc:
-        state.results.append(CheckResult("tg_search_quota", Status.SKIP, str(exc)))
+        state.results.append(CheckResult("tg_search_quota", Status.SKIP, error_text(exc)))
         await _cleanup_telegram(state.pool, state.copy_db, state.tmp_path, state.results)
         return False
     except Exception as exc:
@@ -1340,7 +1341,7 @@ def run_impl(config_path: str, action: str) -> None:
             try:
                 config, db = await runtime.init_db(config_path)
             except Exception as exc:
-                check_result = CheckResult("db_init", Status.FAIL, f"Cannot init DB: {exc}")
+                check_result = CheckResult("db_init", Status.FAIL, f"Cannot init DB: {error_text(exc)}")
                 _print_result(check_result)
                 print(
                     "\n--- Test Summary ---\n" "0 passed, 1 failed, 0 skipped (1 total)",

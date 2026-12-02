@@ -26,6 +26,7 @@ from tg_agent.cli.commands.common import (
     cli_error,
     run_async,
 )
+from tg_agent.utils.errors import error_text
 
 logger = logging.getLogger(__name__)
 
@@ -85,7 +86,7 @@ async def _test_escaping(db, config) -> None:
                 print(f"OK — {preview}...")
                 passed += 1
         except Exception as e:
-            print(f"FAIL — exception: {e}")
+            print(f"FAIL — exception: {error_text(e)}")
             failed += 1
 
     await db.delete_agent_thread(thread_id)
@@ -160,7 +161,7 @@ async def _test_tools(db, config) -> None:
                 await db.save_agent_message(thread_id, "assistant", full_text)
 
             except Exception as e:
-                print(f"FAIL — исключение: {e}")
+                print(f"FAIL — исключение: {error_text(e)}")
                 failed += 1
     finally:
         await db.delete_agent_thread(thread_id)

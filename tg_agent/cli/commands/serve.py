@@ -12,6 +12,7 @@ from tg_agent.cli.process_control import (
 )
 from tg_agent.config import load_config
 from tg_agent.security.password_policy import is_strong_password
+from tg_agent.utils.errors import error_text
 
 # Loopback addresses that keep the web panel unreachable from the local
 # network by default. Anything else (0.0.0.0, a LAN IP, ...) is an
@@ -92,7 +93,7 @@ def serve_web(config_path: str, *, web_pass: str | None = None, no_worker: bool 
         ensure_no_sibling_daemon(pid_path, config_path)
         register_current_process(pid_path)
     except RuntimeError as exc:
-        logging.error(str(exc))
+        logging.error(error_text(exc))
         sys.exit(1)
 
     try:

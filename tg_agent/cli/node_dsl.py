@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from tg_agent.models import PipelineNodeType
+from tg_agent.utils.errors import error_text
 
 
 class NodeSpecError(ValueError):
@@ -198,7 +199,7 @@ def _read_bracketed(text: str, pos: int, open_ch: str, close_ch: str) -> tuple[A
                         try:
                             return _parse_relaxed_array(raw), pos
                         except Exception as exc:
-                            raise NodeSpecError(f"Invalid JSON in node spec: {exc}") from exc
+                            raise NodeSpecError(f"Invalid JSON in node spec: {error_text(exc)}") from exc
                     raise NodeSpecError("Invalid JSON in node spec.") from None
         elif text[pos] == '"':
             # Skip quoted strings inside JSON to avoid false bracket matches

@@ -11,6 +11,7 @@ from tg_agent.cli.process_control import (
     unregister_current_process,
 )
 from tg_agent.config import load_config
+from tg_agent.utils.errors import error_text
 
 
 def serve_worker(config_path: str) -> None:
@@ -31,7 +32,7 @@ def serve_worker(config_path: str) -> None:
         ensure_no_sibling_daemon(pid_path, config_path)
         register_current_process(pid_path)
     except RuntimeError as exc:
-        logging.error(str(exc))
+        logging.error(error_text(exc))
         sys.exit(1)
 
     try:

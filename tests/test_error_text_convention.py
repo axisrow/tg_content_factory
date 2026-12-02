@@ -17,6 +17,11 @@ A reason name is a reason keyword (``error=``, ``error_text=``,
 Not seen, by design: a reason passed positionally (``update_item(id, FAILED,
 text, owner)`` — pass ``error=``), and a helper that takes the exception as a
 parameter.
+
+The CLI holds a wider rule: a caught exception is turned into text by
+``error_text`` alone — a line on stdout, a log record, a check result and a
+raised wrapper included. Only a sentinel test reads the message
+(``str(exc) == "no_client"``).
 """
 from __future__ import annotations
 
@@ -295,3 +300,74 @@ def test_raw_cli_lines_names_each_raw_form(body):
 @pytest.mark.parametrize("body", _GREEN_CLI.values(), ids=_GREEN_CLI.keys())
 def test_raw_cli_lines_passes_the_guarded_spelling(body):
     assert _raw_cli_lines(_handler(body)) == []
+
+
+# ---------------------------------------------------------------------------
+# The CLI: every other text made of a caught exception — a line on stdout, a
+# log record, a check result, a raised wrapper, a helper's reason — comes from
+# error_text too
+# ---------------------------------------------------------------------------
+
+
+def _stringified_lines(handler: ast.ExceptHandler) -> list[int]:
+    """Lines of ``handler`` where its exception is turned into text raw:
+    ``str(exc)``, or an f-string with ``{exc}`` in it. A sentinel test —
+    ``str(exc) == "no_client"`` — reads the message and shows nothing."""
+    name = handler.name
+    if name is None:
+        return []
+    compared = {
+        inner
+        for node in ast.walk(handler)
+        if isinstance(node, ast.Compare)
+        for side in (node.left, *node.comparators)
+        for inner in ast.walk(side)
+    }
+    return sorted({
+        node.lineno
+        for node in ast.walk(handler)
+        if (isinstance(node, ast.Call) and _is_str_of(node, name) and node not in compared)
+        or (isinstance(node, ast.JoinedStr) and _interpolates(node, name))
+    })
+
+
+def test_a_cli_handler_shows_a_caught_exception_only_through_error_text():
+    offenders = []
+    for path in sorted(_CLI.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ExceptHandler):
+                offenders += [
+                    f"{path.relative_to(_PACKAGE.parent)}:{line}" for line in _stringified_lines(node)
+                ]
+    assert offenders == [], "a CLI handler shows a caught exception raw: " + ", ".join(offenders)
+
+
+_RAW_TEXT = {
+    "stdout": "print(f'FAILED: {channel_id} — {exc}; row untouched')",
+    "log": "logging.error(str(exc))",
+    "result": "return CheckResult('tg_resolve_channel', Status.SKIP, str(exc))",
+    "wrapper": "raise NodeSpecError(f'Invalid JSON in node spec: {exc}') from exc",
+    "str-in-f-string": "stop(f'{channel_id} — {str(exc)}')",
+}
+
+_SAFE_TEXT = {
+    "helper": "logging.error(error_text(exc))",
+    "helper-in-f-string": "raise NodeSpecError(f'Invalid JSON in node spec: {error_text(exc)}') from exc",
+    "class-name": "print(f'{type(exc).__name__}')",
+    "attribute": "print(f'retry in {exc.retry_after_sec}s')",
+    "lazy-log": "logger.warning('failed: %s', exc)",
+    "object": "report(exc)",
+    "sentinel": "if str(exc) == 'no_client':\n    cli_error(runtime.NO_ACCOUNTS_HINT)",
+    "sentinel-in": "if 'no_client' in str(exc):\n    raise",
+}
+
+
+@pytest.mark.parametrize("body", _RAW_TEXT.values(), ids=_RAW_TEXT.keys())
+def test_stringified_lines_names_each_raw_form(body):
+    assert _stringified_lines(_handler(body)) == [_handler(body).lineno + 1]
+
+
+@pytest.mark.parametrize("body", _SAFE_TEXT.values(), ids=_SAFE_TEXT.keys())
+def test_stringified_lines_passes_the_guarded_spelling(body):
+    assert _stringified_lines(_handler(body)) == []

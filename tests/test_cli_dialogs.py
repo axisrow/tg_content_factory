@@ -286,6 +286,18 @@ def test_cli_dialogs_topics_live_failure_fails_loudly(cli_db, capsys, reason, ne
     assert "No forum topics" not in captured.out
 
 
+def test_cli_dialogs_topics_live_failure_without_a_message_names_the_class(cli_db, capsys):
+    """A failed live read always says why: an exception raised without a message
+    shows its class name, not an empty reason."""
+    pool = _mock_pool()
+    pool.get_forum_topics = AsyncMock(side_effect=ForumTopicsError())
+    with pytest.raises(typer.Exit):
+        _run(_ns(dialogs_action="topics", channel_id=100111), pool, cli_db)
+    captured = capsys.readouterr()
+    assert "ForumTopicsError" in captured.err
+    assert "No forum topics" not in captured.out
+
+
 def test_cli_dialogs_topics_live_failure_still_shows_stored_rows(cli_db, capsys):
     """#1927: live read failed + stored rows → labeled rows on stdout, reason on stderr, exit 1."""
     pool = _mock_pool()

@@ -399,7 +399,7 @@ async def verify_code_impl(
         except Exception as exc:
             print(
                 f"Account {phone} saved, but pool warm-up failed "
-                f"(premium unknown): {exc}"
+                f"(premium unknown): {error_text(exc)}"
             )
 
         print(f"Account {phone} added successfully (primary={is_primary}).")
