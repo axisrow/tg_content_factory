@@ -13,6 +13,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import typer
 from telethon.errors import FloodWaitError
+from telethon.tl.types import PeerChannel
+from telethon.utils import get_peer_id
 from telethon_floodgate import FloodWaitInfo, HandledFloodWaitError, TelegramRpcDeferredError
 
 from tests.helpers import cli_ns
@@ -830,9 +832,11 @@ class TestCliExportHistory:
 
         pool, client = _mock_pool()
         pool._auth = TelegramAuth(12345, "fakehash")
-        client.get_entity = AsyncMock(return_value=SimpleNamespace(id=1))
-        client.get_input_entity = AsyncMock(return_value=SimpleNamespace(id=1))
-        client.get_peer_id = AsyncMock(return_value=-100777)
+        # Telethon's own marking turns the peer into the dialog id (-100<bare>).
+        peer = PeerChannel(777)
+        client.get_entity = AsyncMock(return_value=peer)
+        client.get_input_entity = AsyncMock(return_value=peer)
+        client.get_peer_id = AsyncMock(side_effect=get_peer_id)
         messages = [
             SimpleNamespace(
                 id=i, sender_id=42, out=False,
@@ -859,16 +863,16 @@ class TestCliExportHistory:
         client.iter_messages = MagicMock(side_effect=_iter_messages)
         return pool, offsets
 
-    def _export(self, pool, cli_db, out, limit=None):
+    def _export(self, pool, cli_db, out, limit=None, chat="@ch"):
         _run_cli("export-history", pool, cli_db, {
-            "phone": _PHONE, "chat_ids": "@ch", "output": str(out),
+            "phone": _PHONE, "chat_ids": chat, "output": str(out),
             "limit": limit, "offset_date": None, "resume": True,
         })
 
     @staticmethod
     def _exported_ids(out):
         chats = json.loads(out.read_text(encoding="utf-8"))["chats"]
-        return [record["id"] for record in chats["-100777"]["messages"]]
+        return [record["id"] for record in chats["-1000000000777"]["messages"]]
 
     def test_each_page_is_read_once(self, cli_db, tmp_path, capsys):
         """130 messages are two reads and 130 rows. The walk used to page from
@@ -892,6 +896,18 @@ class TestCliExportHistory:
 
         assert offsets == [0, 151]
         assert self._exported_ids(out) == list(range(250, 140, -1))
+
+    def test_resume_of_the_bare_id_reads_no_page(self, cli_db, tmp_path, capsys):
+        """#2081: the read answers the marked id, and that is the file's key;
+        the bare id that was asked for finds it without a page."""
+        pool, offsets = self._pool_over_history(3)
+        out = tmp_path / "resumed.json"
+
+        self._export(pool, cli_db, out, chat="777")
+        self._export(pool, cli_db, out, chat="777")
+
+        assert offsets == [0]
+        assert "skipped 1 (already exported), 0 messages" in capsys.readouterr().out
 
     def test_blocking_flood_on_a_later_page_fails_the_export(self, cli_db, tmp_path, capsys):
         """A 68 s FloodWait ends the export with exit 1 after the refused
