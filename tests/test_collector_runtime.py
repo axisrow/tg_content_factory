@@ -512,3 +512,100 @@ async def test_lookup_flood_on_every_account_defers_a_channel_without_a_key(
     # The retry waits for the earliest lookup flood to end (an hour here).
     assert exc_info.value.retry_after_sec > 3000
     assert [call for client in clients for call in _username_lookups(client)] == []
+
+
+@pytest.mark.anyio
+async def test_sustained_history_cap_delays_collection_without_dropping_it(
+    db, real_pool_harness_factory, monkeypatch
+):
+    """#2005: a pass under a full sustained history hour still completes.
+
+    Cap of two history ops per account-hour, one of which the connect-time
+    fetch_me already spends: the first pass takes the last slot and collects
+    message 11; the second pass waits out the sustained defer (a fake
+    sleep advancing the gate clock) and still collects message 12 — delayed,
+    never refused, nothing dropped.  Before the fix the second pass raised
+    TelegramRateLimitedError (task defer = skip).
+    """
+    from dataclasses import replace
+
+    from telethon_floodgate import TelegramRateLimitGate
+
+    from tests.helpers import AsyncIterEmpty
+    from tg_agent.telegram.backends import TelegramTransportSession
+    from tg_agent.telegram.client_pool import (
+        HISTORY_BURST_DEFER_BOUND_SEC,
+        HISTORY_CALIBRATED_SPEC,
+    )
+
+    await db.add_channel(Channel(channel_id=123, title="Ch", username="ch"))
+    channel = (await db.get_channels())[0]
+
+    # Pages are keyed by min_id: the cross-channel precheck samples with no
+    # min_id (served nothing), the first incremental pass streams from 0
+    # (message 11), the post-wait pass streams from 11 (message 12).
+    def _iter_factory(*args, **kwargs):
+        min_id = kwargs.get("min_id")
+        if min_id is None:
+            return AsyncIterEmpty()
+        if min_id < 11:
+            return AsyncIterMessages([_message(11)])
+        return AsyncIterMessages([_message(12)])
+
+    class _GateClock:
+        def __init__(self) -> None:
+            self.now = 1000.0
+
+        def __call__(self) -> float:
+            return self.now
+
+    clock = _GateClock()
+    delays: list[float] = []
+
+    async def _advancing_sleep(delay: float) -> None:
+        delays.append(delay)
+        clock.now += delay
+
+    harness = real_pool_harness_factory()
+    harness.queue_cli_client(
+        phone="+7001",
+        client=FakeCliTelethonClient(
+            entity_resolver=lambda _peer: _resolved_channel_entity(123, "ch"),
+            iter_messages_factory=_iter_factory,
+        ),
+    )
+    # Patch BEFORE account init: sessions created at connect-time capture the
+    # sleeper in their constructor, and a session with the real asyncio.sleep
+    # would spend wall-clock minutes inside the sustained wait.
+    monkeypatch.setattr(TelegramTransportSession, "gate_wait_sleep", _advancing_sleep)
+    await harness.add_account("+7001", session_string="session-a", is_primary=True)
+    await harness.initialize_connected_accounts()
+
+    gate = TelegramRateLimitGate(
+        category_limits={
+            "history": replace(
+                HISTORY_CALIBRATED_SPEC, sustained_max_calls=2, sustained_window_sec=3600.0
+            )
+        },
+        time_func=clock,
+        jitter_func=lambda low, high: 0.0,
+    )
+    harness.pool._rate_limit_gate = gate
+    harness.pool._history_sustained_defer_bound_sec = HISTORY_BURST_DEFER_BOUND_SEC
+
+    collector = Collector(harness.pool, db, SchedulerConfig())
+    got1 = await collector.collect_single_channel(channel)
+    assert got1 == 1
+    assert delays == [], "an open hour window never waits"
+
+    # Fresh row: the first pass advanced last_collected_id to 11 in the DB.
+    channel = (await db.get_channels())[0]
+    got2 = await collector.collect_single_channel(channel)
+    assert got2 == 1
+    assert delays, "the sustained hit must delay the second pass, not skip it"
+    assert sum(delays) >= 3600.0, "the wait covers the sustained hour"
+
+    stored = await db.repos.messages.get_messages_by_channel_message_ids(
+        [(123, 11), (123, 12)]
+    )
+    assert {msg.message_id for msg in stored} == {11, 12}, "no request is dropped"

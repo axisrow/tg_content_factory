@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+from dataclasses import replace
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -36,7 +38,7 @@ from telethon_floodgate import (
 )
 
 from tg_agent.telegram.backends import TelegramTransportSession
-from tg_agent.telegram.client_pool import HISTORY_CALIBRATED_SPEC
+from tg_agent.telegram.client_pool import HISTORY_BURST_DEFER_BOUND_SEC, HISTORY_CALIBRATED_SPEC
 from tg_agent.telegram.outgoing_ceiling import OutgoingRateCeiling
 
 
@@ -540,29 +542,203 @@ def test_history_calibration_stops_a_collector_burst_before_telegram() -> None:
     assert gate.try_acquire("+7001", "history") == 0.0
 
 
-def test_history_hour_is_not_capped_by_the_resolve_sustained_tier() -> None:
-    """#1991: the calibrated burst guards a history call; the hour does not.
+def test_history_hour_is_capped_between_the_healthy_night_and_the_storm() -> None:
+    """#2005 revises #1991: the sustained hour prices history reads again.
 
-    Every gate bucket inherits the username-resolve sustained tier of the
-    package (60 calls an hour, floodgate #26). At the calibrated pace that is
-    one minute of collection and 59 minutes of refusal per account: 246-248
-    runs an hour for four accounts in the daemon log of 2026-11-26..28, each
-    account one fetch a minute. The pool's history spec turns the tier off.
+    Log-derived calibration (daemon app.log, per-account ``Collecting
+    channel`` lines — one history gate slot each):
+      - healthy nights after the #2008 rotation (30.11..02.12) run 25-900 ops
+        per account-hour; the single busiest healthy hour on record is 1243
+        (30.11 10:00, one recovery catch-up);
+      - the 28-29.11 stale-queue storms sustained 2800+ ADMITTED ops per
+        account-hour for 10-15 hours (demand 3400-4000/hour, burst ceiling
+        2880) and drove an account into Telegram FloodWait, then the local
+        breaker, for hours.
+    1500/hour keeps ~20% headroom over that busiest healthy hour and halves
+    the storm pace.  The burst stays the #1418 calibration.
     """
     from tg_agent.telegram.client_pool import ClientPool
 
     clock = _Clock()
     gate = TelegramRateLimitGate(
-        category_limits={"history": HISTORY_CALIBRATED_SPEC}, time_func=clock
+        category_limits={"history": HISTORY_CALIBRATED_SPEC},
+        time_func=clock,
+        jitter_func=lambda low, high: 0.0,
     )
-    for _ in range(75):  # 75 windows x 30 s = 37.5 simulated minutes, 1800 calls
-        for _ in range(HISTORY_CALIBRATED_SPEC.max_calls):
-            assert gate.try_acquire("+7001", "history") == 0.0
-        clock.now += HISTORY_CALIBRATED_SPEC.window_sec
+    # A healthy night at its observed worst: 1243 ops spread evenly across
+    # the hour (2.9s spacing fits the 24/30s burst) all pass.
+    for _ in range(1243):
+        assert gate.try_acquire("+7001", "history") == 0.0
+        clock.now += 2.9
 
-    # The pool's own gate is built from that spec.
+    # A storm-shaped phone: 1500 ops at the 1.3s collector cadence fill the
+    # hour exactly; the next one defers sustained-scale, not burst-scale.
+    clock2 = _Clock()
+    gate2 = TelegramRateLimitGate(
+        category_limits={"history": HISTORY_CALIBRATED_SPEC},
+        time_func=clock2,
+        jitter_func=lambda low, high: 0.0,
+    )
+    for _ in range(1500):
+        assert gate2.try_acquire("+7002", "history") == 0.0
+        clock2.now += 1.3
+    deferred = gate2.try_acquire("+7002", "history")
+    assert deferred > HISTORY_BURST_DEFER_BOUND_SEC
+    assert deferred > HISTORY_CALIBRATED_SPEC.window_sec
+
+    # The pool's own gate is built from that spec: sustained 1500/3600,
+    # burst untouched at the #1418 24/30s.
     pool_gate = ClientPool(MagicMock(api_id=1, api_hash="h"), MagicMock())._rate_limit_gate
-    assert pool_gate._limiters["history"]._sustained_calls is None
+    assert pool_gate._limiters["history"]._sustained_max_calls == 1500
+    assert pool_gate._limiters["history"]._sustained_window_sec == 3600.0
+    assert pool_gate._limiters["history"]._max_calls == HISTORY_CALIBRATED_SPEC.max_calls
+    # The session reads the burst-scale bound off the pool.
+    assert pool_gate is not None
+
+
+class _GatePool:
+    """Pool stub carrying a real gate and the #2005 sustained-defer bound."""
+
+    def __init__(self, gate: TelegramRateLimitGate, bound: float) -> None:
+        self._rate_limit_gate = gate
+        self._history_sustained_defer_bound_sec = bound
+
+
+class _InvokeCounter:
+    """Callable client double counting every request that reached it."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def __call__(self, request):
+        async def _result():
+            self.calls += 1
+            return "ok"
+
+        return _result()
+
+
+class _ClockAdvancingSleep:
+    """Test sleeper for gate waits: records the delay and advances the gate clock."""
+
+    def __init__(self, clock: _Clock) -> None:
+        self.clock = clock
+        self.delays: list[float] = []
+
+    async def __call__(self, delay: float) -> None:
+        self.delays.append(delay)
+        self.clock.now += delay
+
+
+@pytest.mark.asyncio
+async def test_history_sustained_cap_delays_the_request_instead_of_refusing(caplog) -> None:
+    """#2005 acceptance: a history request under a full sustained hour WAITS.
+
+    Two ops spend the low cap (2/hour); the third must not raise the way the
+    #1418 burst refusal does — it sleeps out the sustained defer and then the
+    RPC runs.  The wait names itself in the log (per #2004 nothing blocks
+    silently).  Without the fix the third call raises TelegramRateLimitedError.
+    """
+    clock = _Clock()
+    gate = TelegramRateLimitGate(
+        category_limits={
+            "history": replace(
+                HISTORY_CALIBRATED_SPEC, sustained_max_calls=2, sustained_window_sec=3600.0
+            )
+        },
+        time_func=clock,
+        jitter_func=lambda low, high: 0.0,
+    )
+    pool = _GatePool(gate, HISTORY_BURST_DEFER_BOUND_SEC)
+    sleep = _ClockAdvancingSleep(clock)
+    client = _InvokeCounter()
+    session = TelegramTransportSession(
+        client, phone="+7005", pool=pool, gate_wait_sleep=sleep
+    )
+
+    request = _history_request(page=1)
+    assert await session.invoke_request(request) == "ok"
+    assert await session.invoke_request(request) == "ok"
+    assert client.calls == 2
+    assert sleep.delays == [], "an open hour window never waits"
+
+    with caplog.at_level(logging.INFO, logger="tg_agent.telegram.backends"):
+        assert await session.invoke_request(request) == "ok"
+    assert client.calls == 3, "the delayed request must still reach Telegram"
+    assert sleep.delays, "the sustained hit must delay, not skip"
+    # Chunked at the package acquire sleep cap; the total covers the hour.
+    assert sleep.delays[0] == TelegramRateLimitGate.ACQUIRE_SLEEP_CAP_SEC
+    assert sum(sleep.delays) >= 3600.0
+    assert any(
+        "sustained history hour" in record.getMessage() for record in caplog.records
+    )
+
+
+@pytest.mark.asyncio
+async def test_history_burst_scale_defers_still_refuse_under_a_sustained_cap() -> None:
+    """The #1418 burst refusal is untouched: only sustained-scale defers wait.
+
+    With the sustained hour wide (100) the 25th rapid call hits the 24/30s
+    burst — a burst-scale defer (< bound) must still raise so the collector
+    keeps its calibrated task-defer behavior; it must not wait inside the
+    gate (#2005 waits only when the hour is the tier that refused).
+    """
+    clock = _Clock()
+    gate = TelegramRateLimitGate(
+        category_limits={
+            "history": replace(
+                HISTORY_CALIBRATED_SPEC, sustained_max_calls=100, sustained_window_sec=3600.0
+            )
+        },
+        time_func=clock,
+        jitter_func=lambda low, high: 0.0,
+    )
+    pool = _GatePool(gate, HISTORY_BURST_DEFER_BOUND_SEC)
+    sleep = _ClockAdvancingSleep(clock)
+    client = _InvokeCounter()
+    session = TelegramTransportSession(
+        client, phone="+7006", pool=pool, gate_wait_sleep=sleep
+    )
+
+    request = _history_request(page=1)
+    for _ in range(HISTORY_CALIBRATED_SPEC.max_calls):
+        assert await session.invoke_request(request) == "ok"
+    with pytest.raises(TelegramRateLimitedError):
+        await session.invoke_request(request)
+    assert client.calls == HISTORY_CALIBRATED_SPEC.max_calls
+    assert sleep.delays == [], "a burst-scale defer must not wait"
+
+
+@pytest.mark.asyncio
+async def test_history_without_a_sustained_tier_never_waits() -> None:
+    """#1991's shape stays available: cap=None means the old no-hour behavior.
+
+    The wait path exists only when the tier is configured — a spec without
+    sustained fields admits every burst-fitting call and never sleeps (#2005
+    changes the shipped default, not the mechanism's reach).
+    """
+    clock = _Clock()
+    gate = TelegramRateLimitGate(
+        category_limits={
+            "history": replace(
+                HISTORY_CALIBRATED_SPEC, sustained_max_calls=None, sustained_window_sec=None
+            )
+        },
+        time_func=clock,
+        jitter_func=lambda low, high: 0.0,
+    )
+    pool = _GatePool(gate, HISTORY_BURST_DEFER_BOUND_SEC)
+    sleep = _ClockAdvancingSleep(clock)
+    client = _InvokeCounter()
+    session = TelegramTransportSession(
+        client, phone="+7007", pool=pool, gate_wait_sleep=sleep
+    )
+
+    request = _history_request(page=1)
+    for _ in range(HISTORY_CALIBRATED_SPEC.max_calls):
+        assert await session.invoke_request(request) == "ok"
+    assert client.calls == HISTORY_CALIBRATED_SPEC.max_calls
+    assert sleep.delays == []
 
 
 # --- physical page accounting across supported read iterators (#1827) -------

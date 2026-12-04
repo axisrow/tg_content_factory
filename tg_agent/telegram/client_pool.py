@@ -112,17 +112,34 @@ logger = logging.getLogger(__name__)
 # larger sample.  Keep in sync with the package default; drop the override
 # once a released telethon-floodgate ships this value (#1418).
 #
-# No sustained hour (#1991): the burst above is the calibrated guard of a
-# history call.  Every gate bucket also inherits the package's sustained
-# tier — 60 calls an hour, the username-resolve calibration (floodgate #26) —
-# which at this pace is one minute of collection and 59 minutes of refusal
-# per account.  The daemon log of 2026-11-26..28 shows exactly that: 246-248
-# runs an hour for four accounts and about 10,000 refusals an hour.  Turning
-# the tier off leaves history with what #1418 calibrated; the two deep floods
-# on record were username resolves, not history reads.
+# Sustained hour, log-derived (#2005 revises #1991).  The unit is one
+# "Collecting channel" daemon-log line per account per hour — exactly one
+# history gate slot.  From data/app.log:
+#   - healthy nights after the #2008 rotation (30.11..02.12) run 25-900 ops
+#     per account-hour; the single busiest healthy hour on record is 1243
+#     (30.11 10:00, one recovery catch-up);
+#   - the 28-29.11 stale-queue storms sustained 2800+ ADMITTED ops per
+#     account-hour for 10-15 hours (demand 3400-4000/hour against the 2880
+#     burst ceiling; the 29.11 evening alone carried 289,884 runs) and drove
+#     one account into Telegram FloodWait, then the local breaker, for hours.
+# 1500/hour keeps ~20% headroom over that busiest healthy hour and halves
+# the storm pace.  Hitting it delays the caller (wait), never skips — see
+# ``await_history_sustained_slot``.  Cost at this cap: a healthy night —
+# including a ~400k-message deep catch-up at ~450 channel runs/hour — pays
+# nothing (demand < cap); a repeat storm is stretched from ~2800 to 1500
+# ops/hour (~1.9x on the storm's own pace).
 HISTORY_CALIBRATED_SPEC = RateLimitSpec(
-    max_calls=24, window_sec=30.0, sustained_max_calls=None, sustained_window_sec=None
+    max_calls=24,
+    window_sec=30.0,
+    sustained_max_calls=1500,
+    sustained_window_sec=3600.0,
 )
+
+# The largest defer a burst-scale refusal can produce (window + the derived
+# 5% anti-lockstep jitter; this project's gate runs without flood backoff, so
+# nothing scales the burst defer past it).  A longer defer is the sustained
+# tier talking (#2005): those wait instead of refusing.
+HISTORY_BURST_DEFER_BOUND_SEC = HISTORY_CALIBRATED_SPEC.window_sec * 1.1
 
 # Process-wide outgoing ceiling (#1417).  The per-account
 # gate buckets above are independent, so N accounts can fire N synchronized
@@ -279,6 +296,11 @@ class ClientPool(
         self._rate_limit_gate = TelegramRateLimitGate(
             category_limits={"history": HISTORY_CALIBRATED_SPEC, "default": DEFAULT_CALIBRATED_SPEC},
         )
+        # Sustained-scale threshold for the history bucket (#2005): defers
+        # longer than this wait instead of refusing (see backends.py
+        # await_history_sustained_slot). A plain attribute so unbound pools
+        # and test doubles degrade to the raise-only behavior.
+        self._history_sustained_defer_bound_sec = HISTORY_BURST_DEFER_BOUND_SEC
         # Reactive counterpart to the gate (#1330/#1368): the gate paces calls
         # against guessed limits, the breaker stops an (operation, phone) pair
         # that Telegram is already flood-waiting instead of hammering on.

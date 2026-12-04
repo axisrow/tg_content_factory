@@ -4,7 +4,7 @@ import asyncio
 import inspect
 import logging
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -354,6 +354,12 @@ class _GatedMessageIterator:
 class TelegramTransportSession:
     """Thin operation adapter that keeps raw Telethon calls inside backend code."""
 
+    # Class-level sleeper for the #2005 sustained-history wait so harness
+    # tests can retarget it for every session at once; an explicit
+    # ``gate_wait_sleep`` kwarg wins per instance (the OutgoingRateCeiling
+    # ``sleep_func`` precedent).
+    gate_wait_sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
+
     def __init__(
         self,
         client: Any,
@@ -363,6 +369,7 @@ class TelegramTransportSession:
         pool: Any | None = None,
         logger_: logging.Logger | None = None,
         report_flood_wait: bool = True,
+        gate_wait_sleep: Callable[[float], Awaitable[None]] | None = None,
     ):
         self._client = client
         self._disconnect_on_close = disconnect_on_close
@@ -370,6 +377,9 @@ class TelegramTransportSession:
         self._pool = pool
         self._logger = logger_ or logger
         self._report_flood_wait = report_flood_wait
+        # Class-attr access (not self.) so a test patching the class attribute
+        # with a plain function stays a plain function, not a bound method.
+        self._gate_wait_sleep = gate_wait_sleep or type(self).gate_wait_sleep
         bind_rpc_guard(client, pool, phone)
 
     @property
@@ -391,6 +401,7 @@ class TelegramTransportSession:
             pool=pool,
             logger_=logger_ or self._logger,
             report_flood_wait=report_flood_wait,
+            gate_wait_sleep=self._gate_wait_sleep,
         )
 
     async def _handled_flood(
@@ -466,6 +477,79 @@ class TelegramTransportSession:
             logger_=self._logger,
         )
 
+    def _resolve_gate_category(self, operation: str, explicit: str | None) -> str | None:
+        """The category a gate reservation would price this operation under.
+
+        Same resolution order as ``_reserve_gate_slot``: explicit argument ->
+        the access-layer gap table -> the floodgate table. ``None`` when no
+        gate is bound (unbound sessions and test-double pools are no-op safe).
+        """
+        gate = getattr(self._pool, "_rate_limit_gate", None)
+        if not isinstance(gate, TelegramRateLimitGate):
+            return None
+        return explicit or _GATE_OPERATION_CATEGORIES.get(operation) or gate.category_for(operation)
+
+    async def await_history_sustained_slot(
+        self,
+        *,
+        operation: str = "telegram_stream_messages",
+        category: str | None = None,
+        cancel_event: Any = None,
+    ) -> None:
+        """Delay the caller while the phone's sustained history hour is full (#2005).
+
+        The sustained tier of the ``history`` bucket prices the whole hour
+        (1500 ops, log-derived — see ``HISTORY_CALIBRATED_SPEC``).  When it is
+        full the caller WAITS for a slot instead of being refused: collection
+        continues, just slower, and no request is dropped.  Burst-scale defers
+        (the #1418 24/30s calibration) return immediately — refusing those and
+        letting the collector defer the task stays the designed behavior; a
+        defer longer than the pool's ``_history_sustained_defer_bound_sec``
+        can only be the sustained tier (the honest defer is the wider tier's,
+        floodgate ``_peek_retry``).
+
+        The wait only peeks (``peek_batch`` records nothing): the caller's own
+        ``_reserve_gate_slot`` spends the slot once the wait ends, so waiting
+        burns no budget anywhere.  Chunks keep ``reset()``/cancellation
+        responsive, mirroring the package's ``acquire`` sleep cap.
+        """
+        if self._pool is None or self._phone is None:
+            return
+        if self._resolve_gate_category(operation, category) != "history":
+            return
+        gate = getattr(self._pool, "_rate_limit_gate", None)
+        bound = getattr(self._pool, "_history_sustained_defer_bound_sec", None)
+        if not isinstance(gate, TelegramRateLimitGate):
+            return
+        # The attribute is plain float on the project's pool; anything else
+        # (a MagicMock auto-attribute in tests, garbage) means "not bound" —
+        # degrade to the raise-only behavior.
+        if not isinstance(bound, (int, float)) or isinstance(bound, bool):
+            return
+        retry = gate.peek_batch(self._phone, [("history", None)])
+        if retry <= bound:
+            return
+        self._logger.info(
+            "%s: sustained history hour on %s is full; waiting %.0fs for a slot "
+            "instead of refusing (#2005)",
+            operation,
+            self._phone,
+            retry,
+        )
+        # Once the sustained tier is the one that refused, the wait runs until
+        # the slot actually opens — the tail of the defer can dip below the
+        # bound while the hour is still full, and raising then would skip the
+        # very request this exists to delay.
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                return
+            retry = gate.peek_batch(self._phone, [("history", None)])
+            if retry <= 0.0:
+                return
+            await self._gate_wait_sleep(
+                min(retry, TelegramRateLimitGate.ACQUIRE_SLEEP_CAP_SEC)
+            )
+
     async def _run(self, operation: str, awaitable: Any, **kwargs: Any) -> Any:
         with rpc_operation(operation) as current:
             current.tracked = current.tracked or has_rpc_guard(self._client)
@@ -497,6 +581,9 @@ class TelegramTransportSession:
                 self._check_flood_breaker(operation)
             await self._check_family_flood(operation)
             if not gate_reserved:
+                # #2005: a full sustained history hour delays the caller here,
+                # before the reservation — raise-only burst behavior is intact.
+                await self.await_history_sustained_slot(operation=operation, category=gate_category)
                 self._reserve_gate_slot(operation, category=gate_category, peer=gate_peer)
         except BaseException:
             close = getattr(awaitable, "close", None)
@@ -554,6 +641,8 @@ class TelegramTransportSession:
             await self._await_outgoing_ceiling()
             self._check_flood_breaker(operation)
             await self._check_family_flood(operation)
+            # #2005: same sustained-hour wait as _run, before the reservation.
+            await self.await_history_sustained_slot(operation=operation)
             self._reserve_gate_slot(operation)
         except BaseException:
             close = getattr(iterator, "aclose", None)
