@@ -420,6 +420,28 @@ class TestSettingsExitCodes:
             asyncio.run(filter_criteria_impl("config.yaml", min_uniqueness=150.0))
         assert capsys.readouterr().out == ""
 
+    @pytest.mark.parametrize(
+        ("key", "value", "fragment"),
+        [
+            # A typo read as ``false`` lifted the pause (#2050).
+            ("collection_queue_paused", "ture", "Invalid value 'ture' for collection_queue_paused"),
+            # A raw 0 was stored and became a pass every second (#2051).
+            ("collect_interval_minutes", "0", "Invalid value '0' for collect_interval_minutes"),
+            ("warm_dialogs_interval_minutes", "abc", "Invalid value 'abc' for warm_dialogs_interval_minutes"),
+        ],
+    )
+    def test_set_refuses_a_value_the_runtime_cannot_honor(self, key, value, fragment, capsys):
+        from tg_agent.cli.commands.settings import set_impl
+
+        init_db = AsyncMock()
+        with (
+            patch("tg_agent.cli.commands.settings.runtime.init_db", new=init_db),
+            pytest.raises(typer.Exit) as excinfo,
+        ):
+            asyncio.run(set_impl("config.yaml", key=key, value=value))
+        _assert_exit(excinfo, capsys, fragment)
+        init_db.assert_not_awaited()  # refused before the database is opened
+
 
 class TestProviderExitCodes:
     def test_add_unknown_provider(self, cli_env, capsys):

@@ -182,6 +182,24 @@ def run_async(coro: Coroutine[Any, Any, _T]) -> _T:
     return active(coro)
 
 
+_TRUE_SPELLINGS = {"1", "true", "yes", "on"}
+_FALSE_SPELLINGS = {"0", "false", "no", "off"}
+
+
+def parse_bool(value: str) -> bool | None:
+    """``True``/``False`` for a recognized boolean spelling, ``None`` for anything else.
+
+    The caller refuses ``None`` instead of reading an unknown value as ``False``:
+    ``settings set collection_queue_paused ture`` lifted the pause that way (#2050).
+    """
+    normalized = value.lower()
+    if normalized in _TRUE_SPELLINGS:
+        return True
+    if normalized in _FALSE_SPELLINGS:
+        return False
+    return None
+
+
 def cli_error(message: str, *, code: int = 1) -> NoReturn:
     """Report a failed command: *message* to stderr, non-zero exit (#1486).
 

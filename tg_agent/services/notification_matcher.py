@@ -7,7 +7,7 @@ from typing import Protocol
 
 import regex
 
-from tg_agent.models import Channel, Message, SearchQuery
+from tg_agent.models import Channel, Message, SearchQuery, exclusion_matches
 from tg_agent.parsers import bare_channel_id
 from tg_agent.telegram.notifier import Notifier
 from tg_agent.utils.search_query_chat_filter import chat_filter_matches_message
@@ -42,8 +42,9 @@ def message_matches_query(sq: SearchQuery, msg: Message, channels: list[Channel]
     """True if *msg* matches notification query *sq*.
 
     Shared by the live matcher and the dry-run preview so both use the exact same
-    semantics (regex via a timeout-guarded ``regex.search``, plain via substring)
-    instead of diverging (audit #838/3 keys off this predicate).
+    semantics (regex via a timeout-guarded ``regex.search``, plain via substring,
+    exclusions via ``exclusion_matches`` — the rule the saved-query search applies
+    in SQL too, #2047) instead of diverging (audit #838/3 keys off this predicate).
     """
     if not msg.text:
         return False
@@ -51,7 +52,7 @@ def message_matches_query(sq: SearchQuery, msg: Message, channels: list[Channel]
         return False
     if sq.max_length is not None and len(msg.text) >= sq.max_length:
         return False
-    if any(p.lower() in msg.text.lower() for p in sq.exclude_patterns_list):
+    if exclusion_matches(msg.text, sq.exclude_patterns_list):
         return False
     if sq.is_regex:
         try:

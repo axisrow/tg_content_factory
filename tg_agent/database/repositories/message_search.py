@@ -558,12 +558,11 @@ class MessageSearchMixin:
         if sq.max_length is not None:
             conditions.append("LENGTH(m.text) < ?")
             params.append(sq.max_length)
-        for pat in sq.exclude_patterns_list:
-            stripped = pat.rstrip("*")
-            if not stripped:
-                continue
-            conditions.append("m.text NOT LIKE ?")
-            params.append(f"%{stripped}%")
+        if sq.exclude_patterns_list:
+            # One rule with the notification matcher (#2047). A LIKE here read `_`
+            # and `%` as wildcards and folded case for ASCII only.
+            conditions.append("NOT sq_excluded(m.text, ?)")
+            params.append(sq.exclude_patterns)
         chat_filter = parse_chat_filter(sq.chat_filter)
         if chat_filter.has_filter:
             chat_parts = []

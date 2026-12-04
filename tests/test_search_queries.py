@@ -6,6 +6,7 @@ import pytest
 
 from tg_agent.database.bundles import SearchQueryBundle
 from tg_agent.models import Channel, Message, SearchQuery
+from tg_agent.services.notification_matcher import message_matches_query
 from tg_agent.services.search_query_service import SearchQueryService
 
 
@@ -107,7 +108,7 @@ async def test_get_with_stats_from_fts(svc, bundle, db):
 @pytest.mark.anyio
 async def test_get_last_recorded_at_all(bundle):
     repo = bundle.search_queries
-    sq = SearchQuery(query="test")
+    sq = SearchQuery(query="test", interval_minutes=60)
     sq_id = await repo.add(sq)
     await repo.record_stat(sq_id, 5)
 
@@ -133,7 +134,7 @@ async def test_fts_daily_stats_groups_by_day(bundle, db):
         msg = Message(channel_id=200, message_id=i + 1, text=text, date=dt)
         await db.repos.messages.insert_message(msg)
 
-    sq = SearchQuery(query="alpha")
+    sq = SearchQuery(query="alpha", interval_minutes=60)
     sq_id = await bundle.add(sq)
     sq = await bundle.get_by_id(sq_id)
     stats = await bundle.get_fts_daily_stats_for_query(sq, days=30)
@@ -207,7 +208,7 @@ async def test_fts_daily_stats_day_boundary(bundle, db):
         msg = Message(channel_id=200, message_id=i + 1, text=text, date=dt)
         await db.repos.messages.insert_message(msg)
 
-    sq = SearchQuery(query="alpha")
+    sq = SearchQuery(query="alpha", interval_minutes=60)
     sq_id = await bundle.add(sq)
     sq = await bundle.get_by_id(sq_id)
 
@@ -232,7 +233,7 @@ async def test_fts_boolean_query(bundle, db):
             "ремонт велосипеда",
         ],
     )
-    sq = SearchQuery(query="(байк OR мотобайк OR скутер) AND (аренда OR снять)", is_fts=True)
+    sq = SearchQuery(query="(байк OR мотобайк OR скутер) AND (аренда OR снять)", is_fts=True, interval_minutes=60)
     sq_id = await bundle.add(sq)
     sq = await bundle.get_by_id(sq_id)
     count = await bundle.count_fts_matches_for_query(sq)
@@ -251,12 +252,47 @@ async def test_exclude_patterns(bundle, db):
             "аренда байка нормальное объявление",
         ],
     )
-    sq = SearchQuery(query="аренда", exclude_patterns="СПАМ\nреклама")
+    sq = SearchQuery(query="аренда", exclude_patterns="СПАМ\nреклама", interval_minutes=60)
     sq_id = await bundle.add(sq)
     sq = await bundle.get_by_id(sq_id)
     count = await bundle.count_fts_matches_for_query(sq)
     # "СПАМ реклама" message excluded (contains both patterns, but one is enough)
     assert count == 2
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("texts", "exclude", "kept"),
+    [
+        # LIKE read the underscore as "any character" (#2047).
+        (["release build_prod ready", "release build-prod ready"], "build_prod", ["release build-prod ready"]),
+        (["gain 100%", "gain 100 percent"], "100%", ["gain 100 percent"]),
+        # LIKE folds case for ASCII only.
+        (["Спам здесь", "чисто"], "спам", ["чисто"]),
+        (["SPAM here", "clean"], "spam", ["clean"]),
+        # A pattern is a literal: the search used to strip a trailing star.
+        (["ad* literal", "an ad", "clean"], "ad*", ["an ad", "clean"]),
+        # Several patterns: one match is enough.
+        (["spam offer", "ads offer", "clean"], "spam\nads", ["clean"]),
+        # Blank lines are not patterns.
+        (["anything", "clean"], "\n  \n", ["anything", "clean"]),
+    ],
+)
+async def test_exclusion_is_the_same_for_search_and_notifications(db, texts, exclude, kept):
+    """One stored exclusion, one meaning for the saved-query search and the notification matcher."""
+    await _insert_messages(db, [f"hit {text}" for text in texts])
+    sq = SearchQuery(query="hit", exclude_patterns=exclude, interval_minutes=60)
+    expected = {i + 1 for i, text in enumerate(texts) if text in kept}
+
+    found, total = await db.repos.messages.search_messages_for_query(sq, limit=10)
+    assert {m.message_id for m in found} == expected
+    assert total == len(expected)
+
+    collected = [
+        Message(channel_id=100, message_id=i + 1, text=f"hit {text}", date=datetime.now(timezone.utc))
+        for i, text in enumerate(texts)
+    ]
+    assert {m.message_id for m in collected if message_matches_query(sq, m)} == expected
 
 
 @pytest.mark.anyio
@@ -269,7 +305,7 @@ async def test_max_length_filter(bundle, db):
             "a" * 500,
         ],
     )
-    sq = SearchQuery(query="short OR " + "a" * 10, is_fts=True, max_length=100)
+    sq = SearchQuery(query="short OR " + "a" * 10, is_fts=True, max_length=100, interval_minutes=60)
     sq_id = await bundle.add(sq)
     sq = await bundle.get_by_id(sq_id)
     stats = await bundle.get_fts_daily_stats_for_query(sq, days=30)
@@ -282,7 +318,7 @@ async def test_chat_filter_limits_fts_stats(bundle, db):
     await _insert_messages(db, ["target in one"], channel_id=401)
     await _insert_messages(db, ["target in two"], channel_id=402)
 
-    sq = SearchQuery(query="target", chat_filter="401")
+    sq = SearchQuery(query="target", chat_filter="401", interval_minutes=60)
     sq_id = await bundle.add(sq)
     sq = await bundle.get_by_id(sq_id)
     stats = await bundle.get_fts_daily_stats_for_query(sq, days=30)
@@ -295,7 +331,7 @@ async def test_chat_filter_tme_s_link_limits_fts_stats(bundle, db):
     await _insert_messages(db, ["target in public"], channel_id=405, username="public_chat")
     await _insert_messages(db, ["target in other"], channel_id=406, username="other_chat")
 
-    sq = SearchQuery(query="target", chat_filter="https://t.me/s/public_chat/123")
+    sq = SearchQuery(query="target", chat_filter="https://t.me/s/public_chat/123", interval_minutes=60)
     sq_id = await bundle.add(sq)
     sq = await bundle.get_by_id(sq_id)
     stats = await bundle.get_fts_daily_stats_for_query(sq, days=30)
@@ -318,7 +354,7 @@ async def test_validate_chat_filter_tme_s_link_resolves_channel(svc, db):
 async def test_unknown_chat_filter_matches_nothing(bundle, db):
     await _insert_messages(db, ["target in one"], channel_id=411)
 
-    sq = SearchQuery(query="target", chat_filter="definitely_unknown")
+    sq = SearchQuery(query="target", chat_filter="definitely_unknown", interval_minutes=60)
     sq_id = await bundle.add(sq)
     sq = await bundle.get_by_id(sq_id)
     stats = await bundle.get_fts_daily_stats_for_query(sq, days=30)
@@ -371,10 +407,10 @@ async def test_fts_query_matches_wildcards():
 
 @pytest.mark.anyio
 async def test_exclude_patterns_list_property():
-    sq = SearchQuery(query="test", exclude_patterns="foo\nbar\n  baz  \n\n")
+    sq = SearchQuery(query="test", exclude_patterns="foo\nbar\n  baz  \n\n", interval_minutes=60)
     assert sq.exclude_patterns_list == ["foo", "bar", "baz"]
 
-    sq2 = SearchQuery(query="test", exclude_patterns="")
+    sq2 = SearchQuery(query="test", exclude_patterns="", interval_minutes=60)
     assert sq2.exclude_patterns_list == []
 
 

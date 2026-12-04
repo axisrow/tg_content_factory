@@ -30,6 +30,20 @@ _log_task_exception = make_log_task_exception_callback(
 )
 
 
+def _at_least_one_minute(minutes: int, setting_name: str) -> int:
+    """APScheduler runs a zero interval every second (#2051): the floor is one minute.
+
+    Guards the value wherever it comes from — the settings DB, another writer,
+    config.yaml.
+    """
+    if minutes < 1:
+        logger.warning(
+            "%s = %d is below one minute; scheduling every minute instead", setting_name, minutes
+        )
+        return 1
+    return minutes
+
+
 class SchedulerManager:
     def __init__(
         self,
@@ -136,11 +150,14 @@ class SchedulerManager:
         if not self._scheduler_bundle:
             return
         saved = await self._scheduler_bundle.get_setting("collect_interval_minutes")
-        self._current_interval_minutes = parse_int_setting(
-            saved,
-            setting_name="collect_interval_minutes",
-            default=self._config.collect_interval_minutes,
-            logger=logger,
+        self._current_interval_minutes = _at_least_one_minute(
+            parse_int_setting(
+                saved,
+                setting_name="collect_interval_minutes",
+                default=self._config.collect_interval_minutes,
+                logger=logger,
+            ),
+            "collect_interval_minutes",
         )
 
     async def start(self) -> None:
@@ -160,11 +177,14 @@ class SchedulerManager:
             saved_interval = await self._scheduler_bundle.get_setting("collect_interval_minutes")
         else:
             saved_interval = None
-        collect_interval = parse_int_setting(
-            saved_interval,
-            setting_name="collect_interval_minutes",
-            default=self._config.collect_interval_minutes,
-            logger=logger,
+        collect_interval = _at_least_one_minute(
+            parse_int_setting(
+                saved_interval,
+                setting_name="collect_interval_minutes",
+                default=self._config.collect_interval_minutes,
+                logger=logger,
+            ),
+            "collect_interval_minutes",
         )
         self._current_interval_minutes = collect_interval
         if await self.is_job_enabled(self._job_id):
@@ -223,11 +243,14 @@ class SchedulerManager:
                 )
             else:
                 saved_warm = None
-            self._warm_dialogs_interval_minutes = parse_int_setting(
-                saved_warm,
-                setting_name="warm_dialogs_interval_minutes",
-                default=1440,
-                logger=logger,
+            self._warm_dialogs_interval_minutes = _at_least_one_minute(
+                parse_int_setting(
+                    saved_warm,
+                    setting_name="warm_dialogs_interval_minutes",
+                    default=1440,
+                    logger=logger,
+                ),
+                "warm_dialogs_interval_minutes",
             )
             if await self.is_job_enabled(self._warm_dialogs_job_id):
                 self._scheduler.add_job(
@@ -268,6 +291,7 @@ class SchedulerManager:
         logger.info("Scheduler stopped, %d jobs removed", job_count)
 
     def update_interval(self, minutes: int) -> None:
+        minutes = _at_least_one_minute(minutes, "collect_interval_minutes")
         self._current_interval_minutes = minutes
         if self._scheduler and self._scheduler.running:
             if self._scheduler.get_job(self._job_id) is not None:

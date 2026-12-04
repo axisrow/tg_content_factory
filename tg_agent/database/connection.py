@@ -9,6 +9,8 @@ from typing import cast
 
 import aiosqlite
 
+from tg_agent.database.udf import sq_excluded_udf
+
 logger = logging.getLogger(__name__)
 
 _PROFILING_ENABLED = os.environ.get("ENV", "PROD").upper() == "DEV"
@@ -140,6 +142,9 @@ async def open_connection(
     conn = await aiosqlite.connect(db_path, timeout=10.0, isolation_level=None)
     conn.row_factory = aiosqlite.Row
     await apply_pragmas(conn, role=role, tuning=tuning)
+    # The saved-query exclusion rule, the same one the notification matcher
+    # applies (#2047); see tg_agent/database/udf.py.
+    await conn.create_function("sq_excluded", 2, sq_excluded_udf, deterministic=True)
     return maybe_wrap_profiling(conn)
 
 

@@ -1,6 +1,9 @@
+from datetime import timedelta
+from typing import cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from apscheduler.triggers.interval import IntervalTrigger
 
 from tg_agent.config import SchedulerConfig
 from tg_agent.models import SearchQuery
@@ -168,15 +171,17 @@ async def test_sync_search_query_jobs(
         search_query_bundle=mock_sq_bundle,
     )
     await mgr.start()
+    scheduler = mgr._scheduler
+    assert scheduler is not None
     await mgr.sync_search_query_jobs()
 
-    jobs = mgr._scheduler.get_jobs()
+    jobs = scheduler.get_jobs()
     assert any(j.id == "sq_1" for j in jobs)
 
     # Remove job
     mock_sq_bundle.get_all.return_value = []
     await mgr.sync_search_query_jobs()
-    jobs = mgr._scheduler.get_jobs()
+    jobs = scheduler.get_jobs()
     assert not any(j.id == "sq_1" for j in jobs)
 
     await mgr.stop()
@@ -211,3 +216,66 @@ async def test_saved_interval_from_bundle(mock_bundle):
     await mgr.start()
     assert mgr.interval_minutes == 5
     await mgr.stop()
+
+
+def _registered_interval(mgr: SchedulerManager, job_id: str) -> timedelta:
+    """Interval of a job the running scheduler holds."""
+    assert mgr._scheduler is not None
+    job = mgr._scheduler.get_job(job_id)
+    assert job is not None
+    return cast("IntervalTrigger", job.trigger).interval
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("saved", "configured"),
+    [("0", 60), ("-5", 60), (None, 0), ("garbage", 0)],
+)
+async def test_collect_interval_never_goes_below_one_minute(mock_bundle, saved, configured):
+    """APScheduler turns a zero interval into one second (#2051).
+
+    Whatever reached the setting — ``settings set``, another writer, config.yaml —
+    the registered job never runs more often than once a minute.
+    """
+    mock_bundle.get_setting.return_value = saved
+    config = SchedulerConfig(collect_interval_minutes=configured)
+    mgr = SchedulerManager(config, scheduler_bundle=mock_bundle)
+
+    await mgr.load_settings()
+    assert mgr.interval_minutes == 1
+
+    await mgr.start()
+    try:
+        assert _registered_interval(mgr, "collect_all") == timedelta(minutes=1)
+    finally:
+        await mgr.stop()
+
+
+@pytest.mark.anyio
+async def test_warm_dialogs_interval_never_goes_below_one_minute(mock_bundle):
+    async def get_setting(name):
+        return "0" if name == "warm_dialogs_interval_minutes" else None
+
+    mock_bundle.get_setting.side_effect = get_setting
+    mgr = SchedulerManager(
+        SchedulerConfig(),
+        scheduler_bundle=mock_bundle,
+        warm_dialogs_callback=AsyncMock(),
+    )
+    await mgr.start()
+    try:
+        assert _registered_interval(mgr, "warm_all_dialogs") == timedelta(minutes=1)
+    finally:
+        await mgr.stop()
+
+
+@pytest.mark.anyio
+async def test_update_interval_never_goes_below_one_minute(mock_bundle):
+    mgr = SchedulerManager(SchedulerConfig(), scheduler_bundle=mock_bundle)
+    await mgr.start()
+    try:
+        mgr.update_interval(0)
+        assert mgr.interval_minutes == 1
+        assert _registered_interval(mgr, "collect_all") == timedelta(minutes=1)
+    finally:
+        await mgr.stop()

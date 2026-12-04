@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import os
 from datetime import datetime, timezone
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiosqlite
 import pytest
 
+from tests.helpers import cli_ns
 from tg_agent.database.repositories.messages import MessageSearchPage
 from tg_agent.models import SearchParams
 
@@ -375,7 +375,7 @@ class TestCLITestRunEntry:
     def test_run_read_db_init_failure(self, capsys):
         from tg_agent.cli.commands.test import run
 
-        ns = SimpleNamespace(config="config.yaml", test_action="read")
+        ns = cli_ns(config="config.yaml", test_action="read")
         with patch("tg_agent.cli.runtime.init_db", side_effect=Exception("db crash")):
             with pytest.raises(SystemExit):
                 run(ns)
@@ -383,7 +383,7 @@ class TestCLITestRunEntry:
     def test_run_write_db_init_failure(self, capsys):
         from tg_agent.cli.commands.test import run
 
-        ns = SimpleNamespace(config="config.yaml", test_action="write")
+        ns = cli_ns(config="config.yaml", test_action="write")
         with patch("tg_agent.cli.runtime.init_db", side_effect=Exception("no config")):
             # write_db_copy fails → run() exits with 1
             with pytest.raises(SystemExit) as exc_info:
@@ -395,7 +395,7 @@ class TestCLITestRunEntry:
     def test_run_telegram_db_init_failure(self, capsys):
         from tg_agent.cli.commands.test import run
 
-        ns = SimpleNamespace(config="config.yaml", test_action="telegram")
+        ns = cli_ns(config="config.yaml", test_action="telegram")
         with patch("tg_agent.cli.runtime.init_db", side_effect=Exception("no config")):
             # tg_db_copy fails → run() exits with 1
             with pytest.raises(SystemExit) as exc_info:
@@ -427,7 +427,7 @@ class TestCLITestRunEntry:
         fake_db._session_encryption_secret = None
 
         # Only run read to keep the test fast
-        ns = SimpleNamespace(config="config.yaml", test_action="read")
+        ns = cli_ns(config="config.yaml", test_action="read")
         with patch("tg_agent.cli.runtime.init_db", return_value=(MagicMock(), fake_db)):
             run(ns)
         out = capsys.readouterr().out
@@ -456,7 +456,7 @@ class TestCLITestRunEntry:
         fake_db._db_path = ":memory:"
         fake_db._session_encryption_secret = None
 
-        ns = SimpleNamespace(config="config.yaml", test_action="read")
+        ns = cli_ns(config="config.yaml", test_action="read")
         with patch("tg_agent.cli.runtime.init_db", return_value=(MagicMock(), fake_db)):
             with pytest.raises(SystemExit) as exc_info:
                 run(ns)
@@ -651,6 +651,7 @@ class TestDBConnectionAdditional:
             await conn.connect()
             cur = await conn.execute("SELECT 42 AS val")
             row = await cur.fetchone()
+            assert row is not None
             assert row[0] == 42
         finally:
             await conn.close()
@@ -676,6 +677,7 @@ class TestDBConnectionAdditional:
             db = await conn.connect()
             cur = await db.execute("PRAGMA foreign_keys")
             row = await cur.fetchone()
+            assert row is not None
             assert row[0] == 1
         finally:
             await conn.close()
@@ -689,6 +691,7 @@ class TestDBConnectionAdditional:
             pc = ProfilingConnection(raw)
             cur = await pc.execute("SELECT 1 AS n")
             row = await cur.fetchone()
+            assert row is not None
             assert row[0] == 1
 
     @pytest.mark.anyio
@@ -699,7 +702,7 @@ class TestDBConnectionAdditional:
             raw.row_factory = aiosqlite.Row
             pc = ProfilingConnection(raw)
             rows = await pc.execute_fetchall("SELECT 1 AS n UNION SELECT 2")
-            assert len(rows) == 2
+            assert len(list(rows)) == 2
 
     @pytest.mark.anyio
     async def test_profiling_connection_executemany(self, tmp_path):
@@ -711,7 +714,7 @@ class TestDBConnectionAdditional:
             pc = ProfilingConnection(raw)
             await pc.executemany("INSERT INTO t VALUES (?)", [(1,), (2,), (3,)])
             rows = await raw.execute_fetchall("SELECT * FROM t")
-            assert len(rows) == 3
+            assert len(list(rows)) == 3
 
     @pytest.mark.anyio
     async def test_profiling_connection_executescript(self, tmp_path):
@@ -749,6 +752,7 @@ class TestDBConnectionAdditional:
             ):
                 cur = await pc.execute("SELECT 99 AS n")
                 row = await cur.fetchone()
+                assert row is not None
                 assert row[0] == 99
 
         assert profiler.record_db.called
@@ -912,12 +916,15 @@ async def test_messages_build_extra_conditions_with_max_length():
     sq = SearchQuery(
         name="test",
         query="hello",
+        interval_minutes=60,
         max_length=500,
         exclude_patterns="spam*\nad*",
     )
     conds, params = MessagesRepository._build_extra_conditions(sq)
     assert any("LENGTH" in c for c in conds)
-    assert any("NOT LIKE" in c for c in conds)
+    # One predicate for the patterns, shared with the notification matcher (#2047).
+    assert any("sq_excluded" in c for c in conds)
+    assert params[-1] == "spam*\nad*"
 
 
 @pytest.mark.anyio
