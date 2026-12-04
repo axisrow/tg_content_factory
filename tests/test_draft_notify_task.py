@@ -152,6 +152,34 @@ async def test_nothing_is_sent_once_the_draft_left_moderation(db, decision):
     assert task.note is not None and "no longer" in task.note
 
 
+async def test_nothing_is_sent_once_the_pipeline_left_moderated_mode(db):
+    """The pipeline switched to AUTO while its draft's alert waited: nothing is
+    owed, and the claimed task is settled — it must not stay running for good."""
+    run_id = await _pending_draft(db)
+    task_id = await _retry_task(db, run_id)
+    notifier = _notifier()
+    run = await db.repos.generation_runs.get(run_id)
+    assert run is not None and run.pipeline_id is not None
+    pipeline = await db.repos.content_pipelines.get_by_id(run.pipeline_id)
+    assert pipeline is not None
+    await db.repos.content_pipelines.update(
+        run.pipeline_id,
+        pipeline.model_copy(update={"publish_mode": PipelinePublishMode.AUTO}),
+        source_channel_ids=[],
+        targets=[],
+    )
+
+    claimed = await _claim(db)
+    assert claimed is not None
+    await _dispatcher(db, notifier)._dispatch(claimed)
+
+    task = await _stored_task(db, task_id)
+    assert task.status == CollectionTaskStatus.COMPLETED
+    assert task.note is not None and "no longer" in task.note
+    assert notifier.sent == []
+    assert await _claim(db) is None
+
+
 async def test_a_draft_that_is_gone_is_not_alerted(db):
     run_id = await _pending_draft(db)
     task_id = await _retry_task(db, run_id)
