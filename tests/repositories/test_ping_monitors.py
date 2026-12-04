@@ -102,6 +102,24 @@ async def test_update_error_field(db, repo):
     assert (await repo.get(monitor_id)).error == ""
 
 
+async def test_unconfirmed_nudge_marker_is_set_kept_and_cleared(db, repo):
+    """#2063: отметка пинга без подтверждённого id живёт отдельно от метки отправки."""
+    monitor_id = await repo.create(_monitor())
+    when = datetime(2026, 10, 17, 12, 0, tzinfo=timezone.utc)
+    assert (await repo.get(monitor_id)).nudge_unconfirmed_at is None
+
+    await repo.update(monitor_id, nudge_unconfirmed_at=when)
+    assert (await repo.get(monitor_id)).nudge_unconfirmed_at == when
+
+    # Любое другое обновление её не трогает…
+    await repo.update(monitor_id, last_checked_at=when, error="")
+    assert (await repo.get(monitor_id)).nudge_unconfirmed_at == when
+
+    # …снимает её только явная команда.
+    await repo.update(monitor_id, clear_nudge_unconfirmed=True)
+    assert (await repo.get(monitor_id)).nudge_unconfirmed_at is None
+
+
 async def test_delete(db, repo):
     monitor_id = await repo.create(_monitor())
 

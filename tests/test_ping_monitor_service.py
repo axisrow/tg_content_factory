@@ -16,8 +16,11 @@ from tg_agent.services.ping_monitor_service import (
     PingMonitorService,
     _next_threshold_days,
 )
+from tg_agent.services.telegram_actions import SendMessageResult
 
 NOW = datetime(2026, 10, 17, 12, 0, tzinfo=timezone.utc)
+# One page of history settles a send that awaits its verdict (#2063).
+_LOOKBACK = 50
 
 
 @pytest.fixture(autouse=True)
@@ -61,7 +64,8 @@ def _actions(last_message: DialogMessage | None) -> MagicMock:
             messages=[last_message] if last_message else [],
         )
     )
-    actions.send_message = AsyncMock()
+    # A confirmed send: Telegram answered with the id of the message.
+    actions.send_message = AsyncMock(return_value=SendMessageResult(phone="+1234", message_id=5001))
     return actions
 
 
@@ -173,6 +177,7 @@ async def test_run_due_first_ping_after_base_threshold():
     update_kwargs = repo.update.call_args.kwargs
     assert update_kwargs["cycle_count"] == 1
     assert update_kwargs["last_nudge_sent_at"] == NOW
+    assert "nudge_unconfirmed_at" not in update_kwargs  # a confirmed send leaves no marker
 
 
 async def test_run_due_second_ping_one_day_after_first():
@@ -278,3 +283,129 @@ async def test_run_due_send_failure_records_error_without_cycle_bump():
     last_update = repo.update.call_args.kwargs
     assert last_update["error"] == "cannot send"
     assert "cycle_count" not in last_update
+
+
+# --- отправка без id: не «доставлено» и не слепой повтор (#2063) ---
+
+
+def _own(minutes_ago: int, message_id: int = 12) -> DialogMessage:
+    """Сообщение с нашей стороны с текстом пинга."""
+    return DialogMessage(
+        id=message_id,
+        dialog_id=777,
+        out=True,
+        date=NOW - timedelta(minutes=minutes_ago),
+        text="привет, как ты?",
+    )
+
+
+def _history(actions: MagicMock, *messages: DialogMessage) -> MagicMock:
+    """Тот же двойник `read_history`, что в бою: сообщения от старых к новым."""
+    actions.read_history = AsyncMock(
+        return_value=MessagesResult(phone="+1234", dialog_id=777, messages=list(messages))
+    )
+    return actions
+
+
+def _marker_cleared(repo: MagicMock) -> bool:
+    return any(call.kwargs.get("clear_nudge_unconfirmed") for call in repo.update.call_args_list)
+
+
+async def test_send_without_a_message_id_is_kept_apart_from_the_sent_state():
+    """#2063: транспорт ответил, но без id сообщения — Telegram не подтвердил
+    пинг. Прежний код считал его отправленным: цикл рос, ставилась метка, и
+    контакт оставался без пинга на сутки. Теперь исход зафиксирован отдельно."""
+    monitor = _monitor()
+    repo = _repo([monitor])
+    actions = _actions(_msg(out=True, minutes_ago=31 * 24 * 60))
+    actions.send_message = AsyncMock(return_value=SendMessageResult(phone="+1234", message_id=None))
+
+    checked = await PingMonitorService(repo, actions).run_due()
+
+    assert checked == 1
+    actions.send_message.assert_awaited_once()
+    final = repo.update.call_args.kwargs
+    assert final["nudge_unconfirmed_at"] == NOW
+    assert "cycle_count" not in final
+    assert "last_nudge_sent_at" not in final
+    assert final["error"]  # неопределённый исход записан
+
+
+async def test_next_check_does_not_ping_twice_when_the_nudge_had_landed():
+    """Пинг без id на самом деле ушёл: он в истории с датой после попытки.
+    Состояние «отправлено» применяется по истории — второго пинга нет."""
+    landed_at = NOW - timedelta(minutes=59)
+    monitor = _monitor(nudge_unconfirmed_at=NOW - timedelta(hours=1))
+    repo = _repo([monitor])
+    actions = _history(_actions(None), _msg(out=True, minutes_ago=31 * 24 * 60), _own(59, message_id=13))
+
+    checked = await PingMonitorService(repo, actions).run_due()
+
+    assert checked == 1
+    actions.read_history.assert_awaited_once_with(phone="+1234", chat_id=777, limit=_LOOKBACK)
+    actions.send_message.assert_not_awaited()
+    final = repo.update.call_args.kwargs
+    assert final["cycle_count"] == 1
+    assert final["last_nudge_sent_at"] == landed_at
+    assert _marker_cleared(repo)
+
+
+async def test_next_check_sends_the_nudge_once_when_it_never_landed():
+    """Пинга в истории нет — он не ушёл. Один повтор на следующем прогоне."""
+    monitor = _monitor(nudge_unconfirmed_at=NOW - timedelta(hours=1))
+    repo = _repo([monitor])
+    actions = _history(_actions(None), _msg(out=True, minutes_ago=31 * 24 * 60))
+
+    checked = await PingMonitorService(repo, actions).run_due()
+
+    assert checked == 1
+    actions.read_history.assert_awaited_once_with(phone="+1234", chat_id=777, limit=_LOOKBACK)
+    actions.send_message.assert_awaited_once()
+    final = repo.update.call_args.kwargs
+    assert final["cycle_count"] == 1
+    assert final["last_nudge_sent_at"] == NOW
+    assert _marker_cleared(repo)
+
+
+async def test_own_message_from_before_the_unconfirmed_send_is_not_the_nudge():
+    """Моё сообщение за две минуты до попытки — не пинг: его дата раньше попытки."""
+    since = NOW - timedelta(hours=1)
+    monitor = _monitor(nudge_unconfirmed_at=since)
+    repo = _repo([monitor])
+    actions = _history(_actions(None), _own(62))
+
+    checked = await PingMonitorService(repo, actions).run_due()
+
+    assert checked == 1
+    actions.send_message.assert_awaited_once()
+    assert _marker_cleared(repo)
+
+
+async def test_reply_after_an_unconfirmed_nudge_resets_the_cycle_without_pinging():
+    """Контакт ответил — вопрос «ушёл ли пинг» снят: прогрессия сбрасывается."""
+    monitor = _monitor(cycle_count=2, nudge_unconfirmed_at=NOW - timedelta(hours=1))
+    repo = _repo([monitor])
+    actions = _history(_actions(None), _msg(out=False, minutes_ago=5))
+
+    checked = await PingMonitorService(repo, actions).run_due()
+
+    assert checked == 1
+    actions.send_message.assert_not_awaited()
+    final = repo.update.call_args.kwargs
+    assert final["cycle_count"] == 0
+    assert _marker_cleared(repo)
+
+
+async def test_failed_history_read_leaves_the_unconfirmed_nudge_to_the_next_check():
+    """Вердикт даёт только история: пока она не прочитана, отметка стоит."""
+    monitor = _monitor(nudge_unconfirmed_at=NOW - timedelta(hours=1))
+    repo = _repo([monitor])
+    actions = _actions(None)
+    actions.read_history = AsyncMock(side_effect=RuntimeError("flood wait"))
+
+    checked = await PingMonitorService(repo, actions).run_due()
+
+    assert checked == 0
+    assert repo.update.call_args.kwargs["error"] == "flood wait"
+    assert not _marker_cleared(repo)
+    actions.send_message.assert_not_awaited()

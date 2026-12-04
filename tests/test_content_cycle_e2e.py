@@ -44,6 +44,10 @@ Covered trajectories:
 
 from __future__ import annotations
 
+import json
+from datetime import datetime, timedelta, timezone
+from unittest.mock import MagicMock
+
 import pytest
 
 from tests.content_cycle_helpers import (
@@ -61,6 +65,7 @@ from tests.content_cycle_helpers import (
 # resolve_dialog_entity to a FakeClient that records each send, so the real
 # PublishService._publish_to_target runs end-to-end with no network.
 from tests.test_publish_service import FakeClientPool
+from tg_agent.database.bundles import PipelineBundle
 from tg_agent.models import (
     CollectionTask,
     CollectionTaskStatus,
@@ -72,6 +77,7 @@ from tg_agent.models import (
 )
 from tg_agent.services.publish_service import PublishService
 from tg_agent.services.task_handlers.content import ContentTaskHandler
+from tg_agent.services.unified_dispatcher import HANDLED_TYPES, UnifiedDispatcher
 
 # ---------------------------------------------------------------------------
 # Fakes for the two external edges only: LLM provider and the draft notifier.
@@ -501,6 +507,143 @@ async def test_auto_and_moderated_trajectories_diverge(db, monkeypatch):
 
     # They are genuinely different end states.
     assert auto_run.moderation_status != mod_run.moderation_status
+
+
+# ===========================================================================
+# 7. MODERATED: the alert a draft lost is sent once after the pause (#2061)
+# ===========================================================================
+
+
+class _PausedNotifier:
+    """Stand-in Notifier while the notification path is paused: the alert of a
+    draft is refused, as a cold Notifier's is under a FloodWait. ``recovers()``
+    ends the pause. It has the surface ``DraftNotificationService`` reads —
+    ``notify`` and ``retry_after_sec``.
+    """
+
+    def __init__(self) -> None:
+        self.messages: list[str] = []
+        self.delivers = False
+        self.retry_after_sec = 0.0
+
+    def recovers(self) -> None:
+        self.delivers = True
+
+    async def notify(self, text: str) -> bool:
+        if not self.delivers:
+            return False
+        self.messages.append(text)
+        return True
+
+
+async def _draft_alert_retries(db) -> list:
+    """The DRAFT_NOTIFY task rows kept for the drafts of this db, oldest first."""
+    cur = await db.execute(
+        "SELECT id, status, payload FROM collection_tasks WHERE task_type = 'draft_notify' ORDER BY id"
+    )
+    return list(await cur.fetchall())
+
+
+async def _run_every_due_task(db, notifier) -> None:
+    """What the dispatcher loop does with every due task, in order."""
+    dispatcher = UnifiedDispatcher(
+        collector=MagicMock(),
+        channel_bundle=MagicMock(),
+        tasks_repo=db.repos.tasks,
+        pipeline_bundle=PipelineBundle.from_database(db),
+        db=db,
+        notifier=notifier,
+    )
+    far_ahead = datetime.now(timezone.utc) + timedelta(days=2)
+    while True:
+        task = await db.repos.tasks.claim_next_due_generic_task(far_ahead, HANDLED_TYPES)
+        if task is None:
+            return
+        await dispatcher._dispatch(task)
+
+
+@pytest.mark.anyio
+async def test_draft_alert_lost_during_a_pause_is_sent_once_after_recovery(db, monkeypatch):
+    """#2061: a cold Notifier under a FloodWait refuses the alert; the draft waits
+    in moderation with no alert, and nothing ever sends it again. The alert is now
+    kept as a task, and the dispatcher sends it once the pause ends — the same
+    draft, once."""
+    await _seed_source_channel(db)
+    notifier = _PausedNotifier()
+    pipeline_id = await _seed_pipeline(
+        db, publish_mode=PipelinePublishMode.MODERATED, targets=[_target()]
+    )
+    _patch_generation(monkeypatch, db, notifier=notifier)
+    handler = ContentTaskHandler(_make_context(db, FakeClientPool(should_succeed=True)))
+
+    await handler.handle_content_generate(_generate_task(9001, pipeline_id))
+
+    run = (await db.repos.generation_runs.list_by_pipeline(pipeline_id))[0]
+    assert run.moderation_status == "pending"  # the draft itself is safe…
+    assert notifier.messages == []  # …but its alert did not go out
+    retries = await _draft_alert_retries(db)
+    assert len(retries) == 1, "the lost alert is kept apart from the generation result"
+    assert retries[0]["status"] == "pending"
+    assert json.loads(retries[0]["payload"]) == {"run_id": run.id}
+
+    # The pause ends: the dispatcher runs what is due.
+    notifier.recovers()
+    await _run_every_due_task(db, notifier)
+
+    assert len(notifier.messages) == 1
+    assert f"#{run.id}" in notifier.messages[0]
+    assert [row["status"] for row in await _draft_alert_retries(db)] == ["completed"]
+
+
+@pytest.mark.anyio
+async def test_each_draft_lost_during_a_pause_gets_its_own_single_alert(db, monkeypatch):
+    await _seed_source_channel(db)
+    notifier = _PausedNotifier()
+    pipeline_id = await _seed_pipeline(
+        db, publish_mode=PipelinePublishMode.MODERATED, targets=[_target()]
+    )
+    _patch_generation(monkeypatch, db, notifier=notifier)
+    handler = ContentTaskHandler(_make_context(db, FakeClientPool(should_succeed=True)))
+
+    await handler.handle_content_generate(_generate_task(9001, pipeline_id))
+    await handler.handle_content_generate(_generate_task(9002, pipeline_id))
+
+    runs = await db.repos.generation_runs.list_by_pipeline(pipeline_id)
+    assert len(runs) == 2
+    assert len(await _draft_alert_retries(db)) == 2
+
+    notifier.recovers()
+    await _run_every_due_task(db, notifier)
+
+    assert len(notifier.messages) == 2
+    for run in runs:
+        assert sum(f"#{run.id}" in message for message in notifier.messages) == 1
+
+
+@pytest.mark.anyio
+async def test_draft_alert_is_not_sent_once_the_draft_is_approved(db, monkeypatch):
+    """The alert is only owed while the draft still needs moderation."""
+    await _seed_source_channel(db)
+    notifier = _PausedNotifier()
+    pipeline_id = await _seed_pipeline(
+        db, publish_mode=PipelinePublishMode.MODERATED, targets=[_target()]
+    )
+    _patch_generation(monkeypatch, db, notifier=notifier)
+    handler = ContentTaskHandler(_make_context(db, FakeClientPool(should_succeed=True)))
+
+    await handler.handle_content_generate(_generate_task(9001, pipeline_id))
+    run = (await db.repos.generation_runs.list_by_pipeline(pipeline_id))[0]
+    assert len(await _draft_alert_retries(db)) == 1
+
+    # A moderator approves the draft before the pause ends.
+    await db.repos.generation_runs.set_moderation_status(
+        run.id, "approved", origin="human", actor="moderator"
+    )
+    notifier.recovers()
+    await _run_every_due_task(db, notifier)
+
+    assert notifier.messages == []
+    assert [row["status"] for row in await _draft_alert_retries(db)] == ["completed"]
 
 
 # A typing sanity check so the GenerationRun import is exercised even if the
