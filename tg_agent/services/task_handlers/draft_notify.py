@@ -2,7 +2,12 @@ from __future__ import annotations
 
 import logging
 
-from tg_agent.models import CollectionTask, CollectionTaskStatus, CollectionTaskType
+from tg_agent.models import (
+    CollectionTask,
+    CollectionTaskStatus,
+    CollectionTaskType,
+    PipelinePublishMode,
+)
 from tg_agent.services.draft_notification_service import DraftNotificationService
 from tg_agent.services.task_handlers.base import TaskHandlerContext
 from tg_agent.utils.errors import error_text
@@ -60,6 +65,16 @@ class DraftNotifyTaskHandler:
                     task.id,
                     CollectionTaskStatus.COMPLETED,
                     note=f"Pipeline id={run.pipeline_id} not found",
+                )
+                return
+            if pipeline.publish_mode != PipelinePublishMode.MODERATED:
+                # The pipeline left moderated mode while the alert waited. Nothing
+                # is owed — and the service would answer False without moving this
+                # task, so the task is settled here like on every other exit.
+                await ctx.tasks.update_collection_task(
+                    task.id,
+                    CollectionTaskStatus.COMPLETED,
+                    note=f"Pipeline id={run.pipeline_id} no longer publishes moderated drafts",
                 )
                 return
             if await DraftNotificationService(ctx.db, ctx.notifier).notify_new_draft(
