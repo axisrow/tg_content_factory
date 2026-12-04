@@ -708,6 +708,7 @@ safe to run while the daemon is up.
 ```
 pipeline list | show | add | dry-run-count | edit | delete | toggle
 pipeline run | generate | generate-stream | runs | run-show
+pipeline variants | select-variant | auto-select
 pipeline queue | moderation-list | moderation-view | publish | approve | reject
 pipeline bulk-approve | bulk-reject | refinement-steps
 pipeline export | import | templates | from-template | ai-edit | filter | node | edge | graph
@@ -738,7 +739,8 @@ from the CLI) and the run keeps showing the text that was sent (#2023).
 `pipeline export` carries the account chosen for the pipeline (`account_phone`) and
 `pipeline import` restores it (#2032). `pipeline add --run-after` queues one
 `pipeline_run` task right after the row is written; when the run could not be
-queued, the command exits 1 and names the pipeline that was added (#2034).
+queued, the command exits 1 and names the pipeline that was added. A run already
+queued for that pipeline is said on stdout and is not an error (#2034).
 
 ## scheduling & background
 

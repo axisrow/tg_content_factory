@@ -1961,8 +1961,10 @@ def test_pipeline_add_run_after_enqueue_failure_names_the_added_pipeline(tmp_pat
     assert _pipeline_run_tasks(db_path) == []
 
 
-def test_pipeline_add_run_after_reports_a_run_that_was_not_queued(tmp_path, cli_init_patch, capsys):
-    """The enqueue is deduplicated: a command that queued nothing does not say it did (#2034)."""
+def test_pipeline_add_run_after_a_run_already_queued_is_not_a_failure(tmp_path, cli_init_patch, capsys):
+    """The enqueue is deduplicated. A run that is already queued is said, not counted as
+    queued, and it is no failure: a non-zero exit would have the caller repeat the
+    command and add the pipeline twice (#2034)."""
     db_path = str(tmp_path / "cli_pipeline_add_run_after_dedup.db")
     db = Database(db_path, session_encryption_secret="test-session-encryption-key")
     asyncio.run(db.initialize())
@@ -1974,16 +1976,15 @@ def test_pipeline_add_run_after_reports_a_run_that_was_not_queued(tmp_path, cli_
     ):
         from tg_agent.cli.commands.pipeline import run
 
-        with pytest.raises(typer.Exit) as excinfo:
-            run(_run_after_add_ns(run_after=True))
+        run(_run_after_add_ns(run_after=True))
 
     asyncio.run(db.close())
     captured = capsys.readouterr()
     pipeline_id = _first_added_pipeline_id(captured.out)
-    assert excinfo.value.exit_code == 1
+    assert f"A run of pipeline id={pipeline_id} is already queued; nothing was enqueued" in captured.out
     assert "Enqueued" not in captured.out
-    assert f"Pipeline id={pipeline_id} was added, but its run was not enqueued" in captured.err
-    assert "already queued" in captured.err
+    assert "was added, but its run was not enqueued" not in captured.err
+    assert _pipeline_run_tasks(db_path) == []
 
 
 # ---------------------------------------------------------------------------
