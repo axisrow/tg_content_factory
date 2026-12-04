@@ -75,8 +75,9 @@ async def test_max_message_id_is_the_newest_archived_message(repo):
 
 
 async def test_backfill_cursor_knows_only_the_backfill(repo):
-    """#2044: no row — the dialog was never dumped, read from its oldest; a page read — its
-    newest id; None — read to the end. A listener's record moves none of it."""
+    """#2044: no row — the dialog was never dumped, read from its oldest; otherwise the
+    newest id of the page the backfill stored last. A listener's record moves none of it,
+    and a second page moves the same row instead of adding one."""
     assert await repo.backfill_cursor("+111", 42) == 0
     await repo.record(_dm(chat_id=42, message_id=9))
     assert await repo.backfill_cursor("+111", 42) == 0
@@ -86,9 +87,9 @@ async def test_backfill_cursor_knows_only_the_backfill(repo):
     assert await repo.backfill_cursor("+111", 42) == 500
     assert await repo.backfill_cursor("+111", 43) == 0
 
-    await repo.set_backfill_cursor("+111", 42, None)
+    await repo.set_backfill_cursor("+111", 42, 900)
 
-    assert await repo.backfill_cursor("+111", 42) is None
+    assert await repo.backfill_cursor("+111", 42) == 900
 
 
 async def test_latest_message_dates_are_per_account(repo):

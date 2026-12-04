@@ -643,26 +643,28 @@ async def test_reset_running_on_startup_requeues_orphaned_commands(tmp_path):
 
 
 @pytest.mark.anyio
-async def test_reset_running_on_startup_fails_a_send_that_may_have_left(tmp_path):
+async def test_reset_running_on_startup_fails_a_once_only_command_that_may_have_left(tmp_path):
     """#2067: a worker stopped between a send and its result leaves the command RUNNING.
-    Requeued, the next worker sent the same text a second time. A once-only command is
-    failed here instead and says why; any other command is requeued as before."""
+    Requeued, the next worker sent the same text a second time — or created the channel a
+    second time. A once-only command is failed here instead and says why; any other
+    command is requeued as before."""
     db = Database(str(tmp_path / "test.db"))
     await db.initialize()
 
     try:
         repo = db.repos.telegram_commands
+        once_only = ("dialogs.send", "dialogs.forward_messages", "dialogs.create_channel")
         running: dict[str, int] = {}
-        for command_type in ("dialogs.send", "dialogs.forward_messages", "dialogs.react"):
+        for command_type in (*once_only, "dialogs.react"):
             running[command_type] = await repo.create_command(
                 TelegramCommand(command_type=command_type, payload={"phone": "+1"}, requested_by="t")
             )
             claimed = await repo.claim_next_command()
             assert claimed is not None and claimed.id == running[command_type]
 
-        assert await repo.reset_running_on_startup() == 3
+        assert await repo.reset_running_on_startup() == 4
 
-        for command_type in ("dialogs.send", "dialogs.forward_messages"):
+        for command_type in once_only:
             settled = await repo.get_command(running[command_type])
             assert settled is not None and settled.status == TelegramCommandStatus.FAILED
             assert settled.error is not None and "not run again" in settled.error
