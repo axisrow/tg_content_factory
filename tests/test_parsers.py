@@ -198,6 +198,7 @@ class TestParseFile:
 
         wb = openpyxl.Workbook()
         ws = wb.active
+        assert ws is not None
         for row in data:
             ws.append(row)
         buf = io.BytesIO()
@@ -248,6 +249,7 @@ class TestParseFile:
 
         wb = openpyxl.Workbook()
         ws1 = wb.active
+        assert ws1 is not None
         ws1.append(["@chan1"])
         ws2 = wb.create_sheet("Sheet2")
         ws2.append(["https://t.me/chan2"])
@@ -281,6 +283,48 @@ class TestParseFile:
         content = b"@validchan\xff\xfe some text"
         result = parse_file(content, "weird.txt")
         assert "@validchan" in result
+
+    # #2039: a line holding exactly one value is a list row and is read like the
+    # text argument of the same command — a bare username used to vanish here.
+    def test_txt_list_keeps_a_bare_username(self):
+        content = b"@machine_learning_aws\ndevspotting"
+        assert parse_file(content, "channels.txt") == ["@machine_learning_aws", "devspotting"]
+
+    def test_txt_list_keeps_the_forms_the_text_argument_accepts(self):
+        content = "devspotting\n123456789\nt.me/durov/456\n\"@quoted_chan\"\n".encode()
+        assert parse_file(content, "list.txt") == [
+            "devspotting",
+            "123456789",
+            "t.me/durov/456",
+            "@quoted_chan",
+        ]
+
+    def test_comment_line_is_skipped_like_for_the_text_argument(self):
+        """A commented-out channel stays commented out, as when the text is the argument."""
+        content = b"@foo\n# @barred\n# https://t.me/baz\n#TODO\ndevspotting"
+        assert parse_file(content, "channels.txt") == ["@foo", "devspotting"]
+        assert parse_file(content, "channels.txt") == parse_identifiers(content.decode())
+
+    def test_list_rows_and_scanned_rows_share_a_file(self):
+        content = b"@machine_learning_aws\ndevspotting\n\"Test\",\"https://t.me/ch1\"\n# a comment"
+        assert parse_file(content) == ["@machine_learning_aws", "devspotting", "https://t.me/ch1"]
+
+    # Everything that is not a list row keeps the scan: a title or a header
+    # looks exactly like a bare username.
+    def test_row_with_several_values_never_yields_a_bare_word(self):
+        content = b'"name","link"\n"Test","https://t.me/ch1"\n"Other","@chan2"'
+        assert parse_file(content, "data.csv") == ["https://t.me/ch1", "@chan2"]
+
+    def test_xlsx_titles_and_headers_are_not_identifiers(self):
+        data = [["Name", "Link"], ["Chan1", "https://t.me/channel1"], ["Chan2", "@mychannel"]]
+        assert parse_file(self._make_xlsx(data), "channels.xlsx") == [
+            "https://t.me/channel1",
+            "@mychannel",
+        ]
+
+    def test_prose_line_is_not_taken_as_one_identifier(self):
+        content = b"Visit https://t.me/channel1 for more\nAlso see t.me/another_one here"
+        assert parse_file(content, "notes.txt") == ["https://t.me/channel1", "t.me/another_one"]
 
 
 class TestDeduplicateIdentifiers:

@@ -308,6 +308,27 @@ class TestCLIChannelExtended:
         out = capsys.readouterr().out
         assert "Added: 2" in out
 
+    def test_import_from_file_keeps_a_bare_username(self, cli_env_with_mock_pool, capsys, tmp_path):
+        """#2039: a file is read like the text argument — a bare username is not dropped."""
+        db, pool = cli_env_with_mock_pool
+        import_file = tmp_path / "channels.txt"
+        import_file.write_text("@machine_learning_aws\ndevspotting")
+
+        pool.resolve_channel.side_effect = [
+            _chan(10, "C1", "machine_learning_aws"),
+            _chan(20, "C2", "devspotting"),
+        ]
+        from tg_agent.cli.commands.channel import run
+
+        run(_ns(channel_action="import", source=str(import_file)))
+        out = capsys.readouterr().out
+        assert "OK: @machine_learning_aws — C1 (10)" in out
+        assert "OK: devspotting — C2 (20)" in out
+        assert "Total: 2, Added: 2, Skipped: 0, Failed: 0" in out
+
+        _ensure_db_open(db)
+        assert {ch.channel_id for ch in asyncio.run(db.get_channels())} == {10, 20}
+
     def test_import_no_client_error(self, cli_env_with_mock_pool, capsys):
         db, pool = cli_env_with_mock_pool
         pool.resolve_channel.side_effect = RuntimeError("no_client")

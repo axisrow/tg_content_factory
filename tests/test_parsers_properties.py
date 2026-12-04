@@ -10,6 +10,7 @@ from tg_agent.parsers import (
     deduplicate_identifiers,
     extract_identifiers,
     normalize_identifier,
+    parse_file,
     parse_identifiers,
 )
 
@@ -26,6 +27,23 @@ def test_parse_identifiers_round_trips_supported_separators(usernames: list[str]
 def test_extract_identifiers_finds_generated_usernames(usernames: list[str]):
     text = " surrounding ".join(f"@{username}" for username in usernames)
     assert extract_identifiers(text) == [f"@{username}" for username in usernames]
+
+
+_LIST_LINES = st.one_of(
+    _USERNAME,
+    _USERNAME.map(lambda value: f"@{value}"),
+    _USERNAME.map(lambda value: f"# @{value}"),
+    _USERNAME.map(lambda value: f"# see https://t.me/{value}"),
+    st.just(""),
+)
+
+
+@given(st.lists(_LIST_LINES, min_size=1, max_size=40))
+def test_parse_file_reads_a_list_like_the_text_argument(lines: list[str]):
+    """#2039: one identifier per line — with `#` comments and blank lines — reads the
+    same from a file and from the text argument."""
+    text = "\n".join(lines)
+    assert parse_file(text.encode(), "channels.txt") == parse_identifiers(text)
 
 
 @given(_USERNAME, st.sampled_from(["", " ", "\t", "\n"]))

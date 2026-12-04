@@ -106,7 +106,16 @@ def extract_identifiers(text: str) -> list[str]:
 def parse_file(content: bytes, filename: str = "") -> list[str]:
     """Universal file parser: extract Telegram identifiers from any file bytes.
 
-    Detects xlsx by magic bytes (PK zip header), otherwise treats as text.
+    Detects xlsx by magic bytes (PK zip header), otherwise treats as text. A
+    spreadsheet is a table: its cells are scanned for the unambiguous forms
+    only.
+
+    In text, a line holding exactly one value is a list row and is taken as
+    written, like the text argument of the same command — a bare username
+    included (#2039: it used to vanish here, the command reporting success).
+    A ``#`` line is a comment, as for the text argument. Any other line — a
+    csv row, prose — keeps the scan, where a bare word is never guessed: next
+    to a title or a header it is far more often one.
     """
     # Detect xlsx by magic bytes
     if content[:4] == b"PK\x03\x04":
@@ -121,15 +130,24 @@ def parse_file(content: bytes, filename: str = "") -> list[str]:
                     if cell_value is not None:
                         parts.append(str(cell_value))
         wb.close()
-        text = "\n".join(parts)
-    else:
-        # Text file: try utf-8-sig first, fallback to latin-1
-        try:
-            text = content.decode("utf-8-sig")
-        except UnicodeDecodeError:
-            text = content.decode("latin-1")
+        return extract_identifiers("\n".join(parts))
 
-    return extract_identifiers(text)
+    # Text file: try utf-8-sig first, fallback to latin-1
+    try:
+        text = content.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = content.decode("latin-1")
+
+    identifiers: list[str] = []
+    for line in text.splitlines():
+        if line.strip().startswith("#"):
+            continue
+        values = parse_identifiers(line)
+        if len(values) == 1 and len(values[0].split()) == 1:
+            identifiers.append(values[0])
+        else:
+            identifiers.extend(extract_identifiers(line))
+    return identifiers
 
 
 def deduplicate_identifiers(identifiers: list[str]) -> list[str]:
