@@ -45,7 +45,7 @@ async def test_get_messages_collected_since(tmp_path):
     try:
         await db.add_channel(Channel(channel_id=100, title="C"))
         await db.insert_message(
-            Message(channel_id=100, message_id=1, text="продаю", date="2025-01-01T00:00:00")
+            Message(channel_id=100, message_id=1, text="продаю", date=datetime(2025, 1, 1, tzinfo=timezone.utc))
         )
 
         recent = await db.repos.messages.get_messages_collected_since("2000-01-01 00:00:00")
@@ -74,7 +74,7 @@ async def test_iter_messages_collected_since_pages_entire_window(tmp_path):
                     channel_id=100,
                     message_id=i,
                     text=f"msg {i}",
-                    date=f"2025-01-01T00:00:{i:02d}",
+                    date=datetime(2025, 1, 1, 0, 0, i, tzinfo=timezone.utc),
                 )
             )
 
@@ -152,6 +152,7 @@ async def test_update_command_terminal_preserves_prior_result_payload(tmp_path):
         )
 
         stored = await db.repos.telegram_commands.get_command(cmd_id)
+        assert stored is not None
         assert stored.status == TelegramCommandStatus.FAILED
         assert stored.error == "boom"
         assert stored.result_payload == diagnostics
@@ -177,7 +178,9 @@ async def test_claim_next_command_rolls_back_on_error(tmp_path):
         repo = db.repos.telegram_commands
         # claim_next_command writes inside db.transaction(), i.e. on the write
         # connection (db._db) — not the repo's read proxy (#760). Patch the write conn.
-        original_execute = db._db.execute
+        assert db._db is not None
+        write_conn = db._db
+        original_execute = write_conn.execute
         call_count = {"n": 0}
 
         async def boom(sql, *args, **kwargs):
@@ -187,7 +190,7 @@ async def test_claim_next_command_rolls_back_on_error(tmp_path):
                 raise RuntimeError("simulated fetch failure")
             return await original_execute(sql, *args, **kwargs)
 
-        with patch.object(db._db, "execute", side_effect=boom):
+        with patch.object(write_conn, "execute", side_effect=boom):
             with pytest.raises(RuntimeError, match="simulated"):
                 await repo.claim_next_command()
 
@@ -542,7 +545,7 @@ async def test_concurrent_claim_two_commands_two_workers_no_overlap(tmp_path):
         results = await asyncio.gather(
             *[db.repos.telegram_commands.claim_next_command() for _ in range(4)]
         )
-        claimed_ids = sorted(cmd.id for cmd in results if cmd is not None)
+        claimed_ids = sorted(cmd.id for cmd in results if cmd is not None and cmd.id is not None)
 
         assert claimed_ids == [first, second]
         assert len(claimed_ids) == len(set(claimed_ids)), "a command was claimed twice"
@@ -664,6 +667,37 @@ async def test_claim_next_command_picks_due_run_after(tmp_path):
         assert claimed is not None
         assert claimed.id == due_id
         assert claimed.status == TelegramCommandStatus.RUNNING
+    finally:
+        await db.close()
+
+
+@pytest.mark.anyio
+async def test_claim_next_command_runs_a_due_retry_before_newer_commands(tmp_path):
+    """#2082: a command whose run_after has passed is the oldest ready row. Newer
+    commands must not push it back — with ``COALESCE(run_after, '')`` leading the
+    sort, a never-deferred row went first and a stream of arrivals kept a due
+    retry waiting without bound."""
+    db = Database(str(tmp_path / "test.db"))
+    await db.initialize()
+
+    try:
+        repo = db.repos.telegram_commands
+        due_id = await repo.create_command(
+            TelegramCommand(
+                command_type="dialogs.send",
+                payload={"phone": "+1"},
+                run_after=datetime.now(timezone.utc) - timedelta(seconds=1),
+            )
+        )
+        for _ in range(5):
+            await repo.create_command(
+                TelegramCommand(command_type="dialogs.send", payload={"phone": "+1"})
+            )
+
+        claimed = await repo.claim_next_command()
+
+        assert claimed is not None
+        assert claimed.id == due_id
     finally:
         await db.close()
 

@@ -308,8 +308,15 @@ def register_batch_write_tools(db: Any, ctx: Any, client_pool: Any) -> list[Any]
             items = await tasks_svc.run_due()
             jobs = await auto_svc.run_due()
             # A claimed item whose send failed is in `items`; say how many (#1969).
+            # One a flood left pending again waits for its window (#2054): said apart.
             not_sent = f", не отправлено={tasks_svc.last_run_failed}" if tasks_svc.last_run_failed else ""
-            return _text_response(f"Обработано: items={items}, auto_jobs={jobs}{not_sent}")
+            deferred = tasks_svc.last_run_deferred
+            waiting = (
+                f", отложено={deferred}: " + "; ".join(tasks_svc.last_run_errors[:5])
+                if deferred
+                else ""
+            )
+            return _text_response(f"Обработано: items={items}, auto_jobs={jobs}{not_sent}{waiting}")
         except Exception as exc:
             return _text_response(f"Ошибка обработки фото: {exc}")
 

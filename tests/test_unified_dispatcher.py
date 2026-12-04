@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timezone
 from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -82,6 +83,7 @@ def mock_photo_task_service():
     service = MagicMock()
     service.run_due = AsyncMock(return_value=5)
     service.last_run_failed = 0  # a run with every item sent (#1969)
+    service.last_run_deferred = 0
     return service
 
 
@@ -480,7 +482,7 @@ async def test_handle_stats_all_respects_worker_count(
         mock_channel_bundle,
         mock_tasks_repo,
         poll_interval_sec=0.01,
-        config=SimpleNamespace(scheduler=SimpleNamespace(stats_all_worker_count=2)),
+        config=cast("Any", SimpleNamespace(scheduler=SimpleNamespace(stats_all_worker_count=2))),
     )
 
     await dispatcher._handle_stats_all(task)
@@ -522,11 +524,11 @@ async def test_handle_stats_all_uses_available_stats_all_worker_count(
     )
 
     dispatcher = UnifiedDispatcher(
-        Collector(),
+        cast("Any", Collector()),  # the collector slice the stats handler reads
         mock_channel_bundle,
         mock_tasks_repo,
         poll_interval_sec=0.01,
-        config=SimpleNamespace(scheduler=SimpleNamespace(stats_all_worker_count=3)),
+        config=cast("Any", SimpleNamespace(scheduler=SimpleNamespace(stats_all_worker_count=3))),
     )
 
     await dispatcher._handle_stats_all(task)
@@ -554,12 +556,15 @@ async def test_handle_stats_all_reschedules_after_batch_limit(
         mock_channel_bundle,
         mock_tasks_repo,
         poll_interval_sec=0.01,
-        config=SimpleNamespace(
-            scheduler=SimpleNamespace(
-                stats_all_max_channels_per_run=2,
-                stats_all_cooldown_sec=600,
-                stats_all_worker_count=1,
-            )
+        config=cast(
+            "Any",
+            SimpleNamespace(
+                scheduler=SimpleNamespace(
+                    stats_all_max_channels_per_run=2,
+                    stats_all_cooldown_sec=600,
+                    stats_all_worker_count=1,
+                )
+            ),
         ),
     )
 

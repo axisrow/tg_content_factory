@@ -358,6 +358,11 @@ class TelegramCommandsRepository:
         не в будущем, и помечает её RUNNING со `started_at`, чтобы два воркера не
         взяли одну команду. Возвращает обновлённую команду либо None, если очередь
         пуста.
+
+        Порядок — по поступлению: среди готовых строк первой идёт самая старая,
+        с отложенным повтором или без него. Сортировка по `run_after` ставила
+        строки без него впереди любой наступившей даты, и поток новых команд
+        отодвигал готовый повтор без границы (#2082).
         """
         assert self._database is not None, (
             "TelegramCommandsRepository.claim_next_command requires a Database reference"
@@ -370,7 +375,7 @@ class TelegramCommandsRepository:
                 SELECT * FROM telegram_commands
                 WHERE status = ?
                   AND (run_after IS NULL OR run_after <= ?)
-                ORDER BY COALESCE(run_after, ''), id ASC
+                ORDER BY id ASC
                 LIMIT 1
                 """,
                 (TelegramCommandStatus.PENDING.value, now),

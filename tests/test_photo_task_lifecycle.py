@@ -758,3 +758,151 @@ async def test_batch_cancel_confirmed_on_retry_clears_the_earlier_reason(
     assert row.status is PhotoBatchStatus.CANCELLED
     assert row.error is None
     assert batch.status is PhotoBatchStatus.CANCELLED
+
+
+# ── #2054: a flood on one send does not consume the items behind it ───────────
+
+
+@pytest.mark.anyio
+async def test_a_caller_waiting_out_a_flood_is_told_how_long_not_no_client(real_pool_harness_factory):
+    """The by-phone acquisition for a caller that asked to wait out a flood: a
+    window too long to wait inline is a refusal naming the time left. ``None``
+    read as "no client", and every queue turned that into a terminal failure."""
+    from telethon_floodgate import TelegramRateLimitedError
+
+    harness = real_pool_harness_factory()
+    harness.queue_cli_client(phone="+7000", client=FakeCliTelethonClient())
+    await harness.connect_account("+7000", session_string="s", is_primary=True)
+    await harness.pool.report_flood("+7000", 7200)
+
+    with pytest.raises(TelegramRateLimitedError) as caught:
+        await harness.pool.get_client_by_phone("+7000", wait_for_flood=True)
+
+    assert caught.value.phone == "+7000"
+    assert 7100 < caught.value.retry_after_sec <= 7200
+    # The native path — the one every write takes through the action service —
+    # refuses the same way.
+    with pytest.raises(TelegramRateLimitedError):
+        await harness.pool.get_native_client_by_phone("+7000", wait_for_flood=True)
+    # A caller that did not ask to wait out a flood still gets None.
+    assert await harness.pool.get_client_by_phone("+7000") is None
+    assert await harness.pool.get_native_client_by_phone("+7000") is None
+
+    await harness.pool.clear_flood("+7000")
+    acquired = await harness.pool.get_client_by_phone("+7000", wait_for_flood=True)
+    assert acquired is not None
+    await harness.pool.release_client(acquired[1])
+
+
+@pytest.mark.anyio
+async def test_a_flooded_send_leaves_the_items_behind_it_due(db, real_pool_harness_factory, monkeypatch):
+    """#2054: A's own FloodWait is terminal for A — its outcome is not ours to
+    retry. B was never attempted: it stays pending until the window passes and
+    then goes out exactly once. It used to be claimed right after A and failed
+    ``no_client``, though no request for it had ever left."""
+    from telethon import errors, types
+
+    from tg_agent.models import PhotoBatchItem
+    from tg_agent.services import photo_task_service as service_mod
+    from tg_agent.telegram import account_lease_pool as lease_pool_mod
+    from tg_agent.telegram import pool_lifecycle as lifecycle_mod
+
+    attempts: list[str] = []
+
+    def _send_file(entity, file, **kwargs):
+        attempts.append(str(file))
+        if len(attempts) == 1:
+            raise errors.FloodWaitError(request=None, capture=600)
+        return SimpleNamespace(id=500 + len(attempts))
+
+    harness = real_pool_harness_factory()
+    harness.queue_cli_client(
+        phone="+7000",
+        client=FakeCliTelethonClient(
+            input_entity_resolver=lambda peer: types.PeerChannel(channel_id=1001),
+            send_file_side_effect=_send_file,
+        ),
+    )
+    await harness.add_account("+7000", session_string="s", is_primary=True)
+    await harness.initialize_connected_accounts()
+    service = PhotoTaskService(
+        PhotoLoaderBundle.from_database(db), PhotoPublishService(harness.pool, db=db)
+    )
+    now = datetime.now(timezone.utc)
+
+    async def _due_item(file_path: str) -> int:
+        return await service._bundle.create_item(
+            PhotoBatchItem(
+                phone="+7000",
+                target_dialog_id=-1001,
+                target_type="channel",
+                file_paths=[file_path],
+                send_mode=PhotoSendMode.SEPARATE,
+                status=PhotoBatchStatus.PENDING,
+                schedule_at=now - timedelta(minutes=1),
+            )
+        )
+
+    a_id, b_id = await _due_item("/a.jpg"), await _due_item("/b.jpg")
+
+    assert await service.run_due() == 2
+
+    a = await service._bundle.get_item(a_id)
+    b = await service._bundle.get_item(b_id)
+    assert attempts == ["/a.jpg"]  # B never reached the transport
+    assert service.last_run_failed == 1
+    assert service.last_run_deferred == 1
+    assert a is not None and a.status is PhotoBatchStatus.FAILED
+    assert b is not None and b.status is PhotoBatchStatus.PENDING
+    assert b.started_at is None
+    assert b.schedule_at is not None
+    assert now + timedelta(seconds=595) <= b.schedule_at <= now + timedelta(seconds=605)
+    assert b.error is not None and "deferred until" in b.error and "retry in" in b.error
+    assert await service._bundle.count_due_items(now) == 0  # nothing is due before the window passes
+
+    # The window passes — the clock moves, no row is edited: B goes out once, A
+    # (its own outcome unknown) is not run again.
+    class _Later(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now + timedelta(seconds=700)
+
+    for module in (service_mod, lease_pool_mod, lifecycle_mod):
+        monkeypatch.setattr(module, "datetime", _Later)
+
+    assert await service.run_due() == 1
+
+    assert attempts == ["/a.jpg", "/b.jpg"]
+    b = await service._bundle.get_item(b_id)
+    assert b is not None
+    assert b.status is PhotoBatchStatus.COMPLETED
+    assert b.telegram_message_ids == [502]
+    assert b.error is None  # the deferral note went with the claim
+    # This run's own verdict is clean: the last run's failure and deferral are not carried over.
+    assert (service.last_run_failed, service.last_run_deferred, service.last_run_errors) == (0, 0, [])
+
+
+@pytest.mark.anyio
+async def test_run_due_item_refused_after_part_went_out_is_not_run_again():
+    """The due path never re-runs an item that already published something
+    (#835/4): a local refusal is a deferral only while nothing left."""
+    from telethon_floodgate import TelegramRateLimitedError
+
+    bundle = MagicMock()
+    bundle.count_due_items = AsyncMock(return_value=1)
+    bundle.claim_next_due_item = AsyncMock(side_effect=[_due_item(3), None])
+    bundle.update_item = AsyncMock()
+    publish = MagicMock()
+
+    async def _send(**kwargs):
+        await kwargs["on_file_sent"]("/a.jpg", [301])
+        raise TelegramRateLimitedError("+7", "gate", 3.0)
+
+    publish.send_now = _send
+    svc = PhotoTaskService(bundle, publish)
+
+    assert await svc.run_due() == 1
+
+    assert svc.last_run_failed == 1
+    assert svc.last_run_deferred == 0
+    assert bundle.update_item.await_args.kwargs["status"] is PhotoBatchStatus.FAILED

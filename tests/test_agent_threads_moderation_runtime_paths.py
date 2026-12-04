@@ -721,6 +721,7 @@ def _make_photo_services():
     photo_task_svc.run_due = AsyncMock(return_value=5)
     # What a run with every item sent leaves behind (#1969).
     photo_task_svc.last_run_failed = 0
+    photo_task_svc.last_run_deferred = 0
     photo_task_svc.cancel_item_result = AsyncMock(return_value=CancelItemResult(True))
 
     auto_upload_svc = MagicMock()
@@ -1864,6 +1865,7 @@ async def test_dispatcher_handle_photo_due_with_service():
     photo_svc = MagicMock()
     photo_svc.run_due = AsyncMock(return_value=5)
     photo_svc.last_run_failed = 0  # a run with every item sent (#1969)
+    photo_svc.last_run_deferred = 0
     dispatcher = UnifiedDispatcher(
         collector=_make_collector(),
         channel_bundle=_make_channel_bundle(),

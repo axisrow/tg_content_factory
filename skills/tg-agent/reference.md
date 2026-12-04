@@ -332,6 +332,13 @@ search-query list | get | add | edit | delete | toggle | run | stats
   `photo-loader run-due` exits 1 — the stdout summary keeps `items=N` counting
   those items and adds `failed=N`, the reasons go to stderr — and the
   `run_photo_due` tool appends `не отправлено=N` (#1969).
+  An item a flood kept from being sent is not one of them (#2054): nothing was
+  sent for it, so it goes back to `pending`, due after the flood window, with
+  the deadline and the reason on its row. `photo-loader run-due` prints
+  `deferred=N` on the same line and the reason on stderr, and exits 0; the
+  `run_photo_due` tool appends `отложено=N`. Only an item nothing went out for
+  is deferred — one that already published part of an album stays `failed`,
+  since a rerun would publish that part twice.
   A photo send that went out only in part fails as well (#1981):
   `photo-loader send` and `schedule-send` exit 1, and the line on stderr says
   how many files went out, their message ids and the reason — what went out is
@@ -383,6 +390,24 @@ search-query list | get | add | edit | delete | toggle | run | stats
   1 ends any command where such a refusal is not handled closer to the call
   (#1985: a photo upload the gate deferred used to end `photo-loader send`
   as a traceback).
+- **A queued command nothing was dispatched for is deferred, not failed
+  (#2069, #2082, #2066):** when a refusal reaches the worker's command queue as
+  itself — the receipt line above, from a local guard (the RPC gate, a username
+  budget) or from an account flood the client acquisition would not wait out —
+  the command stays `pending` with `run_after` at the guard's deadline, that
+  line in `error` and `result_payload.state=waiting_flood_wait`, and runs after
+  the deadline. The oldest ready command goes first, so new arrivals never push
+  a due retry back. Three things stay terminal. A write whose outcome is unknown
+  (a timeout, a relay link that broke after the request). A refusal a handler
+  folds into its own error on the way up — a username-resolve or gateway flood
+  check inside an entity resolve, a live search without an available account:
+  `failed`, with the reason. And `photo.send_now` / `photo.schedule_send`: their
+  item row is written `failed` before the refusal leaves the service, so the
+  command ends `failed` with the same line — retry it after the deadline; the
+  row is true, nothing went out. A `search.telegram` command Telegram cut short
+  by a flood wait is deferred like any other, and any other failed live search
+  ends `failed` with its reason — never `succeeded` with zero results.
+  `dialogs queue status` prints the deadline and the reason per command.
 - `--format json` always emits valid JSON (empty result → `[]`); `--format csv`
   always includes the header row. Errors (e.g. channel not found in DB) go to
   **stderr** with exit code 1. With `--live`, `--format json` emits the #1872

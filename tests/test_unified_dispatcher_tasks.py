@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -21,11 +22,12 @@ from tg_agent.models import (
 from tg_agent.services.unified_dispatcher import UnifiedDispatcher
 
 
-def _task(task_type, task_id=1, payload=None, status=CollectionTaskStatus.PENDING):
+def _task(task_type, task_id: int | None = 1, payload=None, status=CollectionTaskStatus.PENDING):
     return CollectionTask(id=task_id, task_type=task_type, status=status, payload=payload)
 
 
-def _dispatcher(**kw):
+def _dispatcher(**kw) -> Any:
+    """A dispatcher over doubles: untyped, so the doubles' call records read back unchecked."""
     collector = MagicMock()
     collector.is_running = False
     collector.delay_between_channels_sec = 0.0
@@ -41,7 +43,7 @@ def _dispatcher(**kw):
     tasks.claim_next_due_generic_task = AsyncMock(return_value=None)
     tasks.update_collection_task = AsyncMock()
     tasks.get_collection_task = AsyncMock(return_value=None)
-    defaults = dict(
+    defaults: dict[str, Any] = dict(
         collector=collector,
         channel_bundle=channel_bundle,
         tasks_repo=tasks,
@@ -187,6 +189,7 @@ async def test_photo_due_success():
     pts = AsyncMock()
     pts.run_due = AsyncMock(return_value=5)
     pts.last_run_failed = 0
+    pts.last_run_deferred = 0
     d = _dispatcher(photo_task_service=pts)
     await d._handle_photo_due(_task(CollectionTaskType.PHOTO_DUE))
     call = d._tasks.update_collection_task.call_args
@@ -201,6 +204,7 @@ async def test_photo_due_failed_sends_fail_the_task():
     pts = AsyncMock()
     pts.run_due = AsyncMock(return_value=5)
     pts.last_run_failed = 2
+    pts.last_run_deferred = 0
     pts.last_run_errors = ["item #7: send failed", "item #8: flood"]
     d = _dispatcher(photo_task_service=pts)
     await d._handle_photo_due(_task(CollectionTaskType.PHOTO_DUE))
@@ -209,6 +213,46 @@ async def test_photo_due_failed_sends_fail_the_task():
     assert call[1]["messages_collected"] == 3
     assert "2 of 5 due photo item(s) were not sent" in call[1]["error"]
     assert "item #7: send failed" in call[1]["error"]
+
+
+@pytest.mark.anyio
+async def test_photo_due_deferred_items_are_neither_sent_nor_failed():
+    """#2054: an item a flood kept from being sent is pending again, due after the
+    window. It is not work done (#1969) — and not a failure either: the task
+    completes, with a note naming what waits and until when."""
+    pts = AsyncMock()
+    pts.run_due = AsyncMock(return_value=3)
+    pts.last_run_failed = 0
+    pts.last_run_deferred = 2
+    pts.last_run_errors = [
+        "item #7: deferred until 2026-12-04T12:10:00+00:00: refused by the local flood guard; retry in 599s",
+        "item #8: deferred until 2026-12-04T12:10:00+00:00: refused by the local flood guard; retry in 599s",
+    ]
+    d = _dispatcher(photo_task_service=pts)
+
+    await d._handle_photo_due(_task(CollectionTaskType.PHOTO_DUE))
+
+    call = d._tasks.update_collection_task.call_args
+    assert call[0][1] == CollectionTaskStatus.COMPLETED
+    assert call[1]["messages_collected"] == 1
+    assert "2 of 3 due photo item(s) deferred" in call[1]["note"]
+    assert "item #7: deferred until 2026-12-04T12:10:00+00:00" in call[1]["note"]
+
+
+@pytest.mark.anyio
+async def test_photo_due_counts_only_what_was_sent_when_items_failed_and_deferred():
+    pts = AsyncMock()
+    pts.run_due = AsyncMock(return_value=5)
+    pts.last_run_failed = 1
+    pts.last_run_deferred = 2
+    pts.last_run_errors = ["item #7: send failed"]
+    d = _dispatcher(photo_task_service=pts)
+
+    await d._handle_photo_due(_task(CollectionTaskType.PHOTO_DUE))
+
+    call = d._tasks.update_collection_task.call_args
+    assert call[0][1] == CollectionTaskStatus.FAILED
+    assert call[1]["messages_collected"] == 2
 
 
 @pytest.mark.anyio
@@ -598,6 +642,10 @@ def _make_pipeline_for_dispatcher(pipeline_id: int):
         llm_model="gpt-4",
         publish_mode=PipelinePublishMode.MODERATED,
         is_active=True,
+        # The model's own defaults, spelled out for the type checker: it reads
+        # `Field(default, ge=…)` parameters as required.
+        generate_interval_minutes=60,
+        ab_num_variants=1,
     )
 
 

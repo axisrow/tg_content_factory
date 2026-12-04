@@ -476,6 +476,9 @@ async def run_due_impl(config_path: str, *, item_id: int | None = None, dry_run:
         # A claimed item whose send failed is FAILED on its row; it is counted
         # in `items`, so the count of those is printed and fails the command (#1969).
         failed, failed_errors = s.tasks.last_run_failed, list(s.tasks.last_run_errors)
+        # An item a flood left pending again waits for its window, due later
+        # (#2054): counted on the same line, and the item keeps its own deadline.
+        deferred = s.tasks.last_run_deferred
         jobs = 0
         if item_id is None:
             auto_progress, auto_state = _make_progress_printer("auto job")
@@ -483,11 +486,17 @@ async def run_due_impl(config_path: str, *, item_id: int | None = None, dry_run:
             assert isinstance(processed, int)  # non-dry-run returns a count
             jobs = processed
             _print_progress_summary("auto jobs", jobs, auto_state)
-        print(f"Processed due photo items={items} auto_jobs={jobs} failed={failed}")
+        print(f"Processed due photo items={items} auto_jobs={jobs} failed={failed} deferred={deferred}")
         if failed:
             cli_error(
                 f"{failed} of {items} due photo item(s) were not sent: "
                 + "; ".join(failed_errors[:5])
+            )
+        elif deferred:
+            print(
+                f"{deferred} of {items} due photo item(s) wait for a flood window: "
+                + "; ".join(failed_errors[:5]),
+                file=sys.stderr,
             )
     await _run_with_services(config_path, _body)
 
