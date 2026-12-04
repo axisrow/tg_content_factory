@@ -21,6 +21,7 @@ from tg_agent.agent.runtime_context import AgentRuntimeContext
 from tg_agent.services.account_service import pick_default_account_phone
 from tg_agent.utils.datetime import try_parse_utc_datetime
 from tg_agent.utils.introspection import explicit_pool_method
+from tg_agent.utils.values import is_affirmative
 
 if TYPE_CHECKING:
     from tg_agent.database import Database
@@ -131,26 +132,6 @@ def get_tool_context(
         embedding_service=embedding_service,
         runtime_context=kwargs.get("runtime_context"),
     )
-
-
-_AFFIRMATIVE_VALUES = {"true", "1", "yes", "y", "on", "да"}
-
-
-def is_affirmative(value: object) -> bool:
-    """True only for an explicit affirmative value.
-
-    A bare truthiness check (``bool("false")``) treats every non-empty string as
-    True, so a model emitting the JSON string ``"false"`` / ``"no"`` / ``"0"`` for
-    a confirm/flag argument would bypass the gate (audit #837/1). Coerce
-    explicitly: real bool as-is, ``1``/``1.0`` numeric, affirmative strings only.
-    """
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, (int, float)):
-        return value == 1
-    if isinstance(value, str):
-        return value.strip().lower() in _AFFIRMATIVE_VALUES
-    return False
 
 
 def arg_bool(args: dict[str, Any], name: str, default: bool = False) -> bool:

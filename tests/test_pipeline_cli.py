@@ -2097,6 +2097,68 @@ def test_pipeline_add_json_file_forwards_flags(tmp_path, cli_init_patch, capsys)
     assert pipelines[0].image_model == "together:flux"
 
 
+@pytest.mark.parametrize(
+    ("ab_flags", "expected"),
+    [
+        pytest.param({"ab_variants": 3, "ab_auto_select": True}, (3, True), id="both-flags"),
+        pytest.param({"ab_variants": 3}, (3, False), id="auto-select-left-off"),
+    ],
+)
+def test_pipeline_add_json_file_persists_ab_flags(tmp_path, cli_init_patch, capsys, ab_flags, expected):
+    """--json-file stores --ab-variants/--ab-auto-select like --node and the legacy add (#2049)."""
+    import json
+
+    db_path = str(tmp_path / "cli_pipeline_add_json_ab.db")
+    db = Database(db_path, session_encryption_secret="test-session-encryption-key")
+    asyncio.run(db.initialize())
+    _add_pipeline_prereqs(db)
+
+    # The graph of the report: two linked nodes.
+    graph_data = {
+        "nodes": [
+            {"id": "s", "type": "source", "name": "src", "config": {}},
+            {"id": "f", "type": "fetch_messages", "name": "fetch", "config": {"limit": 3}},
+        ],
+        "edges": [{"from_node": "s", "to_node": "f"}],
+    }
+    json_path = str(tmp_path / "graph.json")
+    with open(json_path, "w") as f:
+        json.dump(graph_data, f)
+
+    with cli_init_patch(db, *_PIPELINE_INIT_DB_TARGETS):
+        from tg_agent.cli.commands.pipeline import run
+
+        run(
+            _ns(
+                pipeline_action="add",
+                name="AB transfer",
+                prompt_template=None,
+                source=[1001],
+                target=["+100|77"],
+                inactive=True,
+                json_file=json_path,
+                node_specs=None,
+                edge=None,
+                node_configs=None,
+                **ab_flags,
+            )
+        )
+
+    asyncio.run(db.close())
+    assert "Added pipeline id=" in capsys.readouterr().out
+
+    verify_db = Database(db_path, session_encryption_secret="test-session-encryption-key")
+    asyncio.run(verify_db.initialize())
+    pipelines = asyncio.run(verify_db.repos.content_pipelines.get_all())
+    asyncio.run(verify_db.close())
+    assert len(pipelines) == 1
+    # The graph came from the file, so the row went through the --json-file path.
+    graph = pipelines[0].pipeline_json
+    assert graph is not None
+    assert [node.id for node in graph.nodes] == ["s", "f"]
+    assert (pipelines[0].ab_num_variants, pipelines[0].ab_auto_select) == expected
+
+
 # ── Issue #463: runs/run-show semantic display ───────────────────────────────
 
 

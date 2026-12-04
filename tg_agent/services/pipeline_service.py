@@ -26,6 +26,7 @@ from tg_agent.models import (
 from tg_agent.services.pipeline_filters import normalize_filter_config
 from tg_agent.services.pipeline_llm_requirements import get_dag_source_channel_ids, pipeline_needs_llm
 from tg_agent.utils.errors import error_text
+from tg_agent.utils.values import is_affirmative
 
 logger = logging.getLogger(__name__)
 
@@ -665,10 +666,12 @@ class PipelineService:
             # plain export->import round-trip stays inactive (export_json never
             # emits is_active). The CLI `--json-file` path passes is_active so a
             # `pipeline add` without --inactive activates the pipeline (#1246).
-            is_active=bool(payload.get("is_active", False)),
+            # Both flags are read by value: bool("false") is True, so an export
+            # written with quoted flags switched its pipeline on (#2045).
+            is_active=is_affirmative(payload.get("is_active", False)),
             account_phone=payload.get("account_phone"),
             ab_num_variants=int(payload.get("ab_num_variants", 1) or 1),
-            ab_auto_select=bool(payload.get("ab_auto_select", False)),
+            ab_auto_select=is_affirmative(payload.get("ab_auto_select", False)),
         )
         self._inject_runtime_refs(pipeline_json, source_ids, target_refs)
         # Restore publish_times and refinement_steps here: add() writes both in the row's

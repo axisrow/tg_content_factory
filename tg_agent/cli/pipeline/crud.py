@@ -61,6 +61,10 @@ async def _pipeline_add_from_json(
             else []
         ),
         "generate_interval_minutes": args.interval,
+        # A/B flags must persist on the --json-file path like --node and the legacy
+        # add; import_json reads them from the payload (#2049).
+        "ab_num_variants": args.ab_variants or 1,
+        "ab_auto_select": args.ab_auto_select,
         # Activate unless --inactive was passed; import_json reads is_active from
         # the payload, so the pipeline is created active in one write (#1246).
         "is_active": not args.inactive,
