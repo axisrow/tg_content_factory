@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -21,11 +22,12 @@ from tg_agent.models import (
 from tg_agent.services.unified_dispatcher import UnifiedDispatcher
 
 
-def _task(task_type, task_id=1, payload=None, status=CollectionTaskStatus.PENDING):
+def _task(task_type, task_id: int | None = 1, payload=None, status=CollectionTaskStatus.PENDING):
     return CollectionTask(id=task_id, task_type=task_type, status=status, payload=payload)
 
 
-def _dispatcher(**kw):
+def _dispatcher(**kw) -> Any:
+    """A dispatcher over doubles: untyped, so the doubles' call records read back unchecked."""
     collector = MagicMock()
     collector.is_running = False
     collector.delay_between_channels_sec = 0.0
@@ -41,7 +43,7 @@ def _dispatcher(**kw):
     tasks.claim_next_due_generic_task = AsyncMock(return_value=None)
     tasks.update_collection_task = AsyncMock()
     tasks.get_collection_task = AsyncMock(return_value=None)
-    defaults = dict(
+    defaults: dict[str, Any] = dict(
         collector=collector,
         channel_bundle=channel_bundle,
         tasks_repo=tasks,
@@ -640,6 +642,10 @@ def _make_pipeline_for_dispatcher(pipeline_id: int):
         llm_model="gpt-4",
         publish_mode=PipelinePublishMode.MODERATED,
         is_active=True,
+        # The model's own defaults, spelled out for the type checker: it reads
+        # `Field(default, ge=…)` parameters as required.
+        generate_interval_minutes=60,
+        ab_num_variants=1,
     )
 
 

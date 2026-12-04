@@ -1262,18 +1262,22 @@ async def test_agent_loop_with_tools_in_graph_execution():
             PipelineNode(
                 id="agent", type=PipelineNodeType.AGENT_LOOP, name="Agent",
                 config={"system_prompt": "Test agent", "max_steps": 2},
-                config_mut={"system_prompt": True, "max_steps": True},
                 position={"x": 200, "y": 0},
             ),
         ],
         edges=[
-            PipelineEdge(from_node="src", to_node="fetch"),
-            PipelineEdge(from_node="fetch", to_node="agent"),
+            # The edge fields are aliased `from`/`to` (a Python keyword): validated
+            # from their JSON shape.
+            PipelineEdge.model_validate({"from": "src", "to": "fetch"}),
+            PipelineEdge.model_validate({"from": "fetch", "to": "agent"}),
         ],
     )
 
     pipeline = ContentPipeline(
         id=1, name="test", prompt_template=".", pipeline_json=graph,
+        # The model's own defaults, spelled out for the type checker: it reads
+        # `Field(default, ge=…)` parameters as required.
+        generate_interval_minutes=60, ab_num_variants=1,
     )
 
     search_tool = AsyncMock(return_value="3 results found")

@@ -18,9 +18,9 @@ from tg_agent.utils.sanitize import sanitize_name, sanitize_user_content
 
 try:  # telethon is an optional dependency at test-time
     from telethon.errors import (
-        ChatWriteForbiddenError,
-        FloodWaitError,
-        ReactionInvalidError,
+        ChatWriteForbiddenError,  # pyright: ignore[reportAssignmentType]
+        FloodWaitError,  # pyright: ignore[reportAssignmentType]
+        ReactionInvalidError,  # pyright: ignore[reportAssignmentType]
     )
 except ImportError:  # pragma: no cover — handlers import path used without telethon
     class FloodWaitError(Exception):  # type: ignore[no-redef]
@@ -516,6 +516,9 @@ class ReactHandler(BaseNodeHandler):
                         code="reaction_invalid",
                         detail=str(exc),
                     )
+        # Read only when the primary emoji parsed (an invalid one with random
+        # emojis behind it returns or falls back to those).
+        emoji: str = ""
         try:
             emoji = normalize_outgoing_reaction_emoji(node_config.get("emoji") or "👍")
         except TelegramReactionInvalidError as exc:
@@ -1117,6 +1120,9 @@ class AgentLoopHandler(BaseNodeHandler):
             return "\n\n".join(parts)
 
         response_text = ""
+        # max_steps is at least 1, so the loop always runs; the start value keeps
+        # the step count below meaningful if it ever did not.
+        step = -1
         for step in range(max_steps):
             logger.info("AgentLoop step %d/%d", step + 1, max_steps)
             prompt_text = _serialize_conversation(conversation)

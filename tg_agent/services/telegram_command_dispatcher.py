@@ -4,9 +4,10 @@ import asyncio
 import inspect
 import logging
 import time
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from telethon_floodgate import HandledFloodWaitError, TelegramRateLimitedError
 from tenacity import AsyncRetrying, RetryCallState, retry_if_exception_type
@@ -59,7 +60,7 @@ from tg_agent.utils.safe_logging import elapsed_ms, query_log_fields
 from tg_shared.auth import TelegramAuth
 
 try:  # telethon is an optional dependency at test-time
-    from telethon.errors import ReactionInvalidError
+    from telethon.errors import ReactionInvalidError  # pyright: ignore[reportAssignmentType]
 except ImportError:  # pragma: no cover
     class ReactionInvalidError(Exception):  # type: ignore[no-redef]
         pass
@@ -527,7 +528,10 @@ class TelegramCommandDispatcher(
                 row = next(item for item in info if item.phone == payload["phone"])
                 return {"phone": row.phone, "is_premium": row.is_premium}
         handler_name = f"_handle_{command_type.replace('.', '_')}"
-        handler = getattr(self, handler_name, None)
+        handler = cast(
+            "Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None",
+            getattr(self, handler_name, None),
+        )
         if not callable(handler):
             raise RuntimeError(f"Unsupported telegram command: {command_type}")
         return await handler(payload)
@@ -535,6 +539,8 @@ class TelegramCommandDispatcher(
     async def _gateway_refresh(self) -> None:
         from tg_agent.gateway.catalog import ProjectAccountCatalog
 
+        # Only the gateway branch of _dispatch calls this.
+        assert self._gateway is not None, "gateway refresh asked without a gateway"
         await ProjectAccountCatalog(self._db, self._gateway).refresh()
         await self._pool.initialize()
 

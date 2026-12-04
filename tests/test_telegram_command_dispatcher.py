@@ -8,6 +8,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -165,6 +166,7 @@ async def test_reenabling_reauthed_disabled_account_restores_premium(tmp_path):
     try:
         await db.add_account(Account(phone="+777", session_string="OLD", is_primary=True, is_premium=True))
         account_id = (await db.get_account_summaries(active_only=False))[0].id
+        assert account_id is not None
         await db.set_account_active(account_id, False, origin="human", actor="test")
         # verify_code re-auth path: fresh Account with is_premium=False upserted.
         await db.add_account(Account(phone="+777", session_string="NEW", is_premium=False))
@@ -304,6 +306,13 @@ def _client_mock():
     return c
 
 
+def _last_kwargs(mock: AsyncMock) -> dict:
+    """Keyword arguments of the mock's last await; no await fails the test here."""
+    call = mock.await_args
+    assert call is not None
+    return dict(call.kwargs)
+
+
 async def test_dispatch_unknown():
     d = _dispatcher()
     with pytest.raises(RuntimeError, match="Unsupported"):
@@ -312,7 +321,8 @@ async def test_dispatch_unknown():
 
 async def test_dispatch_routes():
     d = _dispatcher()
-    d._handle_test_cmd = AsyncMock(return_value={"ok": True})
+    # A handler named by the command type: the dispatcher looks it up by attribute.
+    cast("Any", d)._handle_test_cmd = AsyncMock(return_value={"ok": True})
     r = await d._dispatch("test_cmd", {})
     assert r == {"ok": True}
 
@@ -749,7 +759,7 @@ async def test_dialogs_react_clear_passes_none_emoji_instead_of_normalizing_empt
         payload = {"phone": "+1", "chat_id": -100, "message_id": 1, "emoji": None, "clear": True}
         await d._handle_dialogs_react(payload)
         send_reaction.assert_awaited_once()
-        assert send_reaction.await_args.kwargs["emoji"] is None
+        assert _last_kwargs(send_reaction)["emoji"] is None
     finally:
         svc_patch.stop()
 
@@ -799,6 +809,7 @@ async def test_reaction_min_interval_uses_configured_setting():
         await d._ensure_reaction_can_run("+1")
 
     payload = exc_info.value.result_payload
+    assert payload is not None
     assert payload["state"] == "waiting_rate_limit"
     # 5s window (not the old 30s): remaining is at most the configured interval.
     assert payload["retry_after_sec"] <= 5
@@ -863,7 +874,7 @@ async def test_run_loop_requeues_handled_flood_wait():
     await d._run_loop()
 
     db.repos.telegram_commands.update_command.assert_awaited_once()
-    kwargs = db.repos.telegram_commands.update_command.await_args.kwargs
+    kwargs = _last_kwargs(db.repos.telegram_commands.update_command)
     assert kwargs["status"] == TelegramCommandStatus.PENDING
     assert kwargs["run_after"] == info.next_available_at_utc + timedelta(seconds=1)
     assert kwargs["error"] == "Flood wait 21s for +1"
@@ -878,7 +889,7 @@ async def test_run_loop_requeues_handled_flood_wait():
         "source": None,
         "delivery_state": None,
     }
-    assert update_safely.await_args.kwargs["log_action"] == "pending after flood-wait"
+    assert _last_kwargs(update_safely)["log_action"] == "pending after flood-wait"
 
 
 # --- a FloodWait around the queue: a deferral keeps the command (#2069, #2082) ---
@@ -916,7 +927,7 @@ async def test_run_loop_keeps_a_command_refused_by_a_local_guard():
 
     await d._run_loop()
 
-    kwargs = update_safely.await_args.kwargs
+    kwargs = _last_kwargs(update_safely)
     assert kwargs["status"] == TelegramCommandStatus.PENDING
     assert kwargs["payload"] == command.payload
     # The cause rides the row: which limiter, which RPC, that nothing left, until when.
@@ -1021,7 +1032,7 @@ async def test_run_loop_marks_invalid_reaction_failed_without_calling_telegram()
     await d._run_loop()
 
     pool.get_native_client_by_phone.assert_not_awaited()
-    kwargs = db.repos.telegram_commands.update_command.await_args.kwargs
+    kwargs = _last_kwargs(db.repos.telegram_commands.update_command)
     assert kwargs["status"] == TelegramCommandStatus.FAILED
     assert kwargs["result_payload"]["state"] == "invalid_reaction"
     assert kwargs["result_payload"]["emoji"] == "✅"
@@ -1048,7 +1059,7 @@ async def test_run_loop_survives_non_busy_claim_error():
 
     assert claim.await_count == 2
     db.repos.telegram_commands.update_command.assert_awaited_once()
-    kwargs = db.repos.telegram_commands.update_command.await_args.kwargs
+    kwargs = _last_kwargs(db.repos.telegram_commands.update_command)
     assert kwargs["status"] == TelegramCommandStatus.FAILED
 
 
@@ -1385,7 +1396,7 @@ async def test_run_loop_marks_missing_phone_command_failed_not_silent():
     await d._run_loop()
 
     db.repos.telegram_commands.update_command.assert_awaited_once()
-    kwargs = db.repos.telegram_commands.update_command.await_args.kwargs
+    kwargs = _last_kwargs(db.repos.telegram_commands.update_command)
     assert kwargs["status"] == TelegramCommandStatus.FAILED
     assert "phone" in kwargs["error"]
 
@@ -2033,7 +2044,7 @@ async def test_run_loop_cancelled():
     assert update_call is not None
     assert update_call[1]["status"] == TelegramCommandStatus.PENDING
     assert update_call[1]["error"] == "cancelled while running; reset for retry"
-    assert update_safely.await_args.kwargs["log_action"] == "pending after cancellation"
+    assert _last_kwargs(update_safely)["log_action"] == "pending after cancellation"
 
 
 async def test_run_loop_success_update_busy_does_not_kill_loop():
@@ -2120,7 +2131,7 @@ async def test_run_loop_requeues_retry_later_with_contract():
 
     await d._run_loop()
 
-    kwargs = update_safely.await_args.kwargs
+    kwargs = _last_kwargs(update_safely)
     assert kwargs["status"] == TelegramCommandStatus.PENDING
     assert kwargs["error"] == "warm-up"
     assert kwargs["result_payload"] == {"progress": "warming"}
@@ -2151,7 +2162,7 @@ async def test_run_loop_success_persists_unwrapped_result_and_payload_update():
 
     await d._run_loop()
 
-    kwargs = update_safely.await_args.kwargs
+    kwargs = _last_kwargs(update_safely)
     assert kwargs["status"] == TelegramCommandStatus.SUCCEEDED
     assert kwargs["result_payload"] == {"phone": "+1", "status": "ok"}
     assert kwargs["payload"] == {"a": 1}
@@ -2191,7 +2202,7 @@ async def test_run_loop_marks_failure_with_error_and_payload(exc, error):
 
     await d._run_loop()
 
-    kwargs = update_safely.await_args.kwargs
+    kwargs = _last_kwargs(update_safely)
     assert kwargs["status"] == TelegramCommandStatus.FAILED
     assert kwargs["error"] == error
     assert kwargs["payload"] == {"k": "v"}
@@ -2839,7 +2850,7 @@ async def test_dialogs_broadcast_stats_raw_fallback():
     stats.forwards_per_post = None
     stats.period = None
     stats.enabled_notifications = None
-    stats.__str__ = lambda self: "raw_stats_data"
+    stats.configure_mock(__str__=lambda self: "raw_stats_data")
     c.get_broadcast_stats = AsyncMock(return_value=stats)
     pool.get_native_client_by_phone.return_value = (c, "+1")
     d = _dispatcher(db=db, pool=pool)
