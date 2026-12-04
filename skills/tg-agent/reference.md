@@ -319,6 +319,15 @@ search-query list | get | add | edit | delete | toggle | run | stats
   live (scheduled: queued on Telegram) and is not to be sent again. An album
   longer than ten files goes out in groups of ten, each recorded before the
   next one is tried.
+  A photo schedule needs lead (#2077): Telegram publishes a time less than ten
+  seconds ahead at once, so `photo-loader schedule-send` and the
+  `schedule_photos` tool refuse a time closer than 15 seconds — also when the
+  upload has eaten the lead by the time the request would leave. Nothing is
+  sent, the item is `failed`, the command exits 1 with the reason. Should
+  Telegram publish a schedule at once anyway (a local clock that runs behind),
+  the photos are live: the item is `completed` with their message ids, the ids
+  are in `messages sent`, and the command exits 1 naming them — they are not
+  to be scheduled again, and only deleting them takes the post back.
   The destructive `filter` commands check the whole request first: a pk or a
   channel id the store does not hold, or a `--pks` token that is not a number,
   exits 1 before any prompt or deletion, and a channel that failed on the
