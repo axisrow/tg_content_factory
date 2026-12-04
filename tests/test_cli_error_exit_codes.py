@@ -988,6 +988,23 @@ class TestMissingTargetExitCodes:
             asyncio.run(search_query.add_impl("c", query="[", is_regex=True))
         _assert_exit_clean(excinfo, capsys, "invalid regex")
 
+    def test_search_query_add_unfinished_fts_query_exits_1(self, cli_env, capsys):
+        """An FTS5 operator without its right side is refused, not saved to break
+        the list (#2027); the table is read after the refusal — nothing was written."""
+        with patch.object(cli_env, "close", new=AsyncMock()):
+            with pytest.raises(typer.Exit) as excinfo:
+                asyncio.run(search_query.add_impl("c", query="qaorchid AND", is_fts=True))
+            _assert_exit_clean(excinfo, capsys, "invalid FTS5 query: fts5: syntax error")
+            assert asyncio.run(cli_env.repos.search_queries.get_all()) == []
+
+    def test_search_query_add_without_fts_flag_keeps_operator_looking_text(self, cli_env, capsys):
+        """Only ``--fts`` text is FTS5 syntax: the same words as a plain query are a phrase."""
+        with patch.object(cli_env, "close", new=AsyncMock()):
+            asyncio.run(search_query.add_impl("c", query="qaorchid AND", is_fts=False))
+            stored = asyncio.run(cli_env.repos.search_queries.get_all())
+        assert [sq.query for sq in stored] == ["qaorchid AND"]
+        assert "Added search query" in capsys.readouterr().out
+
 
 # ---------------------------------------------------------------------------
 # second wave (#1951): the handlers the first fix did not reach
@@ -1310,6 +1327,23 @@ class TestRefusedArgumentExitCodesWave2:
         with pytest.raises(typer.Exit) as excinfo:
             asyncio.run(search_query.edit_impl("c", query_id=query_id, query="[", is_regex=True))
         _assert_exit_clean(excinfo, capsys, "invalid regex")
+
+    def test_search_query_edit_unfinished_fts_query(self, cli_env, capsys):
+        """Editing a query to text FTS5 cannot parse is refused; the old text stays (#2027)."""
+        async def _seed(db):
+            return await SearchQueryService(SearchQueryBundle.from_database(db)).add(
+                "qaorchid AND qairis", is_fts=True
+            )
+
+        query_id = asyncio.run(_seed(cli_env))
+        with patch.object(cli_env, "close", new=AsyncMock()):
+            with pytest.raises(typer.Exit) as excinfo:
+                asyncio.run(
+                    search_query.edit_impl("c", query_id=query_id, query="qaorchid AND", is_fts=True)
+                )
+            _assert_exit_clean(excinfo, capsys, "invalid FTS5 query")
+            kept = asyncio.run(cli_env.repos.search_queries.get_by_id(query_id))
+        assert kept.query == "qaorchid AND qairis"
 
     def test_ping_create_requires_a_target(self, cli_env, capsys):
         with pytest.raises(typer.Exit) as excinfo:

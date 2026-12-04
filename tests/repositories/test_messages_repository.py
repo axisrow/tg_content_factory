@@ -821,6 +821,24 @@ async def test_get_fts_daily_stats_batch_empty(messages_repo):
     assert result == {}
 
 
+# validate_fts_query tests
+
+
+async def test_validate_fts_query_refuses_what_fts5_cannot_parse(messages_repo):
+    """An operator without its right side is refused with SQLite's own reason; a finished query passes (#2027)."""
+    with pytest.raises(ValueError, match="invalid FTS5 query: fts5: syntax error"):
+        await messages_repo.validate_fts_query("qaorchid AND")
+
+    await messages_repo.validate_fts_query("qaorchid AND qairis")
+
+
+async def test_validate_fts_query_without_index_has_nothing_to_check(messages_repo, monkeypatch):
+    """No FTS5 index means the quoted LIKE fallback, which parses nothing: any text is accepted (#2027)."""
+    monkeypatch.setattr(messages_repo, "_fts_available", False)
+
+    await messages_repo.validate_fts_query("qaorchid AND")
+
+
 # delete_messages_for_channel tests
 
 

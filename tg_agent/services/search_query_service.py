@@ -8,6 +8,7 @@ import regex
 from tg_agent.database import Database
 from tg_agent.database.bundles import SearchQueryBundle
 from tg_agent.models import SearchQuery, SearchQueryDailyStat
+from tg_agent.utils.errors import error_text
 from tg_agent.utils.search_query_chat_filter import (
     ChatFilterValidation,
     single_resolved_channel_id,
@@ -37,6 +38,17 @@ class SearchQueryService:
         except regex.error as e:
             raise ValueError(f"invalid regex: {e}") from e
 
+    async def _validate_fts_query(self, query: str) -> None:
+        """Refuse FTS5 text SQLite cannot parse at the add/update boundary (#2027).
+
+        Saved, such a query stayed active and broke ``list`` whole. The check asks
+        SQLite through the message index; like the regex one it is deliberately
+        NOT a model validator — legacy rows with such text must still load, and
+        ``get_with_stats`` reports them instead. Reached past the bundle's method
+        surface on purpose: that surface is capped by a ratchet (#660).
+        """
+        await self._bundle.messages.validate_fts_query(query)
+
     async def add(
         self,
         query: str,
@@ -52,6 +64,8 @@ class SearchQueryService:
     ) -> int:
         if is_regex:
             self._validate_regex_pattern(query)
+        if is_fts:
+            await self._validate_fts_query(query)
         sq = SearchQuery(
             query=query,
             interval_minutes=interval_minutes,
@@ -95,6 +109,8 @@ class SearchQueryService:
             return False
         if is_regex:
             self._validate_regex_pattern(query)
+        if is_fts:
+            await self._validate_fts_query(query)
         sq = SearchQuery(
             query=query,
             interval_minutes=interval_minutes,
@@ -142,17 +158,28 @@ class SearchQueryService:
         queries = await self._bundle.get_all()
         last_runs = await self._bundle.get_last_recorded_at_all()
         channels = await self._get_channels()
+        # An FTS query SQLite cannot parse (a row saved before the add-time check)
+        # has no count. It stays out of the batch — one UNION, where it failed
+        # every query's count and with it the whole list — and is reported (#2027).
+        rejected: dict[int | None, str] = {}
+        for sq in queries:
+            if sq.is_fts:
+                try:
+                    await self._validate_fts_query(sq.query)
+                except ValueError as exc:
+                    rejected[sq.id] = error_text(exc)
         # Regex queries can't be counted via FTS5; exclude them from FTS stats batch
-        tracked = [sq for sq in queries if sq.track_stats and not sq.is_regex]
+        tracked = [sq for sq in queries if sq.track_stats and not sq.is_regex and sq.id not in rejected]
         tracked_ids = {sq.id for sq in tracked if sq.id is not None}
         # Only tracked non-regex queries have stats; others get empty daily_stats/total_30d=0
         stats_map = await self._bundle.get_fts_daily_stats_batch(tracked, days)
         result = []
         for sq in queries:
             sq_id = sq.id
-            if sq.is_regex:
-                # No FTS stats exist for regex; report None (unavailable), not 0,
-                # so a broken-looking regex query isn't mistaken for a cold one (#1607)
+            if sq.is_regex or sq_id in rejected:
+                # No FTS stats exist for a regex query and none can be counted for
+                # a rejected one: report None (unavailable), not 0, so a broken
+                # query isn't mistaken for a cold one (#1607)
                 daily: list[SearchQueryDailyStat] = []
                 total: int | None = None
             else:
@@ -168,6 +195,7 @@ class SearchQueryService:
                     "daily_stats": daily,
                     "chat_filter_warnings": chat_validation.warning_text(),
                     "chat_filter_channel_id": single_resolved_channel_id(sq.chat_filter, channels),
+                    "fts_error": rejected.get(sq_id),
                 }
             )
         return result

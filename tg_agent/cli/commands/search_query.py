@@ -71,7 +71,8 @@ async def list_impl(config_path: str) -> None:
                     sq.id or 0,
                     sq.query[:40],
                     f"{sq.interval_minutes}m",
-                    # None = regex query: count not tracked, must not read as 0 (#1607)
+                    # None = a regex query or one FTS5 cannot parse: there is no count,
+                    # and it must not read as 0 (#1607, #2027)
                     total if total is not None else "—",
                     (item["last_run"] or "—")[:20],
                 )
@@ -81,6 +82,10 @@ async def list_impl(config_path: str) -> None:
                 print(f"      chats: {chat_filter}")
                 if item.get("chat_filter_warnings"):
                     print(f"      warning: {item['chat_filter_warnings']}")
+            # A stored query FTS5 cannot parse: counted as unavailable, named so it
+            # can be fixed or removed (#2027)
+            if item.get("fts_error"):
+                print(f"      warning: {item['fts_error']} — search-query edit or delete id={sq.id}")
     finally:
         await db.close()
 

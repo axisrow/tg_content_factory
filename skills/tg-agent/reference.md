@@ -306,9 +306,14 @@ search-query list | get | add | edit | delete | toggle | run | stats
   refused whole before anything runs; per-dialog failures and the refusals of
   `dm drafts` and `stop`/`restart` put their reason on stderr (#1965). A refused
   argument exits 1 the
-  same way — a bad node spec, an invalid regex, a missing required option — and
+  same way — a bad node spec, an invalid regex, an FTS5 query SQLite cannot
+  parse (`search-query add|edit --fts`, e.g. `a AND` with no right side), a
+  missing required option — and
   `pipeline bulk-approve|bulk-reject` exits 1 whenever a requested run was left
   undone (the summary line stays on stdout, the skipped ids go to stderr).
+  `search-query list` still lists every query when a stored FTS one does not
+  parse (it was saved before that check): the row shows `—` instead of a count,
+  under a `warning:` line with the reason and the id to edit or delete (#2027).
   A claimed due photo item that was not sent fails the command as well:
   `photo-loader run-due` exits 1 — the stdout summary keeps `items=N` counting
   those items and adds `failed=N`, the reasons go to stderr — and the

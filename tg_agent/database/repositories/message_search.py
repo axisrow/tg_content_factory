@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import sqlite3
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import TYPE_CHECKING
@@ -12,6 +13,7 @@ from tg_agent.utils.datetime import (
     parse_date_bound,
     parse_datetime_bound,
 )
+from tg_agent.utils.errors import error_text
 from tg_agent.utils.search_query_chat_filter import parse_chat_filter
 
 if TYPE_CHECKING:
@@ -504,6 +506,30 @@ class MessageSearchMixin:
         if is_fts:
             return query
         return '"' + query.replace('"', '""') + '"'
+
+    async def validate_fts_query(self: "MessagesRepository", query: str) -> None:
+        """Raise ``ValueError`` when FTS5 cannot parse ``query`` (#2027).
+
+        SQLite is the only authority on FTS5 syntax, so the query is run against
+        the real index — its columns decide which ``col:term`` filters are legal —
+        and cut off at the first row. Saved unchecked, a half-typed ``a AND``
+        broke every count: they are one UNION over all tracked queries, so the
+        whole list failed with it. Without the index the search is a quoted LIKE
+        pattern that parses nothing: there is nothing to check.
+        """
+        if not self._fts_available:
+            return
+        try:
+            # LIMIT 0 would skip the match: SQLite never parses the pattern then.
+            await self._db.execute(
+                "SELECT rowid FROM messages_fts WHERE messages_fts MATCH ? LIMIT 1", (query,)
+            )
+        except sqlite3.OperationalError as exc:
+            # SQLITE_ERROR is FTS5 refusing the text. A busy or unreadable database
+            # keeps its own code and fails as it did before.
+            if exc.sqlite_errorcode != sqlite3.SQLITE_ERROR:
+                raise
+            raise ValueError(f"invalid FTS5 query: {error_text(exc)}") from exc
 
     @staticmethod
     def _build_extra_conditions(sq: SearchQuery) -> tuple[list[str], list]:

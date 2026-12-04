@@ -1512,6 +1512,41 @@ class TestSearchQueryList:
         assert "30m" in out
         assert "15" in out
 
+    def test_list_keeps_every_row_when_one_fts_query_does_not_parse(self, db, capsys):
+        """One unparsable FTS query costs its own numbers, not the list (#2027).
+
+        The broken row goes straight to the table — the way a row saved before the
+        add-time check exists. The batch that counts every tracked query is one
+        UNION, so before the fix the list failed whole with ``fts5: syntax error``.
+        """
+        from tg_agent.cli.commands.search_query import run
+        from tg_agent.database.bundles import SearchQueryBundle
+        from tg_agent.services.search_query_service import SearchQueryService
+
+        asyncio.run(SearchQueryService(SearchQueryBundle.from_database(db)).add("qaorchid AND qairis", is_fts=True))
+        asyncio.run(
+            db.repos.search_queries.add(SearchQuery(query="qaorchid AND", interval_minutes=60, is_fts=True))
+        )
+
+        with patch("tg_agent.cli.commands.search_query.runtime.init_db", side_effect=_make_coro((None, db))), \
+             patch.object(db, "close", new=AsyncMock()):
+            run(cli_ns(search_query_action="list"))
+
+        out = capsys.readouterr().out
+        rows = {
+            fields[0]: fields[1:]
+            for line in out.splitlines()
+            if (fields := line.split())[:1] and fields[0].isdigit()
+        }
+        # Every query is listed. The broken one has no count to show — "—" like a
+        # regex query, never a cold-looking 0 next to the valid query's real 0.
+        assert rows == {
+            "1": ["qaorchid", "AND", "qairis", "60m", "0", "—"],
+            "2": ["qaorchid", "AND", "60m", "—", "—"],
+        }
+        assert "invalid FTS5 query" in out
+        assert "syntax error" in out
+
 
 class TestSearchQueryAdd:
     def test_add(self, capsys):
