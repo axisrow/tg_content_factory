@@ -1311,6 +1311,34 @@ class TestMissingTargetExitCodesWave2:
             asyncio.run(driver(cli_env))
         _assert_exit_clean(excinfo, capsys, fragment)
 
+    @pytest.mark.parametrize(
+        ("username", "header"),
+        [("routmy", "Channel: routmy"), (None, "Channel: 3553566928")],
+        ids=["username", "bare id"],
+    )
+    def test_a_channel_without_a_title_is_reported_not_missed(self, cli_env, capsys, username, header):
+        """The report follows the row, not its title (#2041).
+
+        A collected channel may carry no title — ``title=NULL`` is a valid state of
+        the model — while its posts are in the store. The same channel was refused
+        with "Channel … not found", indistinguishable from an id the store never saw.
+        """
+        from tg_agent.models import Channel
+
+        asyncio.run(cli_env.add_channel(Channel(channel_id=3553566928, title=None, username=username)))
+        asyncio.run(
+            cli_env.insert_message(
+                Message(channel_id=3553566928, message_id=1, text="post", date=datetime.now(timezone.utc))
+            )
+        )
+
+        asyncio.run(analytics.channel_impl("c", channel_id=3553566928, days=30))
+
+        out = capsys.readouterr().out
+        assert header in out
+        assert "Username: " + (username or "-") in out
+        assert "Posts total: 1" in out
+
 
 class TestRefusedArgumentExitCodesWave2:
     """A refused argument is a failure too — never `Error:` on stdout with exit 0 (#1951)."""
