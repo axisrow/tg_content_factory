@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
-from typing import Callable, cast
+from typing import cast
 
 from tg_agent.cli.commands.common import cli_error
 from tg_agent.cli.pipeline import requests, responses
@@ -206,14 +206,18 @@ async def _pipeline_add_pipeline(args: requests.PipelineAddCommand, svc: Pipelin
     return await _pipeline_add_legacy(args, svc)
 
 
-async def _pipeline_enqueue_run_after(args: requests.PipelineAddCommand, db, pipeline_id: int | None) -> None:
+async def _pipeline_enqueue_run_after(args: requests.PipelineAddCommand, db, pipeline_id: int) -> str | None:
+    """Queue one PIPELINE_RUN task for the new pipeline: ``None`` once queued, else why none was."""
+    from tg_agent.services.collection_service import CollectionService
     from tg_agent.services.task_enqueuer import TaskEnqueuer
 
     since_h = to_since_hours(args.since_value, args.since_unit)
-    enqueuer_factory = cast(Callable[[object], TaskEnqueuer], TaskEnqueuer)
-    enqueuer = enqueuer_factory(db)
-    await enqueuer.enqueue_pipeline_run(cast(int, pipeline_id), since_hours=since_h)
-    print(f"Enqueued pipeline run (since={args.since_value}{args.since_unit})")
+    # A pipeline run needs the tasks store alone. The collection service is what
+    # the enqueuer is built with; only the collection enqueue uses it (#2034).
+    enqueuer = TaskEnqueuer(db, CollectionService(db, None))
+    if await enqueuer.enqueue_pipeline_run(pipeline_id, since_hours=since_h) is None:
+        return "a run of it is already queued"
+    return None
 
 
 async def _pipeline_add(args: requests.PipelineAddCommand, db, config, svc: PipelineService) -> None:
@@ -224,7 +228,18 @@ async def _pipeline_add(args: requests.PipelineAddCommand, db, config, svc: Pipe
 
     print(f"Added pipeline id={pipeline_id}: {args.name}")
     if getattr(args, "run_after", False):
-        await _pipeline_enqueue_run_after(args, db, pipeline_id)
+        # The pipeline row is committed by now. Whatever keeps its run from being
+        # queued fails the command and names that row: the output never stops at
+        # "Added", which sent the operator to repeat the command and leave a
+        # second pipeline behind (#2034).
+        reason = None
+        try:
+            reason = await _pipeline_enqueue_run_after(args, db, cast(int, pipeline_id))
+        except Exception as exc:
+            reason = error_text(exc)
+        if reason:
+            cli_error(f"Pipeline id={pipeline_id} was added, but its run was not enqueued: {reason}")
+        print(f"Enqueued pipeline run (since={args.since_value}{args.since_unit})")
 
 
 async def _pipeline_edit(args: requests.PipelineEditCommand, db, config, svc: PipelineService) -> None:
