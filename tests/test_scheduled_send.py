@@ -10,7 +10,7 @@ leaves, after the upload.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, patch
@@ -248,6 +248,42 @@ async def test_telethons_own_send_file_leaves_through_the_guard(clock):
     await send(["a.png", "b.png"], 60)
 
     assert [type(request) for request in base.requests] == [SendMediaRequest, SendMultiMediaRequest]
+
+
+# ── the shapes Telethon allows ───────────────────────────────────────────────
+
+
+def test_the_lead_is_read_off_every_schedule_form_telethon_takes(clock):
+    """A datetime (a naive one is UTC), a timedelta or a unix time: the guard
+    reads each as Telethon serializes it, and refuses what it cannot read."""
+    soon = datetime.fromtimestamp(clock["now"] + 5, tz=timezone.utc)
+    far = datetime.fromtimestamp(clock["now"] + 60, tz=timezone.utc)
+    for too_close in (soon, soon.replace(tzinfo=None), timedelta(seconds=5), int(clock["now"] + 5)):
+        with pytest.raises(ScheduleLeadTooShortError):
+            backends.require_schedule_lead(too_close)
+    for with_room in (far, far.replace(tzinfo=None), timedelta(seconds=60), int(clock["now"] + 60)):
+        backends.require_schedule_lead(with_room)
+    with pytest.raises(TypeError, match="as a date"):
+        backends.require_schedule_lead("soon")
+
+
+@pytest.mark.anyio
+async def test_a_client_without_telethons_send_file_cannot_schedule(clock):
+    """The lead is checked inside Telethon's own ``send_file``: a client that has
+    none is refused, not sent unchecked."""
+    with pytest.raises(TypeError, match="cannot be checked"):
+        backends.scheduled_send_file(object(), _PEER, "p.png", schedule=_at(clock, 60))
+
+
+def test_a_bare_short_update_is_read_like_the_listed_ones():
+    """Telethon also takes an answer of one update wrapped in ``UpdateShort``."""
+    message = types.Message(id=901, peer_id=_CHANNEL, message="", date=None)
+    published = types.UpdateNewMessage(message=message, pts=1, pts_count=1)
+    queued = types.UpdateNewScheduledMessage(message=message)
+
+    assert backends.published_at_once(types.UpdateShort(update=published, date=None)) == [901]
+    assert backends.published_at_once(types.UpdateShort(update=queued, date=None)) == []
+    assert backends.published_at_once(None) == []
 
 
 # ── the photo services ───────────────────────────────────────────────────────

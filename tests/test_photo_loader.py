@@ -402,6 +402,18 @@ def test_photo_loader_cli_parser():
     assert kwargs["mode"] == "album"
 
 
+def test_schedule_send_help_names_the_lead():
+    """#2077: the rule is readable before the call, not only from its failure."""
+    from typer.testing import CliRunner
+
+    from tg_agent.cli.typer_app import app
+
+    result = CliRunner().invoke(app, ["photo-loader", "schedule-send", "--help"])
+
+    assert result.exit_code == 0
+    assert "at least 15s ahead" in result.output
+
+
 @pytest.mark.aiosqlite_serial
 def test_photo_loader_cli_send_command(tmp_path, cli_init_patch, capsys):
     image = tmp_path / "one.jpg"

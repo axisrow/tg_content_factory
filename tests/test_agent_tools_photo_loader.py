@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from tests.agent_tools_helpers import _get_tool_handlers, _text
+from tests.agent_tools_helpers import _get_tool_handlers, _get_tools, _text
 from tg_agent.models import Account, PhotoBatchStatus
 
 
@@ -397,6 +397,14 @@ class TestSchedulePhotos:
         assert "flood wait" in text
         assert "cancel_photo_item" in text and "item_id=7" in text
         assert "Фото запланированы на" not in text
+
+    def test_the_description_names_the_lead(self, mock_db):
+        """#2077: the rule is in the tool description, where the agent reads it
+        before calling — not only in the failure after."""
+        tools = _get_tools(mock_db, client_pool=None)
+        description = next(tool.description for tool in tools if tool.name == "schedule_photos")
+
+        assert "at least 15 seconds ahead" in description
 
     @pytest.mark.anyio
     async def test_published_at_once_names_the_live_ids(self, mock_db):

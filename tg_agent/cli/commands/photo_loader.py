@@ -35,7 +35,7 @@ from tg_agent.services.channel_service import ChannelService
 from tg_agent.services.photo_auto_upload_service import PhotoAutoUploadService
 from tg_agent.services.photo_publish_service import PhotoPublishService
 from tg_agent.services.photo_task_service import PhotoTarget, PhotoTaskService
-from tg_agent.telegram.backends import SchedulePublishedImmediatelyError
+from tg_agent.telegram.backends import MIN_SCHEDULE_LEAD_SEC, SchedulePublishedImmediatelyError
 from tg_agent.utils.errors import error_text
 
 T = TypeVar("T")
@@ -644,7 +644,7 @@ def photo_loader_schedule_send(
     phone: str = typer.Option(..., "--phone", help="Account phone"),
     target: str = typer.Option(..., "--target", help="Dialog id"),
     files: list[str] = typer.Option(..., "--files", help="Photo file paths (repeat per file)"),
-    at: str = typer.Option(..., "--at", help="ISO datetime"),
+    at: str = typer.Option(..., "--at", help=f"ISO datetime, at least {MIN_SCHEDULE_LEAD_SEC}s ahead"),
     mode: PhotoMode = typer.Option(PhotoMode.album, "--mode"),
     caption: str | None = typer.Option(None, "--caption", help="Caption"),
 ) -> None:

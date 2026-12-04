@@ -15,8 +15,8 @@ def _normalize_get_setting_mock(mock_db) -> None:
         get_setting.return_value = None
 
 
-def _get_tool_handlers(mock_db, client_pool=None, config=None, **kwargs):
-    """Build MCP tools and return their handlers keyed by name."""
+def _get_tools(mock_db, client_pool=None, config=None, **kwargs):
+    """Build the MCP tools of the agent tool registry."""
     _normalize_get_setting_mock(mock_db)
     captured_tools = []
     with patch(
@@ -26,7 +26,12 @@ def _get_tool_handlers(mock_db, client_pool=None, config=None, **kwargs):
         from tg_agent.agent.tools import make_mcp_server
 
         make_mcp_server(mock_db, client_pool=client_pool, config=config, **kwargs)
-    return {t.name: t.handler for t in captured_tools}
+    return captured_tools
+
+
+def _get_tool_handlers(mock_db, client_pool=None, config=None, **kwargs):
+    """Build MCP tools and return their handlers keyed by name."""
+    return {t.name: t.handler for t in _get_tools(mock_db, client_pool=client_pool, config=config, **kwargs)}
 
 
 def _text(result: dict) -> str:

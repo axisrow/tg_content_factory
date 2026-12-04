@@ -296,15 +296,16 @@ def _bind_page_request_gate(
 # a scheduled item holds a post that is already live: nothing can cancel it,
 # and the item reads "scheduled". So the lead is required before ``send_file``
 # starts, so a time that is already too close costs no upload, and again where
-# the request leaves — after the upload and the gate waits that eat it — and
-# the answer is read: a message Telegram published at once surfaces as
-# ``SchedulePublishedImmediatelyError`` with its live ids, never as the return
-# value of a schedule.
+# the request is handed to the client — after the upload and the transport
+# gate waits that eat it. The client's own RPC gate can hold the request a few
+# seconds more, so the answer is read as well: a message Telegram published at
+# once surfaces as ``SchedulePublishedImmediatelyError`` with its live ids,
+# never as the return value of a schedule.
 
 #: Telegram publishes a ``schedule_date`` closer than this at once.
 TELEGRAM_IMMEDIATE_SCHEDULE_SEC = 10
-#: The lead a schedule still has where its request leaves: Telegram's window
-#: plus slack for the local clock and the way to the server.
+#: The lead a schedule still needs where its request is handed to the client:
+#: Telegram's window plus slack for the local clock and the way to the server.
 MIN_SCHEDULE_LEAD_SEC = 15
 
 _SCHEDULED_SENDS = (SendMediaRequest, SendMultiMediaRequest)
@@ -328,7 +329,6 @@ class SchedulePublishedImmediatelyError(RuntimeError):
 
     def __init__(self, message_ids: list[int], *, item_id: int | None = None) -> None:
         self.message_ids = list(message_ids)
-        self.item_id = item_id
         record = f" (photo item #{item_id})" if item_id is not None else ""
         super().__init__(
             f"Telegram published {len(message_ids)} message(s) at once instead of scheduling them: "
@@ -375,8 +375,8 @@ def published_at_once(result: Any) -> list[int]:
 class _ScheduleDispatch:
     """Stands in for the client while its ``send_file`` schedules.
 
-    Telethon's ``send_file`` — and the helper that sends an album — put their
-    request on the wire through ``self(request)``; everything else they use
+    Telethon's ``send_file`` — and the helper that sends an album — hand their
+    request to the client through ``self(request)``; everything else they use
     is the client's own.
     """
 
@@ -405,7 +405,7 @@ def scheduled_send_file(client: Any, entity: Any, files: Any, **kwargs: Any) -> 
     """The awaitable of ``client.send_file(entity, files, **kwargs)``, its ``schedule`` guarded.
 
     The lead is checked here, so a time that is already too close costs no
-    upload, and again where the request leaves.
+    upload, and again where the request is handed to the client.
     """
     require_schedule_lead(kwargs["schedule"])
     send = getattr(type(client), "send_file", None)
@@ -1083,9 +1083,9 @@ class TelegramTransportSession:
         if silent:
             options["silent"] = True
         if schedule is not None:
-            # A schedule is checked where its request leaves (#2077): the upload and
-            # the gate waits before it can eat the lead, and Telegram publishes a
-            # schedule less than ten seconds ahead at once.
+            # A schedule is checked before the upload and again where its request
+            # is handed to the client (#2077): both can eat the lead, and Telegram
+            # publishes a schedule less than ten seconds ahead at once.
             awaitable = scheduled_send_file(
                 self._client, entity, files, caption=caption, schedule=schedule, **options
             )

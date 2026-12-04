@@ -33,6 +33,7 @@ from tg_agent.agent.tools.photo_loader_schemas import (
     UPDATE_AUTO_UPLOAD_SCHEMA,
 )
 from tg_agent.models import PhotoAutoUploadJob, PhotoSendMode
+from tg_agent.telegram.backends import MIN_SCHEDULE_LEAD_SEC
 from tg_agent.utils.datetime import parse_required_schedule_datetime
 
 
@@ -96,7 +97,8 @@ def register_send_tools(db: Any, ctx: Any, client_pool: Any) -> list[Any]:
         "schedule_photos",
         "⚠️ Schedule photos to be sent at a specific time. "
         "target = dialog_id from list_photo_dialogs. "
-        "schedule_at = ISO datetime (e.g. '2025-12-31T10:00:00'). "
+        f"schedule_at = ISO datetime at least {MIN_SCHEDULE_LEAD_SEC} seconds ahead "
+        "(e.g. '2025-12-31T10:00:00'): Telegram publishes a closer time at once. "
         "file_paths = comma-separated server-local paths. Ask for confirmation first.",
         SCHEDULE_PHOTOS_SCHEMA,
     )
