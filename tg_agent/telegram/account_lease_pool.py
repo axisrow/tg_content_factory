@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 from tg_agent.database import Database
 from tg_agent.database.live_accounts import load_live_usable_accounts
 from tg_agent.models import Account
-from tg_agent.telegram.flood_scope import family_floods_repo
+from tg_agent.telegram.flood_scope import PREMIUM_SEARCH_FAMILY, family_floods_repo
 from tg_agent.telegram.utils import normalize_utc
 
 logger = logging.getLogger(__name__)
@@ -94,7 +94,12 @@ class AccountLeasePool:
         the diagnostics say blocks it (#1879 lesson).
         """
         if block_families is None:
-            block_families = frozenset(family_floods.get(account.phone, {})) - allow_families
+            # Every family but the premium search's own gates a general pick (#2053).
+            block_families = (
+                frozenset(family_floods.get(account.phone, {}))
+                - allow_families
+                - {PREMIUM_SEARCH_FAMILY}
+            )
         deadlines: list[datetime] = []
         sources: list[str] = []
         generic = normalize_utc(account.flood_wait_until)
@@ -123,9 +128,10 @@ class AccountLeasePool:
         """Until when ``account`` stays out of a pick; None while it is free.
 
         The account-wide flood plus every per-family flood (#1832) outside
-        ``allow_families``. The pick and the availability report share this
-        rule (#1879): when they disagreed, collection looped on "no active
-        connected clients" while every account sat under a family flood.
+        ``allow_families`` — except the premium search's own family, which
+        gates its pick alone (#2053). The pick and the availability report
+        share this rule (#1879): when they disagreed, collection looped on "no
+        active connected clients" while every account sat under a family flood.
 
         With ``block_families`` the ruler narrows to what the pick needs
         (#1889): only the account-wide flood and those families block — the

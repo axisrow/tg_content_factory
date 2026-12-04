@@ -43,6 +43,19 @@ LOOKUP_FAMILIES = frozenset({"resolve"})
 # collection allowance and the lookup ruler cannot drift apart.
 COLLECTION_ALLOWED_FAMILIES = LOOKUP_FAMILIES
 
+# Families a read of an account's own dialogs touches (#2071): the my-chats
+# search resolves nothing, so ``history`` alone — with the account-wide flood
+# and the breaker — may keep an account from it. A FloodWait on username
+# lookups is not this read's: it must not move a person's own chats to
+# another account.
+OWN_DIALOGS_FAMILIES = frozenset({"history"})
+
+# The Premium search's own pause family (#2053). Unlike every other family it
+# gates one pick — ``get_premium_client`` — and nothing else: a FloodWait on
+# the premium search RPCs does not close the account's history, writes or
+# collection, so the general account pick ignores it.
+PREMIUM_SEARCH_FAMILY = "premium_search"
+
 
 def resolve_operation_family(
     operation: str,

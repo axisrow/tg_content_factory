@@ -6,8 +6,10 @@ flood-wait surfaces the pool exposes:
 * **generic account flood-wait** — persisted in ``accounts.flood_wait_until`` and
   honoured by :class:`~tg_agent.telegram.account_lease_pool.AccountLeasePool` during
   account selection; reported via :meth:`FloodRotationMixin.report_flood`.
-* **premium-only flood-wait** — kept in-memory (``_premium_flood_wait_until``)
-  so a premium-search flood on one account does not freeze its generic use.
+* **premium-only flood-wait** — stored as its own family row (``premium_search``)
+  and mirrored in memory (``_premium_flood_wait_until``), so a premium-search
+  flood on one account pauses that search alone, in this process and the next
+  (#2053).
 
 The mixin also answers the "can anyone rotate / when is the next account free"
 questions the collector and scheduler ask. It relies on attributes the concrete
@@ -37,6 +39,7 @@ from tg_agent.telegram.backends import TelegramTransportSession
 from tg_agent.telegram.flood_scope import (
     COLLECTION_ALLOWED_FAMILIES,
     LOOKUP_FAMILIES,
+    PREMIUM_SEARCH_FAMILY,
     family_floods_repo,
     is_read_family,
 )
@@ -294,7 +297,7 @@ class FloodRotationMixin:
 
         Premium-only flood waits are tracked separately from generic account flood waits.
         """
-        blocked_phones = self._premium_flooded_phones()
+        blocked_phones = await self._premium_flooded_phones()
         # +1: a healed stale flag (#1749) gets its own acquisition attempt.
         for _ in range(max(1, len(self.clients)) + 1):
             lease = await self._lease_pool.acquire_premium(
@@ -349,6 +352,7 @@ class FloodRotationMixin:
         return healed
 
     async def get_premium_unavailability_reason(self) -> str:
+        await self._premium_flooded_phones()
         accounts = await load_live_usable_accounts(self._db, active_only=True)
         premium = [acc for acc in accounts if acc.is_premium]
         if not premium:
@@ -371,12 +375,14 @@ class FloodRotationMixin:
         *,
         allow_families: frozenset[str] = frozenset(),
         block_families: frozenset[str] | None = None,
+        phones: set[str] | None = None,
     ):
         """Describe client availability for batch scheduling decisions.
 
         Pass the ``allow_families`` of the pick it stands for (#1879) — or the
         ``block_families`` of the lookup-retry pick (#1889). ``block_families``
-        wins when both are given.
+        wins when both are given. ``phones`` narrows the report to those
+        accounts: a pick pinned to one account is reported by it alone (#2071).
         """
         # Imported lazily-by-name from the host module to avoid a circular import
         # of the StatsClientAvailability dataclass at module load time.
@@ -384,7 +390,9 @@ class FloodRotationMixin:
 
         state, retry_after_sec, next_available_at_utc, accounts = (
             await self._lease_pool.snapshot_stats_availability(
-                self._connected_phones(), allow_families=allow_families, block_families=block_families
+                phones if phones is not None else self._connected_phones(),
+                allow_families=allow_families,
+                block_families=block_families,
             )
         )
         return StatsClientAvailability(
@@ -400,6 +408,7 @@ class FloodRotationMixin:
 
         accounts = await load_live_usable_accounts(self._db, active_only=True)
         now = datetime.now(timezone.utc)
+        await self._premium_flooded_phones()
         connected_premium = [
             acc
             for acc in accounts
@@ -635,7 +644,12 @@ class FloodRotationMixin:
         return normalize_utc(deadline)
 
     async def report_premium_flood(self, phone: str, wait_seconds: int) -> None:
-        """Mark account as premium-search flood-waited without touching generic account state."""
+        """Mark account as premium-search flood-waited without touching generic account state.
+
+        The pause is stored with the other read-family floods (#2053), so a
+        restarted worker or a new CLI run keeps it instead of asking Telegram
+        again.
+        """
         now = datetime.now(timezone.utc)
         until = now + timedelta(seconds=wait_seconds)
         self._premium_flood_wait_until[phone] = until
@@ -643,6 +657,9 @@ class FloodRotationMixin:
         expired = [p for p, u in self._premium_flood_wait_until.items() if u <= now and p != phone]
         for p in expired:
             del self._premium_flood_wait_until[p]
+        repo = family_floods_repo(getattr(self, "_db", None))
+        if repo is not None:
+            await repo.set_family_flood(phone, PREMIUM_SEARCH_FAMILY, until)
         logger.warning(
             "Premium flood wait for %s: %d seconds (until %s)",
             phone,
@@ -664,7 +681,21 @@ class FloodRotationMixin:
     def clear_premium_flood(self, phone: str) -> None:
         self._premium_flood_wait_until.pop(phone, None)
 
-    def _premium_flooded_phones(self) -> set[str]:
+    async def _premium_flooded_phones(self) -> set[str]:
+        """Phones under a premium-search pause.
+
+        This process's reports plus the stored ones (#2053), read at every
+        premium pick: another process — a CLI next to the daemon — may have
+        reported the wait.
+        """
+        repo = family_floods_repo(getattr(self, "_db", None))
+        if repo is not None:
+            now = datetime.now(timezone.utc)
+            stored = await repo.list_active_family_floods(now=now)
+            for phone, families in stored.items():
+                until = normalize_utc(families.get(PREMIUM_SEARCH_FAMILY))
+                if until is not None and until > self._premium_flood_wait_until.get(phone, now):
+                    self._premium_flood_wait_until[phone] = until
         now = datetime.now(timezone.utc)
         expired = [
             phone

@@ -7,13 +7,14 @@ import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
-from telethon_floodgate import HandledFloodWaitError, run_with_flood_wait
+from telethon_floodgate import FloodWaitInfo, HandledFloodWaitError, run_with_flood_wait
 
 from tg_agent.models import Channel, Message, SearchResult
 from tg_agent.search.persistence import SearchPersistence
 from tg_agent.search.transformers import TelegramMessageTransformer
 from tg_agent.telegram.backends import adapt_transport_session
-from tg_agent.telegram.client_pool import ClientPool
+from tg_agent.telegram.client_pool import ClientPool, StatsClientAvailability
+from tg_agent.telegram.flood_scope import OWN_DIALOGS_FAMILIES
 from tg_agent.utils.datetime import normalize_utc
 from tg_agent.utils.errors import error_text
 from tg_agent.utils.safe_logging import elapsed_ms, mask_phone, query_log_fields
@@ -73,6 +74,55 @@ class TelegramSearch:
         """Build an empty SearchResult carrying an error (and optional flood wait)."""
         return SearchResult(messages=[], total=0, query=query, error=error, flood_wait=flood_wait)
 
+    @staticmethod
+    def _own_account_unavailable_result(
+        query: str, phone: str | None, availability: StatsClientAvailability | None
+    ) -> SearchResult:
+        """The own-dialogs search stopped on its own account (#2071).
+
+        A pause that keeps that account from reading is named with its
+        deadline; another account's dialogs are never read in its place.
+        """
+        if phone is None:
+            return TelegramSearch._error_result(query, "Нет доступных Telegram-аккаунтов. Проверьте подключение.")
+        info = None
+        reason = f"аккаунт {phone} недоступен"
+        until = availability.next_available_at_utc if availability is not None else None
+        if availability is not None and availability.state == "all_flooded" and until is not None:
+            sources = availability.accounts[0][2] if availability.accounts else ""
+            reason = f"аккаунт {phone} в паузе до {until.isoformat()} ({sources})"
+            info = FloodWaitInfo(
+                operation="search_my_chats",
+                phone=phone,
+                wait_seconds=max(1, int(availability.retry_after_sec or 0)),
+                next_available_at_utc=until,
+                source="local",
+                detail=f"Поиск по личным чатам не выполнен: {reason}.",
+            )
+        return SearchResult(
+            messages=[],
+            total=0,
+            query=query,
+            error=(
+                f"Поиск по личным чатам не выполнен: {reason}. "
+                "Другой аккаунт не подставляется — у него другие чаты."
+            ),
+            flood_wait=info,
+        )
+
+    @asynccontextmanager
+    async def _leased_session(self, result):
+        """Adapt a leased (session, phone) and always release the client on exit."""
+        assert self._pool is not None  # a lease exists only with a pool
+        session, phone = result
+        session = adapt_transport_session(session, disconnect_on_close=False, phone=phone, pool=self._pool)
+        try:
+            # No dialog-list read before a search (#2000): a search resolves its
+            # targets by username or link, which the session store answers.
+            yield session, phone
+        finally:
+            await self._pool.release_client(phone)
+
     @asynccontextmanager
     async def _acquire_search_client(self, query: str):
         """Yield an adapted (session, phone) for a live search, or an error SearchResult.
@@ -91,14 +141,41 @@ class TelegramSearch:
             yield self._error_result(query, "Нет доступных Telegram-аккаунтов. Проверьте подключение.")
             return
 
-        session, phone = result
-        session = adapt_transport_session(session, disconnect_on_close=False, phone=phone, pool=self._pool)
-        try:
-            # No dialog-list read before a search (#2000): a search resolves its
-            # targets by username or link, which the session store answers.
-            yield session, phone
-        finally:
-            await self._pool.release_client(phone)
+        async with self._leased_session(result) as lease:
+            yield lease
+
+    @asynccontextmanager
+    async def _acquire_own_account_client(self, query: str):
+        """Yield the default account's (session, phone) for a read of its own dialogs.
+
+        Those dialogs belong to one account: a result from another account is
+        a different scope, not a fallback (#2071). The pick is therefore pinned
+        to the default account and judged by what this read needs — ``history``
+        alone, since it resolves nothing — so a FloodWait on username lookups
+        leaves it searchable. When the account itself cannot read, the caller
+        gets its pause as an error SearchResult.
+        """
+        if not self._pool:
+            yield self._error_result(query, "Нет подключённых Telegram-аккаунтов.")
+            return
+        phone = await self._pool.get_default_phone()
+        result = None
+        availability = None
+        if phone is not None:
+            result = await self._pool.get_available_client(
+                exclude_phones=set(self._pool.clients) - {phone},
+                block_families=OWN_DIALOGS_FAMILIES,
+            )
+            if result is None:
+                availability = await self._pool.get_stats_availability(
+                    block_families=OWN_DIALOGS_FAMILIES, phones={phone}
+                )
+        if result is None:
+            yield self._own_account_unavailable_result(query, phone, availability)
+            return
+
+        async with self._leased_session(result) as lease:
+            yield lease
 
     async def _load_search_quota_with_flood_handling(
         self,
@@ -507,7 +584,7 @@ class TelegramSearch:
         return messages, seen_channels
 
     async def search_my_chats(self, query: str, limit: int = 50) -> SearchResult:
-        async with self._acquire_search_client(query) as acquired:
+        async with self._acquire_own_account_client(query) as acquired:
             if isinstance(acquired, SearchResult):
                 return acquired
             session, phone = acquired
@@ -545,7 +622,10 @@ class TelegramSearch:
         query: str,
         limit: int = 50,
     ) -> SearchResult:
-        async with self._acquire_search_client(query) as acquired:
+        # Without a channel this reads the account's own dialogs — the scope of
+        # search_my_chats, pinned to one account for the same reason (#2071).
+        acquire = self._acquire_own_account_client if channel_id is None else self._acquire_search_client
+        async with acquire(query) as acquired:
             if isinstance(acquired, SearchResult):
                 return acquired
             session, phone = acquired

@@ -71,6 +71,7 @@ PUBLIC_CONTRACT: frozenset[str] = frozenset(
         "force_reconnect_phone",
         "release_client",
         "get_available_client",
+        "get_default_phone",
         "get_client_by_phone",
         "get_native_client_by_phone",
         "get_users_info",
