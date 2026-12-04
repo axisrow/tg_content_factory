@@ -7,9 +7,10 @@ flood-wait surfaces the pool exposes:
   honoured by :class:`~tg_agent.telegram.account_lease_pool.AccountLeasePool` during
   account selection; reported via :meth:`FloodRotationMixin.report_flood`.
 * **premium-only flood-wait** — stored as its own family row (``premium_search``)
-  and mirrored in memory (``_premium_flood_wait_until``), so a premium-search
-  flood on one account pauses that search alone, in this process and the next
-  (#2053).
+  and mirrored in memory (``_premium_flood_wait_until``), so the pause of a
+  premium-search flood outlives the process (#2053). The row pauses that
+  search alone; on a pool-owned client the RPC guard also reports the same
+  FloodWait account-wide (#2101).
 
 The mixin also answers the "can anyone rotate / when is the next account free"
 questions the collector and scheduler ask. It relies on attributes the concrete
@@ -646,9 +647,8 @@ class FloodRotationMixin:
     async def report_premium_flood(self, phone: str, wait_seconds: int) -> None:
         """Mark account as premium-search flood-waited without touching generic account state.
 
-        The pause is stored with the other read-family floods (#2053), so a
-        restarted worker or a new CLI run keeps it instead of asking Telegram
-        again.
+        The pause is stored with the other read-family floods (#2053), so it
+        outlives this process: a new pool knows it before its first pick.
         """
         now = datetime.now(timezone.utc)
         until = now + timedelta(seconds=wait_seconds)

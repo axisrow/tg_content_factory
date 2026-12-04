@@ -435,12 +435,16 @@ search-query list | get | add | edit | delete | toggle | run | stats
   account's dialogs are read in its place. When the account itself is paused,
   the envelope carries `error` and `flood_wait` and the command exits 1.
 - **The Premium search pause outlives the process (#2053):** a FloodWait on
-  `--mode telegram` is stored per account (family `premium_search` — listed
-  by `account flood-status`, cleared by `account flood-clear`) and every
+  `--mode telegram` is stored per account (family `premium_search`) and every
   later run honours it until the deadline, a restarted daemon and a new CLI
-  run included. It pauses the Premium lease only (the search and the Premium
-  lease pick of `dialogs transcribe`); collection, publishing and other reads
-  on the account continue.
+  run included. Outside gateway mode `account flood-status` lists that row
+  and `account flood-clear` clears it. A project behind a gateway keeps the
+  row in its own database: in gateway mode both commands act on the gateway's
+  timers, so there the row is not listed and ends with its deadline. The row
+  pauses the Premium lease only (the search and the Premium lease pick of
+  `dialogs transcribe`); on an account whose client the pool owns the RPC
+  guard also reports the same FloodWait account-wide, and the whole account
+  pauses until the same deadline (#2101).
 
 ## dialogs — real actions in real chats
 

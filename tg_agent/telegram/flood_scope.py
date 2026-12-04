@@ -50,10 +50,14 @@ COLLECTION_ALLOWED_FAMILIES = LOOKUP_FAMILIES
 # another account.
 OWN_DIALOGS_FAMILIES = frozenset({"history"})
 
-# The Premium search's own pause family (#2053). Unlike every other family it
-# gates one pick — ``get_premium_client`` — and nothing else: a FloodWait on
-# the premium search RPCs does not close the account's history, writes or
-# collection, so the general account pick ignores it.
+# The Premium search's own pause family (#2053). The row gates one pick —
+# ``get_premium_client`` — and nothing else, so the general account pick
+# ignores it. That is all the row does. On a client the pool owns, the RPC
+# guard also reports the same FloodWait account-wide, because
+# telethon-floodgate lists neither premium search RPC as read-only (#2101):
+# there the whole account pauses regardless. The row's isolation is the whole
+# effect only where no owned guard sees the request — a transport double; in a
+# live deployment the session owner's client always carries the guard.
 PREMIUM_SEARCH_FAMILY = "premium_search"
 
 

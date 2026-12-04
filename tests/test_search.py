@@ -20,6 +20,7 @@ from tg_agent.models import Account, Message
 from tg_agent.search import telegram_search as telegram_search_module
 from tg_agent.search.engine import SearchEngine
 from tg_agent.services.embedding_service import EmbeddingService
+from tg_agent.telegram import pool_flood
 
 
 @pytest.mark.anyio
@@ -937,12 +938,32 @@ async def test_premium_search_pause_is_kept_by_a_new_pool(
     assert second.error is not None and "Flood Wait" in second.error
 
 
+class _WallClock(datetime):
+    """The pool's wall clock for the premium pause, turned by the test.
+
+    ``pool_flood`` reads every deadline of that pause through its own
+    ``datetime``; moving the clock is how a test passes the deadline without
+    sleeping through it.
+    """
+
+    offset = timedelta(0)
+
+    @classmethod
+    def now(cls, tz=None):
+        return datetime.now(tz) + cls.offset
+
+
 @pytest.mark.anyio
-async def test_premium_search_pause_ends_with_its_deadline(db, real_pool_harness_factory):
+async def test_premium_search_pause_ends_with_its_deadline(
+    db,
+    real_pool_harness_factory,
+    monkeypatch,
+):
     """The stored pause is a deadline, not a lock (#2053): once it passes, the
     new pool searches again."""
+    monkeypatch.setattr(pool_flood, "datetime", _WallClock)
     calls: list[str] = []
-    client = _premium_transport(calls, flooded="SearchPostsRequest", wait=1, flood_once=True)
+    client = _premium_transport(calls, flooded="SearchPostsRequest", wait=90, flood_once=True)
     harness = real_pool_harness_factory()
     await _connect_premium_account(harness, client)
     first = await SearchEngine(db, pool=harness.pool).search_telegram("query")
@@ -955,7 +976,7 @@ async def test_premium_search_pause_ends_with_its_deadline(db, real_pool_harness
     assert len(calls) == reached
     assert paused.error is not None and "Flood Wait" in paused.error
 
-    await asyncio.sleep(1.1)
+    monkeypatch.setattr(_WallClock, "offset", timedelta(seconds=91))
     result = await SearchEngine(db, pool=restarted).search_telegram("query")
 
     assert result.error is None

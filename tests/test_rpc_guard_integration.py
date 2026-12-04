@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock
 import pytest
 from telethon import TelegramClient, errors, functions, types
 from telethon.sessions import MemorySession
+from telethon.tl.tlobject import TLRequest
 from telethon_floodgate import (
     FloodCircuitBreaker,
     FloodWaitInfo,
@@ -44,7 +45,7 @@ def make_pool(*, send_cap=100, resolve_cap=2):
     )
 
 
-def make_session(pool, *, flood=None, phone=PHONE, send_flood=0, pending_send=False):
+def make_session(pool, *, flood=None, phone=PHONE, send_flood=0, pending_send=False, premium_flood=0):
     client = TelegramClient(MemorySession(), 1, "offline", flood_sleep_threshold=0)
     client.session.process_entities([types.User(id=42, access_hash=42, first_name="Known")])
     dispatched = []
@@ -53,7 +54,9 @@ def make_session(pool, *, flood=None, phone=PHONE, send_flood=0, pending_send=Fa
         futures = []
         for raw in request if isinstance(request, list) else [request]:
             rpc = raw
-            while hasattr(rpc, "query"):
+            # Only a wrapper's query is a request; CheckSearchPostsFloodRequest,
+            # for one, carries the search text in `.query`.
+            while isinstance(getattr(rpc, "query", None), TLRequest):
                 rpc = rpc.query
             dispatched.append(rpc)
             future = asyncio.get_running_loop().create_future()
@@ -65,6 +68,13 @@ def make_session(pool, *, flood=None, phone=PHONE, send_flood=0, pending_send=Fa
                 uid = 1000 + len(dispatched)
                 user = types.User(id=uid, access_hash=uid, first_name="Mention", username=rpc.username)
                 result = types.contacts.ResolvedPeer(peer=types.PeerUser(uid), chats=[], users=[user])
+            elif isinstance(rpc, (functions.channels.CheckSearchPostsFloodRequest,
+                                  functions.channels.SearchPostsRequest)):
+                # The premium search RPCs: this harness only ever floods them.
+                assert premium_flood, type(rpc).__name__
+                future.set_exception(errors.FloodWaitError(request=rpc, capture=premium_flood))
+                futures.append(future)
+                continue
             elif isinstance(rpc, functions.users.GetUsersRequest):
                 result = [types.User(id=999, access_hash=999, first_name="Self", is_self=True)]
             elif isinstance(rpc, (functions.messages.SendMessageRequest, functions.messages.SendMediaRequest)):
@@ -160,6 +170,44 @@ async def test_send_flood_is_attributed_to_sendmessage_and_stays_uncertain():
     assert getattr(caught.value, "rpc", None) == "SendMessageRequest"
     # write-family flood: account-wide report, never the read-only family
     pool.report_flood.assert_awaited_once()
+    pool.report_family_flood.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("flooded", "dispatch"),
+    [
+        ("CheckSearchPostsFloodRequest", "quota_probe"),
+        ("SearchPostsRequest", "search"),
+    ],
+)
+async def test_premium_search_flood_is_reported_account_wide_by_the_guard(flooded, dispatch):
+    """A FloodWait on a premium search RPC closes the whole account on an owned
+    client (#2101; found in the review of #2053, PR #2098).
+
+    The premium lease asks the adapter for no account-wide report
+    (``report_flood_wait=False``, pool_lifecycle._acquire_from_lease), but
+    telethon-floodgate 0.1.12 does not list the premium search RPCs as
+    read-only, so the bound guard's own report wins: account-wide, never a
+    family row. The premium_search row of #2053 is written next to it; the
+    isolation of that row is real only where no owned guard is bound.
+    """
+    pool = make_pool()
+    session, dispatched = make_session(pool, premium_flood=3600)
+    lease = session.with_flood_context(phone=PHONE, pool=pool, report_flood_wait=False)
+
+    with pytest.raises(HandledFloodWaitError) as caught:
+        if dispatch == "quota_probe":
+            await lease.lookup_search_posts_flood("query")
+        else:
+            await lease.search_posts_batch(
+                "query", offset_rate=0, offset_peer=types.InputPeerEmpty(), offset_id=0, limit=1
+            )
+
+    assert [type(r).__name__ for r in dispatched] == [flooded]
+    assert caught.value.info.rpc == flooded
+    pool.report_flood.assert_awaited_once()
+    assert pool.report_flood.await_args.kwargs["rpc"] == flooded
     pool.report_family_flood.assert_not_awaited()
 
 
