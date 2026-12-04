@@ -512,3 +512,226 @@ async def test_lookup_flood_on_every_account_defers_a_channel_without_a_key(
     # The retry waits for the earliest lookup flood to end (an hour here).
     assert exc_info.value.retry_after_sec > 3000
     assert [call for client in clients for call in _username_lookups(client)] == []
+
+
+@pytest.mark.anyio
+async def test_sustained_history_cap_delays_collection_without_dropping_it(
+    db, real_pool_harness_factory, monkeypatch
+):
+    """#2005: a pass under a full sustained history hour still completes.
+
+    Cap of four history ops per account-hour.  The first pass is first-run:
+    its precheck sample stream and the main stream spend two slots (the gate
+    is installed after initialize_connected_accounts, so connect-time traffic
+    never touches it).  The window is then filled to the cap by hand, and the
+    second pass — no longer first-run, so no precheck — must wait for its main
+    stream slot BEFORE stream_messages (the stream.py hoist): no gate sleep
+    inside the main stream, and message 12 still lands (delayed, never
+    refused, nothing dropped).  Before the fix the second pass raised
+    TelegramRateLimitedError (task defer = skip).
+    """
+    from dataclasses import replace
+
+    from telethon_floodgate import TelegramRateLimitGate
+
+    from tests.helpers import AsyncIterEmpty
+    from tg_agent.telegram.backends import TelegramTransportSession
+    from tg_agent.telegram.client_pool import HISTORY_CALIBRATED_SPEC
+
+    await db.add_channel(Channel(channel_id=123, title="Ch", username="ch"))
+    channel = (await db.get_channels())[0]
+
+    # Pages are keyed by min_id: the cross-channel precheck samples with no
+    # min_id (served nothing), the first incremental pass streams from 0
+    # (message 11), the post-wait pass streams from 11 (message 12).  The
+    # delay ledger is snapshotted when the main stream's page is served: with
+    # the stream.py hoist every gate sleep of the pass happened before it.
+    served_pages = {"precheck": False, "main_first": False, "main_second": False}
+    delays_at_main: dict[str, int] = {}
+
+    def _iter_factory(*args, **kwargs):
+        min_id = kwargs.get("min_id")
+        if min_id is None:
+            served_pages["precheck"] = True
+            return AsyncIterEmpty()
+        if min_id < 11:
+            served_pages["main_first"] = True
+            delays_at_main["first"] = len(delays)
+            return AsyncIterMessages([_message(11)])
+        served_pages["main_second"] = True
+        delays_at_main["second"] = len(delays)
+        return AsyncIterMessages([_message(12)])
+
+    class _GateClock:
+        def __init__(self) -> None:
+            self.now = 1000.0
+
+        def __call__(self) -> float:
+            return self.now
+
+    clock = _GateClock()
+    delays: list[float] = []
+
+    async def _advancing_sleep(delay: float) -> None:
+        delays.append(delay)
+        clock.now += delay
+
+    harness = real_pool_harness_factory()
+    harness.queue_cli_client(
+        phone="+7001",
+        client=FakeCliTelethonClient(
+            entity_resolver=lambda _peer: _resolved_channel_entity(123, "ch"),
+            iter_messages_factory=_iter_factory,
+        ),
+    )
+    # Patch BEFORE account init: sessions created at connect-time capture the
+    # sleeper in their constructor, and a session with the real asyncio.sleep
+    # would spend wall-clock minutes inside the sustained wait.
+    monkeypatch.setattr(TelegramTransportSession, "gate_wait_sleep", _advancing_sleep)
+    await harness.add_account("+7001", session_string="session-a", is_primary=True)
+    await harness.initialize_connected_accounts()
+
+    gate = TelegramRateLimitGate(
+        category_limits={
+            "history": replace(
+                HISTORY_CALIBRATED_SPEC, sustained_max_calls=4, sustained_window_sec=3600.0
+            )
+        },
+        time_func=clock,
+        jitter_func=lambda low, high: 0.0,
+    )
+    harness.pool._rate_limit_gate = gate
+
+    collector = Collector(harness.pool, db, SchedulerConfig())
+    got1 = await collector.collect_single_channel(channel)
+    assert got1 == 1
+    assert delays == [], "an open hour window never waits"
+    assert served_pages["precheck"], "the precheck sample is still requested"
+
+    # Fill the hour by hand: two more slots (precheck + main of the first
+    # pass are already spent), so the second pass's main stream is over cap.
+    for _ in range(2):
+        assert gate.try_acquire("+7001", "history") == 0.0
+
+    # Fresh row: the first pass advanced last_collected_id to 11 in the DB.
+    channel = (await db.get_channels())[0]
+    got2 = await collector.collect_single_channel(channel)
+    assert got2 == 1
+    assert delays, "the sustained hit must delay the second pass, not skip it"
+    assert sum(delays) >= 3600.0, "the wait covers the sustained hour"
+    assert served_pages["main_second"], "the post-wait pass streamed its page"
+    assert delays_at_main["second"] == len(delays), (
+        "every gate sleep of the pass happened before stream_messages — "
+        "deleting the stream.py hoist parks the wait inside the stream"
+    )
+
+    stored = await db.repos.messages.get_messages_by_channel_message_ids(
+        [(123, 11), (123, 12)]
+    )
+    assert {msg.message_id for msg in stored} == {11, 12}, "no request is dropped"
+
+
+@pytest.mark.anyio
+async def test_first_run_precheck_waits_for_the_sustained_slot_before_its_timer(
+    db, real_pool_harness_factory, monkeypatch
+):
+    """#2005 review: the first-run precheck waits AHEAD of its 60s timer.
+
+    Under a full sustained hour the precheck stream must not sleep inside
+    ``run_with_flood_wait(timeout=60)``: the timer would skip the precheck for
+    good, the main stream would still advance last_collected_id, and the
+    channel would never be first-run again — cross_channel_spam never
+    evaluated (a dropped request, which #2005 rules out).  The wait belongs
+    before the timer starts; the sample is still requested.
+    """
+    from dataclasses import replace
+
+    from telethon_floodgate import TelegramRateLimitGate
+
+    from tests.helpers import AsyncIterEmpty
+    from tg_agent.telegram.backends import TelegramTransportSession
+    from tg_agent.telegram.client_pool import HISTORY_CALIBRATED_SPEC
+    from tg_agent.telegram.collector import Collector
+
+    await db.add_channel(Channel(channel_id=123, title="Ch", username="ch"))
+    channel = (await db.get_channels())[0]
+
+    served_pages = {"precheck": False, "main": False}
+
+    def _iter_factory(*args, **kwargs):
+        min_id = kwargs.get("min_id")
+        if min_id is None:
+            served_pages["precheck"] = True
+            return AsyncIterEmpty()
+        served_pages["main"] = True
+        return AsyncIterMessages([_message(11)])
+
+    class _GateClock:
+        def __init__(self) -> None:
+            self.now = 1000.0
+
+        def __call__(self) -> float:
+            return self.now
+
+    clock = _GateClock()
+    delays: list[float] = []
+    # One sleeper for the whole test, patched BEFORE account init (sessions
+    # are per-account singletons created at connect).  The precheck marker
+    # flips a mode flag; a gate sleep while it is on is the bug this pins.
+    mode = {"inside_precheck": False}
+    inside = {"sleeps_inside": 0}
+
+    async def _marker_sleep(delay: float) -> None:
+        if mode["inside_precheck"]:
+            inside["sleeps_inside"] += 1
+        delays.append(delay)
+        clock.now += delay
+
+    harness = real_pool_harness_factory()
+    harness.queue_cli_client(
+        phone="+7001",
+        client=FakeCliTelethonClient(
+            entity_resolver=lambda _peer: _resolved_channel_entity(123, "ch"),
+            iter_messages_factory=_iter_factory,
+        ),
+    )
+    monkeypatch.setattr(TelegramTransportSession, "gate_wait_sleep", _marker_sleep)
+    await harness.add_account("+7001", session_string="session-a", is_primary=True)
+    await harness.initialize_connected_accounts()
+
+    gate = TelegramRateLimitGate(
+        category_limits={
+            "history": replace(
+                HISTORY_CALIBRATED_SPEC, sustained_max_calls=4, sustained_window_sec=3600.0
+            )
+        },
+        time_func=clock,
+        jitter_func=lambda low, high: 0.0,
+    )
+    harness.pool._rate_limit_gate = gate
+    # The hour is already full before the first-run pass: its precheck must
+    # wait for a slot, but outside the 60s precheck timer.
+    for _ in range(4):
+        assert gate.try_acquire("+7001", "history") == 0.0
+
+    # Mark the precheck stream: a gate sleep while it runs is the bug.
+    original_precheck = Collector._precheck_sample
+
+    async def _marked_precheck(self, *args, **kwargs):
+        mode["inside_precheck"] = True
+        try:
+            return await original_precheck(self, *args, **kwargs)
+        finally:
+            mode["inside_precheck"] = False
+
+    monkeypatch.setattr(Collector, "_precheck_sample", _marked_precheck)
+
+    collector = Collector(harness.pool, db, SchedulerConfig())
+    assert await collector.collect_single_channel(channel) == 1
+    assert delays, "a full sustained hour must delay the pass"
+    assert served_pages["precheck"], "the precheck sample is still requested"
+    assert served_pages["main"], "the pass still streamed the channel"
+    assert inside["sleeps_inside"] == 0, (
+        "no gate sleep inside the precheck stream — the wait belongs before "
+        "its timer, or the timer skips the precheck and drops the request"
+    )

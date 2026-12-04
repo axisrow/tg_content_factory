@@ -26,6 +26,12 @@ timeouts bound the wait; no already-dispatched command is replayed.
   do not reserve a second username slot on an already guarded client.
 - Logical history/dialog admission is separate from physical dispatch. The
   adapter/page proxy no longer duplicates the guard's physical charges.
+- The `history` bucket's sustained hour (1500 ops per account-hour, #2005)
+  delays the caller instead of refusing: healthy nights run 25-900
+  history ops per account-hour (single recovery peak 1243) against the
+  28-29.11 storms that sustained 2800+ admitted ops per account-hour —
+  calibration derived from the daemon log. Burst-scale deferrals keep the
+  existing refusal path.
 - Category/peer limits retain their configured values. Transfers do not use
   send quotas. Unknown RPCs still pass the bounded default policy.
 

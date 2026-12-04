@@ -105,6 +105,16 @@ class StreamMixin:
         batch boundary via `flush_batch`. Mutates `messages_batch` in place and
         records abort flags on `outcome` so partial progress survives a FloodWait
         or idle-timeout raised mid-stream (see _StreamOutcome)."""
+        # #2005: the sustained history hour delays, never skips. Wait BEFORE
+        # the idle-timeout harness below starts — the idle timer caps the wait
+        # for the next post, so a long gate wait inside the first __anext__
+        # would read as a dead stream; here it is just a slower pass.  The
+        # awaitable check keeps MagicMock sessions in tests no-op safe.
+        sustained_wait = getattr(session, "await_history_sustained_slot", None)
+        if callable(sustained_wait):
+            waiting = sustained_wait(cancel_event=cancel_event)
+            if isawaitable(waiting):
+                await waiting
         # Idle timeout caps the wait for the *next* post, not the whole
         # channel: a healthy channel that streams post-by-post is never
         # aborted, only a stream gone silent (dead socket) is. 0/negative
