@@ -1049,7 +1049,8 @@ async def test_a_send_the_worker_was_stopped_from_is_not_sent_again(db, monkeypa
     first = TelegramCommandDispatcher(db, _mock_pool())
     await first.start()
     try:
-        await asyncio.wait_for(out_the_door.wait(), 5)
+        async with asyncio.timeout(5):
+            await out_the_door.wait()
     finally:
         await first.stop()
     monkeypatch.setattr(repo, "update_command", real_update)

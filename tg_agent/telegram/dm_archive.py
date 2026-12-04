@@ -13,10 +13,14 @@ entity-кэш сессии, поэтому numeric-peer чтение истор�
 в архив, обе стороны (люди, боты и Saved Messages), идемпотентно по
 `UNIQUE(phone, chat_id, message_id)`.
 
-Возобновляемость: курсор = `dm_messages.MAX(message_id)` диалога, поэтому
-убитый посреди прогон продолжается с места обрыва, а повторный — почти
-бесплатен (снимок повторится, вставки молчат). Инвариант `dm_history`
-соблюдён: никаких connect/disconnect и обработчиков на клиенте пула.
+Возобновляемость: курсор — верх прочитанного снизу, `dm_backfill_cursors`
+(`DmMessagesRepository.backfill_cursor`), и знает его только бэкфилл: убитый
+посреди прогон продолжается с места обрыва. Дочитанный до новейшего диалог на
+повторном прогоне читает лишь выше архива — почти бесплатно (снимок повторится,
+вставки молчат). MAX(message_id) архива курсором быть не может: его двигают
+слушатель, догон и шлюзовой потребитель, и одна запись слушателя закрывала
+всю старую историю (#2044). Инвариант `dm_history` соблюдён: никаких
+connect/disconnect и обработчиков на клиенте пула.
 
 ЗАПУСК: только при остановленном воркере. Клиент бэкфилла открывает второй
 MTProto-коннект на той же сессии — рядом с живым пулом это «silent brick»
@@ -141,7 +145,10 @@ async def backfill_account(
     stats["dialogs"] = len(dialogs)
     for dialog in dialogs:
         chat_id = int(dialog["channel_id"])
-        cursor = await db.repos.dm_messages.max_message_id(phone, chat_id)
+        cursor = await db.repos.dm_messages.backfill_cursor(phone, chat_id)
+        complete = cursor is None  # дочитан до новейшего — читать только выше архива
+        if complete:
+            cursor = await db.repos.dm_messages.max_message_id(phone, chat_id)
         name = dialog.get("title") or str(chat_id)
         pages = 0
         while True:
@@ -198,8 +205,13 @@ async def backfill_account(
                     stats["archived"] += 1  # только новые: повторы бэкфилла не «архив»
             pages += 1
             if len(messages) < BACKFILL_PAGE_LIMIT:
+                if not complete:
+                    await db.repos.dm_messages.set_backfill_cursor(phone, chat_id, None)
                 break
             cursor = max(msg.id for msg in messages)
+            if not complete:
+                # Стоп посреди диалога (гейт, флуд, отмена): продолжение с этой страницы.
+                await db.repos.dm_messages.set_backfill_cursor(phone, chat_id, cursor)
         if progress:
             print(
                 f"dm_archive: {phone} chat {chat_id} ({name}): "

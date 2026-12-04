@@ -29,6 +29,17 @@ if TYPE_CHECKING:
     from tg_agent.database.facade import Database
 
 
+# A command whose one run is one new message in a chat. Interrupted before it could
+# store its result, it is not run again: the message may already be out, and a second
+# run is a second message (#2067). Everything else is safe to pick up where it stopped.
+# `dm.send_reply` decides a re-send at its own draft claim (#1429, `claim_for_send`).
+ONCE_ONLY_COMMAND_TYPES = frozenset({"dialogs.send", "dialogs.forward_messages"})
+INTERRUPTED_ONCE_ONLY_ERROR = (
+    "interrupted before its result was stored; not run again — the message may already be out"
+)
+INTERRUPTED_ONCE_ONLY_RESULT = {"state": "interrupted", "delivery_state": "uncertain"}
+
+
 class TelegramCommandsRepository:
     """Очередь команд Telegram-воркеру (BotFather, отправка, auth и т.п.).
 
@@ -281,8 +292,12 @@ class TelegramCommandsRepository:
         *,
         command_type: str | None = None,
         phone: str | None = None,
+        payload: dict[str, Any] | None = None,
     ) -> int:
-        """Bulk-cancel PENDING commands matching the filters. Returns count."""
+        """Bulk-cancel PENDING commands matching the filters. Returns count.
+
+        ``payload`` narrows to commands whose payload equals the given fields.
+        """
         assert self._database is not None, (
             "TelegramCommandsRepository.cancel_pending_commands requires a Database reference"
         )
@@ -295,6 +310,9 @@ class TelegramCommandsRepository:
         if phone:
             where.append("json_extract(payload, '$.phone') = ?")
             params.append(phone)
+        for field, value in (payload or {}).items():
+            where.append("json_extract(payload, '$.' || ?) = ?")
+            params.extend((field, value))
         sql = (
             "UPDATE telegram_commands "
             "SET status = ?, finished_at = ?, run_after = NULL "
@@ -317,19 +335,39 @@ class TelegramCommandsRepository:
         (asyncio.CancelledError re-raise, SIGTERM, etc). Without this reset
         they would stay claimed forever, since claim_next_command only picks
         PENDING rows.
+
+        A once-only command is failed instead of requeued: the worker stopped
+        between its send and its result, and a second run would send the
+        message twice (#2067). Returns how many RUNNING rows were settled.
         """
         assert self._database is not None, (
             "TelegramCommandsRepository.reset_running_on_startup requires a Database reference"
         )
-        cur = await self._database.execute_write(
-            """
-            UPDATE telegram_commands
-            SET status = ?, started_at = NULL
-            WHERE status = ?
-            """,
-            (TelegramCommandStatus.PENDING.value, TelegramCommandStatus.RUNNING.value),
-        )
-        return cur.rowcount or 0
+        async with self._database.transaction() as conn:
+            failed = await conn.execute(
+                f"""
+                UPDATE telegram_commands
+                SET status = ?, error = ?, result_payload = ?, finished_at = ?, run_after = NULL
+                WHERE status = ? AND command_type IN ({','.join('?' * len(ONCE_ONLY_COMMAND_TYPES))})
+                """,
+                (
+                    TelegramCommandStatus.FAILED.value,
+                    INTERRUPTED_ONCE_ONLY_ERROR,
+                    safe_json_dumps(INTERRUPTED_ONCE_ONLY_RESULT),
+                    datetime.now(timezone.utc).isoformat(),
+                    TelegramCommandStatus.RUNNING.value,
+                    *sorted(ONCE_ONLY_COMMAND_TYPES),
+                ),
+            )
+            requeued = await conn.execute(
+                """
+                UPDATE telegram_commands
+                SET status = ?, started_at = NULL
+                WHERE status = ?
+                """,
+                (TelegramCommandStatus.PENDING.value, TelegramCommandStatus.RUNNING.value),
+            )
+            return (failed.rowcount or 0) + (requeued.rowcount or 0)
 
     async def requeue_running_dialogs_on_startup(self) -> int:
         """Requeue interrupted idempotent dialogs delete/leave commands."""

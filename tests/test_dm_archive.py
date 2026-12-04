@@ -223,7 +223,8 @@ async def test_backfill_resumes_from_its_own_cursor_not_from_the_archive_maximum
     try:
         monkeypatch.setattr(dm_archive, "BACKFILL_PAGE_LIMIT", 2)
         client = _FakeRawClient()
-        page = _stub_history_since({42: [_FakeMessage(n) for n in range(1, 6)]})
+        # 9 is the listener's message: archived by it alone while the backfill was down.
+        page = _stub_history_since({42: [_FakeMessage(n) for n in (1, 2, 3, 4, 5, 9)]})
         readings = 0
 
         async def stopped_after_a_page(client, **kwargs):
@@ -246,12 +247,21 @@ async def test_backfill_resumes_from_its_own_cursor_not_from_the_archive_maximum
 
         assert [call["min_id"] for call in client.history_calls[readings_before:]] == [2, 4, 9]
         assert stats["archived"] == 3
-        assert await db.repos.dm_messages.count("+111") == 5
-        # The dialog is read to its end: a further run costs one read, above the newest.
+        assert await db.repos.dm_messages.count("+111") == 6
+        # The dialog is read to its end: a further run costs one read, above the archive's
+        # newest — the listener's next message included, not the backfill's own last page.
+        monkeypatch.setattr(
+            dm_archive,
+            "read_dialog_history_since",
+            _stub_history_since({42: [_FakeMessage(n) for n in (1, 2, 3, 4, 5, 9, 20)]}),
+        )
+        await db.repos.dm_messages.record(
+            DmMessage(phone="+111", chat_id=42, message_id=20, text="слушатель")
+        )
         readings_before = len(client.history_calls)
         again = await backfill_account(pool, db, "+111", progress=False)
         assert again["archived"] == 0
-        assert [call["min_id"] for call in client.history_calls[readings_before:]] == [9]
+        assert [call["min_id"] for call in client.history_calls[readings_before:]] == [20]
     finally:
         await db.close()
 

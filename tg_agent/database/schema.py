@@ -193,6 +193,19 @@ CREATE TABLE IF NOT EXISTS dm_catchup_cursors (
     PRIMARY KEY (phone, chat_id)
 );
 
+-- Глубина полной выгрузки архива (#2044): тот же урок, что у курсора догона.
+-- Курсор бэкфилла `dialogs archive-history` знает только бэкфилл; MAX(message_id)
+-- диалога двигают слушатель, догон и шлюзовой потребитель, и одна запись
+-- слушателя закрывала всю старую историю. reached_id — верх прочитанного снизу;
+-- NULL — диалог дочитан до новейшего; без строки — выгрузка не начиналась.
+CREATE TABLE IF NOT EXISTS dm_backfill_cursors (
+    phone TEXT NOT NULL,
+    chat_id INTEGER NOT NULL,
+    reached_id INTEGER,
+    updated_at TEXT DEFAULT (datetime('now')),
+    PRIMARY KEY (phone, chat_id)
+);
+
 -- Постоянный архив личных сообщений, ОБЕ стороны (#1453). В отличие от
 -- журнала incoming_dms у архива нет TTL/prune: владелец запросил вечное
 -- хранение полной переписки; журнальная планка приватности 24ч не тронута.

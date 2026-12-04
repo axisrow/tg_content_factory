@@ -1713,8 +1713,9 @@ def dialogs_archive_history(
 
     Reads every personal dialog of the account page by page and stores both
     incoming and outgoing messages in the dm_messages table (no TTL).
-    Resumable: re-running skips already-archived history. Next to a running
-    daemon it reads on the daemon's connection (#1868).
+    Resumable: a run stopped midway continues from its own cursor, and a dialog
+    already read to its end is only checked for newer messages. Next to a
+    running daemon it reads on the daemon's connection (#1868).
     """
     _run_dialogs(ctx, "archive-history", phone=phone, chat_id=chat_id)
 

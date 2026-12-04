@@ -122,7 +122,9 @@ restart the gateway.
   read: one on a flood wait is not asked before the wait ends, and one without a
   client or with a cut-short dialog sweep keeps the recovery unfinished
   (`resync_required`) until a later poll reads it alone, from the boundary and the
-  "seen until" taken before the first pass (#2070).
+  "seen until" taken before the first pass (#2070). "Seen until" is each account's
+  own: one date for the whole project let one account's newer messages hide a
+  conversation another account missed (#2102).
   Automatic pings require the exclusive reply owner.
 - **Notification bots** belong to projects again. Bots an older enrollment moved into
   the gateway are handed back whenever a project connects — worker or CLI

@@ -15,6 +15,11 @@ from tenacity.wait import wait_exponential
 
 from tg_agent.config import AppConfig
 from tg_agent.database import Database, DatabaseBusyError
+from tg_agent.database.repositories.telegram_commands import (
+    INTERRUPTED_ONCE_ONLY_ERROR,
+    INTERRUPTED_ONCE_ONLY_RESULT,
+    ONCE_ONLY_COMMAND_TYPES,
+)
 from tg_agent.live_runtime_pause import LiveRuntimePauseGate
 from tg_agent.models import (  # noqa: F401  (RuntimeSnapshot re-exported for tests)
     RuntimeSnapshot,
@@ -240,11 +245,15 @@ class TelegramCommandDispatcher(
         try:
             result = await self._dispatch(command.command_type, command.payload)
         except asyncio.CancelledError:
+            # A send interrupted before it could store its result may already be
+            # out: failed, not reset for a retry that would send the text twice (#2067).
+            once_only = command.command_type in ONCE_ONLY_COMMAND_TYPES
             await self._update_command_safely(
                 command.id,
-                status=TelegramCommandStatus.PENDING,
-                error="cancelled while running; reset for retry",
-                log_action="pending after cancellation",
+                status=TelegramCommandStatus.FAILED if once_only else TelegramCommandStatus.PENDING,
+                error=INTERRUPTED_ONCE_ONLY_ERROR if once_only else "cancelled while running; reset for retry",
+                result_payload=INTERRUPTED_ONCE_ONLY_RESULT if once_only else None,
+                log_action="failed after interruption" if once_only else "pending after cancellation",
                 retry_busy=False,
             )
             raise

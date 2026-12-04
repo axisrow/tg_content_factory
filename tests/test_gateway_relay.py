@@ -875,7 +875,7 @@ async def test_dm_recovery_keeps_each_accounts_own_boundary(gateway, db, monkeyp
     assert reads == [(PHONE, 5, 1, None), (OTHER, 8, 0, own), (OTHER, 8, 4, None)]
     assert await _rows(
         db, "SELECT phone,chat_id,message_id FROM dm_messages ORDER BY phone,chat_id"
-    ) == [(OTHER, 8, 4), (OTHER, 9, 1), (PHONE, 5, 1)]
+    ) == [(PHONE, 5, 1), (OTHER, 8, 4), (OTHER, 9, 1)]
     assert await db.get_setting("gateway_event_cursor") == "1"
     assert consumer.status()["resync_required"] is False
 

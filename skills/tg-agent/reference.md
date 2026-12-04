@@ -515,7 +515,11 @@ group, so the echo names it (`Message sent to chat <group id> (comment on post
 #N …)`) — read the comment back by that group id, and leave `--chat` off
 `messages wait --message-id` (the registry row knows the chat; the channel's
 id would point it at the wrong one), #1946; `dialogs queue` (with the
-`status`, `cancel`, `clear-pending` subcommands) manages the send queue.
+`status`, `cancel`, `clear-pending` subcommands) manages the send queue. A queued
+`dialogs.send`/`dialogs.forward_messages` interrupted by a worker stop ends
+`failed` with `state: interrupted` and is not retried — its message may already
+be out; check the chat (`messages sent`, `messages read`) and enqueue again only
+if it did not go out (#2067).
 `dialogs draft-save <chat> <text> [--parse-mode md|html|plain] [--reply-to N] [--no-webpage]`
 saves a draft to a chat's input box — nothing is sent to anyone; the user opens the chat
 and sends it manually. `html` (<b>, <i>, <u>, <s>, <code>, <pre>, <a href>, <blockquote> —
@@ -551,7 +555,9 @@ history (people, bots and Saved Messages, both directions) into the local `dm_me
 archive — no TTL, idempotent/resumable. Each run takes a FRESH dialog snapshot first
 (same engine as `dialogs refresh`, rate-limited per page), then reads history per chat;
 a partial snapshot or flood marks the run incomplete — rerun the command, it continues
-from archive cursors. Local DB write, no Telegram send.
+from its own per-chat cursors (a single message the live listener archived is not a
+full dump: the old history under it is still read, #2044). Local DB write, no
+Telegram send.
 `dialogs download-media` writes to `--output-dir` (default: current directory); the agent
 tool (which carries no directory by contract) lands files in the runtime data root (`./data/downloads`, overridable via `TG_AGENT_DATA_DIR`) — never inside the
 installed package (#1595).
@@ -583,11 +589,15 @@ settings are still shown.
 
 `dm journal list` shows the incoming-DM journal (24h TTL window, fresh first)
 with the ids the drafts flow needs; `dm archive list` reads the persistent
-dm_messages archive (both directions, no TTL, optional phone/chat filters).
+dm_messages archive (both directions, no TTL, optional phone/chat filters),
+fresh first by message date — not by when a message reached the local store,
+so a backfilled older page never outranks a newer live message (#2040).
 
 Draft lifecycle: `draft → approved → sending → sent` (atomic DB claim makes a
 double send impossible); `reject` is terminal for sending — a rejected draft is
-never delivered. `dm drafts send` never sends in-process: it enqueues the
+never delivered, and it also cancels a send already queued for that draft:
+approving it again queues nothing, only a new `dm drafts send` does (#2036).
+`dm drafts send` never sends in-process: it enqueues the
 `dm.send_reply` command (payload carries the account phone) and the worker
 delivers it (safe to run while the daemon is up; repeated `send` calls on the
 same approved draft dedupe into one queued command). `create` reads
