@@ -861,6 +861,46 @@ class TestPipelineImportRW:
         assert "Imported pipeline" in capsys.readouterr().out
 
     @pytest.mark.parametrize(
+        ("flags", "expected"),
+        [
+            pytest.param({"is_active": "false", "ab_auto_select": "false"}, (0, 0), id="string-false"),
+            pytest.param({"is_active": False, "ab_auto_select": False}, (0, 0), id="json-false"),
+            pytest.param({"is_active": "true", "ab_auto_select": "true"}, (1, 1), id="string-true"),
+            pytest.param({"is_active": True, "ab_auto_select": True}, (1, 1), id="json-true"),
+        ],
+    )
+    def test_import_reads_the_flags_by_value(self, tmp_path, cli_init_patch, capsys, flags, expected):
+        """#2045: an export written with the flags as strings must not switch the
+        pipeline and its auto-select on. ``bool("false")`` is True, so the import
+        read the string "false" as on; the flags are read by value now. The JSON
+        booleans keep their meaning."""
+        db_path = _empty_db_path(tmp_path, "pipeline_import_flags.db")
+
+        payload_path = tmp_path / "pipeline.json"
+        payload_path.write_text(
+            json.dumps(
+                {
+                    "name": "QuotedFlags",
+                    "prompt_template": "from file",
+                    "source_ids": [],
+                    "target_refs": [],
+                    **flags,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        _pipeline_cli_run(
+            db_path,
+            cli_init_patch,
+            _pipeline_ns("import", file=str(payload_path), name=None),
+        )
+        assert "Imported pipeline" in capsys.readouterr().out
+
+        row = _read_pipeline_row(db_path, 1)
+        assert (row["is_active"], row["ab_auto_select"]) == expected
+
+    @pytest.mark.parametrize(
         "refinement_steps",
         [
             pytest.param({"name": "copy edit", "prompt": "Clean up {text}"}, id="one-object"),
