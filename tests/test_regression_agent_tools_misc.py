@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -52,7 +53,7 @@ class TestDeepagentsSyncRemainingTools:
     def _build_tools(self, run_sync_side_effect):
         db = _make_mock_db()
         config = AppConfig()
-        runtime_context = SimpleNamespace(
+        runtime_context: Any = SimpleNamespace(
             config=config,
             client_pool=None,
             scheduler_manager=None,
