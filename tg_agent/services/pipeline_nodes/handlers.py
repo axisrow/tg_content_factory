@@ -6,11 +6,14 @@ import logging
 import random
 import re
 
+from telethon_floodgate import TelegramRateLimitedError
+
 from tg_agent.services.pipeline_filters import filter_messages
 from tg_agent.services.pipeline_nodes.base import BaseNodeHandler, NodeContext
 from tg_agent.services.pipeline_result import increment_action_count
 from tg_agent.services.telegram_actions import TelegramActionClientUnavailableError, TelegramActionService
 from tg_agent.telegram.reactions import TelegramReactionInvalidError, normalize_outgoing_reaction_emoji
+from tg_agent.telegram.rpc_guard import describe_rpc_failure
 from tg_agent.utils.sanitize import sanitize_name, sanitize_user_content
 
 try:  # telethon is an optional dependency at test-time
@@ -34,6 +37,22 @@ logger = logging.getLogger(__name__)
 
 async def _perform_telegram_action(service, services, node_id, action, message, **arguments):
     return await getattr(service, action)(**arguments)
+
+
+def _record_refusal(context: NodeContext, node_id: str, exc: TelegramRateLimitedError, what: str) -> None:
+    """A guard refused before dispatch: a flood wait carrying the guard's own deadline.
+
+    The client acquisition raises it for an account flood it would not wait out
+    (#2054), the RPC gate for its own windows. Nothing went out, and the next
+    message would be refused the same way — so the callers stop at it instead of
+    logging one "unexpected error" per message for the rest of the window.
+    """
+    context.record_error(
+        node_id=node_id,
+        code="flood_wait",
+        detail=f"{what} refused before dispatch: {describe_rpc_failure(exc)}",
+        retry_after=int(exc.retry_after_sec),
+    )
 
 
 
@@ -558,6 +577,9 @@ class ReactHandler(BaseNodeHandler):
                     ),
                 )
                 break
+            except TelegramRateLimitedError as exc:
+                _record_refusal(context, node_id, exc, f"reacting to message {message.message_id}")
+                break
             except FloodWaitError as exc:
                 context.record_error(
                     node_id=node_id,
@@ -688,6 +710,8 @@ class ForwardHandler(BaseNodeHandler):
                     detail=f"no client_pool slot available for phone={phone}",
                 )
                 continue
+            except TelegramRateLimitedError as exc:
+                _record_refusal(context, node_id, exc, f"forwarding to {dialog_id}")
             except FloodWaitError as exc:
                 context.record_error(
                     node_id=node_id,
@@ -775,6 +799,9 @@ class DeleteMessageHandler(BaseNodeHandler):
                         else "all accounts are flood-waited or disconnected"
                     ),
                 )
+                break
+            except TelegramRateLimitedError as exc:
+                _record_refusal(context, node_id, exc, f"deleting message {message.message_id}")
                 break
             except FloodWaitError as exc:
                 context.record_error(
@@ -902,6 +929,9 @@ class EditMessageHandler(BaseNodeHandler):
                     code="no_available_client",
                     detail=f"no client_pool slot available for phone={resolved_phone}",
                 )
+                break
+            except TelegramRateLimitedError as exc:
+                _record_refusal(context, node_id, exc, f"editing message {message.message_id}")
                 break
             except FloodWaitError as exc:
                 context.record_error(

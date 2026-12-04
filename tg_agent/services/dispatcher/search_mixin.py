@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from telethon_floodgate import HandledFloodWaitError
+
 if TYPE_CHECKING:
     from tg_agent.services.dispatcher._base import _DispatcherProtocol
 
@@ -25,6 +27,12 @@ class SearchCommandsMixin(_Base):
         The web container has no live ClientPool (runtime_mode="web"), so it
         proxies premium/my_chats/in-channel search here and reads the serialized
         SearchResult back from ``result_payload`` (#643).
+
+        The engine reports a failed live read as data — ``SearchResult.error``
+        (#1927) — and a returned dict reads as success here. A flood wait goes
+        back to the signal the queue defers by, anything else fails with its
+        reason: a search Telegram cut short is neither a complete empty one nor
+        a delivered result (#2066).
         """
         if self._search_engine is None:
             raise RuntimeError("Search engine unavailable in worker")
@@ -47,4 +55,8 @@ class SearchCommandsMixin(_Base):
                 date_from=payload.get("date_from") or None,
                 date_to=payload.get("date_to") or None,
             )
+        if result.error:
+            if result.flood_wait is not None:
+                raise HandledFloodWaitError(result.flood_wait)
+            raise RuntimeError(result.error)
         return {"result": result.model_dump(mode="json")}

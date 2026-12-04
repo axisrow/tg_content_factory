@@ -669,6 +669,37 @@ async def test_claim_next_command_picks_due_run_after(tmp_path):
 
 
 @pytest.mark.anyio
+async def test_claim_next_command_runs_a_due_retry_before_newer_commands(tmp_path):
+    """#2082: a command whose run_after has passed is the oldest ready row. Newer
+    commands must not push it back — with ``COALESCE(run_after, '')`` leading the
+    sort, a never-deferred row went first and a stream of arrivals kept a due
+    retry waiting without bound."""
+    db = Database(str(tmp_path / "test.db"))
+    await db.initialize()
+
+    try:
+        repo = db.repos.telegram_commands
+        due_id = await repo.create_command(
+            TelegramCommand(
+                command_type="dialogs.send",
+                payload={"phone": "+1"},
+                run_after=datetime.now(timezone.utc) - timedelta(seconds=1),
+            )
+        )
+        for _ in range(5):
+            await repo.create_command(
+                TelegramCommand(command_type="dialogs.send", payload={"phone": "+1"})
+            )
+
+        claimed = await repo.claim_next_command()
+
+        assert claimed is not None
+        assert claimed.id == due_id
+    finally:
+        await db.close()
+
+
+@pytest.mark.anyio
 async def test_runtime_snapshots_repository_upsert_and_get(tmp_path):
     db = Database(str(tmp_path / "test.db"))
     await db.initialize()

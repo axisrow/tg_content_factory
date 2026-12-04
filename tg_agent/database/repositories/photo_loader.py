@@ -424,6 +424,26 @@ class PhotoLoaderRepository:
         )
         return (cur.rowcount or 0) > 0
 
+    async def defer_item(self, item_id: int, *, run_after: datetime, error: str) -> None:
+        """RUNNING → PENDING с новым сроком: отправка не состоялась, ничего не ушло (#2054)."""
+        assert self._database is not None, (
+            "PhotoLoaderRepository.defer_item requires a Database reference"
+        )
+        await self._database.execute_write(
+            """
+            UPDATE photo_batch_items
+            SET status = ?, schedule_at = ?, started_at = NULL, completed_at = NULL, error = ?
+            WHERE id = ? AND status = ?
+            """,
+            (
+                PhotoBatchStatus.PENDING.value,
+                run_after.astimezone(timezone.utc).isoformat(),
+                error,
+                item_id,
+                PhotoBatchStatus.RUNNING.value,
+            ),
+        )
+
     async def claim_next_due_item(
         self, now: datetime, *, item_id: int | None = None
     ) -> PhotoBatchItem | None:

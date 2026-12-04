@@ -33,7 +33,7 @@ import logging
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, cast
 
-from telethon_floodgate import run_with_flood_wait
+from telethon_floodgate import TelegramRateLimitedError, run_with_flood_wait
 
 from tg_agent.config import CATCH_UP_MIN_INTERVAL_SEC
 from tg_agent.database.live_accounts import load_live_usable_accounts
@@ -403,11 +403,16 @@ class ClientLifecycleMixin:
 
         wait_for_flood=True sleeps out a transient (<=60s) flood-wait on the phone
         instead of returning None immediately — for write callers that pin a phone.
+        A longer window is refused with ``TelegramRateLimitedError`` naming the
+        time left (#2054): nothing was dispatched, and a bare None let every
+        queue read "flooded for ten more minutes" as a final failure.
         """
         if getattr(self, "_disconnecting", False):
             return None
         lease = await self._acquire_phone_lease(phone, wait_for_flood=wait_for_flood)
         if lease is None:
+            if wait_for_flood:
+                await self._refuse_if_flood_waited(phone)
             return None
         return await self._acquire_from_lease(lease)
 
@@ -422,6 +427,8 @@ class ClientLifecycleMixin:
             return None
         lease = await self._acquire_phone_lease(phone, wait_for_flood=wait_for_flood)
         if lease is None:
+            if wait_for_flood:
+                await self._refuse_if_flood_waited(phone)
             return None
         result = await self._acquire_from_lease(lease, force_native=True)
         if result is None:
@@ -711,6 +718,28 @@ class ClientLifecycleMixin:
                 self._in_use.add(phone)
                 return AccountLease(account=account, shared=False)
         return AccountLease(account=account, shared=True)
+
+    async def _refuse_if_flood_waited(self, phone: str) -> None:
+        """Refuse for a caller that asked to wait out a flood it cannot wait out.
+
+        Same refusal type as the RPC gate and the gateway's own flood pre-check,
+        so every "deferred before dispatch" handler covers it.
+        """
+        account = await self._get_account_for_phone(phone)
+        deadline = normalize_utc(account.flood_wait_until) if account is not None else None
+        now = datetime.now(timezone.utc)
+        if deadline is None or deadline <= now:
+            return
+        remaining = (deadline - now).total_seconds()
+        raise TelegramRateLimitedError(
+            phone,
+            "flood_wait",
+            remaining,
+            message=(
+                f"account {phone} is flood-waited until {deadline.isoformat()}; "
+                f"nothing was dispatched, retry in {remaining:.0f}s"
+            ),
+        )
 
     async def _acquire_from_lease(
         self,

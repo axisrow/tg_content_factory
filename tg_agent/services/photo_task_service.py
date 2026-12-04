@@ -4,15 +4,17 @@ import json
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import yaml
+from telethon_floodgate import TelegramRateLimitedError
 
 from tg_agent.database.bundles import PhotoLoaderBundle
 from tg_agent.models import PhotoBatch, PhotoBatchItem, PhotoBatchStatus, PhotoSendMode
 from tg_agent.services.photo_publish_service import PhotoPublishService
 from tg_agent.telegram.backends import SchedulePublishedImmediatelyError
+from tg_agent.telegram.rpc_guard import describe_rpc_failure
 from tg_agent.utils.datetime import parse_required_schedule_datetime
 from tg_agent.utils.errors import error_text
 
@@ -77,6 +79,9 @@ class PhotoTaskService:
         # The last run_due(): claimed items that were not sent, and why (#1969).
         self.last_run_failed = 0
         self.last_run_errors: list[str] = []
+        # Claimed items nothing was sent for — their account is flooded — that
+        # are pending again, due after the window (#2054).
+        self.last_run_deferred = 0
 
     def validate_files(self, file_paths: list[str]) -> list[str]:
         cleaned = [str(Path(path)) for path in file_paths if str(path).strip()]
@@ -432,10 +437,13 @@ class PhotoTaskService:
 
         A claimed item whose send failed is FAILED on its row and counted here
         too; ``last_run_failed`` and ``last_run_errors`` say which ones, so no
-        caller reports a send that did not happen as work done (#1969).
+        caller reports a send that did not happen as work done (#1969). A claimed
+        item nothing was sent for — its account is flooded — is pending again,
+        due after the window; ``last_run_deferred`` counts those (#2054).
         """
         self.last_run_failed = 0
         self.last_run_errors = []
+        self.last_run_deferred = 0
         now = datetime.now(timezone.utc)
         due_total = await self._bundle.count_due_items(now, item_id=item_id)
         if item_id is not None:
@@ -465,11 +473,17 @@ class PhotoTaskService:
 
     async def _run_claimed_item(self, item: PhotoBatchItem) -> None:
         now = datetime.now(timezone.utc)
-        # NB: this due-execution path intentionally omits on_file_sent. A FAILED due
-        # item is terminal — claim_next_due_item only claims status='pending' and no
-        # verb resets FAILED→PENDING — so it is never re-run and cannot double-publish.
-        # If a retry/requeue-failed verb is ever added, wire on_file_sent here (mirror
-        # send_now) AND add skip-already-sent logic, or partial sends will duplicate.
+        # NB: this due-execution path records the ids of what went out only to tell
+        # a refusal before the first file from one after it (#2054). A FAILED due item
+        # is terminal — claim_next_due_item only claims status='pending' and no verb
+        # resets FAILED→PENDING — so it is never re-run and cannot double-publish.
+        # If a retry/requeue-failed verb is ever added, add skip-already-sent logic to
+        # it, or partial sends will duplicate.
+        sent: list[int] = []
+
+        async def _record_sent(_path: str, ids: list[int]) -> None:
+            sent.extend(ids)
+
         try:
             message_ids = await self._send_item(item.id,
                 phone=item.phone,
@@ -478,6 +492,7 @@ class PhotoTaskService:
                 file_paths=item.file_paths,
                 send_mode=item.send_mode,
                 caption=item.caption,
+                on_file_sent=_record_sent,
             )
             await self._bundle.update_item(
                 item.id or 0,
@@ -488,6 +503,14 @@ class PhotoTaskService:
             if item.batch_id:
                 await self._sync_batch_status(item.batch_id, last_run_at=now)
         except Exception as exc:
+            if isinstance(exc, TelegramRateLimitedError) and not sent:
+                # Nothing left for this item: a guard refused it before dispatch —
+                # the account is flooded longer than the acquisition waits. The
+                # item is not lost, it is early: back to pending, due after the
+                # window (#2054). After part of it went out the rerun would repeat
+                # that part, so there it stays a failure.
+                await self._defer_item(item, exc)
+                return
             reason = error_text(exc)
             self.last_run_errors.append(f"item #{item.id}: {reason}")
             self.last_run_failed += 1
@@ -503,6 +526,14 @@ class PhotoTaskService:
                     last_run_at=now,
                     fallback_error=reason,
                 )
+
+    async def _defer_item(self, item: PhotoBatchItem, exc: TelegramRateLimitedError) -> None:
+        """A due item nothing was sent for stays due — after the window that refused it."""
+        run_after = datetime.now(timezone.utc) + timedelta(seconds=exc.retry_after_sec + 1)
+        reason = f"deferred until {run_after.isoformat()}: {describe_rpc_failure(exc)}"
+        self.last_run_errors.append(f"item #{item.id}: {reason}")
+        self.last_run_deferred += 1
+        await self._bundle.photo_loader.defer_item(item.id or 0, run_after=run_after, error=reason)
 
     async def cancel_item(self, item_id: int) -> bool:
         """True only when the item is cancelled. :meth:`cancel_item_result`

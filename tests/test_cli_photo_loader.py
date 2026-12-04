@@ -258,6 +258,7 @@ def _create_fake_services(task_methods=None, auto_methods=None):
     class FakePhotoTaskService:
         # What a run with every item sent leaves behind (#1969).
         last_run_failed = 0
+        last_run_deferred = 0
         last_run_errors: list[str] = []
 
         def __init__(self, *args, **kwargs):
@@ -870,6 +871,45 @@ def test_run_due_action_names_the_items_that_were_not_sent(tmp_path, cli_init_pa
     assert "items=2" in captured.out
     assert "failed=1" in captured.out
     assert "1 of 2 due photo item(s) were not sent: item #9: send failed" in captured.err
+
+
+def test_run_due_action_names_the_items_a_flood_left_waiting(tmp_path, cli_init_patch, capsys):
+    """#2054: an item a flood kept from being sent is pending again, due after the
+    window — said on the summary: neither reported as sent nor exit 1."""
+    db_path = str(tmp_path / "photo_run_due_deferred.db")
+    db = Database(db_path)
+    asyncio.run(db.initialize())
+    _setup_photo_db(db)
+
+    async def fake_init_pool(_config, _db):
+        pool = MagicMock()
+        pool.disconnect_all = AsyncMock()
+        return MagicMock(), pool
+
+    fake_task, fake_auto = _create_fake_services(
+        task_methods={"run_due": AsyncMock(return_value=2)},
+        auto_methods={"run_due": AsyncMock(return_value=0)},
+    )
+    fake_task.last_run_deferred = 1
+    fake_task.last_run_errors = [
+        "item #9: deferred until 2026-12-04T12:10:00+00:00: refused by the local flood guard; retry in 599s"
+    ]
+
+    with (
+        cli_init_patch(db, _PHOTO_LOADER_INIT_DB_TARGET),
+        patch("tg_agent.cli.commands.photo_loader.runtime.init_pool", side_effect=fake_init_pool),
+        patch("tg_agent.cli.commands.photo_loader.PhotoTaskService", fake_task),
+        patch("tg_agent.cli.commands.photo_loader.PhotoAutoUploadService", fake_auto),
+    ):
+        from tg_agent.cli.commands.photo_loader import run
+
+        run(_ns(photo_loader_action="run-due"))
+
+    captured = capsys.readouterr()
+    assert "items=2" in captured.out
+    assert "failed=0" in captured.out
+    assert "deferred=1" in captured.out
+    assert "item #9: deferred until 2026-12-04T12:10:00+00:00" in captured.err
 
 
 def test_run_due_action_prints_progress(tmp_path, cli_init_patch, capsys):

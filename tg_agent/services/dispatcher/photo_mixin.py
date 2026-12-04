@@ -113,8 +113,10 @@ class PhotoCommandsMixin(_Base):
         items = await tasks.run_due()
         jobs = await self._photo_auto_upload_service().run_due()
         # failed_items: claimed items that were not sent (#1969) — not work done.
+        # deferred_items: claimed items a flood left pending again, due later (#2054).
         return {
             "processed_items": items,
             "failed_items": tasks.last_run_failed,
+            "deferred_items": tasks.last_run_deferred,
             "processed_jobs": jobs,
         }

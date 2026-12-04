@@ -11,14 +11,29 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from telethon_floodgate import FloodWaitInfo, HandledFloodWaitError
+from telethon_floodgate import (
+    FloodWaitInfo,
+    HandledFloodWaitError,
+    TelegramRateLimitedError,
+    TelegramRpcDeferredError,
+)
 
 from tg_agent.database import Database
-from tg_agent.models import Account, AccountSessionStatus, AccountSummary, TelegramCommand, TelegramCommandStatus
+from tg_agent.database.repositories import telegram_commands as commands_repo
+from tg_agent.models import (
+    Account,
+    AccountSessionStatus,
+    AccountSummary,
+    SearchResult,
+    TelegramCommand,
+    TelegramCommandStatus,
+)
 from tg_agent.paths import DATA_DIR_ENV
 from tg_agent.services import telegram_command_dispatcher as mod
 from tg_agent.services.telegram_command_dispatcher import TelegramCommandDispatcher, TelegramCommandRetryLaterError
+from tg_agent.services.telegram_command_service import TelegramCommandService
 from tg_agent.telegram.backends import SchedulePublishedImmediatelyError
+from tg_agent.telegram.relay import RelayDeliveryUnconfirmedError
 
 
 def _download_media_path_checks(actual_path: str, expected_file: Path, expected_dir: Path) -> tuple[bool, bool]:
@@ -864,6 +879,127 @@ async def test_run_loop_requeues_handled_flood_wait():
         "delivery_state": None,
     }
     assert update_safely.await_args.kwargs["log_action"] == "pending after flood-wait"
+
+
+# --- a FloodWait around the queue: a deferral keeps the command (#2069, #2082) ---
+#
+# One rule for every way an account can be unavailable: what was not dispatched is
+# not failed. The command keeps its payload, waits for the deadline and runs then —
+# and a newer arrival never pushes a due command back.
+
+
+async def test_run_loop_keeps_a_command_refused_by_a_local_guard():
+    """#2069: a local refusal — the session owner's guard held the request before
+    anything left — is a deferral with its own deadline, not a terminal failure.
+    The row used to end ``failed`` with ``run_after=NULL`` and the edit was lost."""
+    db = _mock_db()
+    command = TelegramCommand(
+        id=12,
+        command_type="dialogs.edit_message",
+        payload={"phone": "+1", "chat_id": -100, "message_id": 7, "text": "new"},
+    )
+    db.repos.telegram_commands.claim_next_command = AsyncMock(return_value=command)
+    d = _dispatcher(db=db)
+    refused_at = datetime.now(timezone.utc)
+    d._dispatch = AsyncMock(
+        side_effect=TelegramRpcDeferredError(
+            "+1", "dialogs_edit_message", 179.0, "EditMessageRequest", budget="flood_backoff"
+        )
+    )
+
+    async def _update_and_stop(*args, **kwargs):
+        d._stop_event.set()
+
+    db.repos.telegram_commands.update_command = AsyncMock(side_effect=_update_and_stop)
+    update_safely = AsyncMock(side_effect=d._update_command_safely)
+    d._update_command_safely = update_safely
+
+    await d._run_loop()
+
+    kwargs = update_safely.await_args.kwargs
+    assert kwargs["status"] == TelegramCommandStatus.PENDING
+    assert kwargs["payload"] == command.payload
+    # The cause rides the row: which limiter, which RPC, that nothing left, until when.
+    assert kwargs["error"] == (
+        "local throttling by flood_backoff, rpc=EditMessageRequest, not dispatched; retry in 179s"
+    )
+    run_after = kwargs["run_after"]
+    assert timedelta(seconds=179) <= run_after - refused_at <= timedelta(seconds=181)
+    assert kwargs["result_payload"] == {
+        "state": "waiting_flood_wait",
+        "phone": "+1",
+        "refused_by": "flood_backoff",
+        "rpc": "EditMessageRequest",
+        "retry_after_sec": 179.0,
+        "next_available_at_utc": (run_after - timedelta(seconds=1)).isoformat(),
+        "delivery_state": "not_sent",
+    }
+
+
+async def test_a_refused_command_waits_for_its_deadline_and_keeps_its_payload(db, monkeypatch):
+    """#2069 end to end on the queue rows: nothing reaches Telegram before the
+    deadline, and the command that runs after it is the same one, payload intact."""
+    repo = db.repos.telegram_commands
+    payload = {"phone": "+1", "chat_id": -100, "message_id": 7, "text": "new"}
+    command_id = await repo.create_command(
+        TelegramCommand(command_type="dialogs.edit_message", payload=payload)
+    )
+    d = TelegramCommandDispatcher(db, _mock_pool())
+    d._dispatch = AsyncMock(side_effect=TelegramRateLimitedError("+1", "flood_wait", 600.0))
+
+    await d._run_iteration()
+
+    stored = await repo.get_command(command_id)
+    assert stored is not None
+    assert stored.status == TelegramCommandStatus.PENDING
+    assert stored.payload == payload
+    assert stored.run_after is not None
+    deadline = stored.run_after
+    assert await repo.claim_next_command() is None  # before the deadline
+
+    class _Later(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return deadline
+
+    monkeypatch.setattr(commands_repo, "datetime", _Later)
+
+    claimed = await repo.claim_next_command()
+    assert claimed is not None
+    assert claimed.id == command_id
+    assert claimed.payload == payload
+
+
+async def test_run_loop_executes_a_due_deferred_command_amid_new_arrivals(db):
+    """#2082: a command deferred by a FloodWait is due again, and one fresh command
+    arrives before every dispatcher pass. The due one goes first: the sort used to
+    put every never-deferred row ahead of it, so it waited as long as arrivals
+    lasted — and would have been delivered twice had it gone out with a retry."""
+    repo = db.repos.telegram_commands
+    d = TelegramCommandDispatcher(db, _mock_pool())
+    executed: list[dict] = []
+
+    async def _dispatch(command_type, payload):
+        executed.append(payload)
+        return {}
+
+    d._dispatch = _dispatch
+    deferred_id = await repo.create_command(
+        TelegramCommand(
+            command_type="dialogs.send",
+            payload={"n": 0},
+            run_after=datetime.now(timezone.utc) - timedelta(seconds=1),
+        )
+    )
+    for n in range(1, 6):
+        await repo.create_command(TelegramCommand(command_type="dialogs.send", payload={"n": n}))
+        await d._run_iteration()
+
+    assert executed[0] == {"n": 0}
+    stored = await repo.get_command(deferred_id)
+    assert stored is not None
+    assert stored.status == TelegramCommandStatus.SUCCEEDED  # delivered once
+    assert executed.count({"n": 0}) == 1
 
 
 async def test_run_loop_marks_invalid_reaction_failed_without_calling_telegram():
@@ -1755,6 +1891,7 @@ async def test_photo_run_due():
     mock_task_svc = MagicMock()
     mock_task_svc.run_due = AsyncMock(return_value=3)
     mock_task_svc.last_run_failed = 0
+    mock_task_svc.last_run_deferred = 0
     mock_auto_svc = MagicMock()
     mock_auto_svc.run_due = AsyncMock(return_value=1)
     with patch.object(type(d), "_photo_task_service", return_value=mock_task_svc), \
@@ -1763,22 +1900,25 @@ async def test_photo_run_due():
     assert r["processed_items"] == 3
     assert r["processed_jobs"] == 1
     assert r["failed_items"] == 0
+    assert r["deferred_items"] == 0
 
 
 async def test_photo_run_due_reports_items_that_were_not_sent():
-    """#1969: the receipt says how many claimed items were not sent."""
+    """#1969: the receipt says how many claimed items were not sent; #2054: the
+    ones a flood left pending again are counted apart from the failures."""
     db = _mock_db()
     pool = _mock_pool()
     d = _dispatcher(db=db, pool=pool)
     mock_task_svc = MagicMock()
     mock_task_svc.run_due = AsyncMock(return_value=3)
     mock_task_svc.last_run_failed = 2
+    mock_task_svc.last_run_deferred = 1
     mock_auto_svc = MagicMock()
     mock_auto_svc.run_due = AsyncMock(return_value=1)
     with patch.object(type(d), "_photo_task_service", return_value=mock_task_svc), \
          patch.object(type(d), "_photo_auto_upload_service", return_value=mock_auto_svc):
         r = await d._handle_photo_run_due({})
-    assert r == {"processed_items": 3, "failed_items": 2, "processed_jobs": 1}
+    assert r == {"processed_items": 3, "failed_items": 2, "deferred_items": 1, "processed_jobs": 1}
 
 
 async def test_photo_run_due_dry_run_returns_plan_without_sending():
@@ -2020,7 +2160,13 @@ async def test_run_loop_success_persists_unwrapped_result_and_payload_update():
 
 @pytest.mark.parametrize(
     ("exc", "error"),
-    [(RuntimeError("boom"), "boom"), (asyncio.TimeoutError(), "TimeoutError")],
+    [
+        (RuntimeError("boom"), "boom"),
+        (asyncio.TimeoutError(), "TimeoutError"),
+        # #2069: only a refusal that says "not dispatched" is retried on its own.
+        # A write the link may have carried is never requeued automatically.
+        (RelayDeliveryUnconfirmedError("the relay link broke after the write"), "the relay link broke after the write"),
+    ],
 )
 async def test_run_loop_marks_failure_with_error_and_payload(exc, error):
     """Generic dispatch failure: FAILED with the reason, original payload kept.
@@ -3248,6 +3394,88 @@ async def test_run_loop_logs_search_telegram_command_context(caplog):
     update_call = db.repos.telegram_commands.update_command.call_args
     assert update_call is not None
     assert update_call[1]["status"] == TelegramCommandStatus.SUCCEEDED
+
+
+# --- #2066: a live search that failed is not a successful empty one ---
+
+
+def _flooded_search() -> SearchResult:
+    until = datetime.now(timezone.utc) + timedelta(seconds=12)
+    detail = f"Flood wait 12s until {until.isoformat()} UTC for +1"
+    return SearchResult(
+        messages=[],
+        total=0,
+        query="q",
+        error=detail,
+        flood_wait=FloodWaitInfo(
+            operation="search_my_chats",
+            phone="+1",
+            wait_seconds=12,
+            next_available_at_utc=until,
+            detail=detail,
+        ),
+    )
+
+
+async def test_search_telegram_flood_wait_is_the_queue_deferral_not_a_result():
+    """The engine reports a failed live read as data (``SearchResult.error``);
+    the queue speaks in statuses. A flood goes back to the signal every other
+    command is deferred by, so the row gets the cause and the deadline."""
+    result = _flooded_search()
+    engine = MagicMock()
+    engine.search_my_chats = AsyncMock(return_value=result)
+    d = _dispatcher(search_engine=engine)
+
+    with pytest.raises(HandledFloodWaitError) as caught:
+        await d._handle_search_telegram({"mode": "my_chats", "query": "q", "limit": 5})
+
+    assert caught.value.info == result.flood_wait
+
+
+async def test_search_telegram_other_failure_is_an_error_not_an_empty_success():
+    engine = MagicMock()
+    engine.search_telegram = AsyncMock(
+        return_value=SearchResult(
+            messages=[], total=0, query="q", error="Лимит Premium-поиска исчерпан на сегодня."
+        )
+    )
+    d = _dispatcher(search_engine=engine)
+
+    with pytest.raises(RuntimeError, match="исчерпан"):
+        await d._handle_search_telegram({"mode": "telegram", "query": "q"})
+
+
+async def test_run_loop_never_records_a_flooded_search_as_succeeded(db):
+    """#2066: the stored row is what `dialogs queue status` and the web read. A
+    search Telegram cut short by a FloodWait used to end ``succeeded`` with zero
+    results and no error — a complete empty search to every consumer."""
+    repo = db.repos.telegram_commands
+    result = _flooded_search()
+    flood = result.flood_wait
+    assert flood is not None
+    engine = MagicMock()
+    engine.search_my_chats = AsyncMock(return_value=result)
+    command_id = await repo.create_command(
+        TelegramCommand(
+            command_type="search.telegram",
+            payload={"mode": "my_chats", "query": "q", "limit": 5},
+        )
+    )
+    d = TelegramCommandDispatcher(db, _mock_pool(), search_engine=engine)
+
+    await d._run_iteration()
+
+    stored = await repo.get_command(command_id)
+    assert stored is not None
+    assert stored.status == TelegramCommandStatus.PENDING
+    assert stored.run_after == flood.next_available_at_utc + timedelta(seconds=1)
+    assert stored.error == result.error
+    assert stored.result_payload is not None
+    assert stored.result_payload["state"] == "waiting_flood_wait"
+    assert stored.result_payload["operation"] == "search_my_chats"
+    summary = await TelegramCommandService(db).summary()
+    assert summary[TelegramCommandStatus.SUCCEEDED] == 0
+    assert summary[TelegramCommandStatus.PENDING] == 1
 
 
 async def test_collection_pause_sets_setting_and_pauses():

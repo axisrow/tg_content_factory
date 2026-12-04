@@ -82,6 +82,7 @@ def mock_photo_task_service():
     service = MagicMock()
     service.run_due = AsyncMock(return_value=5)
     service.last_run_failed = 0  # a run with every item sent (#1969)
+    service.last_run_deferred = 0
     return service
 
 

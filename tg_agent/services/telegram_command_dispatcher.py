@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from telethon_floodgate import HandledFloodWaitError
+from telethon_floodgate import HandledFloodWaitError, TelegramRateLimitedError
 from tenacity import AsyncRetrying, RetryCallState, retry_if_exception_type
 from tenacity.wait import wait_exponential
 
@@ -53,6 +53,7 @@ from tg_agent.telegram.collector import Collector
 from tg_agent.telegram.collector_types import AllCollectionClientsFloodedError, NoActiveCollectionClientsError
 from tg_agent.telegram.notifier import Notifier
 from tg_agent.telegram.reactions import TelegramReactionInvalidError
+from tg_agent.telegram.rpc_guard import describe_rpc_failure
 from tg_agent.utils.errors import error_text
 from tg_agent.utils.safe_logging import elapsed_ms, query_log_fields
 from tg_shared.auth import TelegramAuth
@@ -300,6 +301,41 @@ class TelegramCommandDispatcher(
                 payload=command.payload,
                 run_after=run_after,
                 log_action="pending after flood-wait",
+            )
+        except TelegramRateLimitedError as exc:
+            # A local refusal (#1828): one of the session owner's guards held the
+            # request back before anything left — the RPC gate, a username budget,
+            # a flood already known for the account. Nothing was dispatched, so
+            # the command keeps its payload and runs again at the guard's own
+            # deadline (#2069); as a terminal "failed" the edit was lost for good.
+            # A write with an unknown outcome never takes this path: its errors
+            # are not refusals and stay terminal.
+            available_at = datetime.now(timezone.utc) + timedelta(seconds=exc.retry_after_sec)
+            run_after = available_at + timedelta(seconds=1)
+            reason = describe_rpc_failure(exc)
+            logger.info(
+                "Telegram command delayed by a local guard: id=%s type=%s run_after=%s reason=%s",
+                command.id,
+                command.command_type,
+                run_after.isoformat(),
+                reason,
+            )
+            await self._update_command_safely(
+                command.id,
+                status=TelegramCommandStatus.PENDING,
+                error=reason,
+                result_payload={
+                    "state": "waiting_flood_wait",
+                    "phone": exc.phone,
+                    "refused_by": getattr(exc, "budget", None) or exc.category,
+                    "rpc": getattr(exc, "rpc", None),
+                    "retry_after_sec": exc.retry_after_sec,
+                    "next_available_at_utc": available_at.isoformat(),
+                    "delivery_state": "not_sent",
+                },
+                payload=command.payload,
+                run_after=run_after,
+                log_action="pending after a local guard refusal",
             )
         except (TelegramReactionInvalidError, ReactionInvalidError) as exc:
             logger.info(

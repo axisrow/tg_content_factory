@@ -39,6 +39,9 @@ class PhotoTaskHandler:
         try:
             processed = await ctx.photo_task_service.run_due()
             failed = ctx.photo_task_service.last_run_failed
+            # An item a flood left pending again is neither sent nor lost (#2054):
+            # it counts as no work done here and does not fail the task.
+            deferred = ctx.photo_task_service.last_run_deferred
             if failed:
                 # A claimed item whose send failed is FAILED on its row; the task
                 # that ran it must not say COMPLETED — the content handlers' rule
@@ -55,8 +58,19 @@ class PhotoTaskHandler:
                 await ctx.tasks.update_collection_task(
                     task.id,
                     CollectionTaskStatus.FAILED,
-                    messages_collected=processed - failed,
+                    messages_collected=processed - failed - deferred,
                     error=f"{failed} of {processed} due photo item(s) were not sent: {reasons}",
+                )
+                return
+            if deferred:
+                await ctx.tasks.update_collection_task(
+                    task.id,
+                    CollectionTaskStatus.COMPLETED,
+                    messages_collected=processed - deferred,
+                    note=(
+                        f"{deferred} of {processed} due photo item(s) deferred by a flood wait: "
+                        + "; ".join(ctx.photo_task_service.last_run_errors[:5])
+                    ),
                 )
                 return
             await ctx.tasks.update_collection_task(

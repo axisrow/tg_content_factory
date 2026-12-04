@@ -68,6 +68,7 @@ def _make_photo_services():
     photo_task_svc.run_due = AsyncMock(return_value=3)
     # What a run with every item sent leaves behind (#1969).
     photo_task_svc.last_run_failed = 0
+    photo_task_svc.last_run_deferred = 0
 
     auto_upload_svc = MagicMock()
     auto_upload_svc.list_jobs = AsyncMock(return_value=[])
@@ -896,6 +897,27 @@ class TestRunPhotoDue:
         assert "items=3" in text
         assert "auto_jobs=2" in text
         assert "не отправлено=1" in text
+
+    @pytest.mark.anyio
+    async def test_names_the_items_a_flood_left_waiting(self, mock_db):
+        """#2054: an item a flood kept from being sent is pending again, due after
+        the window — the receipt says so apart from the failures."""
+        photo_task_svc, auto_upload_svc = _make_photo_services()
+        photo_task_svc.last_run_deferred = 1
+        photo_task_svc.last_run_errors = [
+            "item #9: deferred until 2026-12-04T12:10:00+00:00: refused by the local flood guard; retry in 599s"
+        ]
+        mock_pool, _ = _make_mock_pool()
+
+        with _photo_ctx(photo_task_svc, auto_upload_svc):
+            handlers = _get_tool_handlers(mock_db, client_pool=mock_pool)
+            result = await handlers["run_photo_due"]({"confirm": True})
+        text = _text(result)
+        assert "items=3" in text
+        assert "auto_jobs=2" in text
+        assert "не отправлено" not in text
+        assert "отложено=1" in text
+        assert "item #9: deferred until 2026-12-04T12:10:00+00:00" in text
 
     @pytest.mark.anyio
     async def test_dry_run_previews_without_send_or_confirm(self, mock_db):

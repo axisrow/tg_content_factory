@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from telethon import TelegramClient, types
 from telethon.sessions import MemorySession
+from telethon_floodgate import TelegramRateLimitedError
 
 from tests.helpers import make_pipeline_node_message
 from tg_agent.services.pipeline_nodes import NodeContext
@@ -701,6 +702,48 @@ async def test_react_records_flood_wait_error():
     assert errors[0]["code"] == "flood_wait"
     assert errors[0]["retry_after"] == 120
     assert errors[0]["node_id"] == "react_1"
+
+
+# ── A refusal before dispatch is one flood wait for every Telegram node ────────
+
+
+@pytest.mark.parametrize(
+    ("handler", "node_config", "expected_attempts"),
+    [
+        (ReactHandler, {"emoji": "👍"}, 1),
+        (DeleteMessageHandler, {}, 1),
+        (EditMessageHandler, {"text": "edited"}, 1),
+        # Forward walks its targets: each account pinned there is refused on its own.
+        (
+            ForwardHandler,
+            {"targets": [{"phone": "+1", "dialog_id": -300}, {"phone": "+1", "dialog_id": -301}]},
+            2,
+        ),
+    ],
+)
+@pytest.mark.anyio
+async def test_a_local_refusal_is_a_flood_wait_that_ends_the_node(handler, node_config, expected_attempts):
+    """The by-phone acquisition refuses a flooded account before anything leaves
+    (#2054). That is a flood wait with the guard's own deadline: recorded as one,
+    and the node stops — not an "unexpected error" per message for as long as the
+    window lasts."""
+    ctx = NodeContext()
+    ctx.set_global(
+        "context_messages", [_msg(channel_id=-100, message_id=1), _msg(channel_id=-100, message_id=2)]
+    )
+    pool = AsyncMock()
+    pool.get_client_by_phone = AsyncMock(side_effect=TelegramRateLimitedError("+1", "flood_wait", 599.0))
+    pool.release_client = AsyncMock()
+
+    await handler().execute(
+        node_config, ctx, {"client_pool": pool, "account_phone": "+1", "_current_node_id": "n1"}
+    )
+
+    errors = ctx.get_errors()
+    assert [error["code"] for error in errors] == ["flood_wait"] * expected_attempts
+    assert {error["retry_after"] for error in errors} == {599}
+    assert all("refused before dispatch" in error["detail"] for error in errors)
+    assert pool.get_client_by_phone.await_count == expected_attempts
 
 
 @pytest.mark.anyio
