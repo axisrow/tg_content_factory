@@ -716,7 +716,11 @@ def photo_loader_batch_cancel(
     ctx: typer.Context,
     item_id: int = typer.Argument(..., metavar="id", help="Photo item id"),
 ) -> None:
-    """Cancel a photo batch item."""
+    """Cancel a photo batch item.
+
+    Prints Cancelled only when Telegram confirms every scheduled message is
+    gone; exit 1 with the reason otherwise.
+    """
     apply_startup(ctx)
     run_async(batch_cancel_impl(ctx.obj.config, item_id=item_id))
 
