@@ -8,6 +8,7 @@ import json
 import sys
 from datetime import datetime, timezone
 from email.utils import format_datetime
+from pathlib import Path
 from typing import Literal, cast
 
 import typer
@@ -46,6 +47,7 @@ async def export_impl(
     try:
         capped_limit = max(1, min(limit, 10000))
 
+        # Tuple unpacking on purpose: test doubles answer with the legacy (messages, total) pair.
         messages, _ = await db.search_messages(
             channel_id=channel_id,
             limit=capped_limit,
@@ -53,6 +55,7 @@ async def export_impl(
         if not messages:
             print("No messages found.", file=sys.stderr)
             return
+        assert isinstance(messages, list)  # unpacking types it list | int; a page yields the list first
 
         if fmt == "json":
             content = _export_json(messages)
@@ -151,6 +154,10 @@ async def _enqueue_media_export(
 ) -> None:
     from tg_agent.models import CollectionTaskType, ExportTaskPayload
 
+    # The task runs in the worker, whose cwd is not the caller's: pin a relative
+    # --output to this process before the path crosses the boundary (#2068).
+    out_dir = await asyncio.to_thread(lambda: str(Path(output).resolve())) if output else None
+
     payload = ExportTaskPayload(
         channel_id=channel_id,
         fmt=cast(ExportMediaFormat, export_format),
@@ -159,7 +166,7 @@ async def _enqueue_media_export(
         date_from=date_from,
         date_to=date_to,
         limit=int(limit),
-        out_dir=output,
+        out_dir=out_dir,
         requested_by="cli",
     )
     task_id = await db.repos.tasks.create_generic_task(
