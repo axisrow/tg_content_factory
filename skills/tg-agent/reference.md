@@ -279,6 +279,11 @@ search-query list | get | add | edit | delete | toggle | run | stats
   Client reports = one call: filter by `--phone`/`--chat` (`--chat` takes a
   channel id in either form — bare or marked `-100…`, #1926)/`--date-from`/
   `--date-to`, `--format csv` for spreadsheets. No Telegram requests.
+- `search-query add|edit --exclude-patterns` (one per line, `\n`): a pattern is
+  a literal, case-insensitive substring, and it means the same for
+  `search-query run`, the daily stats and the notifications (#2047) —
+  `build_prod` does not exclude `build-prod`, and a trailing `*` is part of
+  the pattern (the search used to drop it).
 - **Exit-code contract (#1486):** a failed command prints its error to **stderr**
   and exits 1 (parser usage errors exit 2); **stdout stays for results**.
   Empty-but-valid results ("No messages found.") are not failures — they print
@@ -315,7 +320,9 @@ search-query list | get | add | edit | delete | toggle | run | stats
   argument exits 1 the
   same way — a bad node spec, an invalid regex, an FTS5 query SQLite cannot
   parse (`search-query add|edit --fts`, e.g. `a AND` with no right side), a
-  missing required option — and
+  missing required option, a `settings set` value the runtime cannot honor — a
+  boolean runtime key outside the true/false spellings, an interval key outside
+  1–1440 minutes (#2050, #2051) — and
   `pipeline bulk-approve|bulk-reject` exits 1 whenever a requested run was left
   undone (the summary line stays on stdout, the skipped ids go to stderr).
   `search-query list` still lists every query when a stored FTS one does not
@@ -808,8 +815,12 @@ settings get | set | info | server-time | agent | filter-criteria | reactions | 
 # masked in get/set output; settings semantic --api-key and `set semantic_embeddings_api_key`
 # store the key encrypted (enc:v2) and are refused without SESSION_ENCRYPTION_KEY (#1597).
 # settings set: runtime keys reach the live worker too — collection_queue_paused
-# (values true/1/yes/on → pause, else resume) enqueues collection.pause/resume;
-# scheduler_autostart, *_interval_minutes, scheduler_job_disabled:* enqueue scheduler.reconcile.
+# (true/1/yes/on → pause, false/0/no/off → resume) enqueues collection.pause/resume;
+# scheduler_autostart and scheduler_job_disabled:* take the same boolean spellings and
+# enqueue scheduler.reconcile; collect_interval_minutes and warm_dialogs_interval_minutes
+# take a whole number of minutes within 1–1440 (the range of scheduler set-interval) and
+# enqueue it too. Any other value exits 1 with the reason on stderr: nothing is stored
+# and nothing is enqueued (#2050, #2051).
 export json | csv | rss
 translate stats | detect | run | message
 image generate | models | providers | generated
