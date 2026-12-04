@@ -111,11 +111,18 @@ restart the gateway.
 - **DM events** fan out to authorized projects. The gateway pushes a notice over the
   subscribed connection the moment it journals one, and the project's consumer pulls
   by cursor at once (a 30 s pull is only a safety net); the local archive, journal and
-  cursor commit before acknowledgement. Expired seven-day event cursors trigger history
-  recovery using the project's catch-up policy, read natively over the relay: each dialog
-  is read on from its last archived message, a dialog with nothing archived is left to
-  `dialogs archive-history` (reading it from the start would pull its whole history), and
-  a failed recovery is retried after 15 minutes rather than on every poll.
+  cursor commit before acknowledgement. A full page of a stored backlog is followed by
+  the next at once; only an exhausted tail waits for a push or the pull (#2072).
+  Expired seven-day event cursors trigger history
+  recovery using the project's catch-up policy, read natively over the relay: each
+  dialog is read on from its last archived message, a dialog with nothing archived is
+  left to `dialogs archive-history` (reading it from the start would pull its whole
+  history), and a failed recovery is retried after 15 minutes rather than on every
+  poll. The journal boundary is confirmed only once every active granted account was
+  read: one on a flood wait is not asked before the wait ends, and one without a
+  client or with a cut-short dialog sweep keeps the recovery unfinished
+  (`resync_required`) until a later poll reads it alone, from the boundary and the
+  "seen until" taken before the first pass (#2070).
   Automatic pings require the exclusive reply owner.
 - **Notification bots** belong to projects again. Bots an older enrollment moved into
   the gateway are handed back whenever a project connects — worker or CLI

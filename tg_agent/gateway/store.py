@@ -94,6 +94,11 @@ def private_key(root: Path, name: str = "gateway.key") -> str:
         temporary.unlink(missing_ok=True)
 
 
+# Events a project reads from the journal at once. A full page tells its consumer
+# that the tail goes on (#2072).
+EVENT_PAGE = 100
+
+
 class GatewayStore:
     """One serialized writer for accounts, grants and DM events."""
 
@@ -327,13 +332,13 @@ class GatewayStore:
                              "(SELECT MAX(id) FROM events WHERE created_at<?),0)) WHERE id=1", (threshold,))
             await db.execute("DELETE FROM events WHERE created_at<?", (threshold,))
 
-    async def events(self, project: str, after: int, *, limit: int = 100) -> list[dict]:
-        if after < 0 or not 1 <= limit <= 100:
+    async def events(self, project: str, after: int, *, limit: int = EVENT_PAGE) -> list[dict]:
+        if after < 0 or not 1 <= limit <= EVENT_PAGE:
             raise ValueError("Invalid event cursor or limit")
         async with self.transaction() as db:
             async with db.execute("SELECT floor FROM event_retention WHERE id=1") as cur:
-                floor = (await cur.fetchone())[0]
-            if after < floor:
+                retained = await cur.fetchone()
+            if after < (retained[0] if retained else 0):
                 raise EventCursorExpiredError("Event cursor expired; recover Telegram history")
             async with db.execute(
                 "SELECT e.* FROM events e JOIN grants g ON g.account_id=e.account_id "
@@ -368,7 +373,8 @@ class GatewayStore:
     async def event_floor(self):
         async with self.transaction() as db:
             async with db.execute("SELECT floor FROM event_retention WHERE id=1") as cur:
-                return (await cur.fetchone())[0]
+                retained = await cur.fetchone()
+        return retained[0] if retained else 0
 
     async def can_auto_reply(self, project: str, account: str, dialog: int) -> bool:
         async with self.transaction() as db:

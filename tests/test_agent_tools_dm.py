@@ -222,6 +222,24 @@ async def test_create_dm_draft_marks_journal_processed(db, handlers):
 
 
 @pytest.mark.anyio
+async def test_create_dm_draft_does_not_inherit_a_left_rows_draft(db, handlers):
+    """#2078 (паритет с `dm drafts create`): черновик переживает свою журнальную
+    строку; новое сообщение не получает номер строки старого и его черновик."""
+    first = await _seed_journal(db, message_id=100)
+    await _seed_draft(db, first, status="approved", reply_text="ответ ушедшей строке")
+    await db.execute_write("UPDATE incoming_dms SET received_at = datetime('now', '-25 hours')")
+    await db.repos.incoming_dms.prune_expired()  # дочистка heartbeat воркера
+    dm_id = await _seed_journal(db, message_id=8)
+
+    text = _text(await handlers["create_dm_draft"]({"incoming_dm_id": dm_id, "text": "ответ новому"}))
+
+    assert "создан" in text
+    drafts = sorted((d.incoming_dm_id, d.reply_text) for d in await db.repos.dm_reply_drafts.list_drafts())
+    assert drafts == [(first, "ответ ушедшей строке"), (dm_id, "ответ новому")]
+    assert await db.repos.incoming_dms.count_unprocessed() == 0
+
+
+@pytest.mark.anyio
 async def test_create_dm_draft_without_journal_row_asks_for_phone_chat(db, handlers):
     text = _text(await handlers["create_dm_draft"]({"incoming_dm_id": 4242, "text": "ответ"}))
     assert "не найдена" in text and "phone" in text and "chat_id" in text

@@ -127,6 +127,19 @@ async def test_record_prunes_expired_on_write(dms_repo, db):
     assert [r["message_id"] for r in await cur.fetchall()] == [2]
 
 
+async def test_a_pruned_journal_id_is_never_handed_out_again(dms_repo, db):
+    """#2078: черновик ответа переживает свою журнальную строку (24ч) и ссылается на
+    неё по id — очистка журнала не отдаёт этот id новому сообщению."""
+    await dms_repo.record(_dm(message_id=100))
+    retired = (await dms_repo.list())[0].id
+    await db.execute_write("UPDATE incoming_dms SET received_at = datetime('now', '-25 hours')")
+
+    assert await dms_repo.prune_expired() == 1  # штатная 24-часовая очистка опустошила журнал
+    await dms_repo.record(_dm(message_id=101))
+
+    assert (await dms_repo.list())[0].id > retired
+
+
 async def test_mark_processed_and_count_unprocessed(dms_repo):
     await dms_repo.record(_dm(chat_id=1, message_id=1))
     await dms_repo.record(_dm(chat_id=1, message_id=2))

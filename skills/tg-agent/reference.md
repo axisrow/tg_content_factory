@@ -545,7 +545,9 @@ delivers it (safe to run while the daemon is up; repeated `send` calls on the
 same approved draft dedupe into one queued command). `create` reads
 phone/chat from the 24h incoming-DM journal by id; pass `--phone`/`--chat-id`
 explicitly if the journal row was already pruned; creating a draft marks the
-journal row processed. Approve after send is a no-op — a delivered draft
+journal row processed. A journal id is never handed out twice: a draft outlives
+its 24h journal row and points at it by id (#2078). Approve after send is a no-op
+— a delivered draft
 cannot be re-queued. A send Telegram answered without a message id ends in
 `unconfirmed`, not `sent`: the command fails with the reason, the draft is
 never sent again, and `dm drafts send` on it exits 1 asking you to check the

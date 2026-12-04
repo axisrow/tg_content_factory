@@ -563,6 +563,54 @@ def test_cli_create_marks_journal_processed(cli_db, capsys):
     assert asyncio.run(cli_db.repos.incoming_dms.count_unprocessed()) == 0
 
 
+async def _journal_rotates(db) -> int:
+    """The 24h cleanup takes the first message's row; the next message is journaled."""
+    await db.execute_write("UPDATE incoming_dms SET received_at = datetime('now', '-25 hours')")
+    await db.repos.incoming_dms.prune_expired()
+    await db.repos.incoming_dms.record(
+        IncomingDm(phone="+10000000001", chat_id=555, message_id=101, text="второе")
+    )
+    return (await db.repos.incoming_dms.list())[0].id
+
+
+async def _drafts_and_unprocessed(db):
+    drafts = sorted((d.id, d.incoming_dm_id, d.status) for d in await db.repos.dm_reply_drafts.list_drafts())
+    return drafts, await db.repos.incoming_dms.count_unprocessed()
+
+
+def test_cli_create_drafts_a_new_message_after_the_journal_rotated(cli_db, capsys):
+    """#2078: черновик переживает свою журнальную строку (24ч). Новое сообщение не
+    получает номер строки старого и не наследует его черновик: раньше `create`
+    отвечала «уже существует» с exit 0 и помечала новое входящее обработанным без
+    его собственного черновика."""
+    asyncio.run(
+        cli_db.repos.incoming_dms.record(
+            IncomingDm(phone="+10000000001", chat_id=555, message_id=100, text="первое")
+        )
+    )
+    _run_dm_impl(
+        lambda: dm_cli.create_impl("cfg", incoming_dm_id=1, text="ответ", phone=None, chat_id=None),
+        cli_db,
+        capsys,
+    )
+    _run_dm_impl(lambda: dm_cli.decide_impl("cfg", draft_id=1, decision="approved"), cli_db, capsys)
+    _reopen(cli_db)
+    new_id = asyncio.run(_journal_rotates(cli_db))
+    assert asyncio.run(_drafts_and_unprocessed(cli_db)) == ([(1, 1, "approved")], 1)
+
+    out = _run_dm_impl(
+        lambda: dm_cli.create_impl(
+            "cfg", incoming_dm_id=new_id, text="второй ответ", phone=None, chat_id=None
+        ),
+        cli_db,
+        capsys,
+    )
+
+    assert "создан" in out
+    _reopen(cli_db)
+    assert asyncio.run(_drafts_and_unprocessed(cli_db)) == ([(1, 1, "approved"), (2, new_id, "draft")], 0)
+
+
 def _publish_listener_snapshot(db, *, payload=None):
     from tg_agent.models import RuntimeSnapshot
 
