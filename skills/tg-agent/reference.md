@@ -471,10 +471,10 @@ search-query list | get | add | edit | delete | toggle | run | stats
   and `account flood-clear` clears it. A project behind a gateway keeps the
   row in its own database: in gateway mode both commands act on the gateway's
   timers, so there the row is not listed and ends with its deadline. The row
-  pauses the Premium lease only (the search and the Premium lease pick of
-  `dialogs transcribe`); on an account whose client the pool owns the RPC
-  guard also reports the same FloodWait account-wide, and the whole account
-  pauses until the same deadline (#2101).
+  pauses the Premium lease pick only (the search and the Premium pick of
+  `dialogs transcribe`); the account's other work — collection, publishing,
+  general picks — goes on. That holds on a client the pool owns too: its RPC
+  guard reports the FloodWait as this family (#2101).
 
 ## dialogs — real actions in real chats
 

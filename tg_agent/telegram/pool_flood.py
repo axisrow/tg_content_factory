@@ -9,8 +9,8 @@ flood-wait surfaces the pool exposes:
 * **premium-only flood-wait** — stored as its own family row (``premium_search``)
   and mirrored in memory (``_premium_flood_wait_until``), so the pause of a
   premium-search flood outlives the process (#2053). The row pauses that
-  search alone; on a pool-owned client the RPC guard also reports the same
-  FloodWait account-wide (#2101).
+  search alone, on a pool-owned client too: its RPC guard reports the same
+  FloodWait as this family (#2101).
 
 The mixin also answers the "can anyone rotate / when is the next account free"
 questions the collector and scheduler ask. It relies on attributes the concrete

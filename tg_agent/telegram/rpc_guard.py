@@ -33,6 +33,7 @@ from telethon_floodgate import (
     attach_rpc_gate,
 )
 
+from tg_agent.telegram.flood_scope import PREMIUM_SEARCH_FAMILY, PREMIUM_SEARCH_RPCS
 from tg_agent.telegram.outgoing_ceiling import OutgoingRateCeiling
 
 logger = logging.getLogger(__name__)
@@ -223,9 +224,16 @@ async def wait_rpc_report(exc: BaseException) -> bool:
 def _family(member: RpcDispatchAdmission) -> str:
     if member.rpc == "ResolveUsernameRequest":
         return "resolve"
+    if member.rpc in PREMIUM_SEARCH_RPCS:
+        return PREMIUM_SEARCH_FAMILY
     if member.category is None:
         return "history"
     return member.category
+
+
+def _family_scoped(member: RpcDispatchAdmission) -> bool:
+    """True when this member's FloodWait pauses its family alone, never the account."""
+    return member.read_only or member.rpc in PREMIUM_SEARCH_RPCS
 
 
 class OwnedRpcGuard:
@@ -282,7 +290,7 @@ class OwnedRpcGuard:
                 self.pool._rpc_accounts_loaded_at = now
         getter = getattr(self.pool, "family_flood_deadline", None)
         if callable(getter):
-            for family in {_family(m) for m in members if m.read_only}:
+            for family in {_family(m) for m in members if _family_scoped(m)}:
                 deadline = await cast(Any, getter)(self.phone, family)
                 pending = getattr(self.pool, "_rpc_pending_family_deadlines", {}).get((self.phone, family))
                 self.deadlines[family] = max(deadline or pending, pending) if pending else deadline
@@ -299,7 +307,7 @@ class OwnedRpcGuard:
             account_until = account_until.replace(tzinfo=account_until.tzinfo or timezone.utc)
             delay = max(delay, (account_until - now).total_seconds())
         for member in members:
-            deadline = self.deadlines.get(_family(member)) if member.read_only else None
+            deadline = self.deadlines.get(_family(member)) if _family_scoped(member) else None
             if isinstance(deadline, datetime):
                 delay = max(delay, (deadline.replace(tzinfo=deadline.tzinfo or timezone.utc) - now).total_seconds())
         breaker = getattr(self.pool, "_flood_breaker", None)
@@ -366,7 +374,7 @@ class OwnedRpcGuard:
         flood = cast(Any, exception)
         seconds = max(1, int(flood.seconds))
         deadline = datetime.now(timezone.utc) + timedelta(seconds=seconds)
-        if member.read_only:
+        if _family_scoped(member):
             self.deadlines[_family(member)] = deadline
             pending = getattr(self.pool, "_rpc_pending_family_deadlines", None)
             if not isinstance(pending, dict):
@@ -395,7 +403,7 @@ class OwnedRpcGuard:
     async def _report(self, member: RpcDispatchAdmission, exception: BaseException, deadline: datetime) -> None:
         seconds = max(1, int(cast(Any, exception).seconds))
         reporter = getattr(self.pool, "report_family_flood", None)
-        if member.read_only and callable(reporter):
+        if _family_scoped(member) and callable(reporter):
             await cast(Any, reporter)(self.phone, seconds, _family(member), operation=member.operation)
             # The durable reporter has updated the shared family cache. Never
             # clear a later concurrent signal while completing this report.
