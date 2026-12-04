@@ -5,7 +5,7 @@ import inspect
 import logging
 import time
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -470,7 +470,7 @@ class _GatedMessageIterator:
     All page-gate binding on the raw iterator stays intact.
     """
 
-    def __init__(self, generator: AsyncIterator[Any], client: Any) -> None:
+    def __init__(self, generator: AsyncGenerator[Any, Any], client: Any) -> None:
         self._generator = generator
         self.client = lambda: client
 
@@ -785,7 +785,7 @@ class TelegramTransportSession:
             self._record_flood_breaker(operation, flooded=False)
         return result
 
-    async def _stream(self, operation: str, iterator: AsyncIterator[Any]) -> AsyncIterator[Any]:
+    async def _stream(self, operation: str, iterator: AsyncIterator[Any]) -> AsyncGenerator[Any, Any]:
         stream = self._stream_impl(operation, iterator)
         try:
             while True:
@@ -799,7 +799,7 @@ class TelegramTransportSession:
         finally:
             await stream.aclose()
 
-    async def _stream_impl(self, operation: str, iterator: AsyncIterator[Any]) -> AsyncIterator[Any]:
+    async def _stream_impl(self, operation: str, iterator: AsyncIterator[Any]) -> AsyncGenerator[Any, Any]:
         try:
             # Same ceiling-first order as _run (see there for the rationale).
             await self._await_outgoing_ceiling()
@@ -1131,7 +1131,7 @@ class TelegramTransportSession:
                 request_types=(GetDialogsRequest,),
                 page_category="dialogs_page",
             )
-            awaitable = TelegramClient.get_dialogs(proxy)
+            awaitable = TelegramClient.get_dialogs(cast(Any, proxy))
         else:
             awaitable = get_dialogs()
         return await self._run(operation, awaitable)
@@ -1273,10 +1273,12 @@ class TelegramTransportSession:
         """Set or clear a reaction to a message using the Telethon raw API."""
         try:
             from telethon.tl.functions.messages import SendReactionRequest
-            from telethon.tl.types import ReactionEmoji
+            from telethon.tl.types import ReactionEmoji, TypeReaction
 
             normalized_emoji = normalize_outgoing_reaction_emoji(emoji, allow_clear=True)
-            reaction = [] if normalized_emoji is None else [ReactionEmoji(emoticon=normalized_emoji)]
+            reaction: list[TypeReaction] = []
+            if normalized_emoji is not None:
+                reaction.append(ReactionEmoji(emoticon=normalized_emoji))
             return await self._run(
                 "telegram_send_reaction",
                 self._client(
@@ -1824,12 +1826,13 @@ class NativeTelethonBackend(TelegramBackend):
         )
         prepare = self.client_preparer
         prepared = []
+        extra: dict[str, Any] = {}
+        if prepare is not None:
+            def before_connect(client):
+                prepared.append(client)
+                prepare(client, account)
 
-        def before_connect(client):
-            prepared.append(client)
-            prepare(client, account)
-
-        extra = {"before_connect": before_connect} if prepare else {}
+            extra["before_connect"] = before_connect
         try:
             client = await self._auth.create_client_from_session(
                 account.session_string, base_logger=base_logger, **extra
@@ -1887,7 +1890,7 @@ class TelethonCliBackend(TelegramBackend):
         client: TelegramClient | None = None
         try:
             client = telethon_cli_runtime.create_client(namespace)
-            client._connection_retries = None
+            cast(Any, client)._connection_retries = None
             client._retry_delay = 2
             client.flood_sleep_threshold = 0
             if self.client_preparer is not None:

@@ -415,6 +415,7 @@ async def test_scheduled_album_keeps_the_cancel_handle(db, tmp_path, real_pool_h
         # went out: a confirmed cancel.
         unschedule.return_value = ScheduledDeletion(list(range(1010, 1020)), [])
         assert await service.cancel_item(item.id) is True
+    assert unschedule.await_args is not None
     assert list(unschedule.await_args.kwargs["message_ids"]) == list(range(1010, 1020))
 
 
