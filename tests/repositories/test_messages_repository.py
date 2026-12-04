@@ -694,7 +694,7 @@ def test_build_fts_match_escapes_quotes():
 
 async def test_count_fts_matches_for_query(messages_repo):
     """Test counting FTS matches for a search query."""
-    sq = SearchQuery(query="hello", is_fts=True)
+    sq = SearchQuery(interval_minutes=60, query="hello", is_fts=True)
 
     await messages_repo.insert_messages_batch(
         [
@@ -710,7 +710,7 @@ async def test_count_fts_matches_for_query(messages_repo):
 
 async def test_count_fts_matches_for_query_with_max_length(messages_repo):
     """Test counting FTS matches with max_length filter."""
-    sq = SearchQuery(query="hello", is_fts=True, max_length=15)
+    sq = SearchQuery(interval_minutes=60, query="hello", is_fts=True, max_length=15)
 
     await messages_repo.insert_messages_batch(
         [
@@ -725,7 +725,7 @@ async def test_count_fts_matches_for_query_with_max_length(messages_repo):
 
 async def test_count_fts_matches_for_query_with_exclude_patterns(messages_repo):
     """Test counting FTS matches with exclude patterns."""
-    sq = SearchQuery(query="hello", is_fts=True, exclude_patterns="spam")
+    sq = SearchQuery(interval_minutes=60, query="hello", is_fts=True, exclude_patterns="spam")
 
     await messages_repo.insert_messages_batch(
         [
@@ -740,7 +740,7 @@ async def test_count_fts_matches_for_query_with_exclude_patterns(messages_repo):
 
 async def test_count_fts_matches_for_query_with_chat_filter(messages_repo):
     """Test counting FTS matches restricted to selected chats."""
-    sq = SearchQuery(query="hello", is_fts=True, chat_filter="1")
+    sq = SearchQuery(interval_minutes=60, query="hello", is_fts=True, chat_filter="1")
 
     await messages_repo.insert_messages_batch(
         [
@@ -758,7 +758,7 @@ async def test_count_fts_matches_for_query_with_chat_filter(messages_repo):
 
 async def test_get_fts_daily_stats_for_query(messages_repo):
     """Test getting daily FTS stats for a query."""
-    sq = SearchQuery(query="test", is_fts=True)
+    sq = SearchQuery(interval_minutes=60, query="test", is_fts=True)
 
     today = datetime.now(timezone.utc)
     yesterday = today - timedelta(days=1)
@@ -781,8 +781,8 @@ async def test_get_fts_daily_stats_for_query(messages_repo):
 
 async def test_get_fts_daily_stats_batch(messages_repo):
     """Test batch FTS daily stats."""
-    sq1 = SearchQuery(id=1, query="hello", is_fts=True)
-    sq2 = SearchQuery(id=2, query="world", is_fts=True)
+    sq1 = SearchQuery(interval_minutes=60, id=1, query="hello", is_fts=True)
+    sq2 = SearchQuery(interval_minutes=60, id=2, query="world", is_fts=True)
 
     await messages_repo.insert_messages_batch(
         [
@@ -799,8 +799,8 @@ async def test_get_fts_daily_stats_batch(messages_repo):
 
 async def test_get_fts_daily_stats_batch_with_chat_filter(messages_repo):
     """Test batch FTS daily stats respects chat filters per query."""
-    sq1 = SearchQuery(id=1, query="hello", is_fts=True, chat_filter="10")
-    sq2 = SearchQuery(id=2, query="hello", is_fts=True, chat_filter="20")
+    sq1 = SearchQuery(interval_minutes=60, id=1, query="hello", is_fts=True, chat_filter="10")
+    sq2 = SearchQuery(interval_minutes=60, id=2, query="hello", is_fts=True, chat_filter="20")
 
     await messages_repo.insert_messages_batch(
         [
@@ -885,7 +885,7 @@ async def test_get_stats(messages_repo, channels_repo):
     await accounts_repo.add_account(Account(phone="+123", session_string="s1"))
     await channels_repo.add_channel(Channel(channel_id=1, title="Test"))
     await messages_repo.insert_message(make_message(1, 100, "Test"))
-    await queries_repo.add(SearchQuery(query="test"))
+    await queries_repo.add(SearchQuery(interval_minutes=60, query="test"))
 
     stats = await messages_repo.get_stats()
     assert stats["accounts"] == 1
