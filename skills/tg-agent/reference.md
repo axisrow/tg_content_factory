@@ -427,6 +427,20 @@ search-query list | get | add | edit | delete | toggle | run | stats
   "Found 0 results"; the JSON envelope still prints and carries `error` plus
   `flood_wait` (the wait in seconds, `null` otherwise). Batch exits non-zero
   when any envelope has an `error`.
+- **A search of an account's own dialogs stays on that account (#2071):**
+  `--mode my_chats` — and `--mode channel` without `--channel-id`, the same
+  read — runs on the default account (the primary; the first connected one
+  when the primary is down, #1480). Only what this read needs can pause it:
+  a FloodWait on username lookups leaves the account searchable, and no other
+  account's dialogs are read in its place. When the account itself is paused,
+  the envelope carries `error` and `flood_wait` and the command exits 1.
+- **The Premium search pause outlives the process (#2053):** a FloodWait on
+  `--mode telegram` is stored per account (family `premium_search` — listed
+  by `account flood-status`, cleared by `account flood-clear`) and every
+  later run honours it until the deadline, a restarted daemon and a new CLI
+  run included. It pauses the Premium lease only (the search and the Premium
+  lease pick of `dialogs transcribe`); collection, publishing and other reads
+  on the account continue.
 
 ## dialogs — real actions in real chats
 

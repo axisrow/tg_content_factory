@@ -67,6 +67,12 @@ Modes (`--mode`): `local` (default), `semantic`, `hybrid`, `telegram`, `my_chats
 carries no date bounds (schema layer 225), so period coverage is best-effort,
 not exhaustive (#1750).
 
+`my_chats` searches the default account's own dialogs and stays on that
+account: a FloodWait on username lookups does not move it to another account,
+and a pause of the account itself comes back as `error` plus `flood_wait`
+with exit 1 (#2071). A FloodWait of the `telegram` mode is stored per account
+and honoured by every later run until its deadline (#2053).
+
 ## messages
 
 ```bash
