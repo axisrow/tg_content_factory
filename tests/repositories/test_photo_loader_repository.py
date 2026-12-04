@@ -335,7 +335,9 @@ async def test_create_and_get_auto_job(db):
 @pytest.mark.anyio
 async def test_update_auto_job(db):
     repo = db.repos.photo_loader
-    job = PhotoAutoUploadJob(phone="+1", target_dialog_id=100, folder_path="/tmp/photos")
+    job = PhotoAutoUploadJob(
+        phone="+1", target_dialog_id=100, folder_path="/tmp/photos", interval_minutes=60
+    )
     job_id = await repo.create_auto_job(job)
     await repo.update_auto_job(job_id, folder_path="/tmp/new", interval_minutes=60, is_active=False)
     updated = await repo.get_auto_job(job_id)
@@ -349,7 +351,7 @@ async def test_list_auto_jobs(db):
     repo = db.repos.photo_loader
     for i in range(3):
         await repo.create_auto_job(PhotoAutoUploadJob(
-            phone=f"+{i}", target_dialog_id=100 + i,
+            phone=f"+{i}", target_dialog_id=100 + i, interval_minutes=60,
             folder_path=f"/tmp/p{i}", is_active=(i < 2),
         ))
     assert len(await repo.list_auto_jobs()) == 3
@@ -360,7 +362,7 @@ async def test_list_auto_jobs(db):
 async def test_delete_auto_job(db):
     repo = db.repos.photo_loader
     job_id = await repo.create_auto_job(
-        PhotoAutoUploadJob(phone="+1", target_dialog_id=100, folder_path="/tmp/p")
+        PhotoAutoUploadJob(phone="+1", target_dialog_id=100, folder_path="/tmp/p", interval_minutes=60)
     )
     await repo.delete_auto_job(job_id)
     assert await repo.get_auto_job(job_id) is None
@@ -370,7 +372,7 @@ async def test_delete_auto_job(db):
 async def test_auto_file_sent_tracking(db):
     repo = db.repos.photo_loader
     job_id = await repo.create_auto_job(
-        PhotoAutoUploadJob(phone="+1", target_dialog_id=100, folder_path="/tmp/p")
+        PhotoAutoUploadJob(phone="+1", target_dialog_id=100, folder_path="/tmp/p", interval_minutes=60)
     )
     assert await repo.has_sent_auto_file(job_id, "/tmp/img.jpg") is False
     await repo.mark_auto_file_sent(job_id, "/tmp/img.jpg")
