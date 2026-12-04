@@ -354,6 +354,10 @@ async def batch_cancel_impl(config_path: str, *, item_id: int) -> None:
             # A request Telegram took is not a cancel that happened: the post
             # may be out already, and the reason says which (#2076).
             cli_error(f"Photo batch item #{item_id} not cancelled: {result.reason}")
+        if result.reason:
+            # The cancelled row keeps a reason, a photo of the item that is
+            # already out among them (#2077): the reader is told here too.
+            print(f"Photo batch item #{item_id}: {result.reason}", file=sys.stderr)
         print("Cancelled")
     await _run_with_services(config_path, _body)
 

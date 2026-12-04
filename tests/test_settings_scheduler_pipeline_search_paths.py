@@ -1177,14 +1177,14 @@ class TestPhotoTaskServiceCancelItem:
         # unschedule precondition and the batch-status sync, delegating straight
         # to the repository (#864 changed cancel_item to look up the item first).
         item = SimpleNamespace(
-            status=PhotoBatchStatus.PENDING, telegram_message_ids=None, batch_id=None
+            status=PhotoBatchStatus.PENDING, telegram_message_ids=None, batch_id=None, error=None
         )
         bundle.get_item = AsyncMock(return_value=item)
         bundle.cancel_item = AsyncMock(return_value=True)
         svc = PhotoTaskService(bundle, MagicMock())
         result = await svc.cancel_item(99)
         assert result is True
-        bundle.cancel_item.assert_awaited_once_with(99)
+        bundle.cancel_item.assert_awaited_once_with(99, clear_error=False)
 
     @pytest.mark.anyio
     async def test_cancel_returns_false_if_not_found(self):

@@ -753,9 +753,9 @@ class PhotoLoaderBundle:
             completed_at=completed_at,
         )
 
-    async def cancel_item(self, item_id: int) -> bool:
-        """Отменить элемент батча; True, если отмена применена."""
-        return await self.photo_loader.cancel_item(item_id)
+    async def cancel_item(self, item_id: int, *, clear_error: bool = False) -> bool:
+        """Отменить элемент батча; True, если отмена применена. ``clear_error`` стирает причину на строке."""
+        return await self.photo_loader.cancel_item(item_id, clear_error=clear_error)
 
     async def claim_next_due_item(
         self, now: datetime, *, item_id: int | None = None

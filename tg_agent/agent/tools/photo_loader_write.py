@@ -167,9 +167,12 @@ def register_send_tools(db: Any, ctx: Any, client_pool: Any) -> list[Any]:
             svc = photo_task_service(db, client_pool)
             # The service says why a cancel did not happen: the photo may be
             # out already (#2076), and "maybe already sent" is not the same.
+            # When the cancelled row still names a photo that is out (#2077),
+            # the answer says so too.
             result = await svc.cancel_item_result(int(item_id))
             if result.cancelled:
-                return _text_response(f"Фото item_id={item_id} отменено.")
+                note = f" {result.reason}" if result.reason else ""
+                return _text_response(f"Фото item_id={item_id} отменено.{note}")
             return _text_response(f"Не удалось отменить item_id={item_id}: {result.reason}")
         except Exception as exc:
             return _text_response(f"Ошибка отмены фото: {exc}")

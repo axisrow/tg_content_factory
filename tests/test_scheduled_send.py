@@ -395,3 +395,78 @@ async def test_live_ids_never_become_the_cancel_handle_of_a_partial_schedule(
         assert await service.cancel_item(item.id) is True
     assert unschedule.await_args is not None
     assert list(unschedule.await_args.kwargs["message_ids"]) == [501]
+    # The cancel takes the handle away, not the note that 901 is out: a reader
+    # of the row must not come to schedule this item again (#2076, #2077).
+    row = (await service.list_items())[0]
+    assert row.status is PhotoBatchStatus.CANCELLED
+    assert row.error == item.error
+
+
+async def _partial_schedule(harness_factory, db, tmp_path, clock) -> tuple[PhotoTaskService, Any]:
+    """The partial schedule of the test above: the item keeps the handle of
+    the file that was queued (501) and its error names the one Telegram
+    published at once (901)."""
+    telegram = _Telegram(clock, ahead=7.0)
+    service = await _photo_service(harness_factory, db, telegram, upload_seconds=2.0)
+    files = []
+    for name in ("a.jpg", "b.jpg"):
+        path = tmp_path / name
+        path.write_bytes(b"x")
+        files.append(str(path))
+
+    item = await _schedule(service, clock, files, 20)
+
+    assert item.id is not None
+    assert item.telegram_message_ids == [501]
+    assert item.error is not None and "message ids [901] are live" in item.error
+    return service, item
+
+
+@pytest.mark.anyio
+async def test_the_live_ids_of_a_partial_schedule_outlive_an_unconfirmed_cancel(
+    db, tmp_path, clock, real_pool_harness_factory
+):
+    """#2076 on #2077. A cancel Telegram does not confirm writes its own reason
+    on the row. It goes under the note that 901 is out, not over it, and the
+    confirmed cancel that follows takes off only its own line."""
+    service, item = await _partial_schedule(real_pool_harness_factory, db, tmp_path, clock)
+
+    answers = [ScheduledDeletion([], {}), ScheduledDeletion([501], {})]  # nothing said, then confirmed
+    with patch.object(service._publish, "unschedule", new_callable=AsyncMock) as unschedule:
+        unschedule.side_effect = answers
+        assert await service.cancel_item(item.id) is False
+        row = (await service.list_items())[0]
+        assert row.status is PhotoBatchStatus.SCHEDULED
+        assert row.error is not None
+        assert row.error.splitlines()[0] == item.error
+        assert row.error.splitlines()[-1].endswith("the cancel can be retried.")
+
+        result = await service.cancel_item_result(item.id)
+
+    assert result.cancelled
+    assert result.reason == item.error
+    row = (await service.list_items())[0]
+    assert row.status is PhotoBatchStatus.CANCELLED
+    assert row.error == item.error
+
+
+@pytest.mark.anyio
+async def test_a_late_cancel_of_a_partial_schedule_keeps_the_note_of_what_was_live(
+    db, tmp_path, clock, real_pool_harness_factory
+):
+    """#2076 on #2077. The queued half of a partial schedule went out before
+    the cancel reached Telegram. The row takes the new post and keeps, above
+    the reason, the note about the one that was live before."""
+    service, item = await _partial_schedule(real_pool_harness_factory, db, tmp_path, clock)
+
+    with patch.object(service._publish, "unschedule", new_callable=AsyncMock) as unschedule:
+        unschedule.return_value = ScheduledDeletion([], {501: [902]})
+        result = await service.cancel_item_result(item.id)
+
+    assert result.cancelled is False
+    row = (await service.list_items())[0]
+    assert row.status is PhotoBatchStatus.COMPLETED
+    assert row.telegram_message_ids == [902]
+    assert row.error is not None
+    assert row.error.splitlines()[0] == item.error
+    assert "902" in row.error

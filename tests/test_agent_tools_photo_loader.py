@@ -536,13 +536,19 @@ class TestCancelPhotoItem:
 
     @pytest.mark.anyio
     async def test_found_item_cancelled(self, mock_db):
-        _photo_task_svc, auto_upload_svc = _make_photo_services()
+        photo_task_svc, auto_upload_svc = _make_photo_services()
         mock_pool, _ = _make_mock_pool()
+        # A photo of the item is already out: the cancelled row keeps its note,
+        # and the answer says so too (#2076, #2077).
+        photo_task_svc.cancel_item_result = AsyncMock(
+            return_value=CancelItemResult(True, "message ids [901] are live")
+        )
 
-        with _photo_ctx(_photo_task_svc, auto_upload_svc):
+        with _photo_ctx(photo_task_svc, auto_upload_svc):
             handlers = _get_tool_handlers(mock_db, client_pool=mock_pool)
             result = await handlers["cancel_photo_item"]({"item_id": 5, "confirm": True})
         assert "отменено" in _text(result)
+        assert "message ids [901] are live" in _text(result)
 
     @pytest.mark.anyio
     async def test_not_found_returns_message(self, mock_db):

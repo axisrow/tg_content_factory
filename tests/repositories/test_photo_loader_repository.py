@@ -213,6 +213,23 @@ async def test_cancel_item(db):
 
 
 @pytest.mark.anyio
+async def test_cancel_item_keeps_the_error_unless_asked_to_clear_it(db):
+    """The reason on a scheduled row can name photos that are already out
+    (#2077): a cancel clears it only when the caller says so (#2076)."""
+    repo = db.repos.photo_loader
+    bid = await repo.create_batch(PhotoBatch(phone="+1", target_dialog_id=1))
+    iid = await repo.create_item(PhotoBatchItem(batch_id=bid, phone="+1", target_dialog_id=1, file_paths=["/a"]))
+    await repo.update_item(iid, error="message ids [901] are live")
+    assert await repo.cancel_item(iid) is True
+    assert (await repo.get_item(iid)).error == "message ids [901] are live"
+
+    iid = await repo.create_item(PhotoBatchItem(batch_id=bid, phone="+1", target_dialog_id=1, file_paths=["/a"]))
+    await repo.update_item(iid, error="retry the cancel")
+    assert await repo.cancel_item(iid, clear_error=True) is True
+    assert (await repo.get_item(iid)).error is None
+
+
+@pytest.mark.anyio
 async def test_cancel_held_item(db):
     repo = db.repos.photo_loader
     bid = await repo.create_batch(PhotoBatch(phone="+1", target_dialog_id=1, status=PhotoBatchStatus.HELD))

@@ -174,6 +174,7 @@ async def test_cancel_scheduled_item_unschedules_on_telegram():
         target_dialog_id=-100,
         target_type="channel",
         batch_id=9,
+        error=None,
     )
     bundle = MagicMock()
     bundle.get_item = AsyncMock(return_value=item)
@@ -203,6 +204,7 @@ async def test_cancel_pending_item_does_not_unschedule():
         target_dialog_id=-100,
         target_type="channel",
         batch_id=None,
+        error=None,
     )
     bundle = MagicMock()
     bundle.get_item = AsyncMock(return_value=item)
@@ -231,6 +233,7 @@ async def test_cancel_scheduled_item_not_marked_when_unschedule_fails():
         target_dialog_id=-100,
         target_type="channel",
         batch_id=9,
+        error=None,
     )
     bundle = MagicMock()
     bundle.get_item = AsyncMock(return_value=item)

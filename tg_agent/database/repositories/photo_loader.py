@@ -396,10 +396,11 @@ class PhotoLoaderRepository:
             tuple(params),
         )
 
-    async def cancel_item(self, item_id: int) -> bool:
+    async def cancel_item(self, item_id: int, *, clear_error: bool = False) -> bool:
         """Отменить ещё не завершённый элемент (held/pending/scheduled/running); вернуть ``True``, если отменили.
 
-        Причина более ранней неудачной отмены стирается: на строке ``cancelled`` ей больше нечего объяснять.
+        Причина на строке остаётся: на ``scheduled`` она может называть уже опубликованные фото (#2077).
+        ``clear_error`` стирает её — вызывающий стирает только причину, записанную его же неудачной попыткой.
         """
         assert self._database is not None, (
             "PhotoLoaderRepository.cancel_item requires a Database reference"
@@ -407,12 +408,13 @@ class PhotoLoaderRepository:
         cur = await self._database.execute_write(
             """
             UPDATE photo_batch_items
-            SET status = ?, completed_at = ?, error = NULL
+            SET status = ?, completed_at = ?, error = CASE WHEN ? THEN NULL ELSE error END
             WHERE id = ? AND status IN (?, ?, ?, ?)
             """,
             (
                 PhotoBatchStatus.CANCELLED.value,
                 datetime.now(timezone.utc).isoformat(),
+                clear_error,
                 item_id,
                 PhotoBatchStatus.HELD.value,
                 PhotoBatchStatus.PENDING.value,

@@ -346,7 +346,8 @@ search-query list | get | add | edit | delete | toggle | run | stats
   deleted), or when Telegram did not confirm the scheduled message is gone (the
   unschedule request failed, or its answer says nothing: the item stays
   `scheduled`, the cancel can be retried). `Cancelled` on stdout means Telegram
-  confirmed every scheduled message is gone.
+  confirmed every scheduled message is gone; a reason the row keeps — a photo
+  of the item that is already out (#2077) — is repeated on stderr.
   The destructive `filter` commands check the whole request first: a pk or a
   channel id the store does not hold, or a `--pks` token that is not a number,
   exits 1 before any prompt or deletion, and a channel that failed on the

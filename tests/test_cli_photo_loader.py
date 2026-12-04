@@ -1044,8 +1044,17 @@ def test_auto_delete_action(tmp_path, cli_init_patch, capsys):
     assert "Deleted auto job #1" in out
 
 
-def test_batch_cancel_action(tmp_path, cli_init_patch, capsys):
-    """Test batch-cancel action cancels item."""
+@pytest.mark.parametrize(
+    ("result", "note_on_stderr"),
+    [
+        pytest.param(CancelItemResult(True), False, id="nothing-left-on-the-row"),
+        pytest.param(CancelItemResult(True, "message ids [901] are live"), True, id="a-live-photo-named-on-the-row"),
+    ],
+)
+def test_batch_cancel_action(tmp_path, cli_init_patch, capsys, result, note_on_stderr):
+    """Test batch-cancel action cancels item. What the cancelled row still
+    holds — a photo of it that is already out (#2077) — is repeated on stderr
+    (#2076)."""
     db_path = str(tmp_path / "photo_batch_cancel.db")
     db = Database(db_path)
     asyncio.run(db.initialize())
@@ -1057,7 +1066,7 @@ def test_batch_cancel_action(tmp_path, cli_init_patch, capsys):
         return MagicMock(), pool
 
     fake_task, fake_auto = _create_fake_services(
-        task_methods={"cancel_item_result": AsyncMock(return_value=CancelItemResult(True))}
+        task_methods={"cancel_item_result": AsyncMock(return_value=result)}
     )
 
     with (
@@ -1070,8 +1079,9 @@ def test_batch_cancel_action(tmp_path, cli_init_patch, capsys):
 
         run(_ns(photo_loader_action="batch-cancel", id=1))
 
-    out = capsys.readouterr().out
-    assert "Cancelled" in out
+    captured = capsys.readouterr()
+    assert "Cancelled" in captured.out
+    assert ("message ids [901] are live" in captured.err) is note_on_stderr
 
 
 def test_auto_update_action(tmp_path, cli_init_patch, capsys):
