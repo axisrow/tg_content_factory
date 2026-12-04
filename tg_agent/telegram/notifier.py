@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from typing import Any
+from typing import Any, cast
 
 import aiohttp
 import pybreaker
@@ -298,16 +298,17 @@ class Notifier:
                 return None
             async with self._target_service.use_client() as (client, _phone):
                 if self._notification_bundle is not None:
-                    if self._cached_me_id is None:
-                        me = await asyncio.wait_for(client.get_me(), timeout=15.0)
-                        self._cached_me_id = me.id
-                    bot = await self._notification_bundle.get_bot(self._cached_me_id)
+                    me_id = self._cached_me_id
+                    if me_id is None:
+                        me_id = cast(int, (await asyncio.wait_for(client.get_me(), timeout=15.0)).id)
+                        self._cached_me_id = me_id
+                    bot = await self._notification_bundle.get_bot(me_id)
                     if bot is not None:
-                        return await _send_via_bot_api(bot.bot_token, self._cached_me_id, text)
+                        return await _send_via_bot_api(bot.bot_token, me_id, text)
                     logger.warning(
                         "No bot found for account %s, falling back to direct message "
                         "(push notifications will not be delivered)",
-                        self._cached_me_id,
+                        me_id,
                     )
                 target = self._admin_chat_id or "me"
                 # The direct send is bounded by a 30s timeout (issue #1239). The

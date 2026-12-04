@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from typing import cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -27,6 +28,11 @@ def _task_queue(mock_db) -> MagicMock:
     mock_db.repos.tasks.create_generic_task = AsyncMock(return_value=9001)
     mock_db.repos.tasks.reschedule_collection_task = AsyncMock()
     return mock_db.repos.tasks
+
+
+def _runs(*ids: int) -> list[GenerationRun]:
+    """Generation-run doubles with the given ids."""
+    return [cast(GenerationRun, MagicMock(spec=GenerationRun, id=run_id)) for run_id in ids]
 
 
 @pytest.fixture
@@ -274,7 +280,7 @@ async def test_notify_new_draft_with_none_generated_text(
 async def test_notify_bulk_drafts_without_notifier(mock_db, mock_moderated_pipeline):
     """Returns 0 when notifier is None."""
     service = DraftNotificationService(mock_db, notifier=None)
-    runs = [MagicMock(spec=GenerationRun, id=i) for i in range(3)]
+    runs = _runs(0, 1, 2)
     result = await service.notify_bulk_drafts(runs, mock_moderated_pipeline)
     assert result == 0
 
@@ -283,7 +289,7 @@ async def test_notify_bulk_drafts_without_notifier(mock_db, mock_moderated_pipel
 async def test_notify_bulk_drafts_auto_mode(mock_db, mock_notifier, mock_auto_pipeline):
     """Returns 0 for auto mode pipelines."""
     service = DraftNotificationService(mock_db, notifier=mock_notifier)
-    runs = [MagicMock(spec=GenerationRun, id=i) for i in range(3)]
+    runs = _runs(0, 1, 2)
     result = await service.notify_bulk_drafts(runs, mock_auto_pipeline)
     assert result == 0
 
@@ -305,7 +311,7 @@ async def test_notify_bulk_drafts_multiple_runs(
 ):
     """Sends bulk notification for multiple runs."""
     service = DraftNotificationService(mock_db, notifier=mock_notifier)
-    runs = [MagicMock(spec=GenerationRun, id=i) for i in range(1, 6)]
+    runs = _runs(1, 2, 3, 4, 5)
     result = await service.notify_bulk_drafts(runs, mock_moderated_pipeline)
     assert result == 5
     mock_notifier.notify.assert_called_once()
@@ -319,7 +325,7 @@ async def test_notify_bulk_drafts_limits_displayed_runs(
 ):
     """Shows only first 10 runs when more than 10."""
     service = DraftNotificationService(mock_db, notifier=mock_notifier)
-    runs = [MagicMock(spec=GenerationRun, id=i) for i in range(1, 16)]
+    runs = _runs(*range(1, 16))
     result = await service.notify_bulk_drafts(runs, mock_moderated_pipeline)
     assert result == 15
     call_args = mock_notifier.notify.call_args[0][0]
@@ -333,7 +339,7 @@ async def test_notify_bulk_drafts_notifier_exception(
     """Returns 0 when notifier raises exception."""
     mock_notifier.notify = AsyncMock(side_effect=Exception("Failed"))
     service = DraftNotificationService(mock_db, notifier=mock_notifier)
-    runs = [MagicMock(spec=GenerationRun, id=i) for i in range(3)]
+    runs = _runs(0, 1, 2)
     result = await service.notify_bulk_drafts(runs, mock_moderated_pipeline)
     assert result == 0
 
@@ -345,7 +351,7 @@ async def test_notify_bulk_drafts_notifier_returns_false(
     """Returns 0 when notifier returns False."""
     mock_notifier.notify = AsyncMock(return_value=False)
     service = DraftNotificationService(mock_db, notifier=mock_notifier)
-    runs = [MagicMock(spec=GenerationRun, id=i) for i in range(3)]
+    runs = _runs(0, 1, 2)
     result = await service.notify_bulk_drafts(runs, mock_moderated_pipeline)
     assert result == 0
 

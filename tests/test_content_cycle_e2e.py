@@ -46,7 +46,8 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timedelta, timezone
-from unittest.mock import MagicMock
+from typing import Any, cast
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -116,6 +117,21 @@ class _RecordingNotifier:
 
 
 
+
+
+def _last_task_update(handler: ContentTaskHandler) -> Any:
+    """The handler's last task-status write — the context's tasks repo is a mock."""
+    return cast(AsyncMock, handler._context.tasks.update_collection_task).await_args
+
+
+def _publish_service(db, pool: FakeClientPool) -> PublishService:
+    """PublishService over the double.
+
+    ``FakeClientPool`` serves everything PublishService calls at runtime (it
+    probes ``release_client`` for the ``session`` keyword); only the double's
+    signature predates the ``_PublishClientPool`` protocol.
+    """
+    return PublishService(db, cast(Any, pool))
 
 
 def _publish_task(task_id: int, pipeline_id: int | None) -> CollectionTask:
@@ -218,7 +234,7 @@ async def test_moderated_full_cycle_generate_approve_publish(db, monkeypatch):
     assert run.id not in [r.id for r in pending_after]
 
     # the publish task itself completed
-    last_status = handler._context.tasks.update_collection_task.await_args.args[1]
+    last_status = _last_task_update(handler).args[1]
     assert last_status == CollectionTaskStatus.COMPLETED
 
 
@@ -271,7 +287,7 @@ async def test_moderated_reject_branch_never_publishes(db, monkeypatch):
     # task completing with "no approved runs" rather than attempting a publish
     # that some downstream guard then blocks. This pins the CONTENT_PUBLISH SQL
     # filter (moderation_status='approved'), not just PublishService's gate.
-    publish_call = handler._context.tasks.update_collection_task.await_args
+    publish_call = _last_task_update(handler)
     assert publish_call.args[1] == CollectionTaskStatus.COMPLETED
     assert "No approved runs" in (publish_call.kwargs.get("note") or "")
 
@@ -318,7 +334,7 @@ async def test_auto_branch_publishes_without_moderation(db, monkeypatch):
     assert client is not None
     assert len(client.sent_messages) == 1
 
-    last_status = handler._context.tasks.update_collection_task.await_args.args[1]
+    last_status = _last_task_update(handler).args[1]
     assert last_status == CollectionTaskStatus.COMPLETED
 
 
@@ -359,7 +375,7 @@ async def test_auto_run_skips_pending_even_when_delivery_fails(db, monkeypatch):
     assert not (run.moderation_status == "pending" and run.published_at is not None)
 
     # the generate task surfaces the delivery failure rather than reporting success
-    last_status = handler._context.tasks.update_collection_task.await_args.args[1]
+    last_status = _last_task_update(handler).args[1]
     assert last_status == CollectionTaskStatus.FAILED
 
 
@@ -398,7 +414,7 @@ async def test_per_target_delivery_tracking_on_partial_failure(db, monkeypatch):
     failing_pool = FakeClientPool(should_succeed=True, fail_phones={"+200"})
     run_for_publish = await db.repos.generation_runs.get(run.id)
     assert run_for_publish is not None
-    results = await PublishService(db, failing_pool).publish_run(run_for_publish, pipeline)
+    results = await _publish_service(db, failing_pool).publish_run(run_for_publish, pipeline)
     assert [r.success for r in results] == [True, False]
 
     after_partial = await db.repos.generation_runs.get(run.id)
@@ -414,7 +430,7 @@ async def test_per_target_delivery_tracking_on_partial_failure(db, monkeypatch):
     healthy_pool = FakeClientPool(should_succeed=True)
     run_retry = await db.repos.generation_runs.get(run.id)
     assert run_retry is not None
-    results2 = await PublishService(db, healthy_pool).publish_run(run_retry, pipeline)
+    results2 = await _publish_service(db, healthy_pool).publish_run(run_retry, pipeline)
     assert all(r.success for r in results2)
 
     final = await db.repos.generation_runs.get(run.id)
@@ -457,7 +473,7 @@ async def test_failed_run_is_not_publishable_even_if_approved(db):
     assert run is not None and run.status == "failed"
 
     pool = FakeClientPool(should_succeed=True)
-    results = await PublishService(db, pool).publish_run(run, pipeline)
+    results = await _publish_service(db, pool).publish_run(run, pipeline)
 
     assert results and results[0].success is False
     assert pool._clients == {}, "a failed run must never reach Telegram"
