@@ -84,6 +84,17 @@ def _count_pipelines(db_path: str) -> int:
         conn.close()
 
 
+def _exec_sql(db_path: str, statements: list[str]) -> None:
+    """Run statements (DDL included) on a DB file through a fresh sqlite3 connection."""
+    conn = sqlite3.connect(db_path)
+    try:
+        for statement in statements:
+            conn.execute(statement)
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def _open_db(db_path: str) -> Database:
     db = Database(db_path)
     asyncio.run(db.initialize())
@@ -789,6 +800,36 @@ class TestPipelineRefinementStepsRW:
         out = capsys.readouterr().out
         assert f"Set 2 refinement step(s) for pipeline id={pid}" in out
 
+    @pytest.mark.parametrize(
+        "steps_json",
+        [
+            pytest.param('["Clean up {text}"]', id="string-element"),
+            pytest.param(
+                '[{"name": "copy edit", "prompt": "Clean up {text}"}, "Clean up {text}"]',
+                id="object-and-string",
+            ),
+        ],
+    )
+    def test_set_steps_refuses_an_element_that_is_not_an_object(self, tmp_path, cli_init_patch, capsys, steps_json):
+        """#2021, the other writer of the column: a stored non-object fails the
+        ContentPipeline model exactly like a stored object does."""
+        db_path = _empty_db_path(tmp_path, "pipeline_refine_shape.db")
+        pid = _seed_minimal_pipeline(db_path, name="Good")
+
+        with pytest.raises(typer.Exit) as excinfo:
+            _pipeline_cli_run(
+                db_path,
+                cli_init_patch,
+                _pipeline_ns("refinement-steps", id=pid, steps_json=steps_json),
+            )
+        captured = capsys.readouterr()
+        assert excinfo.value.exit_code == 1
+        assert "refinement_steps" in captured.err
+        assert _read_pipeline_row(db_path, pid)["refinement_steps"] is None
+
+        _pipeline_cli_run(db_path, cli_init_patch, _pipeline_ns("list"))
+        assert "Good" in capsys.readouterr().out
+
 
 class TestPipelineImportRW:
     def test_import_creates_pipeline(self, tmp_path, cli_init_patch, capsys):
@@ -817,6 +858,104 @@ class TestPipelineImportRW:
         )
 
         assert _count_pipelines(db_path) == 1
+        assert "Imported pipeline" in capsys.readouterr().out
+
+    @pytest.mark.parametrize(
+        "refinement_steps",
+        [
+            pytest.param({"name": "copy edit", "prompt": "Clean up {text}"}, id="one-object"),
+            pytest.param(["Clean up {text}"], id="string-element"),
+            pytest.param(
+                [{"name": "copy edit", "prompt": "Clean up {text}"}, "Clean up {text}"],
+                id="object-and-string",
+            ),
+            pytest.param('[{"name": "copy edit", "prompt": "Clean up {text}"}]', id="json-string"),
+        ],
+    )
+    def test_import_refuses_misshaped_refinement_steps(
+        self, tmp_path, cli_init_patch, capsys, refinement_steps
+    ):
+        """#2021: the import refuses the field before any write and names it.
+
+        A stored shape other than a list of objects fails the ContentPipeline model,
+        so one such row takes the listing of every pipeline down.
+        """
+        db_path = _empty_db_path(tmp_path, "pipeline_import_steps.db")
+        _seed_minimal_pipeline(db_path, name="Good")
+
+        payload_path = tmp_path / "pipeline.json"
+        payload_path.write_text(
+            json.dumps(
+                {
+                    "name": "Misshaped",
+                    "prompt_template": "from file",
+                    "refinement_steps": refinement_steps,
+                    "source_ids": [],
+                    "target_refs": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        with pytest.raises(typer.Exit) as excinfo:
+            _pipeline_cli_run(
+                db_path, cli_init_patch, _pipeline_ns("import", file=str(payload_path), name=None)
+            )
+        captured = capsys.readouterr()
+        assert excinfo.value.exit_code == 1
+        assert "refinement_steps" in captured.err
+        assert "Imported pipeline" not in captured.out
+        assert _count_pipelines(db_path) == 1
+
+        # The pipelines that existed before the import are still listed.
+        _pipeline_cli_run(db_path, cli_init_patch, _pipeline_ns("list"))
+        assert "Good" in capsys.readouterr().out
+
+    def test_failed_import_leaves_nothing_and_the_retry_leaves_one_pipeline(
+        self, tmp_path, cli_init_patch, capsys
+    ):
+        """#2020: a failed import writes no pipeline; the retry imports exactly one, complete.
+
+        The fault aborts every write that stores refinement steps, whichever statement
+        carries them: the row's INSERT or an UPDATE of the column.
+        """
+        db_path = _empty_db_path(tmp_path, "pipeline_import_atomic.db")
+        steps = [{"name": "copy edit", "prompt": "Clean up {text}"}]
+        payload_path = tmp_path / "pipeline.json"
+        payload_path.write_text(
+            json.dumps(
+                {
+                    "name": "Atomic",
+                    "prompt_template": "from file",
+                    "refinement_steps": steps,
+                    "source_ids": [],
+                    "target_refs": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        _exec_sql(
+            db_path,
+            [
+                "CREATE TRIGGER refuse_steps_insert BEFORE INSERT ON content_pipelines "
+                "WHEN NEW.refinement_steps IS NOT NULL "
+                "BEGIN SELECT RAISE(ABORT, 'synthetic write failure'); END",
+                "CREATE TRIGGER refuse_steps_update BEFORE UPDATE OF refinement_steps ON content_pipelines "
+                "BEGIN SELECT RAISE(ABORT, 'synthetic write failure'); END",
+            ],
+        )
+
+        with pytest.raises(sqlite3.IntegrityError, match="synthetic write failure"):
+            _pipeline_cli_run(
+                db_path, cli_init_patch, _pipeline_ns("import", file=str(payload_path), name=None)
+            )
+        assert _count_pipelines(db_path) == 0
+
+        _exec_sql(db_path, ["DROP TRIGGER refuse_steps_insert", "DROP TRIGGER refuse_steps_update"])
+        _pipeline_cli_run(db_path, cli_init_patch, _pipeline_ns("import", file=str(payload_path), name=None))
+
+        assert _count_pipelines(db_path) == 1
+        assert json.loads(_read_pipeline_row(db_path, 1)["refinement_steps"]) == steps
         assert "Imported pipeline" in capsys.readouterr().out
 
 

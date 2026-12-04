@@ -288,7 +288,12 @@ async def _pipeline_refinement_steps(
             cli_error(f"Invalid JSON: {error_text(exc)}")
         if not isinstance(steps, list):
             cli_error("Refinement steps must be a JSON array.")
-        await db.repos.content_pipelines.set_refinement_steps(args.id, steps)
+        try:
+            await db.repos.content_pipelines.set_refinement_steps(args.id, steps)
+        except ValueError as exc:
+            # The store refused the shape: one row the model cannot load fails every
+            # pipeline listing (#2021).
+            cli_error(error_text(exc))
         print(f"Set {len(steps)} refinement step(s) for pipeline id={args.id}.")
     else:
         steps = pipeline.refinement_steps or []
