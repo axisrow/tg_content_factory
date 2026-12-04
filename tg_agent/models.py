@@ -921,6 +921,23 @@ class NotificationBot(BaseModel):
     created_at: datetime | None = None
 
 
+def split_exclude_patterns(raw: str | None) -> list[str]:
+    """The exclude patterns of a saved search query: one per line, blank lines dropped."""
+    return [stripped for stripped in (line.strip() for line in (raw or "").splitlines()) if stripped]
+
+
+def exclusion_matches(text: str | None, patterns: list[str]) -> bool:
+    """True when one of *patterns* occurs in *text*, ignoring case.
+
+    A pattern is a literal, not a glob. This is the one rule for the saved-query
+    search (in SQL through the ``sq_excluded`` function) and for the notification
+    matcher: written twice, they drifted apart — LIKE read ``_`` and ``%`` as
+    wildcards and folded case for ASCII only (#2047).
+    """
+    lowered = (text or "").lower()
+    return any(pattern.lower() in lowered for pattern in patterns)
+
+
 class SearchQuery(BaseModel):
     """Сохранённый поисковый запрос с расписанием и опциональными уведомлениями.
 
@@ -928,7 +945,8 @@ class SearchQuery(BaseModel):
     (полнотекстовый), иначе — подстрочный. `notify_on_collect` шлёт алерт о новых
     совпадениях при сборе, `track_stats` копит дневную статистику попаданий,
     `interval_minutes` задаёт период периодического прогона. `exclude_patterns`
-    (по строке на паттерн) и `max_length`/`chat_filter` сужают результат.
+    (по строке на паттерн — литеральная подстрока без учёта регистра) и
+    `max_length`/`chat_filter` сужают результат.
     """
 
     id: int | None = None
@@ -961,9 +979,7 @@ class SearchQuery(BaseModel):
 
     @property
     def exclude_patterns_list(self) -> list[str]:
-        if not self.exclude_patterns:
-            return []
-        return [p.strip() for p in self.exclude_patterns.splitlines() if p.strip()]
+        return split_exclude_patterns(self.exclude_patterns)
 
 
 class SearchQueryDailyStat(BaseModel):

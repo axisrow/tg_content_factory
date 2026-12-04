@@ -21,6 +21,7 @@ from tg_agent.cli import runtime
 from tg_agent.cli.commands.common import (
     apply_startup,
     cli_error,
+    parse_bool,
     run_async,
 )
 from tg_agent.filters.criteria import (
@@ -77,27 +78,43 @@ async def set_impl(config_path: str, *, key: str, value: str) -> None:
 
     Boolean runtime keys (pause gate, autostart, job-disabled flags) are
     canonicalized to "1"/"0" — the worker reads them as ``== "1"``, so a raw
-    "true"/"yes" would otherwise be a silent no-op.
+    "true"/"yes" would otherwise be a silent no-op. A value outside the
+    recognized spellings is refused before anything is written: read as
+    ``false``, a typo lifted the pause (#2050).
+
+    The interval keys keep the 1–1440 range of ``scheduler set-interval``: a
+    stored 0 reached APScheduler, which runs a zero interval every second
+    (#2051).
     """
+    paused_key = "collection_queue_paused"
+    followup: str | None = None
+    if key == paused_key or key == "scheduler_autostart" or key.startswith("scheduler_job_disabled:"):
+        parsed = parse_bool(value.strip())
+        if parsed is None:
+            cli_error(
+                f"Invalid value {value!r} for {key}: expected true/false, yes/no, 1/0 or on/off. "
+                "Nothing saved."
+            )
+        value = "1" if parsed else "0"
+        if key == paused_key:
+            followup = "collection.pause" if value == "1" else "collection.resume"
+        else:
+            followup = "scheduler.reconcile"
+    elif key in {"collect_interval_minutes", "warm_dialogs_interval_minutes"}:
+        try:
+            minutes = int(value)
+        except ValueError:
+            minutes = 0
+        if not 1 <= minutes <= 1440:
+            cli_error(
+                f"Invalid value {value!r} for {key}: expected a whole number of minutes "
+                "within 1–1440. Nothing saved."
+            )
+        followup = "scheduler.reconcile"
     _, db = await runtime.init_db(config_path)
     try:
         from tg_agent.services.embedding_service import EMBEDDINGS_API_KEY_SETTING
 
-        paused_key = "collection_queue_paused"
-        reconcile_keys = {
-            "collect_interval_minutes",
-            "warm_dialogs_interval_minutes",
-        }
-        truthy = value.strip().lower() in {"1", "true", "yes", "on"}
-        followup: str | None = None
-        if key == paused_key:
-            value = "1" if truthy else "0"
-            followup = "collection.pause" if value == "1" else "collection.resume"
-        elif key == "scheduler_autostart" or key.startswith("scheduler_job_disabled:"):
-            value = "1" if truthy else "0"
-            followup = "scheduler.reconcile"
-        elif key in reconcile_keys:
-            followup = "scheduler.reconcile"
         if key == EMBEDDINGS_API_KEY_SETTING:
             # Secret at rest (#1597): encrypted like provider keys, refused
             # without SESSION_ENCRYPTION_KEY instead of saved as plaintext.

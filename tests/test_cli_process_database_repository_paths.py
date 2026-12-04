@@ -917,7 +917,9 @@ async def test_messages_build_extra_conditions_with_max_length():
     )
     conds, params = MessagesRepository._build_extra_conditions(sq)
     assert any("LENGTH" in c for c in conds)
-    assert any("NOT LIKE" in c for c in conds)
+    # One predicate for the patterns, shared with the notification matcher (#2047).
+    assert any("sq_excluded" in c for c in conds)
+    assert params[-1] == "spam*\nad*"
 
 
 @pytest.mark.anyio

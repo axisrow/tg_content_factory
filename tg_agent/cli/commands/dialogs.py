@@ -17,6 +17,7 @@ from tg_agent.cli.commands.common import (
     OutputFormat,
     apply_startup,
     cli_error,
+    parse_bool,
     positive_id,
     requested_ids,
     run_async,
@@ -951,12 +952,10 @@ def _parse_permission_bool(value: str | bool | None, option: str) -> bool | None
     """Reject ambiguous permission values instead of silently denying rights."""
     if value is None or isinstance(value, bool):
         return value
-    normalized = value.lower()
-    if normalized in {"1", "true", "yes", "on"}:
-        return True
-    if normalized in {"0", "false", "no", "off"}:
-        return False
-    raise typer.BadParameter("expected true/false, yes/no, 1/0 or on/off", param_hint=option)
+    parsed = parse_bool(value)
+    if parsed is None:
+        raise typer.BadParameter("expected true/false, yes/no, 1/0 or on/off", param_hint=option)
+    return parsed
 
 
 async def _dialogs_edit_permissions(args, db, pool) -> None:
