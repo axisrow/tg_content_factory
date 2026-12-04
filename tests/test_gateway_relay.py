@@ -10,6 +10,7 @@ pushed to the project's DM consumer instead of being polled for.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import sqlite3
 import time
@@ -31,6 +32,7 @@ from tg_agent.gateway.telegram import LiveTelegramAccess
 from tg_agent.models import Account, DmMessage
 from tg_agent.telegram import backends
 from tg_agent.telegram.client_pool import ClientPool
+from tg_agent.telegram.pool_dialogs import DialogFetchResult
 from tg_agent.telegram.relay import (
     RELAY_PROTOCOL,
     RelayAccountUnavailableError,
@@ -359,8 +361,9 @@ async def test_the_project_event_consumer_stores_pushed_events_at_once(gateway, 
     consume = consumer.consume
 
     async def consume_then_signal():
-        await consume()
+        done = await consume()
         pass_done.set()
+        return done
 
     consumer.consume = consume_then_signal
     await consumer.start()
@@ -618,6 +621,223 @@ async def test_a_failed_dm_recovery_is_not_repeated_on_every_poll(gateway, db, m
 
     assert pool.sweeps == sweeps
     assert consumer.status()["resync_required"] is True
+
+
+async def test_the_consumer_catches_up_a_stored_backlog_page_after_page(gateway, db, monkeypatch):
+    """#2072: a full page means the journal's tail is still waiting behind it and is
+    read at once; only an exhausted tail waits for a push or the poll (a minute
+    away here). The pages are local journal reads — no Telegram limit is touched."""
+    monkeypatch.setattr(event_consumer, "_EVENT_POLL_SEC", 60.0)
+    payload = {"kind": "dm", "dialog_id": 5, "text": "hi", "out": False, "date": None}
+    async with gateway.store.transaction() as conn:
+        await conn.executemany(
+            "INSERT INTO events(account_id,created_at,payload) VALUES (?,?,?)",
+            [(gateway.account, time.time(), json.dumps({**payload, "message_id": n, "identity": f"5:{n}:0"}))
+             for n in range(1, 102)],
+        )
+    client = TelegramGatewayClient(await gateway.connect(TOKEN_A))
+    pages = []
+    events = client.events
+    acked = asyncio.Event()
+    acknowledge = client.acknowledge
+
+    async def counted(after=0):
+        page = await events(after)
+        pages.append(len(page))
+        return page
+
+    async def acknowledged(event_id):
+        await acknowledge(event_id)
+        if event_id == 101:
+            acked.set()
+
+    client.events = counted
+    client.acknowledge = acknowledged
+    consumer = GatewayEventConsumer(None, db, client)
+    await consumer.start()
+    try:
+        async with asyncio.timeout(10):
+            await acked.wait()
+        await asyncio.sleep(0.2)  # a consumer that went on reading would ask for a third page now
+    finally:
+        await consumer.stop()
+
+    assert await _rows(db, "SELECT message_id FROM incoming_dms ORDER BY message_id") == [
+        (n,) for n in range(1, 102)]
+    assert pages == [100, 1]
+    assert await _acknowledged(gateway.store, PROJECT_A) == 101
+
+
+class _WaitingPool:
+    """What a relayed pool answers while it cannot serve an account, and once it can.
+
+    Without a client an account yields no lease and no dialogs — which a recovery
+    used to take for "this account missed nothing".
+    """
+
+    def __init__(self, raw_clients, dialogs):
+        self.raw_clients = raw_clients  # phone → what the account's history is read on
+        self.dialogs = dialogs
+        self.serving: set[str] = set()
+        self.cut_short: set[str] = set()  # phones whose dialog sweep came back incomplete
+        self.leases: list[str] = []
+        self.sweeps: list[str] = []
+
+    async def get_client_by_phone(self, phone):
+        self.leases.append(phone)
+        if phone not in self.serving:
+            return None
+        return SimpleNamespace(raw_client=self.raw_clients[phone]), phone
+
+    async def get_dialogs_for_phone(self, phone, *, include_dm, refresh):
+        self.sweeps.append(phone)
+        if phone not in self.serving:
+            return []
+        dialogs = self.dialogs[phone]
+        return DialogFetchResult(dialogs, partial=True) if phone in self.cut_short else dialogs
+
+    async def release_client(self, phone):
+        pass
+
+
+def _dm(n, *, chat=5, date=None):
+    return {"kind": "dm", "dialog_id": chat, "message_id": n, "text": f"m{n}", "out": False,
+            "date": date.isoformat() if date else None}
+
+
+def _history_message(n, date=None):
+    return SimpleNamespace(id=n, sender_id=5, out=False, text=f"m{n}", media=None, reply_to=None,
+                           forward=None, sender=None,
+                           date=date or datetime.now(timezone.utc) - timedelta(minutes=5))
+
+
+async def _fall_behind(gateway, consumer):
+    """The project saved DM 1, then missed DMs 2–3 until their events left the journal;
+    the event of the newer DM 4 is still held behind the expired ones."""
+    await gateway.store.record_event(gateway.account, "5:1:0", _dm(1), now=time.time())
+    await consumer.consume()
+    for n in (2, 3):
+        await gateway.store.record_event(gateway.account, f"5:{n}:0", _dm(n), now=time.time() - 8 * 86400)
+    await gateway.store.record_event(gateway.account, "5:4:0", _dm(4), now=time.time())
+
+
+def _waits_logged(caplog):
+    return [record.getMessage() for record in caplog.records if "recovery waits for" in record.getMessage()]
+
+
+@pytest.mark.parametrize("blocked", ["flood-wait", "no-client", "cut-short-sweep"])
+async def test_dm_recovery_waits_for_an_account_it_cannot_read(gateway, db, caplog, blocked):
+    """#2070: the journal boundary is confirmed once every granted account was read.
+    An account on a flood wait is not asked before the wait ends; one the pool has
+    no client for, or whose dialog sweep came back cut short, is read by a later
+    poll. A missing dialog list is not "this account missed nothing"."""
+    pool = _WaitingPool({PHONE: _RelayedDmClient([_history_message(2), _history_message(3)])},
+                        {PHONE: [{"channel_type": "dm", "dialog_id": 5, "channel_id": 5}]})
+    consumer = GatewayEventConsumer(pool, db, TelegramGatewayClient(await gateway.connect(TOKEN_A)))
+    await _fall_behind(gateway, consumer)
+    if blocked == "flood-wait":
+        await gateway.store.flood(gateway.account, time.time() + 3)
+    elif blocked == "cut-short-sweep":
+        pool.serving.add(PHONE)
+        pool.cut_short.add(PHONE)
+
+    await consumer.consume()
+    await consumer.consume()  # the next poll finds the account just as unreadable
+
+    # Never passed as read; not even asked before its wait ends.
+    assert consumer.status()["resync_required"] is True
+    assert await db.get_setting("gateway_event_cursor") == "1"
+    assert await _acknowledged(gateway.store, PROJECT_A) == 1
+    assert pool.leases == ([] if blocked == "flood-wait" else [PHONE, PHONE])
+    assert len(_waits_logged(caplog)) == 1
+
+    await gateway.store.clear_account_flood(gateway.account)  # the wait is over
+    pool.serving.add(PHONE)
+    pool.cut_short.clear()
+    await consumer.consume()
+    await consumer.consume()  # the event the journal still held behind the boundary
+
+    assert consumer.status()["resync_required"] is False
+    assert await _rows(db, "SELECT message_id FROM dm_messages ORDER BY message_id") == [
+        (1,), (2,), (3,), (4,)]
+    assert await db.get_setting("gateway_event_cursor") == "4"
+    assert await _acknowledged(gateway.store, PROJECT_A) == 4
+    assert len(_waits_logged(caplog)) == 1
+
+
+async def test_a_waiting_recovery_reads_what_is_still_waiting_from_its_first_boundary(
+    gateway, db, monkeypatch
+):
+    """A retry sweeps the accounts still waiting alone and keeps the "seen until"
+    taken before the first pass. A recovery started over would take the newer
+    messages the first pass archived for "seen" and skip a conversation the waiting
+    account started in the gap (#2070)."""
+    await gateway.store.grant(PROJECT_A, gateway.other)
+    seen = datetime.now(timezone.utc) - timedelta(days=10)  # how far the project had seen
+    newer = seen + timedelta(days=9)  # what the first pass archives
+    started = seen + timedelta(days=5)  # the waiting account's conversation in the gap
+    reads = []
+
+    async def history(raw_client, *, api_id, api_hash, peer, min_id, limit, offset_date=None):
+        reads.append((raw_client, peer, min_id, offset_date))
+        return {(PHONE, 5, 1): [_history_message(2, date=newer)],
+                (OTHER, 8, 0): [_history_message(4, date=started)]}.get((raw_client, peer, min_id), [])
+
+    monkeypatch.setattr(event_consumer, "read_dialog_history_since", history)
+    pool = _WaitingPool(
+        {PHONE: PHONE, OTHER: OTHER},
+        {PHONE: [{"channel_type": "dm", "dialog_id": 5, "channel_id": 5}],
+         OTHER: [{"channel_type": "dm", "dialog_id": 8, "channel_id": 8, "last_message_date": started}]},
+    )
+    pool.serving.add(PHONE)
+    consumer = GatewayEventConsumer(pool, db, TelegramGatewayClient(await gateway.connect(TOKEN_A)))
+    await gateway.store.record_event(gateway.account, "5:1:0", _dm(1, date=seen), now=time.time())
+    await consumer.consume()
+    await gateway.store.record_event(gateway.account, "5:2:0", _dm(2, date=newer), now=time.time() - 8 * 86400)
+    await gateway.store.record_event(gateway.other, "8:4:0", _dm(4, chat=8, date=started),
+                                     now=time.time() - 8 * 86400)
+
+    await consumer.consume()  # the first pass: PHONE is read, OTHER has no client yet
+
+    assert consumer.status()["resync_required"] is True
+    assert pool.sweeps == [PHONE]
+
+    pool.serving.add(OTHER)
+    await consumer.consume()
+
+    assert pool.sweeps == [PHONE, OTHER]
+    assert reads == [(PHONE, 5, 1, None), (PHONE, 5, 2, None), (OTHER, 8, 0, seen), (OTHER, 8, 4, None)]
+    assert await _rows(
+        db, "SELECT phone,chat_id,message_id FROM dm_messages ORDER BY phone,message_id"
+    ) == [(PHONE, 5, 1), (PHONE, 5, 2), (OTHER, 8, 4)]
+    assert consumer.status()["resync_required"] is False
+
+
+async def test_a_waiting_recovery_confirms_the_boundary_it_started_from(gateway, db):
+    """Events that leave the journal while a recovery waits are not jumped over: the
+    boundary is the one taken before the first pass, so the poll after the recovery
+    recovers what expired in between (#2070)."""
+    pool = _WaitingPool({PHONE: _RelayedDmClient([_history_message(n) for n in (2, 3, 4)])},
+                        {PHONE: [{"channel_type": "dm", "dialog_id": 5, "channel_id": 5}]})
+    consumer = GatewayEventConsumer(pool, db, TelegramGatewayClient(await gateway.connect(TOKEN_A)))
+    await _fall_behind(gateway, consumer)
+
+    await consumer.consume()  # no client yet: the recovery waits
+
+    assert await db.get_setting("gateway_event_cursor") == "1"
+    async with gateway.store.transaction() as conn:  # DM 4's event outgrows the journal meanwhile
+        await conn.execute("UPDATE events SET created_at=? WHERE id=4", (time.time() - 8 * 86400,))
+    pool.serving.add(PHONE)
+    await consumer.consume()
+
+    assert await db.get_setting("gateway_event_cursor") == "3"
+    assert await _acknowledged(gateway.store, PROJECT_A) == 3
+
+    await consumer.consume()  # a fresh recovery from the new boundary
+
+    assert await db.get_setting("gateway_event_cursor") == "4"
+    assert await _acknowledged(gateway.store, PROJECT_A) == 4
+    assert consumer.status()["resync_required"] is False
 
 
 class _Login:

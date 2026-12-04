@@ -511,6 +511,121 @@ async def test_run_migrations_rebuilds_legacy_collection_tasks_channel_id_notnul
         await conn.close()
 
 
+_LEGACY_DM_JOURNAL = """
+    CREATE TABLE incoming_dms (
+        id INTEGER PRIMARY KEY,
+        phone TEXT NOT NULL,
+        chat_id INTEGER NOT NULL,
+        message_id INTEGER NOT NULL,
+        text TEXT,
+        message_date TEXT,
+        received_at TEXT DEFAULT (datetime('now')),
+        processed INTEGER NOT NULL DEFAULT 0,
+        UNIQUE(phone, chat_id, message_id)
+    );
+    CREATE TABLE dm_reply_drafts (
+        id INTEGER PRIMARY KEY,
+        incoming_dm_id INTEGER NOT NULL UNIQUE,
+        phone TEXT NOT NULL,
+        chat_id INTEGER NOT NULL,
+        reply_text TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'draft',
+        created_at TEXT DEFAULT (datetime('now')),
+        updated_at TEXT DEFAULT (datetime('now')),
+        sent_message_id INTEGER
+    );
+"""
+_PHONE = "+79000000001"
+
+
+@pytest.mark.anyio
+@pytest.mark.aiosqlite_serial
+async def test_run_migrations_never_hand_a_journal_id_to_two_messages(tmp_path):
+    """#2078: a reply draft outlives the 24-hour journal row it answers and points at
+    it by id. A plain rowid restarts from 1 once the prune has emptied the journal,
+    so a new message was answered to as "already drafted"."""
+    conn = await _connect(str(tmp_path / "legacy_incoming_dms.db"))
+    try:
+        await conn.executescript(_LEGACY_DM_JOURNAL + """
+            INSERT INTO incoming_dms (phone, chat_id, message_id, text, received_at)
+                VALUES ('+79000000001', 555, 9, 'same chat, newer than the draft on its number',
+                        datetime('now'));
+            INSERT INTO incoming_dms (phone, chat_id, message_id, text, received_at)
+                VALUES ('+79000000001', 555, 7, 'answered by its own draft', datetime('now', '-1 hour'));
+            INSERT INTO incoming_dms (phone, chat_id, message_id, text, received_at)
+                VALUES ('+79000000001', 900, 3, 'another chat than the draft on its number',
+                        datetime('now', '-5 minutes'));
+            INSERT INTO dm_reply_drafts (incoming_dm_id, phone, chat_id, reply_text, status, created_at)
+                VALUES (1, '+79000000001', 555, 'answer to a message that left the journal', 'sent',
+                        datetime('now', '-2 days'));
+            INSERT INTO dm_reply_drafts (incoming_dm_id, phone, chat_id, reply_text, status, created_at)
+                VALUES (2, '+79000000001', 555, 'its own draft', 'approved', datetime('now', '-30 minutes'));
+            INSERT INTO dm_reply_drafts (incoming_dm_id, phone, chat_id, reply_text, status, created_at)
+                VALUES (3, '+79000000001', 901, 'answer in another chat', 'draft', datetime('now', '-1 minute'));
+            INSERT INTO dm_reply_drafts (incoming_dm_id, phone, chat_id, reply_text, status, created_at)
+                VALUES (5, '+79000000001', 556, 'answer to one more that left', 'draft',
+                        datetime('now', '-3 days'));
+        """)
+        await conn.commit()
+
+        await run_migrations(conn)
+
+        cur = await conn.execute("SELECT sql FROM sqlite_master WHERE name='incoming_dms'")
+        assert "AUTOINCREMENT" in (await _fetchone(cur))[0]
+        # A row whose number a draft holds that is older than the row or answers another
+        # conversation is not that draft's incoming: it moves past every id the drafts use.
+        cur = await conn.execute("SELECT id, chat_id, message_id FROM incoming_dms ORDER BY id")
+        assert [(row["id"], row["chat_id"], row["message_id"]) for row in await cur.fetchall()] == [
+            (2, 555, 7), (6, 555, 9), (8, 900, 3)]
+        cur = await conn.execute("SELECT incoming_dm_id, reply_text FROM dm_reply_drafts ORDER BY incoming_dm_id")
+        assert [(tuple(row)) for row in await cur.fetchall()] == [
+            (1, "answer to a message that left the journal"), (2, "its own draft"),
+            (3, "answer in another chat"), (5, "answer to one more that left")]
+
+        await conn.executemany(
+            "INSERT INTO incoming_dms (phone, chat_id, message_id) VALUES ('+79000000001', 555, ?)", [(11,), (12,)]
+        )
+        cur = await conn.execute("SELECT id, message_id FROM incoming_dms WHERE message_id IN (11, 12) ORDER BY id")
+        assert [(row["id"], row["message_id"]) for row in await cur.fetchall()] == [(9, 11), (10, 12)]
+
+        # Idempotent, and the canonical schema's index is back on the rebuilt table.
+        await run_migrations(conn)
+        cur = await conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='incoming_dms'"
+        )
+        assert "idx_incoming_dms_received_at" in {row["name"] for row in await cur.fetchall()}
+        cur = await conn.execute("SELECT COUNT(*) AS c FROM incoming_dms WHERE id=6")
+        assert (await _fetchone(cur))["c"] == 1
+    finally:
+        await conn.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.aiosqlite_serial
+async def test_run_migrations_start_the_journal_above_the_drafts_of_pruned_rows(tmp_path):
+    """#2078: the counter does not stop at the rows still in the journal. A draft keeps
+    the id of the row the prune took — with an empty journal that id came back."""
+    conn = await _connect(str(tmp_path / "legacy_emptied_incoming_dms.db"))
+    try:
+        await conn.executescript(_LEGACY_DM_JOURNAL + f"""
+            INSERT INTO dm_reply_drafts (incoming_dm_id, phone, chat_id, reply_text, status)
+                VALUES (1, '{_PHONE}', 555, 'the first answer ever', 'sent'),
+                       (5, '{_PHONE}', 556, 'answer to the fifth message', 'draft');
+        """)
+        await conn.commit()
+
+        await run_migrations(conn)
+        await conn.executemany(
+            "INSERT INTO incoming_dms (phone, chat_id, message_id) VALUES (?, 555, ?)",
+            [(_PHONE, 100), (_PHONE, 101)],
+        )
+
+        cur = await conn.execute("SELECT id, message_id FROM incoming_dms ORDER BY id")
+        assert [(row["id"], row["message_id"]) for row in await cur.fetchall()] == [(6, 100), (7, 101)]
+    finally:
+        await conn.close()
+
+
 @pytest.mark.anyio
 @pytest.mark.aiosqlite_serial
 async def test_legacy_data_migration_helpers_preserve_upgrade_contracts(tmp_path):
