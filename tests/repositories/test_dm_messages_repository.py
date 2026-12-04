@@ -8,6 +8,8 @@ import pytest
 
 from tg_agent.models import DmMessage
 
+_NOW = datetime.now(timezone.utc)
+
 
 def _dm(
     phone: str = "+111",
@@ -16,6 +18,7 @@ def _dm(
     *,
     out: bool = False,
     text: str | None = "hi",
+    date: datetime | None = _NOW,
 ) -> DmMessage:
     return DmMessage(
         phone=phone,
@@ -23,8 +26,8 @@ def _dm(
         message_id=message_id,
         out=out,
         text=text,
-        message_date=datetime.now(timezone.utc),
-        received_at=datetime.now(timezone.utc),
+        message_date=date,
+        received_at=_NOW,
     )
 
 
@@ -80,3 +83,19 @@ async def test_count_and_direction_split(repo):
     assert await repo.count("+111") == 2
     assert await repo.count_by_direction("+111") == (1, 1)
     assert await repo.count_by_direction("+222") == (1, 0)
+
+
+async def test_list_is_fresh_by_message_date_not_by_arrival(repo):
+    """#2040: fresh first is by the message's own date. A backfill stores an older page
+    after the listener's newer message, and the insertion order answered that page first;
+    a message without a date has no place among the fresh ones."""
+    december = datetime(2026, 12, 3, 9, 0, tzinfo=timezone.utc)
+    november = datetime(2026, 11, 21, 9, 0, tzinfo=timezone.utc)
+    await repo.record(_dm(chat_id=7, message_id=1, text="december", date=december))
+    await repo.record(_dm(chat_id=9, message_id=2, text="november", date=november))
+    await repo.record(_dm(chat_id=7, message_id=3, text="december, later", date=december))
+    await repo.record(_dm(chat_id=9, message_id=4, text="undated", date=None))
+
+    assert [message.text for message in await repo.list()] == [
+        "december, later", "december", "november", "undated"
+    ]

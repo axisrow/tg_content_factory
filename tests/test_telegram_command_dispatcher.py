@@ -19,7 +19,7 @@ from telethon_floodgate import (
     TelegramRpcDeferredError,
 )
 
-from tg_agent.database import Database
+from tg_agent.database import Database, DatabaseBusyError
 from tg_agent.database.repositories import telegram_commands as commands_repo
 from tg_agent.models import (
     Account,
@@ -31,6 +31,7 @@ from tg_agent.models import (
 )
 from tg_agent.paths import DATA_DIR_ENV
 from tg_agent.services import telegram_command_dispatcher as mod
+from tg_agent.services.dispatcher import dialogs_mixin
 from tg_agent.services.telegram_command_dispatcher import TelegramCommandDispatcher, TelegramCommandRetryLaterError
 from tg_agent.services.telegram_command_service import TelegramCommandService
 from tg_agent.telegram.backends import SchedulePublishedImmediatelyError
@@ -1011,6 +1012,78 @@ async def test_run_loop_executes_a_due_deferred_command_amid_new_arrivals(db):
     assert stored is not None
     assert stored.status == TelegramCommandStatus.SUCCEEDED  # delivered once
     assert executed.count({"n": 0}) == 1
+
+
+@pytest.mark.parametrize("status_update_landed", [True, False], ids=["graceful-stop", "status-update-lost"])
+async def test_a_send_the_worker_was_stopped_from_is_not_sent_again(db, monkeypatch, status_update_landed):
+    """#2067 end to end on the queue rows: the worker goes down after Telegram took the
+    message and before the command could store its result — a graceful stop whose status
+    update landed, and the live case where it did not and the row stayed RUNNING until the
+    next start. Either way the next worker does not send the same text twice."""
+    repo = db.repos.telegram_commands
+    command_id = await repo.create_command(
+        TelegramCommand(command_type="dialogs.send", payload={"phone": "+1", "recipient": 5, "text": "hello"})
+    )
+    delivered: list[str] = []
+    out_the_door = asyncio.Event()
+    settled = asyncio.Event()  # the next worker either finds the queue empty or sends again
+
+    class _Transport:
+        def __init__(self, pool, db=None):
+            pass
+
+        async def send_message(self, *, phone, recipient, text, **_options):
+            delivered.append(text)
+            if len(delivered) == 2:
+                settled.set()
+            out_the_door.set()
+            await asyncio.sleep(3600)  # the message is out; its result never gets stored
+
+    monkeypatch.setattr(dialogs_mixin, "TelegramActionService", _Transport)
+    real_update = repo.update_command
+    if not status_update_landed:
+        async def busy(*_args, **_kwargs):
+            raise DatabaseBusyError("Database is busy")
+
+        monkeypatch.setattr(repo, "update_command", busy)
+    first = TelegramCommandDispatcher(db, _mock_pool())
+    await first.start()
+    try:
+        await asyncio.wait_for(out_the_door.wait(), 5)
+    finally:
+        await first.stop()
+    monkeypatch.setattr(repo, "update_command", real_update)
+
+    stored = await repo.get_command(command_id)
+    assert stored is not None
+    assert delivered == ["hello"]
+    if status_update_landed:
+        assert stored.status == TelegramCommandStatus.FAILED
+    else:
+        assert stored.status == TelegramCommandStatus.RUNNING  # what the next start finds
+        assert await repo.reset_running_on_startup() == 1  # the worker's startup recovery
+
+    claims: list[TelegramCommand | None] = []
+    real_claim = repo.claim_next_command
+
+    async def counted_claim():
+        claimed = await real_claim()
+        claims.append(claimed)
+        if claimed is None:
+            settled.set()
+        return claimed
+
+    monkeypatch.setattr(repo, "claim_next_command", counted_claim)
+    second = TelegramCommandDispatcher(db, _mock_pool())
+    await second.start()
+    try:
+        async with asyncio.timeout(5):
+            await settled.wait()
+    finally:
+        await second.stop()
+
+    assert delivered == ["hello"]
+    assert claims == [None]  # the next worker found nothing to run
 
 
 async def test_run_loop_marks_invalid_reaction_failed_without_calling_telegram():

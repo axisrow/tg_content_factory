@@ -643,6 +643,42 @@ async def test_reset_running_on_startup_requeues_orphaned_commands(tmp_path):
 
 
 @pytest.mark.anyio
+async def test_reset_running_on_startup_fails_a_send_that_may_have_left(tmp_path):
+    """#2067: a worker stopped between a send and its result leaves the command RUNNING.
+    Requeued, the next worker sent the same text a second time. A once-only command is
+    failed here instead and says why; any other command is requeued as before."""
+    db = Database(str(tmp_path / "test.db"))
+    await db.initialize()
+
+    try:
+        repo = db.repos.telegram_commands
+        running: dict[str, int] = {}
+        for command_type in ("dialogs.send", "dialogs.forward_messages", "dialogs.react"):
+            running[command_type] = await repo.create_command(
+                TelegramCommand(command_type=command_type, payload={"phone": "+1"}, requested_by="t")
+            )
+            claimed = await repo.claim_next_command()
+            assert claimed is not None and claimed.id == running[command_type]
+
+        assert await repo.reset_running_on_startup() == 3
+
+        for command_type in ("dialogs.send", "dialogs.forward_messages"):
+            settled = await repo.get_command(running[command_type])
+            assert settled is not None and settled.status == TelegramCommandStatus.FAILED
+            assert settled.error is not None and "not run again" in settled.error
+            assert settled.result_payload is not None
+            assert settled.result_payload["state"] == "interrupted"
+        requeued = await repo.get_command(running["dialogs.react"])
+        assert requeued is not None and requeued.status == TelegramCommandStatus.PENDING
+        # Nothing is left for the next worker to send: the queue hands out the reaction alone.
+        reclaimed = await repo.claim_next_command()
+        assert reclaimed is not None and reclaimed.id == running["dialogs.react"]
+        assert await repo.claim_next_command() is None
+    finally:
+        await db.close()
+
+
+@pytest.mark.anyio
 async def test_claim_next_command_picks_due_run_after(tmp_path):
     """A run_after in the past is due and gets claimed (#1030).
 

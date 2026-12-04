@@ -23,7 +23,7 @@ from telethon_floodgate import TelegramRateLimitedError
 
 from tg_agent.cli.commands import dm as dm_cli
 from tg_agent.config import AppConfig
-from tg_agent.models import Account, IncomingDm, TelegramCommandStatus
+from tg_agent.models import Account, IncomingDm, TelegramCommand, TelegramCommandStatus
 from tg_agent.services.dispatcher._errors import TelegramCommandRetryLaterError
 from tg_agent.services.telegram_actions import TelegramActionClientUnavailableError
 from tg_agent.services.telegram_command_dispatcher import TelegramCommandDispatcher
@@ -161,6 +161,35 @@ async def test_decisions_skip_terminal_sending(db):
     for decision in ("approved", "rejected"):
         assert await drafts.decide(draft_id, decision) is False
     assert (await drafts.get(draft_id)).status == "sending"
+
+
+async def test_rejecting_a_draft_cancels_its_queued_send(db):
+    """#2036: a rejection revokes the send the earlier approval queued. Left pending, that
+    command waited through the rejection and was delivered the moment the draft was
+    approved again — without a new `send`. Another draft's command is not touched."""
+    drafts = db.repos.dm_reply_drafts
+    commands = db.repos.telegram_commands
+    draft_id = await _make_draft(db, status="approved")
+    await _make_draft(db, status="approved", incoming_dm_id=2)
+    queued = await commands.create_command(
+        TelegramCommand(command_type="dm.send_reply", payload={"draft_id": draft_id, "phone": "+10000000001"})
+    )
+    neighbours = await commands.create_command(
+        TelegramCommand(
+            command_type="dm.send_reply", payload={"draft_id": draft_id + 1, "phone": "+10000000001"}
+        )
+    )
+
+    assert await drafts.decide(draft_id, "rejected") is True
+
+    assert (await commands.get_command(queued)).status == TelegramCommandStatus.CANCELLED
+    # The owner thinks better of it: approved again, and the old command stays cancelled.
+    assert await drafts.decide(draft_id, "approved") is True
+    assert (await commands.get_command(queued)).status == TelegramCommandStatus.CANCELLED
+    # The queue hands out the other draft's send alone.
+    claimed = await commands.claim_next_command()
+    assert claimed is not None and claimed.id == neighbours
+    assert await commands.claim_next_command() is None
 
 
 # --------------------------------------------------------------------------- #
@@ -494,6 +523,26 @@ def test_cli_send_guards_statuses(cli_db, capsys):
     assert len(_commands(cli_db)) == 1
 
 
+def test_cli_reject_then_approve_leaves_nothing_for_the_worker_to_send(cli_db, capsys):
+    """#2036, the issue's steps with the worker down: approve → send → reject → approve,
+    and no second `send`. The re-approval alone must not hand the worker the old command."""
+    draft_id = asyncio.run(_make_draft(cli_db, status="approved"))
+    _run_dm_impl(lambda: dm_cli.send_impl("cfg", draft_id=draft_id), cli_db, capsys)
+    _run_dm_impl(lambda: dm_cli.decide_impl("cfg", draft_id=draft_id, decision="rejected"), cli_db, capsys)
+    _run_dm_impl(lambda: dm_cli.decide_impl("cfg", draft_id=draft_id, decision="approved"), cli_db, capsys)
+
+    _reopen(cli_db)
+    queued = asyncio.run(cli_db.repos.telegram_commands.claim_next_command())
+
+    assert queued is None
+    assert asyncio.run(cli_db.repos.dm_reply_drafts.get(draft_id)).status == "approved"
+    # An operator who does want it sent says so again: that is a new command.
+    _run_dm_impl(lambda: dm_cli.send_impl("cfg", draft_id=draft_id), cli_db, capsys)
+    assert [command.status for command in _commands(cli_db)] == [
+        TelegramCommandStatus.PENDING, TelegramCommandStatus.CANCELLED
+    ]
+
+
 def test_cli_send_refuses_an_unconfirmed_draft(cli_db, capsys):
     """#1981: a send Telegram never confirmed is not «уже отправлен» — the
     operator is told to look at the chat, and nothing is enqueued."""
@@ -742,3 +791,32 @@ def test_cli_archive_list_filters_by_chat(cli_db, capsys):
         capsys,
     )
     assert "наш" in out and "чужой" not in out
+
+
+def test_cli_archive_list_answers_the_freshest_message_first(cli_db, capsys):
+    """#2040: the listener archived a December message; a backfill then stored a November
+    page. `--limit 1` answered that page — the insertion order, not the fresh history."""
+    async def _seed():
+        from tg_agent.models import DmMessage
+
+        await cli_db.repos.dm_messages.record(
+            DmMessage(
+                phone="+10000000001", chat_id=42, message_id=1, out=False, text="свежее",
+                message_date=datetime(2026, 12, 3, 9, 0, tzinfo=timezone.utc),
+            )
+        )
+        await cli_db.repos.dm_messages.record(
+            DmMessage(
+                phone="+10000000001", chat_id=43, message_id=2, out=True, text="старое",
+                message_date=datetime(2026, 11, 21, 9, 0, tzinfo=timezone.utc),
+            )
+        )
+
+    asyncio.run(_seed())
+
+    out = _run_dm_impl(
+        lambda: dm_cli.archive_list_impl("cfg", phone=None, chat_id=None, limit=1), cli_db, capsys
+    )
+
+    assert "свежее" in out
+    assert "старое" not in out
