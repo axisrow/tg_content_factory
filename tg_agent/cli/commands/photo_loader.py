@@ -349,8 +349,15 @@ async def items_impl(config_path: str, *, batch_id: int | None = None, limit: in
 async def batch_cancel_impl(config_path: str, *, item_id: int) -> None:
     """Cancel a photo batch item."""
     async def _body(s: _Services) -> None:
-        if not await s.tasks.cancel_item(item_id):
-            cli_error(f"Photo batch item #{item_id} not cancelled.")
+        result = await s.tasks.cancel_item_result(item_id)
+        if not result.cancelled:
+            # A request Telegram took is not a cancel that happened: the post
+            # may be out already, and the reason says which (#2076).
+            cli_error(f"Photo batch item #{item_id} not cancelled: {result.reason}")
+        if result.reason:
+            # The cancelled row keeps a reason, a photo of the item that is
+            # already out among them (#2077): the reader is told here too.
+            print(f"Photo batch item #{item_id}: {result.reason}", file=sys.stderr)
         print("Cancelled")
     await _run_with_services(config_path, _body)
 
@@ -713,7 +720,11 @@ def photo_loader_batch_cancel(
     ctx: typer.Context,
     item_id: int = typer.Argument(..., metavar="id", help="Photo item id"),
 ) -> None:
-    """Cancel a photo batch item."""
+    """Cancel a photo batch item.
+
+    Prints Cancelled only when Telegram confirms every scheduled message is
+    gone; exit 1 with the reason otherwise.
+    """
     apply_startup(ctx)
     run_async(batch_cancel_impl(ctx.obj.config, item_id=item_id))
 

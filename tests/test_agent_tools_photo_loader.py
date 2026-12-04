@@ -9,6 +9,7 @@ import pytest
 
 from tests.agent_tools_helpers import _get_tool_handlers, _text
 from tg_agent.models import Account, PhotoBatchStatus
+from tg_agent.services.photo_task_service import CancelItemResult
 
 
 def _make_account(phone="+79001234567", is_active=True, is_primary=True):
@@ -61,7 +62,7 @@ def _make_photo_services():
     schedule_result.id = 7
     schedule_result.error = None
     photo_task_svc.schedule_send = AsyncMock(return_value=schedule_result)
-    photo_task_svc.cancel_item = AsyncMock(return_value=True)
+    photo_task_svc.cancel_item_result = AsyncMock(return_value=CancelItemResult(True))
     photo_task_svc.create_batch = AsyncMock(return_value=99)
     photo_task_svc.publish_batch = AsyncMock(return_value=1)
     photo_task_svc.run_due = AsyncMock(return_value=3)
@@ -537,23 +538,33 @@ class TestCancelPhotoItem:
     async def test_found_item_cancelled(self, mock_db):
         photo_task_svc, auto_upload_svc = _make_photo_services()
         mock_pool, _ = _make_mock_pool()
-        photo_task_svc.cancel_item = AsyncMock(return_value=True)
+        # A photo of the item is already out: the cancelled row keeps its note,
+        # and the answer says so too (#2076, #2077).
+        photo_task_svc.cancel_item_result = AsyncMock(
+            return_value=CancelItemResult(True, "message ids [901] are live")
+        )
 
         with _photo_ctx(photo_task_svc, auto_upload_svc):
             handlers = _get_tool_handlers(mock_db, client_pool=mock_pool)
             result = await handlers["cancel_photo_item"]({"item_id": 5, "confirm": True})
         assert "отменено" in _text(result)
+        assert "message ids [901] are live" in _text(result)
 
     @pytest.mark.anyio
     async def test_not_found_returns_message(self, mock_db):
         photo_task_svc, auto_upload_svc = _make_photo_services()
         mock_pool, _ = _make_mock_pool()
-        photo_task_svc.cancel_item = AsyncMock(return_value=False)
+        photo_task_svc.cancel_item_result = AsyncMock(
+            return_value=CancelItemResult(False, "it is not scheduled or queued")
+        )
 
         with _photo_ctx(photo_task_svc, auto_upload_svc):
             handlers = _get_tool_handlers(mock_db, client_pool=mock_pool)
             result = await handlers["cancel_photo_item"]({"item_id": 99, "confirm": True})
+        # The service's reason reaches the agent: a photo that is already out
+        # is not "maybe already sent" (#2076).
         assert "Не удалось отменить" in _text(result)
+        assert "it is not scheduled or queued" in _text(result)
 
 
 class TestListAutoUploads:

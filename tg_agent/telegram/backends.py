@@ -5,11 +5,11 @@ import inspect
 import logging
 import time
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 
 from telethon import TelegramClient
 from telethon.errors import AuthKeyDuplicatedError
@@ -470,7 +470,7 @@ class _GatedMessageIterator:
     All page-gate binding on the raw iterator stays intact.
     """
 
-    def __init__(self, generator: AsyncIterator[Any], client: Any) -> None:
+    def __init__(self, generator: AsyncGenerator[Any, Any], client: Any) -> None:
         self._generator = generator
         self.client = lambda: client
 
@@ -482,6 +482,52 @@ class _GatedMessageIterator:
 
     def aclose(self) -> Any:
         return self._generator.aclose()
+
+
+class ScheduledDeletion(NamedTuple):
+    """What Telegram's answer to ``messages.deleteScheduledMessages`` says.
+
+    ``removed`` are scheduled ids that were deleted. ``sent`` maps a scheduled
+    id to the real ids of the posts that went out in its place, because the
+    schedule time came before the request (#2076). A requested id that is in
+    neither is not accounted for.
+    """
+
+    removed: list[int]
+    sent: dict[int, list[int]]
+
+
+def read_scheduled_deletion(result: Any) -> ScheduledDeletion:
+    """Read Telegram's answer to ``messages.deleteScheduledMessages``.
+
+    The answer is an ``Updates`` box: ``updates`` and ``updatesCombined`` carry
+    the update in ``updates``, ``updateShort`` in ``update``. An answer without
+    the update says nothing — it is not a confirmation (#2076).
+
+    One ``updateDeleteScheduledMessages`` can carry the flush of several
+    scheduled messages, not only the requested ones. Telegram puts a message's
+    scheduled id and its real id at the same index of ``messages`` and
+    ``sent_messages``, which is what tells whose post is whose.
+    """
+    from telethon.tl.types import UpdateDeleteScheduledMessages
+
+    removed: list[int] = []
+    sent: dict[int, list[int]] = {}
+    for update in getattr(result, "updates", None) or [getattr(result, "update", None)]:
+        if not isinstance(update, UpdateDeleteScheduledMessages):
+            continue
+        real_ids = list(update.sent_messages or [])
+        if not real_ids:
+            removed.extend(update.messages)
+        elif len(real_ids) == len(update.messages):
+            for scheduled_id, real_id in zip(update.messages, real_ids, strict=True):
+                sent[scheduled_id] = [real_id]
+        else:
+            # Not a shape the documentation describes: which scheduled message
+            # went out as which post is unknown, so each may be any of them.
+            for scheduled_id in update.messages:
+                sent[scheduled_id] = real_ids
+    return ScheduledDeletion(removed, sent)
 
 
 class TelegramTransportSession:
@@ -754,7 +800,7 @@ class TelegramTransportSession:
             self._record_flood_breaker(operation, flooded=False)
         return result
 
-    async def _stream(self, operation: str, iterator: AsyncIterator[Any]) -> AsyncIterator[Any]:
+    async def _stream(self, operation: str, iterator: AsyncIterator[Any]) -> AsyncGenerator[Any, Any]:
         stream = self._stream_impl(operation, iterator)
         try:
             while True:
@@ -768,7 +814,7 @@ class TelegramTransportSession:
         finally:
             await stream.aclose()
 
-    async def _stream_impl(self, operation: str, iterator: AsyncIterator[Any]) -> AsyncIterator[Any]:
+    async def _stream_impl(self, operation: str, iterator: AsyncIterator[Any]) -> AsyncGenerator[Any, Any]:
         try:
             # Same ceiling-first order as _run (see there for the rationale).
             await self._await_outgoing_ceiling()
@@ -1100,7 +1146,7 @@ class TelegramTransportSession:
                 request_types=(GetDialogsRequest,),
                 page_category="dialogs_page",
             )
-            awaitable = TelegramClient.get_dialogs(proxy)
+            awaitable = TelegramClient.get_dialogs(cast(Any, proxy))
         else:
             awaitable = get_dialogs()
         return await self._run(operation, awaitable)
@@ -1224,26 +1270,30 @@ class TelegramTransportSession:
             self._client.delete_messages(entity, message_ids),
         )
 
-    async def delete_scheduled_messages(self, entity: Any, message_ids: list[int]) -> Any:
-        """Cancel server-side scheduled messages (Telethon raw API)."""
+    async def delete_scheduled_messages(self, entity: Any, message_ids: list[int]) -> ScheduledDeletion:
+        """Cancel server-side scheduled messages and read Telegram's answer (Telethon raw API)."""
         try:
             from telethon.tl.functions.messages import DeleteScheduledMessagesRequest
         except ImportError:
             # Telethon not available (e.g. test env with stub backend).
-            return None
-        return await self._run(
-            "telegram_delete_scheduled_messages",
-            self._client(DeleteScheduledMessagesRequest(peer=entity, id=list(message_ids))),
+            return ScheduledDeletion([], {})
+        return read_scheduled_deletion(
+            await self._run(
+                "telegram_delete_scheduled_messages",
+                self._client(DeleteScheduledMessagesRequest(peer=entity, id=list(message_ids))),
+            )
         )
 
     async def send_reaction(self, entity: Any, message_id: int, emoji: str | None) -> Any:
         """Set or clear a reaction to a message using the Telethon raw API."""
         try:
             from telethon.tl.functions.messages import SendReactionRequest
-            from telethon.tl.types import ReactionEmoji
+            from telethon.tl.types import ReactionEmoji, TypeReaction
 
             normalized_emoji = normalize_outgoing_reaction_emoji(emoji, allow_clear=True)
-            reaction = [] if normalized_emoji is None else [ReactionEmoji(emoticon=normalized_emoji)]
+            reaction: list[TypeReaction] = []
+            if normalized_emoji is not None:
+                reaction.append(ReactionEmoji(emoticon=normalized_emoji))
             return await self._run(
                 "telegram_send_reaction",
                 self._client(
@@ -1791,12 +1841,13 @@ class NativeTelethonBackend(TelegramBackend):
         )
         prepare = self.client_preparer
         prepared = []
+        extra: dict[str, Any] = {}
+        if prepare is not None:
+            def before_connect(client):
+                prepared.append(client)
+                prepare(client, account)
 
-        def before_connect(client):
-            prepared.append(client)
-            prepare(client, account)
-
-        extra = {"before_connect": before_connect} if prepare else {}
+            extra["before_connect"] = before_connect
         try:
             client = await self._auth.create_client_from_session(
                 account.session_string, base_logger=base_logger, **extra
@@ -1854,7 +1905,7 @@ class TelethonCliBackend(TelegramBackend):
         client: TelegramClient | None = None
         try:
             client = telethon_cli_runtime.create_client(namespace)
-            client._connection_retries = None
+            cast(Any, client)._connection_retries = None
             client._retry_delay = 2
             client.flood_sleep_threshold = 0
             if self.client_preparer is not None:

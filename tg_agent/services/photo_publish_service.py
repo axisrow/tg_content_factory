@@ -11,7 +11,7 @@ from telethon_floodgate import run_with_flood_wait
 
 from tg_agent.models import PhotoSendMode
 from tg_agent.services.sent_registry import record_send
-from tg_agent.telegram.backends import SchedulePublishedImmediatelyError, adapt_transport_session
+from tg_agent.telegram.backends import ScheduledDeletion, SchedulePublishedImmediatelyError, adapt_transport_session
 from tg_agent.telegram.client_pool import ClientPool
 
 if TYPE_CHECKING:
@@ -169,14 +169,19 @@ class PhotoPublishService:
         target_dialog_id: int,
         target_type: str | None = None,
         message_ids: list[int],
-    ) -> None:
-        """Cancel previously server-scheduled messages on Telegram (audit #835/3)."""
+    ) -> ScheduledDeletion:
+        """Cancel previously server-scheduled messages on Telegram (audit #835/3).
+
+        The return value is Telegram's own account of the request, and only it
+        decides whether anything was cancelled: a request that raised nothing
+        says the server took it, not that the post is gone (#2076).
+        """
         if not message_ids:
-            return
+            return ScheduledDeletion([], {})
         async with self._acquire_client_and_resolve(
             phone, target_dialog_id, target_type
         ) as (session, acquired_phone, entity):
-            await run_with_flood_wait(
+            return await run_with_flood_wait(
                 session.delete_scheduled_messages(entity, message_ids),
                 operation="photo_unschedule",
                 phone=acquired_phone,

@@ -43,6 +43,7 @@ from tg_agent.cli.pipeline import requests as pipeline_requests
 from tg_agent.config import AppConfig
 from tg_agent.database.bundles import PipelineBundle, SearchQueryBundle
 from tg_agent.models import Message
+from tg_agent.services.photo_task_service import CancelItemResult
 from tg_agent.services.pipeline_service import PipelineScopeError, PipelineService
 from tg_agent.services.search_query_service import SearchQueryService
 from tg_agent.services.telegram_actions import TelegramActionClientUnavailableError
@@ -972,7 +973,11 @@ class TestMissingTargetExitCodes:
     def test_photo_batch_cancel_miss(self, capsys):
         async def fake_run(config_path, body):
             services = SimpleNamespace(
-                tasks=SimpleNamespace(cancel_item=AsyncMock(return_value=False))
+                tasks=SimpleNamespace(
+                    cancel_item_result=AsyncMock(
+                        return_value=CancelItemResult(False, "it is not scheduled or queued")
+                    )
+                )
             )
             await body(services)
 
@@ -980,7 +985,7 @@ class TestMissingTargetExitCodes:
             photo_loader, "_run_with_services", new=fake_run
         ):
             asyncio.run(photo_loader.batch_cancel_impl("config.yaml", item_id=999))
-        _assert_exit_clean(excinfo, capsys, "not cancelled")
+        _assert_exit_clean(excinfo, capsys, "not cancelled: it is not scheduled or queued")
 
     def test_search_query_add_invalid_regex_exits_1(self, cli_env, capsys):
         # A refused write is a failure, not a printed error with exit 0 (#1942).

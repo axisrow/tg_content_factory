@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -52,7 +53,7 @@ class TestDeepagentsSyncRemainingTools:
     def _build_tools(self, run_sync_side_effect):
         db = _make_mock_db()
         config = AppConfig()
-        runtime_context = SimpleNamespace(
+        runtime_context: Any = SimpleNamespace(
             config=config,
             client_pool=None,
             scheduler_manager=None,
@@ -561,7 +562,7 @@ class TestPhotoLoaderToolErrors:
 
     async def test_cancel_photo_item_exception(self, photo_setup):
         handlers, _, _ = photo_setup
-        with patch("tg_agent.services.photo_task_service.PhotoTaskService.cancel_item",
+        with patch("tg_agent.services.photo_task_service.PhotoTaskService.cancel_item_result",
                     new_callable=AsyncMock, side_effect=RuntimeError("fail")):
             result = await handlers["cancel_photo_item"]({"item_id": 1, "confirm": True})
             assert "ошибка" in _text(result).lower()

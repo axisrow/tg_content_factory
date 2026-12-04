@@ -20,12 +20,51 @@ logger = logging.getLogger(__name__)
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
 
+#: Why a scheduled item is not cancelled: its schedule time passed before the
+#: cancel reached Telegram, and the post went out.
+_PUBLISHED_REASON = (
+    "The scheduled time had passed: Telegram published it as message(s) {}. "
+    "No published message was deleted."
+)
+
+#: Added when the answer reports a post and says nothing about other scheduled
+#: ids of the same item.
+_UNSPOKEN_REASON = " The answer says nothing about scheduled message(s) {}."
+
+#: Why an item left SCHEDULED can be cancelled again.
+_RETRY_HINT = " The item keeps its scheduled state and cancel handle; the cancel can be retried."
+
+
+def _without_retry_hint(error: str | None) -> tuple[list[str], bool]:
+    """``(lines, had_retry_hint)``: the lines of a stored reason with a
+    trailing retry hint taken off, and whether there was one.
+
+    A retry hint is one line, always the last. The lines above it are what
+    else the row holds, and one of them can name photos that are already out
+    (#2077): they must stay readable under the hint and after the cancel.
+    """
+    lines = error.splitlines() if error else []
+    if lines and lines[-1].endswith(_RETRY_HINT):
+        return lines[:-1], True
+    return lines, False
+
 
 @dataclass(frozen=True)
 class PhotoTarget:
     dialog_id: int
     title: str | None = None
     target_type: str | None = None
+
+
+@dataclass(frozen=True)
+class CancelItemResult:
+    """How a cancel ended. ``cancelled`` only when every scheduled message of
+    the item is confirmed gone. Unless it is, ``reason`` says what happened
+    instead; when it is and the row keeps an earlier reason — it can name
+    photos that are already out — ``reason`` carries that."""
+
+    cancelled: bool
+    reason: str | None = None
 
 
 class PhotoTaskService:
@@ -466,6 +505,11 @@ class PhotoTaskService:
                 )
 
     async def cancel_item(self, item_id: int) -> bool:
+        """True only when the item is cancelled. :meth:`cancel_item_result`
+        says why it was not."""
+        return (await self.cancel_item_result(item_id)).cancelled
+
+    async def cancel_item_result(self, item_id: int) -> CancelItemResult:
         item = await self._bundle.get_item(item_id)
         # A SCHEDULED item is already queued server-side on Telegram; it MUST be
         # cancelled there too, otherwise the post still goes out at its scheduled
@@ -479,12 +523,13 @@ class PhotoTaskService:
             and item.status == PhotoBatchStatus.SCHEDULED
             and item.telegram_message_ids
         ):
+            scheduled_ids = list(item.telegram_message_ids)
             try:
-                await self._publish.unschedule(
+                deletion = await self._publish.unschedule(
                     phone=item.phone,
                     target_dialog_id=item.target_dialog_id,
                     target_type=item.target_type,
-                    message_ids=item.telegram_message_ids,
+                    message_ids=scheduled_ids,
                 )
             except Exception as exc:
                 logger.warning(
@@ -493,12 +538,67 @@ class PhotoTaskService:
                     item_id,
                     exc_info=True,
                 )
-                await self._bundle.update_item(item_id, error=f"unschedule failed: {error_text(exc)}")
-                return False
-        cancelled = await self._bundle.cancel_item(item_id)
-        if cancelled and item is not None and item.batch_id:
+                return await self._keep_scheduled(item, f"unschedule failed: {error_text(exc)}")
+            # No exception only says Telegram took the request. Its answer
+            # decides what became of the post (#2076). Only the posts that
+            # replace this item's own scheduled ids are this item's: one
+            # answer can report the flush of other scheduled messages too.
+            published = sorted({real for mid in scheduled_ids for real in deletion.sent.get(mid, ())})
+            unaccounted = [mid for mid in scheduled_ids if mid not in deletion.removed and mid not in deletion.sent]
+            if published:
+                # The scheduled time came first: these are posts now, and
+                # nothing here takes them down. The item is COMPLETED like any
+                # other post that is live (#864) — CANCELLED would tell a caller
+                # it may schedule the photo again, SCHEDULED would keep a cancel
+                # handle that no longer exists.
+                reason = _PUBLISHED_REASON.format(published)
+                if unaccounted:
+                    reason += _UNSPOKEN_REASON.format(unaccounted)
+                # What the row said before — it can name photos that were
+                # already out (#2077) — stays above the new reason.
+                kept, _had_retry_hint = _without_retry_hint(item.error)
+                reason = "\n".join([*kept, reason])
+                now = datetime.now(timezone.utc)
+                await self._bundle.update_item(
+                    item_id,
+                    status=PhotoBatchStatus.COMPLETED,
+                    telegram_message_ids=published,
+                    error=reason,
+                    completed_at=now,
+                )
+                if item.batch_id:
+                    await self._sync_batch_status(item.batch_id, last_run_at=now)
+                return CancelItemResult(False, reason)
+            if unaccounted:
+                return await self._keep_scheduled(
+                    item,
+                    f"Telegram's answer does not confirm that scheduled message(s) {unaccounted} are gone",
+                )
+        # A retry hint is the one reason a confirmed cancel takes off the row.
+        # Anything else there outlives the cancel: a SCHEDULED row can carry
+        # one that names photos already out, which a later send must not
+        # repeat (#2077).
+        kept, had_retry_hint = _without_retry_hint(item.error if item is not None else None)
+        cancelled = await self._bundle.cancel_item(item_id, clear_error=had_retry_hint)
+        if not cancelled:
+            return CancelItemResult(False, "it is not scheduled or queued")
+        reason = "\n".join(kept)
+        if kept and had_retry_hint:
+            await self._bundle.update_item(item_id, error=reason)
+        if item is not None and item.batch_id:
             await self._sync_batch_status(item.batch_id, last_run_at=datetime.now(timezone.utc))
-        return cancelled
+        return CancelItemResult(True, reason or None)
+
+    async def _keep_scheduled(self, item: PhotoBatchItem, reason: str) -> CancelItemResult:
+        """A SCHEDULED item that was not cancelled keeps its ids as the cancel
+        handle, and ``reason`` goes on its row as the line to read last — under
+        the lines already there and in place of an earlier retry hint, since
+        what is already there may name photos that are out."""
+        kept, _had_retry_hint = _without_retry_hint(item.error)
+        reason = "\n".join([*kept, " ".join(reason.split()) + "." + _RETRY_HINT])
+        assert item.id is not None
+        await self._bundle.update_item(item.id, error=reason)
+        return CancelItemResult(False, reason)
 
     async def recover_running(self) -> int:
         return await self._bundle.requeue_running_items_on_startup(datetime.now(timezone.utc))
