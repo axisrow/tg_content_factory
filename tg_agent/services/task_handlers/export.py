@@ -74,8 +74,13 @@ class ExportTaskHandler:
             resolver = offline_media_resolver
             media_note = "media not requested"
             if payload.with_media:
-                resolver, media_note = await self._build_media_resolver(channel, messages, payload, target)
+                resolver, media_note = await self._build_media_resolver(task.id, channel, messages, payload, target)
 
+            if await self._is_cancelled(task.id):
+                # A confirmed cancel is final (#2038): nothing is published over
+                # it, and the row stays as the cancel wrote it.
+                logger.info("EXPORT task %s cancelled; export not published", task.id)
+                return
             summary = await TelegramExportBuilder().write_export(
                 target,
                 channel,
@@ -96,7 +101,7 @@ class ExportTaskHandler:
             logger.exception("EXPORT task %s failed", task.id)
             await ctx.tasks.update_collection_task(task.id, CollectionTaskStatus.FAILED, error=error_text(exc))
 
-    async def _build_media_resolver(self, channel, messages, payload: ExportTaskPayload, target: str):
+    async def _build_media_resolver(self, task_id: int, channel, messages, payload: ExportTaskPayload, target: str):
         """Pre-download media into the export tree, return a sync resolver + note.
 
         The builder's resolver is synchronous, so all downloads happen here up
@@ -125,6 +130,8 @@ class ExportTaskHandler:
                 break
             if not message.media_type:
                 continue
+            if await self._is_cancelled(task_id):
+                break  # no download starts once the cancel is confirmed (#2038)
             try:
                 outcome = await svc.download_media_sized(
                     phone=phone,
@@ -133,8 +140,14 @@ class ExportTaskHandler:
                     output_dir=target,
                     max_size_bytes=max_size_bytes,
                 )
-            except Exception:
-                logger.warning("media download failed for msg %s; marking not included", message.message_id)
+            except Exception as exc:
+                # Nothing of the transfer stays in the tree (#2042): the log is
+                # where the reason does.
+                logger.warning(
+                    "media download failed for msg %s; marking not included: %s",
+                    message.message_id,
+                    error_text(exc),
+                )
                 artifacts[message.message_id] = MediaArtifact(
                     kind="file", skipped=True, reason="download_failed"
                 )
@@ -152,6 +165,10 @@ class ExportTaskHandler:
             return artifacts.get(message.message_id)
 
         return resolver, f"downloaded via {phone}"
+
+    async def _is_cancelled(self, task_id: int) -> bool:
+        fresh = await self._context.tasks.get_collection_task(task_id)
+        return fresh is not None and fresh.status == CollectionTaskStatus.CANCELLED
 
     def _resolve_phone(self, channel) -> str | None:
         if getattr(channel, "preferred_phone", None):

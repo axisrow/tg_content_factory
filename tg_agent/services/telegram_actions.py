@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import tempfile
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -45,6 +46,20 @@ def _ensure_resolved_dir(path: str | Path) -> Path:
 
 def _resolve_path(path: str) -> Path:
     return Path(path).resolve()
+
+
+def _move_into(directory: Path, path: Path) -> Path:
+    """Move *path* into *directory* under its own name — or ``name (i)`` for the
+    first ``i`` that is free, the rule Telethon follows when it names a download
+    itself — and return where it landed. A file that is already there stays."""
+    stem, suffix = path.stem, path.suffix
+    landed = directory / path.name
+    index = 1
+    while landed.is_file():
+        landed = directory / f"{stem} ({index}){suffix}"
+        index += 1
+    path.replace(landed)
+    return landed
 
 # Broadcast-stats per-post metric attributes, shared so the CLI and the agent
 # tool always render the same set of fields (parity — issue #567).
@@ -1121,23 +1136,30 @@ class TelegramActionService:
 
             dest = root_resolved / subdir
             dest.mkdir(parents=True, exist_ok=True)
-            path = await run_with_flood_wait(
-                client.download_media(message, file=str(dest)),
-                operation=operation_prefix,
-                phone=acquired_phone,
-                pool=self._pool,
-            )
-            if not path:
-                raise TelegramActionNoMediaError("no_media")
-            resolved = await asyncio.to_thread(_resolve_path, path)
-            if resolved != root_resolved and root_resolved not in resolved.parents:
-                raise TelegramActionPathEscapeError("path_escape")
+            # Telethon writes the target as the bytes arrive and keeps what it got
+            # when a transfer dies. It writes into a directory of its own here, and
+            # only a finished file moves into the export tree (#2042). The
+            # directory goes on any exit but a killed worker, whose leftover
+            # says so by name.
+            with tempfile.TemporaryDirectory(dir=dest, prefix="partial-") as pending:
+                path = await run_with_flood_wait(
+                    client.download_media(message, file=pending),
+                    operation=operation_prefix,
+                    phone=acquired_phone,
+                    pool=self._pool,
+                )
+                if not path:
+                    raise TelegramActionNoMediaError("no_media")
+                resolved = await asyncio.to_thread(_resolve_path, path)
+                if resolved != root_resolved and root_resolved not in resolved.parents:
+                    raise TelegramActionPathEscapeError("path_escape")
+                landed = await asyncio.to_thread(_move_into, dest, resolved)
             return MediaDownloadOutcome(
                 phone=acquired_phone,
                 kind=kind,
                 subdir=subdir,
-                path=str(resolved),
-                rel_path=str(resolved.relative_to(root_resolved)),
+                path=str(landed),
+                rel_path=str(landed.relative_to(root_resolved)),
                 size_bytes=size_bytes,
             )
 

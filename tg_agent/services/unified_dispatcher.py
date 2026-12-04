@@ -78,6 +78,13 @@ _DB_BUSY_NON_RETRY_ERROR = (
     "because it may have external side effects"
 )
 _DB_BUSY_NON_RETRY_NOTE = "Not retried after transient database lock"
+# At startup no lock is involved: a task still RUNNING was left by the worker
+# that stopped before it finished (#2037). Like a lock failure it is not retried.
+_INTERRUPTED_ON_STARTUP_ERROR = (
+    "Task was interrupted by the worker stopping (restart or crash); "
+    "not retried automatically because it may have external side effects"
+)
+_INTERRUPTED_ON_STARTUP_NOTE = "Not retried after the worker stopped"
 
 
 class UnifiedDispatcher:
@@ -169,8 +176,8 @@ class UnifiedDispatcher:
         failed = await self._tasks.fail_running_generic_tasks_on_startup(
             now,
             _DB_BUSY_NON_RETRY_TYPE_VALUES,
-            error=_DB_BUSY_NON_RETRY_ERROR,
-            note=_DB_BUSY_NON_RETRY_NOTE,
+            error=_INTERRUPTED_ON_STARTUP_ERROR,
+            note=_INTERRUPTED_ON_STARTUP_NOTE,
         )
         if failed:
             logger.warning(
