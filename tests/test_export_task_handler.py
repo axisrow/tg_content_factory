@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 from datetime import datetime, timezone
 from pathlib import Path
@@ -11,8 +12,10 @@ from unittest.mock import MagicMock
 import pytest
 from pydantic import ValidationError
 
+from tg_agent.database import Database
 from tg_agent.models import (
     Channel,
+    CollectionTask,
     CollectionTaskStatus,
     CollectionTaskType,
     ExportTaskPayload,
@@ -54,6 +57,13 @@ async def _make_task(db, payload: ExportTaskPayload):
         CollectionTaskType.EXPORT, title="export", payload=payload
     )
     return await db.repos.tasks.get_collection_task(task_id)
+
+
+async def _export_task(db, task_id: int) -> CollectionTask:
+    """The task row, narrowed to a real row for the type checker."""
+    task = await db.repos.tasks.get_collection_task(task_id)
+    assert task is not None
+    return task
 
 
 # ── payload wiring ─────────────────────────────────────────────────────────
@@ -259,3 +269,76 @@ async def test_handle_with_media_skips_oversized_and_records(db, tmp_path, monke
     data = json.loads((tmp_path / "result.json").read_text(encoding="utf-8"))
     media_msg = next(m for m in data["messages"] if m["id"] == 3)
     assert "exceeds maximum size" in media_msg["photo"].lower()
+
+
+# ── relative --output across the CLI → worker boundary (#2068) ──────────────
+
+_INIT_DB_TARGET = "tg_agent.cli.runtime.init_db"
+
+
+def _file_db(tmp_path):
+    # File-backed: the CLI impl closes the handle it is given (fresh_database=True).
+    db = Database(str(tmp_path / "export.db"), session_encryption_secret="test-session-encryption-key")
+    asyncio.run(db.initialize())
+    return db
+
+
+def _run_media_export_cli(db, cli_init_patch, capsys, cwd, channel_id, output):
+    """`export telegram --with-media` as a CLI started in ``cwd``; returns the task id."""
+    from tg_agent.cli.commands.export import telegram_impl
+
+    with contextlib.chdir(cwd), cli_init_patch(db, _INIT_DB_TARGET, fresh_database=True):
+        asyncio.run(telegram_impl("config.yaml", channel_id=channel_id, with_media=True, output=output))
+    # The enqueue line carries the id; a changed wording fails here as a ValueError.
+    return int(capsys.readouterr().err.removeprefix("Enqueued media export task #").partition(";")[0])
+
+
+def test_relative_output_is_resolved_from_the_cli_cwd(tmp_path, cli_init_patch, capsys):
+    """#2068: `--output selected` from two CLI dirs, the worker in a third.
+
+    The relative path used to reach the worker as written, so both exports
+    landed in the worker's ``selected/`` and the second manifest overwrote the
+    first.
+    """
+    from tg_agent.cli.commands.export import _poll_export_task
+
+    db = _file_db(tmp_path)
+    try:
+        worker_dir = tmp_path / "worker"
+        worker_dir.mkdir()
+        exports = []
+        for name, channel_id in (("a", 900), ("b", 901)):
+            asyncio.run(_seed(db, channel_id))
+            cli_dir = tmp_path / name
+            cli_dir.mkdir()
+            task_id = _run_media_export_cli(db, cli_init_patch, capsys, cli_dir, channel_id, "selected")
+            exports.append((cli_dir / "selected", channel_id, task_id))
+
+        with contextlib.chdir(worker_dir):  # the worker's cwd is none of the CLI's
+            for target, channel_id, task_id in exports:
+                task = asyncio.run(_export_task(db, task_id))
+                asyncio.run(ExportTaskHandler(_context(db)).handle(task))
+                asyncio.run(_poll_export_task(db, task_id, timeout=1.0, interval=0.01))
+                manifest = json.loads((target / "export_manifest.json").read_text(encoding="utf-8"))
+                assert manifest["channel_id"] == channel_id
+                assert isinstance(task.payload, ExportTaskPayload)
+                assert task.payload.out_dir == str(target.resolve())  # pinned before the task left the CLI
+        assert not (worker_dir / "selected").exists()
+
+        # --wait reports where the tree really went.
+        report = capsys.readouterr().err
+        for target, _, task_id in exports:
+            assert f"Export task #{task_id} completed: Exported 2 msgs to {target.resolve()}" in report
+    finally:
+        asyncio.run(db.close())
+
+
+def test_media_export_without_output_leaves_the_default_to_the_worker(tmp_path, cli_init_patch, capsys):
+    db = _file_db(tmp_path)
+    try:
+        task_id = _run_media_export_cli(db, cli_init_patch, capsys, tmp_path, 900, None)
+        task = asyncio.run(_export_task(db, task_id))
+        # No --output: the worker's data/exports default stays the worker's decision.
+        assert isinstance(task.payload, ExportTaskPayload) and task.payload.out_dir is None
+    finally:
+        asyncio.run(db.close())
