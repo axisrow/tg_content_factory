@@ -337,8 +337,8 @@ class GatewayStore:
             raise ValueError("Invalid event cursor or limit")
         async with self.transaction() as db:
             async with db.execute("SELECT floor FROM event_retention WHERE id=1") as cur:
-                floor = (await cur.fetchone())[0]
-            if after < floor:
+                retained = await cur.fetchone()
+            if after < (retained[0] if retained else 0):
                 raise EventCursorExpiredError("Event cursor expired; recover Telegram history")
             async with db.execute(
                 "SELECT e.* FROM events e JOIN grants g ON g.account_id=e.account_id "
@@ -373,7 +373,8 @@ class GatewayStore:
     async def event_floor(self):
         async with self.transaction() as db:
             async with db.execute("SELECT floor FROM event_retention WHERE id=1") as cur:
-                return (await cur.fetchone())[0]
+                retained = await cur.fetchone()
+        return retained[0] if retained else 0
 
     async def can_auto_reply(self, project: str, account: str, dialog: int) -> bool:
         async with self.transaction() as db:
