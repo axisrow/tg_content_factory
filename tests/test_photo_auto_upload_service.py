@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -33,6 +34,11 @@ def _make_bundle():
     bundle.delete_auto_job = AsyncMock()
     bundle.mark_auto_file_sent = AsyncMock()
     bundle.has_sent_auto_file = AsyncMock(return_value=False)
+    # The ledger of taken files is the repository's; the service reaches it
+    # through the bundle (#2046). Nobody else holds a file here: every claim
+    # is granted.
+    bundle.photo_loader.claim_auto_files = AsyncMock(side_effect=lambda _job_id, paths: list(paths))
+    bundle.photo_loader.release_auto_files = AsyncMock()
     return bundle
 
 
@@ -285,8 +291,9 @@ async def test_run_job_dry_run_does_not_mark_or_advance_state(service, bundle, t
 
     await service.run_job(1, dry_run=True)
 
-    # Dedup table untouched — file is NOT recorded as sent.
+    # Dedup table untouched — the file is neither claimed nor recorded as sent.
     bundle.mark_auto_file_sent.assert_not_awaited()
+    bundle.photo_loader.claim_auto_files.assert_not_awaited()
     # Job state untouched — no last_run_at / last_seen_marker / error write.
     bundle.update_auto_job.assert_not_awaited()
 
@@ -346,6 +353,55 @@ async def test_run_due_dry_run_skips_not_due(service, bundle):
     bundle.list_auto_jobs.return_value = [job]
     previews = await service.run_due(dry_run=True)
     assert previews == []
+
+
+# --- #2046: a file is taken before it is sent ---
+
+
+async def test_run_job_sends_only_what_it_claimed(service, bundle, tmp_path):
+    """#2046: a file another run of the job is already sending is not sent
+    again — the claim says whose it is before anything leaves."""
+    job = _make_job(folder_path=str(tmp_path))
+    bundle.get_auto_job.return_value = job
+    free, taken = tmp_path / "free.jpg", tmp_path / "taken.jpg"  # a folder is read in name order
+    for path in (free, taken):
+        path.write_bytes(b"\xff\xd8\xff")
+    bundle.photo_loader.claim_auto_files.side_effect = None
+    bundle.photo_loader.claim_auto_files.return_value = [str(free)]  # the worker's tick holds the other one
+
+    assert await service.run_job(1) == 1
+
+    bundle.photo_loader.claim_auto_files.assert_awaited_once_with(1, [str(free), str(taken)])
+    assert service._publish.send_now.await_args.kwargs["file_paths"] == [str(free)]
+
+
+async def test_run_job_with_nothing_to_claim_sends_nothing(service, bundle, tmp_path):
+    """#2046: every new file is in flight elsewhere — the manual `run-due` under
+    the worker's tick finds nothing of its own to send."""
+    job = _make_job(folder_path=str(tmp_path))
+    bundle.get_auto_job.return_value = job
+    (tmp_path / "in-flight.jpg").write_bytes(b"\xff\xd8\xff")
+    bundle.photo_loader.claim_auto_files.side_effect = None
+    bundle.photo_loader.claim_auto_files.return_value = []
+
+    assert await service.run_job(1) == 0
+
+    service._publish.send_now.assert_not_awaited()
+    bundle.mark_auto_file_sent.assert_not_awaited()
+
+
+async def test_run_job_frees_what_a_failed_send_did_not_deliver(service, bundle, tmp_path):
+    """#2046: a claimed file that did not go out is free for the next run, or
+    the claim would keep it from ever being sent."""
+    job = _make_job(folder_path=str(tmp_path))
+    bundle.get_auto_job.return_value = job
+    (tmp_path / "fail.jpg").write_bytes(b"\xff\xd8\xff")
+    service._publish.send_now.side_effect = RuntimeError("send failed")
+
+    with pytest.raises(RuntimeError, match="send failed"):
+        await service.run_job(1)
+
+    bundle.photo_loader.release_auto_files.assert_awaited_once_with(1, [str(tmp_path / "fail.jpg")])
 
 
 # --- regression: normal mode unchanged ---
@@ -410,6 +466,18 @@ class _StatefulBundle:
     def __init__(self, job: PhotoAutoUploadJob) -> None:
         self._job = job
         self._sent: set[str] = set()
+        self._claimed: set[str] = set()
+        # The ledger of taken files is the repository's (#2046): a claim takes
+        # what is neither sent nor taken, a release gives a claim back.
+        self.photo_loader = SimpleNamespace(claim_auto_files=self._claim, release_auto_files=self._release)
+
+    async def _claim(self, job_id: int, file_paths: list[str]) -> list[str]:
+        claimed = [path for path in file_paths if path not in self._sent and path not in self._claimed]
+        self._claimed.update(claimed)
+        return claimed
+
+    async def _release(self, job_id: int, file_paths: list[str]) -> None:
+        self._claimed.difference_update(file_paths)
 
     async def list_auto_jobs(self, active_only: bool = True) -> list[PhotoAutoUploadJob]:
         if active_only and not self._job.is_active:
@@ -422,7 +490,7 @@ class _StatefulBundle:
         return None
 
     async def has_sent_auto_file(self, job_id: int, file_path: str) -> bool:
-        return file_path in self._sent
+        return file_path in self._sent or file_path in self._claimed
 
     async def mark_auto_file_sent(self, job_id: int, file_path: str) -> None:
         self._sent.add(file_path)
