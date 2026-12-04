@@ -1065,12 +1065,12 @@ class TestNotifierBotApiRetryAfter:
 
     @pytest.mark.anyio
     async def test_429_answer_raises_the_wait_it_names(self):
-        from tg_agent.telegram.notifier import _BotApiRateLimited
+        from tg_agent.telegram.notifier import _BotApiRateLimitedError
 
         session = _bot_api_session([_RATE_LIMITED_5S])
 
         with patch("tg_agent.telegram.notifier.aiohttp.ClientSession", return_value=session):
-            with pytest.raises(_BotApiRateLimited) as caught:
+            with pytest.raises(_BotApiRateLimitedError) as caught:
                 await _send_via_bot_api("123456:ABC-DEF", 789, "Test message")
 
         assert caught.value.retry_after_sec == 5

@@ -591,7 +591,7 @@ async def test_draft_alert_lost_during_a_pause_is_sent_once_after_recovery(db, m
     await _run_every_due_task(db, notifier)
 
     assert len(notifier.messages) == 1
-    assert f"#{run.id}" in notifier.messages[0]
+    assert f"Run: #{run.id}\n" in notifier.messages[0]
     assert [row["status"] for row in await _draft_alert_retries(db)] == ["completed"]
 
 
@@ -617,7 +617,7 @@ async def test_each_draft_lost_during_a_pause_gets_its_own_single_alert(db, monk
 
     assert len(notifier.messages) == 2
     for run in runs:
-        assert sum(f"#{run.id}" in message for message in notifier.messages) == 1
+        assert sum(f"Run: #{run.id}\n" in message for message in notifier.messages) == 1
 
 
 @pytest.mark.anyio

@@ -277,6 +277,7 @@ class CollectionTaskType(StrEnum):
     TRANSLATE_BATCH = "translate_batch"
     EXPORT = "export"
     SEED_DUE = "seed_due"
+    DRAFT_NOTIFY = "draft_notify"
 
 
 class TelegramCommandStatus(StrEnum):
@@ -1224,6 +1225,9 @@ class PingMonitor(BaseModel):
     `tg_agent/services/ping_monitor_service.py`); ответ контакта сбрасывает его в 0.
     Метки времени (`last_incoming_message_at`/`last_outgoing_message_at`) —
     снимки с живой истории диалога при каждой проверке.
+    `nudge_unconfirmed_at` (#2063) — когда пинг был отправлен, а ответ транспорта
+    не принёс id сообщения: исход неопределённый, он не считается ни отправкой,
+    ни неудачей; следующая проверка сверяет историю до всякого повтора.
     """
 
     id: int | None = None
@@ -1238,6 +1242,7 @@ class PingMonitor(BaseModel):
     last_incoming_message_at: datetime | None = None
     last_outgoing_message_at: datetime | None = None
     last_nudge_sent_at: datetime | None = None
+    nudge_unconfirmed_at: datetime | None = None
     error: str | None = None
     created_at: datetime | None = None
 

@@ -1,5 +1,6 @@
 from tg_agent.services.task_handlers.base import TaskHandler, TaskHandlerContext
 from tg_agent.services.task_handlers.content import ContentTaskHandler
+from tg_agent.services.task_handlers.draft_notify import DraftNotifyTaskHandler
 from tg_agent.services.task_handlers.export import ExportTaskHandler
 from tg_agent.services.task_handlers.filter_analyze import FilterAnalyzeTaskHandler
 from tg_agent.services.task_handlers.photo import PhotoTaskHandler
@@ -11,6 +12,7 @@ from tg_agent.services.task_handlers.translation import TranslationTaskHandler
 
 __all__ = [
     "ContentTaskHandler",
+    "DraftNotifyTaskHandler",
     "ExportTaskHandler",
     "FilterAnalyzeTaskHandler",
     "PhotoTaskHandler",

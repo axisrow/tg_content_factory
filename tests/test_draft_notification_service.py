@@ -157,6 +157,7 @@ async def test_notify_new_draft_short_content(
 @pytest.mark.anyio
 async def test_notify_new_draft_notifier_exception(mock_db, mock_run, mock_moderated_pipeline):
     """Returns False when notifier raises exception."""
+    _task_queue(mock_db)
     notifier = _refusing_notifier()
     notifier.notify = AsyncMock(side_effect=Exception("Connection error"))
     service = DraftNotificationService(mock_db, notifier=notifier)
@@ -169,6 +170,7 @@ async def test_notify_new_draft_notifier_returns_false(
     mock_db, mock_run, mock_moderated_pipeline
 ):
     """Returns False when notifier.notify returns False."""
+    _task_queue(mock_db)
     service = DraftNotificationService(mock_db, notifier=_refusing_notifier())
     result = await service.notify_new_draft(mock_run, mock_moderated_pipeline)
     assert result is False
@@ -179,7 +181,7 @@ async def test_notify_new_draft_notifier_returns_false(
 
 def _kept_retry(mock_db) -> tuple[object, dict]:
     """The one DRAFT_NOTIFY task the service asked for, with its arguments."""
-    tasks = _task_queue(mock_db)
+    tasks = mock_db.repos.tasks
     tasks.create_generic_task.assert_awaited_once()
     called = tasks.create_generic_task.await_args
     tasks.reschedule_collection_task.assert_not_awaited()

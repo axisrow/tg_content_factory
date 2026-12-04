@@ -646,7 +646,9 @@ ping run-due
 Monitors 1:1 dialogs: if the last message in the chat is yours and older than the
 base threshold (`--days`, default 30), the worker sends `--text` to the contact and
 repeats on a decaying schedule (+1 day, +7, +30, then every 30 days) until the
-contact replies — a reply resets the cycle back to the base threshold. Checking
+contact replies — a reply resets the cycle back to the base threshold. A ping
+whose send comes back without a message id is neither sent nor failed: the next
+check reads the history and sends it only if it never landed (#2063). Checking
 runs hourly as the `ping_due` scheduler job; `ping run-due` triggers it immediately
 and performs real Telegram reads/sends. While the daemon is up, `run-due` hands off
 to it instead (queues a PING_DUE task, deduped) — no second pool, no double send.
@@ -667,7 +669,9 @@ photo-loader batch-cancel | auto-create | auto-list | auto-update | auto-toggle 
 
 Flow: `pipeline generate` produces text (optionally an image) → run lands in moderation →
 `pipeline approve` + `publish` post to the target channel. Generated runs are tracked and
-inspectable via `pipeline runs` / `run-show`.
+inspectable via `pipeline runs` / `run-show`. A MODERATED draft's alert that did not go
+out is retried by the worker as a `draft_notify` task: sent once the notification path
+recovers, or not at all once the run is moderated (#2061).
 
 `pipeline approve | reject | bulk-approve | bulk-reject` are operator decisions
 (`moderation_origin='human'`, journaled in `decisions`): automation never overrides

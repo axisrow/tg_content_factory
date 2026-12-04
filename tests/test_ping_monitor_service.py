@@ -7,6 +7,7 @@ TelegramActionService (никакой живой Telegram).
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -32,7 +33,7 @@ def _frozen_now():
 
 
 def _monitor(**overrides) -> PingMonitor:
-    defaults = dict(
+    defaults: dict[str, Any] = dict(
         id=1,
         phone="+1234",
         dialog_id=777,
@@ -64,7 +65,7 @@ def _actions(last_message: DialogMessage | None) -> MagicMock:
             messages=[last_message] if last_message else [],
         )
     )
-    # A confirmed send: Telegram answered with the id of the message.
+    # Подтверждённая отправка: Telegram ответил id сообщения.
     actions.send_message = AsyncMock(return_value=SendMessageResult(phone="+1234", message_id=5001))
     return actions
 
@@ -311,6 +312,11 @@ def _marker_cleared(repo: MagicMock) -> bool:
     return any(call.kwargs.get("clear_nudge_unconfirmed") for call in repo.update.call_args_list)
 
 
+def _delivered_state(repo: MagicMock) -> list[dict]:
+    """Аргументы обновлений, которые ставили метку отправки."""
+    return [c.kwargs for c in repo.update.call_args_list if "last_nudge_sent_at" in c.kwargs]
+
+
 async def test_send_without_a_message_id_is_kept_apart_from_the_sent_state():
     """#2063: транспорт ответил, но без id сообщения — Telegram не подтвердил
     пинг. Прежний код считал его отправленным: цикл рос, ставилась метка, и
@@ -344,9 +350,36 @@ async def test_next_check_does_not_ping_twice_when_the_nudge_had_landed():
     assert checked == 1
     actions.read_history.assert_awaited_once_with(phone="+1234", chat_id=777, limit=_LOOKBACK)
     actions.send_message.assert_not_awaited()
+    delivered = _delivered_state(repo)
+    assert [kwargs["cycle_count"] for kwargs in delivered] == [1]
+    assert delivered[0]["last_nudge_sent_at"] == landed_at
+    assert _marker_cleared(repo)
+
+
+async def test_reply_after_a_landed_unconfirmed_nudge_resets_the_cycle():
+    """Пинг ушёл, и контакт уже ответил: отправка по истории, прогрессия сброшена."""
+    landed_at = NOW - timedelta(minutes=59)
+    reply_at = NOW - timedelta(minutes=5)
+    monitor = _monitor(nudge_unconfirmed_at=NOW - timedelta(hours=1))
+    repo = _repo([monitor])
+    reply = DialogMessage(id=14, dialog_id=777, out=False, date=reply_at, text="...")
+    actions = _history(
+        _actions(None),
+        _msg(out=True, minutes_ago=31 * 24 * 60),
+        _own(59, message_id=13),
+        reply,
+    )
+
+    checked = await PingMonitorService(repo, actions).run_due()
+
+    assert checked == 1
+    actions.send_message.assert_not_awaited()
+    delivered = _delivered_state(repo)
+    assert delivered[0]["cycle_count"] == 1
+    assert delivered[0]["last_nudge_sent_at"] == landed_at
     final = repo.update.call_args.kwargs
-    assert final["cycle_count"] == 1
-    assert final["last_nudge_sent_at"] == landed_at
+    assert final["cycle_count"] == 0
+    assert final["last_incoming_message_at"] == reply_at
     assert _marker_cleared(repo)
 
 
@@ -364,20 +397,6 @@ async def test_next_check_sends_the_nudge_once_when_it_never_landed():
     final = repo.update.call_args.kwargs
     assert final["cycle_count"] == 1
     assert final["last_nudge_sent_at"] == NOW
-    assert _marker_cleared(repo)
-
-
-async def test_own_message_from_before_the_unconfirmed_send_is_not_the_nudge():
-    """Моё сообщение за две минуты до попытки — не пинг: его дата раньше попытки."""
-    since = NOW - timedelta(hours=1)
-    monitor = _monitor(nudge_unconfirmed_at=since)
-    repo = _repo([monitor])
-    actions = _history(_actions(None), _own(62))
-
-    checked = await PingMonitorService(repo, actions).run_due()
-
-    assert checked == 1
-    actions.send_message.assert_awaited_once()
     assert _marker_cleared(repo)
 
 

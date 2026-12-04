@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 from datetime import datetime, timezone
+from typing import Any
 
 import pytest
 
@@ -16,7 +17,7 @@ def repo(db):
 
 
 def _monitor(**overrides) -> PingMonitor:
-    defaults = dict(
+    defaults: dict[str, Any] = dict(
         phone="+1234",
         dialog_id=777,
         dialog_title="Иван",
