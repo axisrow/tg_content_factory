@@ -1454,6 +1454,7 @@ class TestTelegramSearchNoPremiumClient:
         from tg_agent.search.telegram_search import TelegramSearch
 
         pool = MagicMock()
+        pool.get_default_phone = AsyncMock(return_value=None)
         pool.get_available_client = AsyncMock(return_value=None)
         persistence = MagicMock(spec=SearchPersistence)
         ts = TelegramSearch(pool=pool, persistence=persistence)

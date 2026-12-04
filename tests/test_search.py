@@ -1,20 +1,26 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import typer
 from telethon.errors import FloodWaitError
 
 from tests.helpers import AsyncIterMessages, FakeCliTelethonClient
-from tg_agent.models import Message
+from tg_agent.cli.commands.search import search_impl
+from tg_agent.config import AppConfig
+from tg_agent.database import Database
+from tg_agent.models import Account, Message
 from tg_agent.search import telegram_search as telegram_search_module
 from tg_agent.search.engine import SearchEngine
 from tg_agent.services.embedding_service import EmbeddingService
+from tg_agent.telegram import pool_flood
 
 
 @pytest.mark.anyio
@@ -724,6 +730,401 @@ async def test_search_my_chats_no_clients(db, real_pool_harness_factory):
 
     assert result.total == 0
     assert result.error == "Нет доступных Telegram-аккаунтов. Проверьте подключение."
+
+
+# ---------------------------------------------------------------------------
+# A search of an account's own dialogs stays on that account (#2071)
+# ---------------------------------------------------------------------------
+
+PRIMARY_PHONE = "+1234567890"
+OTHER_PHONE = "+1098765432"
+
+
+def _own_dialogs_client(text: str, *, chat_id: int = 100123) -> FakeCliTelethonClient:
+    return FakeCliTelethonClient(
+        dialogs=[],
+        iter_messages_factory=lambda *args, **kwargs: AsyncIterMessages(
+            [_make_resolved_message(chat_id=chat_id, text=text)]
+        ),
+    )
+
+
+async def _connect_second_account(harness, client: FakeCliTelethonClient) -> None:
+    harness.queue_cli_client(phone=OTHER_PHONE, client=client)
+    await harness.add_account(phone=OTHER_PHONE, session_string="session-2")
+    await harness.initialize_connected_accounts()
+
+
+@pytest.mark.anyio
+async def test_search_my_chats_stays_on_the_primary_under_a_resolve_flood(
+    db,
+    real_pool_harness_factory,
+):
+    """A person's own dialogs belong to one account (#2071).
+
+    A FloodWait on username lookups is not this search's — it resolves
+    nothing — so the primary account keeps serving it. Twice, because the pick
+    is pinned rather than rotated, and once more through the channel mode
+    without a channel, which is the same read. The lookup pause stays in place.
+    """
+    primary_client = _own_dialogs_client("from the primary")
+    other_client = _own_dialogs_client("from the other account", chat_id=200456)
+    harness = real_pool_harness_factory()
+    await _connect_search_account(
+        harness,
+        phone=PRIMARY_PHONE,
+        session_string="session-1",
+        client=primary_client,
+    )
+    await _connect_second_account(harness, other_client)
+    await harness.pool.report_family_flood(PRIMARY_PHONE, 120, "resolve")
+
+    engine = SearchEngine(db, pool=harness.pool)
+    for _ in range(2):
+        result = await engine.search_my_chats("query")
+        assert result.error is None
+        assert [message.text for message in result.messages] == ["from the primary"]
+    result = await engine.search_in_channel(None, "query")
+    assert result.error is None
+    assert [message.text for message in result.messages] == ["from the primary"]
+
+    assert other_client.iter_messages.call_count == 0
+    floods = await db.repos.accounts.list_active_family_floods(phone=PRIMARY_PHONE)
+    assert "resolve" in floods.get(PRIMARY_PHONE, {})
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("pause", "source"),
+    [("history", "family: history"), ("account-wide", "account-wide")],
+)
+async def test_search_my_chats_reports_the_primary_pause_and_reads_no_other_account(
+    db,
+    real_pool_harness_factory,
+    pause,
+    source,
+):
+    """When the primary account itself cannot read, the search says so and
+    stops (#2071): another account's dialogs are a different scope, not a
+    fallback."""
+    primary_client = FakeCliTelethonClient(dialogs=[])
+    other_client = _own_dialogs_client("from the other account", chat_id=200456)
+    harness = real_pool_harness_factory()
+    await _connect_search_account(
+        harness,
+        phone=PRIMARY_PHONE,
+        session_string="session-1",
+        client=primary_client,
+    )
+    await _connect_second_account(harness, other_client)
+    if pause == "history":
+        await harness.pool.report_family_flood(PRIMARY_PHONE, 300, "history")
+    else:
+        await harness.pool.report_flood(PRIMARY_PHONE, 300)
+
+    result = await SearchEngine(db, pool=harness.pool).search_my_chats("query")
+
+    assert result.messages == [] and result.total == 0
+    assert result.flood_wait is not None
+    assert 0 < result.flood_wait.wait_seconds <= 300
+    assert result.error is not None
+    assert PRIMARY_PHONE in result.error and source in result.error
+    assert primary_client.iter_messages.call_count == 0
+    assert other_client.iter_messages.call_count == 0
+    assert not harness.pool._in_use
+
+
+@pytest.mark.anyio
+async def test_search_my_chats_follows_the_default_account_rule(db, real_pool_harness_factory):
+    """The pick is pinned to the default account (#1480): the primary, and when
+    that one is not connected the first connected account."""
+    other_client = _own_dialogs_client("from the other account", chat_id=200456)
+    harness = real_pool_harness_factory()
+    await _connect_search_account(
+        harness,
+        phone=PRIMARY_PHONE,
+        session_string="session-1",
+        client=FakeCliTelethonClient(dialogs=[]),
+    )
+    await _connect_second_account(harness, other_client)
+    await harness.pool.remove_client(PRIMARY_PHONE)
+
+    for _ in range(2):
+        result = await SearchEngine(db, pool=harness.pool).search_my_chats("query")
+        assert result.error is None
+        assert [message.text for message in result.messages] == ["from the other account"]
+
+
+# ---------------------------------------------------------------------------
+# The Premium search pause belongs to the account, not to the process (#2053)
+# ---------------------------------------------------------------------------
+
+_QUOTA_OK = SimpleNamespace(total_daily=100, remains=10, wait_till=None, query_is_free=False)
+
+
+def _premium_transport(
+    calls: list[str], *, flooded: str, wait: int, flood_once: bool = False
+) -> FakeCliTelethonClient:
+    """A Premium account's transport: ``flooded`` waits, everything else answers.
+
+    It keeps refusing ``flooded`` — the issue's stub server — unless
+    ``flood_once`` is set.
+    """
+    refusing = True
+
+    def _invoke(request):
+        nonlocal refusing
+        name = request.__class__.__name__
+        calls.append(name)
+        if name == flooded and refusing:
+            if flood_once:
+                refusing = False
+            err = FloodWaitError(request=None, capture=0)
+            err.seconds = wait
+            raise err
+        return _QUOTA_OK if name == "CheckSearchPostsFloodRequest" else _make_search_response([])
+
+    return FakeCliTelethonClient(
+        me=SimpleNamespace(premium=True), invoke_side_effect=_invoke
+    )
+
+
+async def _connect_premium_account(harness, client: FakeCliTelethonClient) -> None:
+    await _connect_search_account(
+        harness,
+        phone=PRIMARY_PHONE,
+        session_string="premium-session",
+        is_premium=True,
+        client=client,
+    )
+
+
+async def _restart_pool(real_pool_harness_factory, client: FakeCliTelethonClient):
+    """A new process over the same SQLite: a fresh pool, the same transport."""
+    restarted = real_pool_harness_factory()
+    restarted.queue_cli_client(phone=PRIMARY_PHONE, client=client)
+    await restarted.initialize_connected_accounts()
+    return restarted.pool
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("flooded", ["CheckSearchPostsFloodRequest", "SearchPostsRequest"])
+async def test_premium_search_pause_is_kept_by_a_new_pool(
+    db,
+    real_pool_harness_factory,
+    flooded,
+):
+    """A restarted worker is a new pool over the same SQLite (#2053). Until the
+    deadline it refuses the search locally: no quota probe and no search
+    reaches the transport."""
+    calls: list[str] = []
+    client = _premium_transport(calls, flooded=flooded, wait=90)
+    harness = real_pool_harness_factory()
+    await _connect_premium_account(harness, client)
+    first = await SearchEngine(db, pool=harness.pool).search_telegram("query")
+    assert first.flood_wait is not None and first.flood_wait.wait_seconds == 90
+    await harness.pool.disconnect_all()  # the process ends
+
+    restarted = await _restart_pool(real_pool_harness_factory, client)
+    # Each fresh pool knows the pause before its first pick; its reports say so.
+    assert "Flood Wait" in await restarted.get_premium_unavailability_reason()
+    fresh = await _restart_pool(real_pool_harness_factory, client)
+    assert (await fresh.get_premium_stats_availability()).state == "all_flooded"
+    reached = len(calls)
+    second = await SearchEngine(db, pool=restarted).search_telegram("query")
+
+    assert len(calls) == reached, "the new pool asked Telegram again before the deadline"
+    assert second.messages == []
+    assert second.error is not None and "Flood Wait" in second.error
+
+
+class _WallClock(datetime):
+    """The pool's wall clock for the premium pause, turned by the test.
+
+    ``pool_flood`` reads every deadline of that pause through its own
+    ``datetime``; moving the clock is how a test passes the deadline without
+    sleeping through it.
+    """
+
+    offset = timedelta(0)
+
+    @classmethod
+    def now(cls, tz=None):
+        return datetime.now(tz) + cls.offset
+
+
+@pytest.mark.anyio
+async def test_premium_search_pause_ends_with_its_deadline(
+    db,
+    real_pool_harness_factory,
+    monkeypatch,
+):
+    """The stored pause is a deadline, not a lock (#2053): once it passes, the
+    new pool searches again."""
+    monkeypatch.setattr(pool_flood, "datetime", _WallClock)
+    calls: list[str] = []
+    client = _premium_transport(calls, flooded="SearchPostsRequest", wait=90, flood_once=True)
+    harness = real_pool_harness_factory()
+    await _connect_premium_account(harness, client)
+    first = await SearchEngine(db, pool=harness.pool).search_telegram("query")
+    assert first.flood_wait is not None
+    await harness.pool.disconnect_all()
+    restarted = await _restart_pool(real_pool_harness_factory, client)
+    reached = len(calls)
+
+    paused = await SearchEngine(db, pool=restarted).search_telegram("query")
+    assert len(calls) == reached
+    assert paused.error is not None and "Flood Wait" in paused.error
+
+    monkeypatch.setattr(_WallClock, "offset", timedelta(seconds=91))
+    result = await SearchEngine(db, pool=restarted).search_telegram("query")
+
+    assert result.error is None
+    assert calls[reached:] == ["CheckSearchPostsFloodRequest", "SearchPostsRequest"]
+
+
+@pytest.mark.anyio
+async def test_premium_search_pause_is_stored_and_leaves_other_picks_alone(
+    db,
+    real_pool_harness_factory,
+):
+    """The pause is stored with the other family floods and gates the premium
+    pick alone (#2053): a general lease or a collection run on the same account
+    is not this response's concern."""
+    harness = real_pool_harness_factory()
+    await _connect_premium_account(harness, FakeCliTelethonClient(me=SimpleNamespace(premium=True)))
+    await harness.pool.report_premium_flood(PRIMARY_PHONE, 90)
+
+    floods = await db.repos.accounts.list_active_family_floods(phone=PRIMARY_PHONE)
+    assert set(floods.get(PRIMARY_PHONE, {})) == {"premium_search"}
+    assert floods[PRIMARY_PHONE]["premium_search"] > datetime.now(timezone.utc)
+
+    assert await harness.pool.get_premium_client() is None
+    leased = await harness.pool.get_available_client()
+    assert leased is not None and leased[1] == PRIMARY_PHONE
+    await harness.pool.release_client(PRIMARY_PHONE)
+    assert await harness.pool.available_collection_client_count() == 1
+
+
+# ---------------------------------------------------------------------------
+# The same facts through the real CLI (#2071, #2053): every run opens and
+# closes its own pool over the same SQLite file.
+# ---------------------------------------------------------------------------
+
+_CLI_SECRET = "test-session-encryption-key"
+
+
+def _cli_config(tmp_path) -> AppConfig:
+    config = AppConfig()
+    config.telegram.api_id = 12345
+    config.telegram.api_hash = "test_hash"
+    config.telegram_runtime.session_cache_dir = str(tmp_path / "sessions")
+    return config
+
+
+async def _seed_cli_db(db_path: str, *accounts: Account, family_floods=()) -> None:
+    db = Database(db_path, session_encryption_secret=_CLI_SECRET)
+    await db.initialize()
+    try:
+        for account in accounts:
+            await db.add_account(account)
+        for phone, family, seconds in family_floods:
+            await db.repos.accounts.set_family_flood(
+                phone, family, datetime.now(timezone.utc) + timedelta(seconds=seconds)
+            )
+    finally:
+        await db.close()
+
+
+def _run_search_cli(db_path: str, config: AppConfig, capsys, **options) -> tuple[int, str, str]:
+    """One real CLI run — its own SQLite connection and its own pool: (exit code, stdout, stderr)."""
+
+    async def _init_db(_config_path):
+        db = Database(db_path, session_encryption_secret=_CLI_SECRET)
+        await db.initialize()
+        return config, db
+
+    code = 0
+    with patch("tg_agent.cli.runtime.init_db", side_effect=_init_db):
+        try:
+            asyncio.run(search_impl("config.yaml", output_format="json", **options))
+        except typer.Exit as exc:
+            code = exc.exit_code
+    captured = capsys.readouterr()
+    return code, captured.out, captured.err
+
+
+def test_cli_premium_search_pause_is_kept_by_the_next_run(tmp_path, telethon_cli_spy, capsys):
+    """#2053 at the CLI: a new run used to ask Telegram again while most of the
+    pause was still left."""
+    db_path = str(tmp_path / "cli.db")
+    calls: list[str] = []
+    client = _premium_transport(calls, flooded="SearchPostsRequest", wait=90)
+    telethon_cli_spy.bind(PRIMARY_PHONE, client)
+    asyncio.run(
+        _seed_cli_db(
+            db_path,
+            Account(
+                phone=PRIMARY_PHONE,
+                session_string="premium-session",
+                is_primary=True,
+                is_premium=True,
+            ),
+        )
+    )
+    config = _cli_config(tmp_path)
+
+    code, out, err = _run_search_cli(db_path, config, capsys, query="query", mode="telegram")
+    assert code == 1
+    assert json.loads(out)["flood_wait"] == 90
+    assert calls == ["CheckSearchPostsFloodRequest", "SearchPostsRequest"]
+
+    code, out, err = _run_search_cli(db_path, config, capsys, query="query", mode="telegram")
+    assert calls == ["CheckSearchPostsFloodRequest", "SearchPostsRequest"]
+    assert code == 1
+    envelope = json.loads(out)
+    assert envelope["messages"] == [] and "Flood Wait" in envelope["error"]
+    assert "Flood Wait" in err
+
+
+@pytest.mark.parametrize("pause_family", ["resolve", "history"])
+def test_cli_my_chats_search_stays_on_the_primary_account(
+    tmp_path,
+    telethon_cli_spy,
+    capsys,
+    pause_family,
+):
+    """#2071 at the CLI: a lookup pause leaves the primary searchable. A pause
+    that is this search's own comes back as the envelope's ``error`` and
+    ``flood_wait`` with exit 1, never as another account's hits."""
+    db_path = str(tmp_path / "cli.db")
+    primary_client = _own_dialogs_client("from the primary")
+    other_client = _own_dialogs_client("from the other account", chat_id=200456)
+    telethon_cli_spy.bind(PRIMARY_PHONE, primary_client)
+    telethon_cli_spy.bind(OTHER_PHONE, other_client)
+    asyncio.run(
+        _seed_cli_db(
+            db_path,
+            Account(phone=PRIMARY_PHONE, session_string="session-1", is_primary=True),
+            Account(phone=OTHER_PHONE, session_string="session-2"),
+            family_floods=[(PRIMARY_PHONE, pause_family, 300)],
+        )
+    )
+    config = _cli_config(tmp_path)
+
+    code, out, err = _run_search_cli(db_path, config, capsys, query="query", mode="my_chats")
+
+    assert other_client.iter_messages.call_count == 0
+    envelope = json.loads(out)
+    if pause_family == "resolve":
+        assert code == 0 and err == ""
+        assert envelope["error"] is None
+        assert [hit["text"] for hit in envelope["messages"]] == ["from the primary"]
+    else:
+        assert code == 1
+        assert envelope["messages"] == [] and "history" in envelope["error"]
+        assert 0 < envelope["flood_wait"] <= 300
+        assert primary_client.iter_messages.call_count == 0
 
 
 @pytest.mark.anyio

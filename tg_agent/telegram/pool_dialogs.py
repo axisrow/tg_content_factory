@@ -284,6 +284,7 @@ class DialogsMixin:
             *,
             allow_families: frozenset[str] = frozenset(),
             block_families: frozenset[str] | None = None,
+            phones: set[str] | None = None,
         ) -> StatsClientAvailability: ...
 
         @staticmethod

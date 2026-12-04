@@ -43,6 +43,23 @@ LOOKUP_FAMILIES = frozenset({"resolve"})
 # collection allowance and the lookup ruler cannot drift apart.
 COLLECTION_ALLOWED_FAMILIES = LOOKUP_FAMILIES
 
+# Families a read of an account's own dialogs touches (#2071): the my-chats
+# search resolves nothing, so ``history`` alone — with the account-wide flood
+# and the breaker — may keep an account from it. A FloodWait on username
+# lookups is not this read's: it must not move a person's own chats to
+# another account.
+OWN_DIALOGS_FAMILIES = frozenset({"history"})
+
+# The Premium search's own pause family (#2053). The row gates one pick —
+# ``get_premium_client`` — and nothing else, so the general account pick
+# ignores it. That is all the row does. On a client the pool owns, the RPC
+# guard also reports the same FloodWait account-wide, because
+# telethon-floodgate lists neither premium search RPC as read-only (#2101):
+# there the whole account pauses regardless. The row's isolation is the whole
+# effect only where no owned guard sees the request — a transport double; in a
+# live deployment the session owner's client always carries the guard.
+PREMIUM_SEARCH_FAMILY = "premium_search"
+
 
 def resolve_operation_family(
     operation: str,

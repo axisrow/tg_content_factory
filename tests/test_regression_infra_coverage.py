@@ -489,6 +489,7 @@ class TestTelegramSearchCoverage:
 
         persistence = MagicMock()
         pool = MagicMock()
+        pool.get_default_phone = AsyncMock(return_value=None)
         pool.get_available_client = AsyncMock(return_value=None)
         svc = TelegramSearch(pool=pool, persistence=persistence)
         result = await svc.search_my_chats("query")

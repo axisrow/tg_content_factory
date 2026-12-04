@@ -159,6 +159,17 @@ class ClientLifecycleMixin:
     def _connected_phones(self) -> set[str]:
         return set(self.clients.keys())
 
+    async def get_default_phone(self) -> str | None:
+        """The default account (#1480): the primary, else the first connected one.
+
+        A read whose scope belongs to one account — its own dialogs — pins
+        its pick to this phone, so it never moves to another account (#2071).
+        """
+        # Imported here: account_service imports the pool.
+        from tg_agent.services.account_service import resolve_default_phone
+
+        return await resolve_default_phone(self._db, connected=self._connected_phones())
+
     # -- updates catch-up (#1852) --------------------------------------------
     # Telegram does not re-deliver updates that arrived while a client was
     # offline, and Telethon only requests a difference on its own after ~15
