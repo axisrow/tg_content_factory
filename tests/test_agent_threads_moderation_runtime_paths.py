@@ -1674,6 +1674,7 @@ async def test_telegram_search_my_chats_no_client():
     from tg_agent.search.telegram_search import TelegramSearch
 
     pool = MagicMock()
+    pool.get_default_phone = AsyncMock(return_value=None)
     pool.get_available_client = AsyncMock(return_value=None)
     pool.release_client = AsyncMock()
     persistence = MagicMock()

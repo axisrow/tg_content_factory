@@ -474,3 +474,26 @@ async def test_breaker_suspensions_in_pick_count_and_report_share_one_rule(db):
     assert retry_after_sec is not None and 119 <= retry_after_sec <= 120
     assert {row[0] for row in rows} == connected
     assert all("breaker" in row[2] for row in rows)
+
+
+@pytest.mark.anyio
+async def test_general_pick_ignores_the_premium_search_pause(db):
+    """#2053: the Premium search's pause gates its own pick alone. Stored like
+    every other family flood, it must not take the account out of the general
+    or the collection pick — nor out of their report."""
+    await db.add_account(Account(phone="+70081", session_string="+70081", is_active=True))
+    until = datetime.now(timezone.utc) + timedelta(hours=1)
+    await db.repos.accounts.set_family_flood("+70081", "premium_search", until)
+    pool = AccountLeasePool(db, set())
+    connected = {"+70081"}
+
+    assert await pool.available_exclusive_count(connected) == 1
+    assert await pool.available_exclusive_count(connected, allow_families=LOOKUP_FAMILIES) == 1
+    lease = await pool.acquire_available(connected)
+    assert lease is not None and lease.account.phone == "+70081"
+    await pool.release("+70081")
+    assert await pool.snapshot_stats_availability(connected) == ("available", None, None, ())
+
+    # Any other family still keeps the account out of the general pick.
+    await db.repos.accounts.set_family_flood("+70081", "history", until)
+    assert await pool.available_exclusive_count(connected) == 0
