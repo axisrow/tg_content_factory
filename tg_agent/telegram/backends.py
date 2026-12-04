@@ -9,7 +9,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 
 from telethon import TelegramClient
 from telethon.errors import AuthKeyDuplicatedError
@@ -482,6 +482,37 @@ class _GatedMessageIterator:
 
     def aclose(self) -> Any:
         return self._generator.aclose()
+
+
+class ScheduledDeletion(NamedTuple):
+    """What Telegram's answer to ``messages.deleteScheduledMessages`` says about
+    the requested scheduled messages.
+
+    ``removed`` are the ids that left the schedule; ``sent`` are the posts that
+    went out in their place because the scheduled time came before the request
+    (#2076). A requested id in neither list is not accounted for.
+    """
+
+    removed: list[int]
+    sent: list[int]
+
+
+def read_scheduled_deletion(result: Any) -> ScheduledDeletion:
+    """Read Telegram's answer to ``messages.deleteScheduledMessages``.
+
+    The answer is an ``Updates`` box: ``updates`` and ``updatesCombined`` carry
+    the update in ``updates``, ``updateShort`` in ``update``. An answer without
+    the update says nothing — it is not a confirmation (#2076).
+    """
+    from telethon.tl.types import UpdateDeleteScheduledMessages
+
+    removed: list[int] = []
+    sent: list[int] = []
+    for update in getattr(result, "updates", None) or [getattr(result, "update", None)]:
+        if isinstance(update, UpdateDeleteScheduledMessages):
+            removed.extend(update.messages)
+            sent.extend(update.sent_messages or [])
+    return ScheduledDeletion(removed, sent)
 
 
 class TelegramTransportSession:
@@ -1224,16 +1255,18 @@ class TelegramTransportSession:
             self._client.delete_messages(entity, message_ids),
         )
 
-    async def delete_scheduled_messages(self, entity: Any, message_ids: list[int]) -> Any:
-        """Cancel server-side scheduled messages (Telethon raw API)."""
+    async def delete_scheduled_messages(self, entity: Any, message_ids: list[int]) -> ScheduledDeletion:
+        """Cancel server-side scheduled messages and read Telegram's answer (Telethon raw API)."""
         try:
             from telethon.tl.functions.messages import DeleteScheduledMessagesRequest
         except ImportError:
             # Telethon not available (e.g. test env with stub backend).
-            return None
-        return await self._run(
-            "telegram_delete_scheduled_messages",
-            self._client(DeleteScheduledMessagesRequest(peer=entity, id=list(message_ids))),
+            return ScheduledDeletion([], [])
+        return read_scheduled_deletion(
+            await self._run(
+                "telegram_delete_scheduled_messages",
+                self._client(DeleteScheduledMessagesRequest(peer=entity, id=list(message_ids))),
+            )
         )
 
     async def send_reaction(self, entity: Any, message_id: int, emoji: str | None) -> Any:

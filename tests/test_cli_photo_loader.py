@@ -10,6 +10,7 @@ import typer
 
 from tg_agent.database import Database
 from tg_agent.models import Account, PhotoSendMode
+from tg_agent.services.photo_task_service import CancelItemResult
 
 pytestmark = pytest.mark.aiosqlite_serial
 
@@ -1055,7 +1056,9 @@ def test_batch_cancel_action(tmp_path, cli_init_patch, capsys):
         pool.disconnect_all = AsyncMock()
         return MagicMock(), pool
 
-    fake_task, fake_auto = _create_fake_services(task_methods={"cancel_item": AsyncMock(return_value=True)})
+    fake_task, fake_auto = _create_fake_services(
+        task_methods={"cancel_item_result": AsyncMock(return_value=CancelItemResult(True))}
+    )
 
     with (
         cli_init_patch(db, _PHOTO_LOADER_INIT_DB_TARGET),

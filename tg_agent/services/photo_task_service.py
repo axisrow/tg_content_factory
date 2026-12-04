@@ -20,12 +20,26 @@ logger = logging.getLogger(__name__)
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
 
+#: Why a scheduled item is not cancelled: its schedule time passed before the
+#: cancel reached Telegram, and the post went out.
+_PUBLISHED_REASON = "The scheduled time had passed: Telegram published it as message(s) {}. Nothing was deleted."
+
 
 @dataclass(frozen=True)
 class PhotoTarget:
     dialog_id: int
     title: str | None = None
     target_type: str | None = None
+
+
+@dataclass(frozen=True)
+class CancelItemResult:
+    """How a cancel ended: ``cancelled`` only when every scheduled message of
+    the item is confirmed gone; otherwise ``reason`` says what happened
+    instead."""
+
+    cancelled: bool
+    reason: str | None = None
 
 
 class PhotoTaskService:
@@ -466,6 +480,11 @@ class PhotoTaskService:
                 )
 
     async def cancel_item(self, item_id: int) -> bool:
+        """True only when the item is cancelled. :meth:`cancel_item_result`
+        says why it was not."""
+        return (await self.cancel_item_result(item_id)).cancelled
+
+    async def cancel_item_result(self, item_id: int) -> CancelItemResult:
         item = await self._bundle.get_item(item_id)
         # A SCHEDULED item is already queued server-side on Telegram; it MUST be
         # cancelled there too, otherwise the post still goes out at its scheduled
@@ -479,12 +498,13 @@ class PhotoTaskService:
             and item.status == PhotoBatchStatus.SCHEDULED
             and item.telegram_message_ids
         ):
+            scheduled_ids = list(item.telegram_message_ids)
             try:
-                await self._publish.unschedule(
+                deletion = await self._publish.unschedule(
                     phone=item.phone,
                     target_dialog_id=item.target_dialog_id,
                     target_type=item.target_type,
-                    message_ids=item.telegram_message_ids,
+                    message_ids=scheduled_ids,
                 )
             except Exception as exc:
                 logger.warning(
@@ -493,12 +513,45 @@ class PhotoTaskService:
                     item_id,
                     exc_info=True,
                 )
-                await self._bundle.update_item(item_id, error=f"unschedule failed: {error_text(exc)}")
-                return False
+                return await self._keep_scheduled(item_id, f"unschedule failed: {error_text(exc)}")
+            # No exception only says Telegram took the request. Its answer
+            # decides what became of the post (#2076).
+            if deletion.sent:
+                # The scheduled time came first: these are posts now, and
+                # nothing here takes them down. The item is COMPLETED like any
+                # other post that is live (#864) — CANCELLED would tell a caller
+                # it may schedule the photo again, SCHEDULED would keep a cancel
+                # handle that no longer exists.
+                published = list(deletion.sent)
+                reason = _PUBLISHED_REASON.format(published)
+                now = datetime.now(timezone.utc)
+                await self._bundle.update_item(
+                    item_id,
+                    status=PhotoBatchStatus.COMPLETED,
+                    telegram_message_ids=published,
+                    error=reason,
+                    completed_at=now,
+                )
+                if item.batch_id:
+                    await self._sync_batch_status(item.batch_id, last_run_at=now)
+                return CancelItemResult(False, reason)
+            unaccounted = [mid for mid in scheduled_ids if mid not in deletion.removed]
+            if unaccounted:
+                return await self._keep_scheduled(
+                    item_id,
+                    f"Telegram's answer does not confirm that scheduled message(s) {unaccounted} are gone",
+                )
         cancelled = await self._bundle.cancel_item(item_id)
         if cancelled and item is not None and item.batch_id:
             await self._sync_batch_status(item.batch_id, last_run_at=datetime.now(timezone.utc))
-        return cancelled
+        return CancelItemResult(cancelled, None if cancelled else "it is not scheduled or queued")
+
+    async def _keep_scheduled(self, item_id: int, reason: str) -> CancelItemResult:
+        """A SCHEDULED item that was not cancelled keeps its ids as the cancel
+        handle, with ``reason`` on its row."""
+        reason = f"{reason}. The item is still scheduled — retry the cancel."
+        await self._bundle.update_item(item_id, error=reason)
+        return CancelItemResult(False, reason)
 
     async def recover_running(self) -> int:
         return await self._bundle.requeue_running_items_on_startup(datetime.now(timezone.utc))

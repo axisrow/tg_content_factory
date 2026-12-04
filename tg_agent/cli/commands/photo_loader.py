@@ -349,8 +349,11 @@ async def items_impl(config_path: str, *, batch_id: int | None = None, limit: in
 async def batch_cancel_impl(config_path: str, *, item_id: int) -> None:
     """Cancel a photo batch item."""
     async def _body(s: _Services) -> None:
-        if not await s.tasks.cancel_item(item_id):
-            cli_error(f"Photo batch item #{item_id} not cancelled.")
+        result = await s.tasks.cancel_item_result(item_id)
+        if not result.cancelled:
+            # A request Telegram took is not a cancel that happened: the post
+            # may be out already, and the reason says which (#2076).
+            cli_error(f"Photo batch item #{item_id} not cancelled: {result.reason}")
         print("Cancelled")
     await _run_with_services(config_path, _body)
 

@@ -27,6 +27,7 @@ from tg_agent.models import PhotoAutoUploadJob, PhotoBatchStatus, PhotoSendMode
 from tg_agent.services.photo_auto_upload_service import PhotoAutoUploadService
 from tg_agent.services.photo_publish_service import PhotoPublishService
 from tg_agent.services.photo_task_service import PhotoTarget, PhotoTaskService
+from tg_agent.telegram.backends import ScheduledDeletion
 
 _NOW = datetime.now(timezone.utc)
 
@@ -182,7 +183,7 @@ async def test_cancel_scheduled_item_unschedules_on_telegram():
     )
     bundle.update_batch = AsyncMock()
     publish = MagicMock()
-    publish.unschedule = AsyncMock()
+    publish.unschedule = AsyncMock(return_value=ScheduledDeletion([101, 102], []))
 
     svc = PhotoTaskService(bundle, publish)
     result = await svc.cancel_item(5)
@@ -407,7 +408,12 @@ async def test_scheduled_album_keeps_the_cancel_handle(db, tmp_path, real_pool_h
     assert item.error is not None
     assert "partial schedule failure" in item.error
     assert item.id is not None
-    with patch.object(service._publish, "unschedule", new_callable=AsyncMock) as unschedule:
+    with patch.object(
+        service._publish, "unschedule", new_callable=AsyncMock
+    ) as unschedule:
+        # Telegram's answer names every id of the first group and nothing that
+        # went out: a confirmed cancel.
+        unschedule.return_value = ScheduledDeletion(list(range(1010, 1020)), [])
         assert await service.cancel_item(item.id) is True
     assert list(unschedule.await_args.kwargs["message_ids"]) == list(range(1010, 1020))
 
@@ -479,7 +485,7 @@ def _both_boxes(update):
 
 
 async def _scheduled_photo(harness_factory, db, tmp_path, *, answer, ids=(501,)):
-    """``(service, client, item)``: one photo item scheduled through the real
+    """``(service, client, item_id)``: one photo item scheduled through the real
     service stack, over a Telegram that queued its files under ``ids`` and
     answers the cancel request with ``answer``.
 
@@ -507,7 +513,8 @@ async def _scheduled_photo(harness_factory, db, tmp_path, *, answer, ids=(501,))
         schedule_at=datetime.now(timezone.utc) + timedelta(hours=1),
     )
     assert item.telegram_message_ids == list(ids)
-    return service, client, item
+    assert item.id is not None
+    return service, client, item.id
 
 
 async def _cancel_from_cli(service, item_id: int) -> int:
@@ -524,11 +531,11 @@ async def _cancel_from_cli(service, item_id: int) -> int:
     return 0
 
 
-async def _stored(db, item) -> tuple:
-    return (
-        await db.repos.photo_loader.get_item(item.id),
-        await db.repos.photo_loader.get_batch(item.batch_id),
-    )
+async def _stored(db, item_id: int) -> tuple:
+    """``(item, batch)`` as the store holds them now."""
+    row = await db.repos.photo_loader.get_item(item_id)
+    assert row is not None and row.batch_id is not None
+    return row, await db.repos.photo_loader.get_batch(row.batch_id)
 
 
 @pytest.mark.anyio
@@ -542,14 +549,14 @@ async def test_batch_cancel_does_not_report_a_post_that_went_out(
     """#2076: the cancel arrived after the schedule time, and Telegram's answer
     says the photo went out as 901. A request that raised nothing is not a
     cancel that happened: the post is live and stays so."""
-    service, client, item = await _scheduled_photo(real_pool_harness_factory, db, tmp_path, answer=answer)
+    service, client, item_id = await _scheduled_photo(real_pool_harness_factory, db, tmp_path, answer=answer)
 
-    assert await _cancel_from_cli(service, item.id) == 1
+    assert await _cancel_from_cli(service, item_id) == 1
 
     captured = capsys.readouterr()
     assert "Cancelled" not in captured.out
     assert "not cancelled" in captured.err and "901" in captured.err
-    row, batch = await _stored(db, item)
+    row, batch = await _stored(db, item_id)
     assert row.status is PhotoBatchStatus.COMPLETED  # what went out is live (#864)
     assert row.telegram_message_ids == [901]
     assert row.error is not None and "901" in row.error
@@ -565,11 +572,11 @@ async def test_cancel_item_answers_false_when_the_post_went_out(db, tmp_path, re
         update=types.UpdateDeleteScheduledMessages(peer=_PEER, messages=[501], sent_messages=[901]),
         date=_ANSWER_DATE,
     )
-    service, _client, item = await _scheduled_photo(real_pool_harness_factory, db, tmp_path, answer=answer)
+    service, _client, item_id = await _scheduled_photo(real_pool_harness_factory, db, tmp_path, answer=answer)
 
-    assert await service.cancel_item(item.id) is False
+    assert await service.cancel_item(item_id) is False
 
-    row, _batch = await _stored(db, item)
+    row, _batch = await _stored(db, item_id)
     assert row.status is PhotoBatchStatus.COMPLETED
 
 
@@ -583,12 +590,12 @@ async def test_batch_cancel_is_confirmed_by_the_answer(
 ):
     """Control: the answer names the scheduled id and nothing that went out —
     the one case that prints Cancelled."""
-    service, client, item = await _scheduled_photo(real_pool_harness_factory, db, tmp_path, answer=answer)
+    service, client, item_id = await _scheduled_photo(real_pool_harness_factory, db, tmp_path, answer=answer)
 
-    assert await _cancel_from_cli(service, item.id) == 0
+    assert await _cancel_from_cli(service, item_id) == 0
 
     assert "Cancelled" in capsys.readouterr().out
-    row, batch = await _stored(db, item)
+    row, batch = await _stored(db, item_id)
     assert row.status is PhotoBatchStatus.CANCELLED
     assert batch.status is PhotoBatchStatus.CANCELLED
     client.invoke.assert_awaited_once()
@@ -608,14 +615,14 @@ async def test_batch_cancel_is_not_confirmed_by_an_answer_that_says_nothing(
     """#2076: the server took the request and said nothing about the message.
     That is not a confirmation: the item keeps its cancel handle and the
     cancel can be retried."""
-    service, _client, item = await _scheduled_photo(real_pool_harness_factory, db, tmp_path, answer=answer)
+    service, _client, item_id = await _scheduled_photo(real_pool_harness_factory, db, tmp_path, answer=answer)
 
-    assert await _cancel_from_cli(service, item.id) == 1
+    assert await _cancel_from_cli(service, item_id) == 1
 
     captured = capsys.readouterr()
     assert "Cancelled" not in captured.out
     assert "not cancelled" in captured.err
-    row, batch = await _stored(db, item)
+    row, batch = await _stored(db, item_id)
     assert row.status is PhotoBatchStatus.SCHEDULED
     assert row.telegram_message_ids == [501]
     assert row.error is not None and "501" in row.error
@@ -630,13 +637,14 @@ async def test_batch_cancel_is_not_confirmed_while_a_scheduled_id_is_unaccounted
     alone. Nothing says 502 is gone."""
     update = types.UpdateDeleteScheduledMessages(peer=_PEER, messages=[501], sent_messages=[])
     answer = types.UpdateShort(update=update, date=_ANSWER_DATE)
-    service, _client, item = await _scheduled_photo(
+    service, _client, item_id = await _scheduled_photo(
         real_pool_harness_factory, db, tmp_path, answer=answer, ids=(501, 502)
     )
 
-    assert await _cancel_from_cli(service, item.id) == 1
+    assert await _cancel_from_cli(service, item_id) == 1
 
-    row, _batch = await _stored(db, item)
+    row, _batch = await _stored(db, item_id)
     assert row.status is PhotoBatchStatus.SCHEDULED
     assert row.telegram_message_ids == [501, 502]
-    assert row.error is not None and "502" in row.error
+    # The reason names the id nothing was said about, and only that one.
+    assert row.error is not None and "502" in row.error and "501" not in row.error

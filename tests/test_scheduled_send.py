@@ -27,6 +27,7 @@ from tg_agent.services.photo_task_service import PhotoTarget, PhotoTaskService
 from tg_agent.telegram import backends
 from tg_agent.telegram.backends import (
     MIN_SCHEDULE_LEAD_SEC,
+    ScheduledDeletion,
     ScheduleLeadTooShortError,
     SchedulePublishedImmediatelyError,
     TelegramTransportSession,
@@ -388,6 +389,9 @@ async def test_live_ids_never_become_the_cancel_handle_of_a_partial_schedule(
     assert await _registry(db) == [901]
     assert item.id is not None
     with patch.object(service._publish, "unschedule", new_callable=AsyncMock) as unschedule:
+        # Telegram's answer names the queued id and nothing that went out: a
+        # confirmed cancel (#2076).
+        unschedule.return_value = ScheduledDeletion([501], {})
         assert await service.cancel_item(item.id) is True
     assert unschedule.await_args is not None
     assert list(unschedule.await_args.kwargs["message_ids"]) == [501]
