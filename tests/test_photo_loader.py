@@ -152,13 +152,16 @@ async def test_photo_task_schedule_send_passes_schedule(db, tmp_path, real_pool_
     image = tmp_path / "one.jpg"
     image.write_bytes(b"x")
     harness = real_pool_harness_factory()
-    client = harness.queue_cli_client(
+    # A schedule runs Telethon's ``send_file`` with a stand-in for the client
+    # (#2077): what it was given is read off the side effect, not the mock.
+    seen: list[dict] = []
+    harness.queue_cli_client(
         phone="+7000",
         client=FakeCliTelethonClient(
             input_entity_resolver=lambda peer: SimpleNamespace(
                 id=getattr(peer, "channel_id", getattr(peer, "user_id", peer))
             ),
-            send_file_side_effect=lambda *args, **kwargs: SimpleNamespace(id=202),
+            send_file_side_effect=lambda *args, **kwargs: seen.append(kwargs) or SimpleNamespace(id=202),
         ),
     )
     await harness.connect_account("+7000", session_string="s", is_primary=True)
@@ -176,7 +179,7 @@ async def test_photo_task_schedule_send_passes_schedule(db, tmp_path, real_pool_
     )
 
     assert item.status == PhotoBatchStatus.SCHEDULED
-    assert client.send_file.await_args.kwargs["schedule"] == schedule_at
+    assert seen[0]["schedule"] == schedule_at
 
 
 @pytest.mark.anyio

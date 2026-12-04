@@ -35,6 +35,7 @@ from tg_agent.services.channel_service import ChannelService
 from tg_agent.services.photo_auto_upload_service import PhotoAutoUploadService
 from tg_agent.services.photo_publish_service import PhotoPublishService
 from tg_agent.services.photo_task_service import PhotoTarget, PhotoTaskService
+from tg_agent.telegram.backends import SchedulePublishedImmediatelyError
 from tg_agent.utils.errors import error_text
 
 T = TypeVar("T")
@@ -252,14 +253,19 @@ async def schedule_send_impl(
 ) -> None:
     """Schedule a photo send via Telegram."""
     async def _body(s: _Services) -> None:
-        item = await s.tasks.schedule_send(
-            phone=phone,
-            target=await _resolve_target(target, s.pool, phone=phone),
-            file_paths=files,
-            mode=mode,
-            schedule_at=_parse_schedule_at(at),
-            caption=caption,
-        )
+        try:
+            item = await s.tasks.schedule_send(
+                phone=phone,
+                target=await _resolve_target(target, s.pool, phone=phone),
+                file_paths=files,
+                mode=mode,
+                schedule_at=_parse_schedule_at(at),
+                caption=caption,
+            )
+        except SchedulePublishedImmediatelyError as exc:
+            # #2077: Telegram published the photos at once. Nothing is queued to
+            # cancel and nothing is scheduled — a rerun posts the files twice.
+            cli_error(error_text(exc))
         if item.error:
             # Some files are already queued on Telegram: a caller that reruns
             # the whole request schedules them twice. Name what is queued and

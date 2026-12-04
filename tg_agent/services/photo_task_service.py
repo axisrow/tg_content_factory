@@ -12,6 +12,7 @@ import yaml
 from tg_agent.database.bundles import PhotoLoaderBundle
 from tg_agent.models import PhotoBatch, PhotoBatchItem, PhotoBatchStatus, PhotoSendMode
 from tg_agent.services.photo_publish_service import PhotoPublishService
+from tg_agent.telegram.backends import SchedulePublishedImmediatelyError
 from tg_agent.utils.datetime import parse_required_schedule_datetime
 from tg_agent.utils.errors import error_text
 
@@ -264,11 +265,34 @@ class PhotoTaskService:
                 telegram_message_ids=message_ids,
             )
         except Exception as exc:
+            if isinstance(exc, SchedulePublishedImmediatelyError) and not accumulated:
+                # Telegram published every file at once (#2077): nothing is queued to
+                # cancel and nothing is scheduled — the photos are delivered. The
+                # item and the registry say so, and the error names the item: a
+                # caller that reruns the request posts the files a second time.
+                now = datetime.now(timezone.utc)
+                published = SchedulePublishedImmediatelyError(exc.message_ids, item_id=item_id)
+                await self._bundle.update_item(
+                    item_id,
+                    status=PhotoBatchStatus.COMPLETED,
+                    telegram_message_ids=exc.message_ids,
+                    error=error_text(published),
+                    completed_at=now,
+                )
+                await self._bundle.update_batch(
+                    batch_id,
+                    status=PhotoBatchStatus.COMPLETED,
+                    error=error_text(published),
+                    last_run_at=now,
+                )
+                raise published from exc
             if accumulated:
                 # Some files were already scheduled server-side: keep the item
                 # SCHEDULED with their ids so cancel_item can still unschedule
                 # them. Never lose the cancel handle — record the error but leave
                 # the item (and batch) in-flight so the post stays cancellable.
+                # (Files Telegram published at once after these were queued are
+                # named in the error and stay off the item: their ids are live.)
                 #
                 # This is a *partial success*, not a failed operation: do NOT
                 # raise. Raising would make the command dispatcher / CLI / agent
