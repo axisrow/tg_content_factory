@@ -428,10 +428,12 @@ def register(db, client_pool, embedding_service, **kwargs):
             from tg_agent.services.channel_analytics_service import ChannelAnalyticsService
 
             days = int(args.get("days", 30))
+            # The answer follows the row, not its title: a collected channel may
+            # carry none (#2041). A row the store does not know is the miss.
+            if await db.get_channel_by_channel_id(int(channel_id)) is None:
+                return _text_response(f"Канал channel_id={channel_id} не найден.")
             ov = await ChannelAnalyticsService(db).get_channel_overview(int(channel_id), days=days)
-            if ov.title is None and ov.subscriber_count is None:
-                return _text_response(f"Канал channel_id={channel_id} не найден или без данных.")
-            title = ov.title or "(без названия)"
+            title = ov.title or ov.username or "(без названия)"
             lines = [
                 f"Аналитика канала: {title} (channel_id={ov.channel_id}), период {days} дн.",
                 f"- Подписчиков: {ov.subscriber_count if ov.subscriber_count is not None else '—'} "

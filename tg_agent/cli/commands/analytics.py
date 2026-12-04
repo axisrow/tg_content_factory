@@ -306,9 +306,11 @@ async def channel_impl(config_path: str, *, channel_id: int, days: int) -> None:
         from tg_agent.services.channel_analytics_service import ChannelAnalyticsService
 
         svc = ChannelAnalyticsService(db)
-        ov = await svc.get_channel_overview(channel_id, days=days)
-        if ov.title is None:
+        # The report follows the row, not its title: a collected channel may carry
+        # none (#2041). A row the store does not know is the miss (#1951).
+        if await db.get_channel_by_channel_id(channel_id) is None:
             cli_error(f"Channel {channel_id} not found")
+        ov = await svc.get_channel_overview(channel_id, days=days)
         print(f"Channel: {ov.title or ov.username or channel_id}")
         print(f"Username: {ov.username or '-'}")
         print(f"Subscribers: {ov.subscriber_count if ov.subscriber_count is not None else '-'}")
