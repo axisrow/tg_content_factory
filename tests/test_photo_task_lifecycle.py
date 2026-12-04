@@ -1,7 +1,8 @@
 """Tests for photo task cancellation, batch status and per-file progress.
 
 Covers audit #835/3 (cancel a server-scheduled item), #837/11 (batch terminal
-status with CANCELLED), and #835/4 (per-file send progress).
+status with CANCELLED), #835/4 (per-file send progress) and #2076 (what
+Telegram's answer to the cancel says).
 """
 
 from __future__ import annotations
@@ -14,8 +15,13 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import typer
+from telethon import types
+from telethon.extensions import BinaryReader
+from telethon.tl.functions.messages import DeleteScheduledMessagesRequest
 
 from tests.helpers import FakeCliTelethonClient
+from tg_agent.cli.commands import photo_loader
 from tg_agent.database.bundles import PhotoLoaderBundle
 from tg_agent.models import PhotoAutoUploadJob, PhotoBatchStatus, PhotoSendMode
 from tg_agent.services.photo_auto_upload_service import PhotoAutoUploadService
@@ -331,25 +337,31 @@ def _eleven_files_with_the_last_unreadable(folder: Path) -> tuple[list[Path], di
     return files, {"groups": [], "unreadable": str(files[-1])}
 
 
-async def _services_over_album_transport(harness_factory, db, state: dict):
-    """Real task and auto-upload services over the real bundle and the
-    Telethon-like transport."""
-    from telethon import types
-
+async def _services_over_client(harness_factory, db, client: FakeCliTelethonClient):
+    """Real task and auto-upload services over the real bundle and a
+    Telegram-like ``client`` behind ``+7000``."""
     harness = harness_factory()
-    harness.queue_cli_client(
-        phone="+7000",
-        client=FakeCliTelethonClient(
-            # a real TL peer: the registry rows read the chat id off the entity
-            input_entity_resolver=lambda peer: types.PeerChannel(channel_id=1001),
-            send_file_side_effect=_telethon_like_album_transport(state),
-        ),
-    )
+    harness.queue_cli_client(phone="+7000", client=client)
     await harness.add_account("+7000", session_string="s", is_primary=True)
     await harness.initialize_connected_accounts()
     publish = PhotoPublishService(harness.pool, db=db)
     bundle = PhotoLoaderBundle.from_database(db)
     return PhotoTaskService(bundle, publish), PhotoAutoUploadService(bundle, publish)
+
+
+async def _services_over_album_transport(harness_factory, db, state: dict):
+    """The same services over the Telethon-like album transport."""
+    from telethon import types
+
+    return await _services_over_client(
+        harness_factory,
+        db,
+        FakeCliTelethonClient(
+            # a real TL peer: the registry rows read the chat id off the entity
+            input_entity_resolver=lambda peer: types.PeerChannel(channel_id=1001),
+            send_file_side_effect=_telethon_like_album_transport(state),
+        ),
+    )
 
 
 @pytest.mark.anyio
@@ -449,3 +461,182 @@ async def test_long_album_goes_out_in_groups_with_the_caption_on_the_first(db, t
 
     assert item.telegram_message_ids == list(range(1010, 1022))
     assert [(len(group), caption) for group, caption in state["groups"]] == [(10, "cap"), (2, None)]
+
+
+# ── #2076: Telegram's answer decides whether a cancel happened ────────────────
+
+_ANSWER_DATE = datetime(2026, 10, 29, tzinfo=timezone.utc)
+_PEER = types.PeerChannel(channel_id=1001)
+
+
+def _both_boxes(update):
+    """The two ways Telegram boxes an update in an RPC answer: ``updates``
+    carries it in ``updates``, ``updateShort`` in ``update``."""
+    return [
+        pytest.param(types.Updates(updates=[update], users=[], chats=[], date=_ANSWER_DATE, seq=0), id="updates"),
+        pytest.param(types.UpdateShort(update=update, date=_ANSWER_DATE), id="updateShort"),
+    ]
+
+
+async def _scheduled_photo(harness_factory, db, tmp_path, *, answer, ids=(501,)):
+    """``(service, client, item)``: one photo item scheduled through the real
+    service stack, over a Telegram that queued its files under ``ids`` and
+    answers the cancel request with ``answer``.
+
+    The answer is handed back the way Telethon's sender hands over an RPC
+    result: serialized, then read by the request itself.
+    """
+    queued = iter(ids)
+
+    def _invoke(request):
+        assert isinstance(request, DeleteScheduledMessagesRequest), type(request)
+        with BinaryReader(bytes(answer)) as reader:
+            return request.read_result(reader)
+
+    client = FakeCliTelethonClient(
+        input_entity_resolver=lambda peer: types.PeerChannel(channel_id=1001),
+        send_file_side_effect=lambda *args, **kwargs: SimpleNamespace(id=next(queued)),
+        invoke_side_effect=_invoke,
+    )
+    service, _auto = await _services_over_client(harness_factory, db, client)
+    item = await service.schedule_send(
+        phone="+7000",
+        target=PhotoTarget(dialog_id=-1001),
+        file_paths=[str(path) for path in _album_files(tmp_path, len(ids))],
+        mode=PhotoSendMode.SEPARATE,
+        schedule_at=datetime.now(timezone.utc) + timedelta(hours=1),
+    )
+    assert item.telegram_message_ids == list(ids)
+    return service, client, item
+
+
+async def _cancel_from_cli(service, item_id: int) -> int:
+    """Exit code of the real ``photo-loader batch-cancel`` body run over
+    ``service``."""
+    async def _run(_config_path, body):
+        await body(SimpleNamespace(tasks=service))
+
+    with patch.object(photo_loader, "_run_with_services", _run):
+        try:
+            await photo_loader.batch_cancel_impl("config.yaml", item_id=item_id)
+        except typer.Exit as exc:
+            return exc.exit_code
+    return 0
+
+
+async def _stored(db, item) -> tuple:
+    return (
+        await db.repos.photo_loader.get_item(item.id),
+        await db.repos.photo_loader.get_batch(item.batch_id),
+    )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "answer",
+    _both_boxes(types.UpdateDeleteScheduledMessages(peer=_PEER, messages=[501], sent_messages=[901])),
+)
+async def test_batch_cancel_does_not_report_a_post_that_went_out(
+    db, tmp_path, real_pool_harness_factory, capsys, answer
+):
+    """#2076: the cancel arrived after the schedule time, and Telegram's answer
+    says the photo went out as 901. A request that raised nothing is not a
+    cancel that happened: the post is live and stays so."""
+    service, client, item = await _scheduled_photo(real_pool_harness_factory, db, tmp_path, answer=answer)
+
+    assert await _cancel_from_cli(service, item.id) == 1
+
+    captured = capsys.readouterr()
+    assert "Cancelled" not in captured.out
+    assert "not cancelled" in captured.err and "901" in captured.err
+    row, batch = await _stored(db, item)
+    assert row.status is PhotoBatchStatus.COMPLETED  # what went out is live (#864)
+    assert row.telegram_message_ids == [901]
+    assert row.error is not None and "901" in row.error
+    assert batch.status is PhotoBatchStatus.COMPLETED
+    client.invoke.assert_awaited_once()
+    client.delete_messages.assert_not_awaited()  # what is out is not taken down
+
+
+@pytest.mark.anyio
+async def test_cancel_item_answers_false_when_the_post_went_out(db, tmp_path, real_pool_harness_factory):
+    """#2076: the agent tool and the web panel read ``cancel_item`` as a bool."""
+    answer = types.UpdateShort(
+        update=types.UpdateDeleteScheduledMessages(peer=_PEER, messages=[501], sent_messages=[901]),
+        date=_ANSWER_DATE,
+    )
+    service, _client, item = await _scheduled_photo(real_pool_harness_factory, db, tmp_path, answer=answer)
+
+    assert await service.cancel_item(item.id) is False
+
+    row, _batch = await _stored(db, item)
+    assert row.status is PhotoBatchStatus.COMPLETED
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "answer",
+    _both_boxes(types.UpdateDeleteScheduledMessages(peer=_PEER, messages=[501], sent_messages=[])),
+)
+async def test_batch_cancel_is_confirmed_by_the_answer(
+    db, tmp_path, real_pool_harness_factory, capsys, answer
+):
+    """Control: the answer names the scheduled id and nothing that went out —
+    the one case that prints Cancelled."""
+    service, client, item = await _scheduled_photo(real_pool_harness_factory, db, tmp_path, answer=answer)
+
+    assert await _cancel_from_cli(service, item.id) == 0
+
+    assert "Cancelled" in capsys.readouterr().out
+    row, batch = await _stored(db, item)
+    assert row.status is PhotoBatchStatus.CANCELLED
+    assert batch.status is PhotoBatchStatus.CANCELLED
+    client.invoke.assert_awaited_once()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "answer",
+    [
+        pytest.param(types.Updates(updates=[], users=[], chats=[], date=_ANSWER_DATE, seq=0), id="no-update"),
+        pytest.param(types.UpdatesTooLong(), id="updatesTooLong"),
+    ],
+)
+async def test_batch_cancel_is_not_confirmed_by_an_answer_that_says_nothing(
+    db, tmp_path, real_pool_harness_factory, capsys, answer
+):
+    """#2076: the server took the request and said nothing about the message.
+    That is not a confirmation: the item keeps its cancel handle and the
+    cancel can be retried."""
+    service, _client, item = await _scheduled_photo(real_pool_harness_factory, db, tmp_path, answer=answer)
+
+    assert await _cancel_from_cli(service, item.id) == 1
+
+    captured = capsys.readouterr()
+    assert "Cancelled" not in captured.out
+    assert "not cancelled" in captured.err
+    row, batch = await _stored(db, item)
+    assert row.status is PhotoBatchStatus.SCHEDULED
+    assert row.telegram_message_ids == [501]
+    assert row.error is not None and "501" in row.error
+    assert batch.status is PhotoBatchStatus.SCHEDULED
+
+
+@pytest.mark.anyio
+async def test_batch_cancel_is_not_confirmed_while_a_scheduled_id_is_unaccounted_for(
+    db, tmp_path, real_pool_harness_factory
+):
+    """#2076: two photos are queued, as 501 and 502; the answer names 501
+    alone. Nothing says 502 is gone."""
+    update = types.UpdateDeleteScheduledMessages(peer=_PEER, messages=[501], sent_messages=[])
+    answer = types.UpdateShort(update=update, date=_ANSWER_DATE)
+    service, _client, item = await _scheduled_photo(
+        real_pool_harness_factory, db, tmp_path, answer=answer, ids=(501, 502)
+    )
+
+    assert await _cancel_from_cli(service, item.id) == 1
+
+    row, _batch = await _stored(db, item)
+    assert row.status is PhotoBatchStatus.SCHEDULED
+    assert row.telegram_message_ids == [501, 502]
+    assert row.error is not None and "502" in row.error
