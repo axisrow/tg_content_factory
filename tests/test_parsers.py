@@ -198,6 +198,7 @@ class TestParseFile:
 
         wb = openpyxl.Workbook()
         ws = wb.active
+        assert ws is not None
         for row in data:
             ws.append(row)
         buf = io.BytesIO()
@@ -248,6 +249,7 @@ class TestParseFile:
 
         wb = openpyxl.Workbook()
         ws1 = wb.active
+        assert ws1 is not None
         ws1.append(["@chan1"])
         ws2 = wb.create_sheet("Sheet2")
         ws2.append(["https://t.me/chan2"])
