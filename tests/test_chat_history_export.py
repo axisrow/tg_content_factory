@@ -4,7 +4,9 @@ The export walks a chat's history newest→oldest in pages over the existing
 ``read_history`` action (works both for the native pool and the gateway's
 RemoteActionService — no new Telegram RPC surface), keeps one JSON file with
 a ``chats`` map keyed by the marked dialog id, and can resume: chats already
-present in the file are skipped on a re-run.
+present in the file are skipped on a re-run. A numeric id is recognized from
+the file alone, so the skip costs no read (#2081); each checkpoint lands whole
+or not at all (#2073).
 """
 
 from __future__ import annotations
@@ -13,7 +15,9 @@ import json
 from datetime import datetime, timezone
 
 import pytest
+from telethon.errors import FloodWaitError
 
+from tests.export_helpers import disk_full
 from tg_agent.models import DialogMessage, MessagesResult
 from tg_agent.services.chat_history_export import (
     export_chat_history,
@@ -47,16 +51,25 @@ class FakeActions:
     """
 
     def __init__(
-        self, messages_by_chat: dict[int, list[DialogMessage]], *, chronological: bool = True
+        self,
+        messages_by_chat: dict[int, list[DialogMessage]],
+        *,
+        chronological: bool = True,
+        refuse: set[str] | None = None,
     ):
         self._store = messages_by_chat
         self._chronological = chronological
+        # Identifiers whose every read ends in a flood wait; the test keeps the
+        # set and changes it between runs.
+        self.refuse = refuse if refuse is not None else set()
         self.calls: list[dict] = []
 
     async def read_history(self, *, phone, chat_id, limit=50, offset_id=0):
         self.calls.append(
             {"chat_id": chat_id, "limit": limit, "offset_id": offset_id}
         )
+        if chat_id in self.refuse:
+            raise FloodWaitError(request=None, capture=68)
         dialog_id = self.resolve[chat_id]
         messages = self._store.get(dialog_id, [])
         page = [m for m in messages if m.id < offset_id] if offset_id else list(messages)
@@ -68,8 +81,8 @@ class FakeActions:
     resolve: dict = {}
 
 
-def _fake_actions(messages_by_chat, resolve=None, *, chronological=True):
-    actions = FakeActions(messages_by_chat, chronological=chronological)
+def _fake_actions(messages_by_chat, resolve=None, *, chronological=True, refuse=None):
+    actions = FakeActions(messages_by_chat, chronological=chronological, refuse=refuse)
     actions.resolve = resolve or {
         f"chat-{k}": k for k in messages_by_chat
     }
@@ -189,19 +202,100 @@ async def test_export_resume_skips_already_exported_chats(tmp_path):
     assert data["chats"]["1005"]["messages_exported"] == 1
 
 
+# Three channels, asked for by the id Telethon marks a channel with: -100<bare>.
+_MARKED: tuple[str, ...] = ("-1001000009001", "-1001000009002", "-1001000009003")
+
+
+def _channel_actions(refuse=None):
+    """FakeActions serving the three channels, one message each."""
+    return _fake_actions(
+        {int(marked): [_msg(n, dialog_id=int(marked))] for n, marked in enumerate(_MARKED, 1)},
+        resolve={marked: int(marked) for marked in _MARKED},
+        refuse=refuse,
+    )
+
+
+@pytest.mark.parametrize(
+    ("identifier", "key"),
+    [
+        ("1000009001", "-1001000009001"),
+        ("-1001000009001", "-1001000009001"),
+        ("9001", "9001"),
+        ("-9001", "-9001"),
+    ],
+    ids=["bare-channel-id", "marked-channel-id", "user-id", "small-group-id"],
+)
+async def test_export_resume_knows_a_numeric_id_from_the_file(tmp_path, identifier, key):
+    """#2081: the file is keyed by the marked id the read answered. A numeric
+    id is matched against it offline, in every form the pool resolves it to —
+    a channel (``-100<bare>``), a user (``<bare>``), a small group
+    (``-<bare>``) — and the skip costs no read."""
+    out = tmp_path / "prior.json"
+    prior = {
+        "chats": {
+            key: {
+                "chat_id": int(key), "chat_title": identifier,
+                "messages_exported": 0, "messages": [],
+            }
+        }
+    }
+    out.write_text(json.dumps(prior), encoding="utf-8")
+    actions = _fake_actions({int(key): []}, resolve={identifier: int(key)})
+
+    report = await export_chat_history(
+        actions, phone="+7000", chat_identifiers=[identifier], output_path=out
+    )
+
+    assert (report.chats_processed, report.chats_skipped) == (0, 1)
+    assert actions.calls == []
+    assert json.loads(out.read_text(encoding="utf-8")) == prior
+
+
+@pytest.mark.parametrize("unreadable", [(), (_MARKED[0],)], ids=["intact", "first-chat-unreadable"])
+async def test_export_resume_reads_only_the_chats_the_file_lacks(tmp_path, unreadable):
+    """#2081: a run stopped at its third chat by a flood wait is resumed with
+    one page, for the chat that is missing. The two chats in the file cost no
+    read — nor does the first one once it has become unreadable, which used to
+    stop the resume before the third chat. A resume of the finished file reads
+    nothing."""
+    refuse = {_MARKED[2]}
+    actions = _channel_actions(refuse)
+    chats = list(_MARKED)
+    out = tmp_path / "resume.json"
+
+    with pytest.raises(FloodWaitError):
+        await export_chat_history(actions, phone="+7000", chat_identifiers=chats, output_path=out)
+    actions.calls.clear()
+    refuse.discard(_MARKED[2])
+    refuse.update(unreadable)
+
+    report = await export_chat_history(actions, phone="+7000", chat_identifiers=chats, output_path=out)
+
+    assert (report.chats_processed, report.chats_skipped) == (1, 2)
+    assert [call["chat_id"] for call in actions.calls] == [_MARKED[2]]
+    assert set(json.loads(out.read_text(encoding="utf-8"))["chats"]) == set(chats)
+
+    actions.calls.clear()
+    report = await export_chat_history(actions, phone="+7000", chat_identifiers=chats, output_path=out)
+
+    assert (report.chats_processed, report.chats_skipped) == (0, 3)
+    assert actions.calls == []
+
+
 async def test_export_no_resume_reexports(tmp_path):
-    actions = _fake_actions({1006: [_msg(1, dialog_id=1006)]})
+    """With resume off nothing is skipped: a chat the file holds, and the same
+    numeric id listed twice in one run, are each read again."""
+    actions = _channel_actions()
     out = tmp_path / "fresh.json"
 
-    await export_chat_history(
-        actions, phone="+7000", chat_identifiers=["chat-1006"], output_path=out
-    )
+    await export_chat_history(actions, phone="+7000", chat_identifiers=list(_MARKED[:1]), output_path=out)
+    actions.calls.clear()
     report = await export_chat_history(
-        actions, phone="+7000", chat_identifiers=["chat-1006"], output_path=out, resume=False
+        actions, phone="+7000", chat_identifiers=list(_MARKED[:1] * 2), output_path=out, resume=False
     )
 
-    assert report.chats_processed == 1
-    assert report.chats_skipped == 0
+    assert (report.chats_processed, report.chats_skipped) == (2, 0)
+    assert len(actions.calls) == 2
 
 
 async def test_export_empty_chat_writes_empty_list(tmp_path):
@@ -251,6 +345,30 @@ async def test_export_persists_each_chat_incrementally(tmp_path):
     assert "2001" in data["chats"]
     assert data["chats"]["2001"]["messages_exported"] == 2
     assert "2002" not in data["chats"]
+
+
+async def test_export_failed_write_keeps_the_last_checkpoint(tmp_path):
+    """#2073: the disk refuses the checkpoint that adds the second chat. The
+    one before it stays whole, no temporary file is left, and the resume reads
+    only the chat that is missing."""
+    actions = _channel_actions()
+    chats = list(_MARKED[:2])
+    out = tmp_path / "checkpoint.json"
+
+    await export_chat_history(actions, phone="+7000", chat_identifiers=chats[:1], output_path=out)
+    actions.calls.clear()
+    with disk_full(tmp_path), pytest.raises(OSError, match="File too large"):
+        await export_chat_history(actions, phone="+7000", chat_identifiers=chats, output_path=out)
+
+    assert set(json.loads(out.read_text(encoding="utf-8"))["chats"]) == set(chats[:1])
+    assert [path.name for path in tmp_path.iterdir()] == ["checkpoint.json"]
+
+    actions.calls.clear()
+    report = await export_chat_history(actions, phone="+7000", chat_identifiers=chats, output_path=out)
+
+    assert (report.chats_processed, report.chats_skipped) == (1, 1)
+    assert [call["chat_id"] for call in actions.calls] == [chats[1]]
+    assert set(json.loads(out.read_text(encoding="utf-8"))["chats"]) == set(chats)
 
 
 async def test_export_multiple_chats_and_subdir_output(tmp_path):

@@ -59,5 +59,10 @@ def disk_full(under: Path, *names: str) -> Iterator[None]:
             return _DiskFullHandle(handle)
         return handle
 
-    with patch("builtins.open", full_disk_open):
+    # pathlib writes through ``io.open``, which the ``builtins.open`` name does
+    # not cover on Python 3.11–3.13: both names get the same stand-in.
+    with (
+        patch("builtins.open", full_disk_open),
+        patch("io.open", full_disk_open),
+    ):
         yield
