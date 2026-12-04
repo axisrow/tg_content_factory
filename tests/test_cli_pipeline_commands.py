@@ -782,6 +782,42 @@ class TestPipelineRejectRW:
         assert f"Rejected run id={run_id}" in capsys.readouterr().out
 
 
+class TestPipelineModerationOfAPublishedRun:
+    """#2024: the single commands answer like the bulk ones for a run that is publishing/published."""
+
+    @pytest.mark.parametrize("status", ["publishing", "published"])
+    @pytest.mark.parametrize("action", ["approve", "reject"])
+    def test_refused_and_not_reported_done(self, tmp_path, cli_init_patch, capsys, action, status):
+        db_path = _empty_db_path(tmp_path, f"pipeline_{action}_{status}.db")
+        pid = _seed_minimal_pipeline(db_path)
+        run_id = _seed_generation_run(db_path, pid)
+        _set_run_moderation(db_path, run_id, status)
+
+        with pytest.raises(typer.Exit) as excinfo:
+            _pipeline_cli_run(db_path, cli_init_patch, _pipeline_ns(action, run_id=run_id))
+        captured = capsys.readouterr()
+
+        assert excinfo.value.exit_code == 1
+        assert f"Run id={run_id} is publishing/published" in captured.err
+        assert "Approved run" not in captured.out
+        assert "Rejected run" not in captured.out
+        assert _read_run_moderation(db_path, run_id) == status
+
+    def test_a_run_nothing_was_sent_for_is_decided_again(self, tmp_path, cli_init_patch, capsys):
+        """Control: a rejected draft can still be approved; only the publish states are final."""
+        db_path = _empty_db_path(tmp_path, "pipeline_redecided.db")
+        pid = _seed_minimal_pipeline(db_path)
+        run_id = _seed_generation_run(db_path, pid)
+
+        _pipeline_cli_run(db_path, cli_init_patch, _pipeline_ns("reject", run_id=run_id))
+        _pipeline_cli_run(db_path, cli_init_patch, _pipeline_ns("approve", run_id=run_id))
+
+        out = capsys.readouterr().out
+        assert f"Rejected run id={run_id}" in out
+        assert f"Approved run id={run_id}" in out
+        assert _read_run_moderation(db_path, run_id) == "approved"
+
+
 class TestPipelineRefinementStepsRW:
     def test_set_steps_persists_json(self, tmp_path, cli_init_patch, capsys):
         db_path = _empty_db_path(tmp_path, "pipeline_refine.db")
@@ -1289,6 +1325,41 @@ class TestPipelineExportRW:
         assert out_file.exists()
         assert json.loads(out_file.read_text(encoding="utf-8"))["name"] == "Exp"
         assert f"Exported pipeline id={pid}" in capsys.readouterr().out
+
+    def test_export_names_the_account_and_the_import_restores_it(self, tmp_path, cli_init_patch, capsys):
+        """#2032: a backup of a pipeline carries the account chosen for it; the copy keeps it."""
+        db_path = _empty_db_path(tmp_path, "pipeline_export_account.db")
+        source_path = tmp_path / "source.json"
+        source_path.write_text(
+            json.dumps(
+                {
+                    "name": "WithAccount",
+                    "prompt_template": "from file",
+                    "source_ids": [],
+                    "target_refs": [],
+                    "account_phone": "+70000000001",
+                    "generate_interval_minutes": 17,
+                }
+            ),
+            encoding="utf-8",
+        )
+        _pipeline_cli_run(db_path, cli_init_patch, _pipeline_ns("import", file=str(source_path), name=None))
+        assert _read_pipeline_row(db_path, 1)["account_phone"] == "+70000000001"
+
+        out_file = tmp_path / "exported.json"
+        _pipeline_cli_run(
+            db_path, cli_init_patch, _pipeline_ns("export", id=1, output=str(out_file), force=False)
+        )
+        assert json.loads(out_file.read_text(encoding="utf-8"))["account_phone"] == "+70000000001"
+
+        _pipeline_cli_run(db_path, cli_init_patch, _pipeline_ns("import", file=str(out_file), name="Restored"))
+        row = _read_pipeline_row(db_path, 2)
+        assert (row["name"], row["account_phone"], row["generate_interval_minutes"]) == (
+            "Restored",
+            "+70000000001",
+            17,
+        )
+        assert "Imported pipeline" in capsys.readouterr().out
 
     def test_export_refuses_overwrite_without_force(self, tmp_path, cli_init_patch, capsys):
         db_path = _empty_db_path(tmp_path, "pipeline_export_noforce.db")
@@ -1816,3 +1887,52 @@ class TestPipelineVariantsCommands:
         # generated_text untouched by the failed selection.
         _, generated = _read_run_status(db_path, run_id)
         assert generated == "base"
+
+    def test_select_variant_after_publish_keeps_the_sent_text_in_the_view(self, tmp_path, cli_init_patch, capsys):
+        """#2023: a published run keeps showing the text that went out."""
+        db_path = _empty_db_path(tmp_path, "pipeline_variants_published.db")
+        pid = _seed_minimal_pipeline(db_path)
+        run_id = _seed_run_with_variants(db_path, pid, ["SENT TEXT ALPHA", "OTHER TEXT BETA"])
+        _set_run_moderation(db_path, run_id, "published")
+
+        with pytest.raises(typer.Exit) as excinfo:
+            _pipeline_cli_run(
+                db_path, cli_init_patch, _ns(pipeline_action="select-variant", run_id=run_id, index=1)
+            )
+        captured = capsys.readouterr()
+        assert excinfo.value.exit_code == 1
+        assert f"Run id={run_id} is publishing/published" in captured.err
+        assert "Selected variant" not in captured.out
+
+        _pipeline_cli_run(db_path, cli_init_patch, _ns(pipeline_action="moderation-view", run_id=run_id))
+        view = capsys.readouterr().out
+        assert "Moderation: published" in view
+        assert "SENT TEXT ALPHA" in view
+        assert "OTHER TEXT BETA" not in view
+
+    def test_auto_select_after_publish_is_refused(self, tmp_path, cli_init_patch, capsys):
+        """#2023: the automatic choice is refused the same way — a CLI error, exit 1, no traceback."""
+        db_path = _empty_db_path(tmp_path, "pipeline_auto_select_published.db")
+        pid = _seed_minimal_pipeline(db_path)
+        run_id = _seed_run_with_variants(db_path, pid, ["SENT TEXT ALPHA", "OTHER TEXT BETA"])
+        _set_run_moderation(db_path, run_id, "published")
+
+        # No provider is contacted: the registry is a double that scores nothing.
+        provider = MagicMock()
+        provider.get_provider_callable = MagicMock(return_value=AsyncMock())
+        with (
+            patch(
+                "tg_agent.services.provider_service.build_provider_service",
+                AsyncMock(return_value=provider),
+            ),
+            pytest.raises(typer.Exit) as excinfo,
+        ):
+            _pipeline_cli_run(db_path, cli_init_patch, _ns(pipeline_action="auto-select", run_id=run_id))
+        captured = capsys.readouterr()
+
+        assert excinfo.value.exit_code == 1
+        assert f"Run id={run_id} is publishing/published" in captured.err
+        assert "Auto-selected" not in captured.out
+        assert _read_run_status(db_path, run_id) == ("completed", "SENT TEXT ALPHA")
+        _, selected = _read_run_variants(db_path, run_id)
+        assert selected is None

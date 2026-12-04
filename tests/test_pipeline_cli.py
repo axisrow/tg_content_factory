@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import re
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -11,6 +12,7 @@ from tg_agent.database import Database
 from tg_agent.models import (
     Account,
     Channel,
+    CollectionTaskType,
     ContentPipeline,
     GenerationRun,
     PipelineEdge,
@@ -19,9 +21,11 @@ from tg_agent.models import (
     PipelineNode,
     PipelineNodeType,
     PipelinePublishMode,
+    PipelineRunTaskPayload,
     PipelineTarget,
 )
 from tg_agent.services.publish_service import PublishResult
+from tg_agent.services.task_enqueuer import TaskEnqueuer
 
 pytestmark = pytest.mark.aiosqlite_serial
 
@@ -1847,55 +1851,139 @@ def test_pipeline_add_inactive_flag(tmp_path, cli_init_patch, capsys):
 # ---------------------------------------------------------------------------
 
 
-def test_pipeline_add_run_after(tmp_path, cli_init_patch, capsys):
-    """--run-after enqueues a pipeline run immediately after creation."""
+def _run_after_add_ns(**overrides) -> argparse.Namespace:
+    """`pipeline add` of a legacy pipeline; `run_after` is off unless overridden."""
+    values = {
+        "pipeline_action": "add",
+        "name": "RunAfterPipeline",
+        "prompt_template": "Summarize {source_messages}",
+        "source": [1001],
+        "target": ["+100|77"],
+        "llm_model": None,
+        "image_model": None,
+        "publish_mode": "moderated",
+        "generation_backend": "chain",
+        "interval": 60,
+        "inactive": False,
+        "node_specs": None,
+        "edge": None,
+        "node_configs": None,
+        "run_after": False,
+        "since_value": 24,
+        "since_unit": "h",
+    }
+    values.update(overrides)
+    return _ns(**values)
+
+
+def _first_added_pipeline_id(out: str) -> int:
+    """The id of the first pipeline the add commands printed on stdout."""
+    match = re.search(r"Added pipeline id=(\d+)", out)
+    assert match is not None, out
+    return int(match.group(1))
+
+
+def _pipeline_run_tasks(db_path: str) -> list[tuple[str, PipelineRunTaskPayload]]:
+    """(status, payload) of every queued pipeline_run task, read through a fresh connection."""
+    verify_db = Database(db_path, session_encryption_secret="test-session-encryption-key")
+    asyncio.run(verify_db.initialize())
+    try:
+        tasks = asyncio.run(verify_db.repos.tasks.get_collection_tasks(limit=50))
+    finally:
+        asyncio.run(verify_db.close())
+    runs: list[tuple[str, PipelineRunTaskPayload]] = []
+    for task in tasks:
+        if task.task_type == CollectionTaskType.PIPELINE_RUN:
+            assert isinstance(task.payload, PipelineRunTaskPayload)
+            runs.append((task.status, task.payload))
+    return runs
+
+
+def test_pipeline_add_run_after_queues_exactly_one_run(tmp_path, cli_init_patch, capsys):
+    """--run-after creates the pipeline and queues exactly one pipeline_run task (#2034).
+
+    The real TaskEnqueuer: the double the old test put in its place accepted a
+    constructor call the real one refuses, so a crash after the row was written
+    stayed unseen. Control: the same add without the flag queues nothing.
+    """
     db_path = str(tmp_path / "cli_pipeline_add_run_after.db")
     db = Database(db_path, session_encryption_secret="test-session-encryption-key")
     asyncio.run(db.initialize())
     _add_pipeline_prereqs(db)
 
-    enqueued = {}
-
-    async def fake_enqueue(pipeline_id, since_hours=24):
-        enqueued["pipeline_id"] = pipeline_id
-        enqueued["since_hours"] = since_hours
-
-    with (
-        cli_init_patch(db, *_PIPELINE_INIT_DB_TARGETS),
-        patch("tg_agent.services.task_enqueuer.TaskEnqueuer") as mock_enqueuer,
-    ):
-        mock_enqueuer.return_value.enqueue_pipeline_run = fake_enqueue
-
+    with cli_init_patch(db, *_PIPELINE_INIT_DB_TARGETS):
         from tg_agent.cli.commands.pipeline import run
 
-        run(
-            _ns(
-                pipeline_action="add",
-                name="RunAfterPipeline",
-                prompt_template="Summarize {source_messages}",
-                source=[1001],
-                target=["+100|77"],
-                llm_model=None,
-                image_model=None,
-                publish_mode="moderated",
-                generation_backend="chain",
-                interval=60,
-                inactive=False,
-                node_specs=None,
-                edge=None,
-                node_configs=None,
-                run_after=True,
-                since_value=12,
-                since_unit="h",
-            )
-        )
+        run(_run_after_add_ns(run_after=True, since_value=12, since_unit="h"))
+        run(_run_after_add_ns(name="PlainPipeline"))
 
     asyncio.run(db.close())
     out = capsys.readouterr().out
-    assert "Added pipeline id=" in out
-    assert "Enqueued pipeline run" in out
-    assert enqueued.get("pipeline_id") is not None
-    assert enqueued["since_hours"] == 12
+    run_after_id = _first_added_pipeline_id(out)
+    assert out.count("Added pipeline id=") == 2
+    assert out.count("Enqueued pipeline run") == 1
+    assert "Enqueued pipeline run (since=12h)" in out
+
+    tasks = _pipeline_run_tasks(db_path)
+    assert len(tasks) == 1
+    status, payload = tasks[0]
+    assert status == "pending"
+    assert payload.pipeline_id == run_after_id
+    assert (payload.dry_run, payload.since_hours) == (False, 12.0)
+
+
+def test_pipeline_add_run_after_enqueue_failure_names_the_added_pipeline(tmp_path, cli_init_patch, capsys):
+    """A run that could not be queued fails the command and says what stayed (#2034).
+
+    The pipeline row is committed before its run is queued: the output names it,
+    so a repeat of the command does not leave a second pipeline behind.
+    """
+    db_path = str(tmp_path / "cli_pipeline_add_run_after_failed.db")
+    db = Database(db_path, session_encryption_secret="test-session-encryption-key")
+    asyncio.run(db.initialize())
+    _add_pipeline_prereqs(db)
+
+    with (
+        cli_init_patch(db, *_PIPELINE_INIT_DB_TARGETS),
+        patch.object(TaskEnqueuer, "enqueue_pipeline_run", AsyncMock(side_effect=OSError("disk full"))),
+    ):
+        from tg_agent.cli.commands.pipeline import run
+
+        with pytest.raises(typer.Exit) as excinfo:
+            run(_run_after_add_ns(run_after=True))
+
+    asyncio.run(db.close())
+    captured = capsys.readouterr()
+    pipeline_id = _first_added_pipeline_id(captured.out)
+    assert excinfo.value.exit_code == 1
+    assert "Enqueued" not in captured.out
+    assert f"Pipeline id={pipeline_id} was added, but its run was not enqueued: disk full" in captured.err
+    assert _pipeline_run_tasks(db_path) == []
+
+
+def test_pipeline_add_run_after_reports_a_run_that_was_not_queued(tmp_path, cli_init_patch, capsys):
+    """The enqueue is deduplicated: a command that queued nothing does not say it did (#2034)."""
+    db_path = str(tmp_path / "cli_pipeline_add_run_after_dedup.db")
+    db = Database(db_path, session_encryption_secret="test-session-encryption-key")
+    asyncio.run(db.initialize())
+    _add_pipeline_prereqs(db)
+
+    with (
+        cli_init_patch(db, *_PIPELINE_INIT_DB_TARGETS),
+        patch.object(TaskEnqueuer, "enqueue_pipeline_run", AsyncMock(return_value=None)),
+    ):
+        from tg_agent.cli.commands.pipeline import run
+
+        with pytest.raises(typer.Exit) as excinfo:
+            run(_run_after_add_ns(run_after=True))
+
+    asyncio.run(db.close())
+    captured = capsys.readouterr()
+    pipeline_id = _first_added_pipeline_id(captured.out)
+    assert excinfo.value.exit_code == 1
+    assert "Enqueued" not in captured.out
+    assert f"Pipeline id={pipeline_id} was added, but its run was not enqueued" in captured.err
+    assert "already queued" in captured.err
 
 
 # ---------------------------------------------------------------------------
