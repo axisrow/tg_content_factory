@@ -16,7 +16,9 @@ The walker composes only :meth:`TelegramActionService.read_history`, which
 both the native pool and the gateway's ``RemoteActionService`` already serve
 as an established read operation — this module introduces no new Telegram RPC
 surface. Paging by ``offset_id`` mirrors Telegram Desktop's export: each page
-asks for messages older than the last id of the previous one.
+asks for the messages older than the previous page's smallest id. That id is
+read off the page by value, never by position — the last message of a page
+is its newest, because ``read_history`` answers oldest first (#2064).
 
 Read-only by construction: nothing in this module mutates Telegram state.
 """
@@ -28,6 +30,7 @@ import json
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from operator import attrgetter
 from pathlib import Path
 
 from tg_agent.models import DialogMessage
@@ -94,24 +97,31 @@ async def _walk_chat_history(actions, *, phone: str, chat_id, cutoff: datetime |
     newer-than-cutoff prefix (the walk always starts at the newest message,
     so filtered-out messages can only precede kept ones). ``limit`` bounds
     the number of records kept, not pages fetched.
+
+    The page order is not leaned on: ``read_history`` answers oldest first,
+    and its last id read as the oldest made every page re-request all but one
+    message of the page before and write each of them again (#2064). A page
+    is ordered by id: newest first in the file, the smallest id starts the
+    next page.
     """
     records: list[dict] = []
     page = first_page
     while True:
-        for msg in page.messages:
+        ordered = sorted(page.messages, key=attrgetter("id"), reverse=True)
+        for msg in ordered:
             if cutoff is not None and msg.date >= cutoff:
                 continue
             records.append(_message_record(msg))
             if limit is not None and len(records) >= limit:
                 return records
-        offset_id = page.messages[-1].id if page.messages else 0
-        if not page.messages or len(page.messages) < EXPORT_PAGE_SIZE or offset_id == 0:
+        # A short page is the end of the history; offset 0 would restart it.
+        if len(ordered) < EXPORT_PAGE_SIZE or ordered[-1].id == 0:
             return records
         page = await actions.read_history(
             phone=phone,
             chat_id=chat_id,
             limit=EXPORT_PAGE_SIZE,
-            offset_id=offset_id,
+            offset_id=ordered[-1].id,
         )
 
 
