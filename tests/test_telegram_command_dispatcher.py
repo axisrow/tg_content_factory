@@ -18,6 +18,7 @@ from tg_agent.models import Account, AccountSessionStatus, AccountSummary, Teleg
 from tg_agent.paths import DATA_DIR_ENV
 from tg_agent.services import telegram_command_dispatcher as mod
 from tg_agent.services.telegram_command_dispatcher import TelegramCommandDispatcher, TelegramCommandRetryLaterError
+from tg_agent.telegram.scheduled_send import SchedulePublishedImmediatelyError
 
 
 def _download_media_path_checks(actual_path: str, expected_file: Path, expected_dir: Path) -> tuple[bool, bool]:
@@ -1722,6 +1723,27 @@ async def test_photo_schedule_send_partial_schedule_is_not_a_success():
     ):
         await d._handle_photo_schedule_send({
             "phone": "+1", "target_dialog_id": -100, "file_paths": ["/a.jpg", "/b.jpg"],
+            "schedule_at": "2026-06-01T00:00:00",
+        })
+
+
+async def test_photo_schedule_send_published_at_once_is_not_a_success():
+    """#2077: Telegram published the photos instead of scheduling them. The
+    command fails naming the live ids — nothing is queued to cancel, and a
+    retry would post the files a second time."""
+    db = _mock_db()
+    pool = _mock_pool()
+    d = _dispatcher(db=db, pool=pool)
+    mock_svc = MagicMock()
+    mock_svc.schedule_send = AsyncMock(
+        side_effect=SchedulePublishedImmediatelyError([901], item_id=2)
+    )
+    with (
+        patch.object(type(d), "_photo_task_service", return_value=mock_svc),
+        pytest.raises(SchedulePublishedImmediatelyError, match=r"\[901\].*item #2.*not to be scheduled again"),
+    ):
+        await d._handle_photo_schedule_send({
+            "phone": "+1", "target_dialog_id": -100, "file_paths": ["/a.jpg"],
             "schedule_at": "2026-06-01T00:00:00",
         })
 

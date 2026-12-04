@@ -55,6 +55,7 @@ from tg_agent.telegram.rpc_guard import (
     rpc_operation,
     wait_rpc_report,
 )
+from tg_agent.telegram.scheduled_send import scheduled_send_file
 from tg_agent.telegram.schema_drift import translate_schema_drift
 from tg_agent.telegram.session_lock import acquire_session_lock
 from tg_shared.auth import TelegramAuth, connect_with_auth_key_retry
@@ -949,11 +950,16 @@ class TelegramTransportSession:
             options["force_document"] = True
         if silent:
             options["silent"] = True
-        return await self._run(
-            "telegram_publish_files",
-            self._client.send_file(entity, files, caption=caption, schedule=schedule, **options),
-            gate_peer=peer,
-        )
+        if schedule is not None:
+            # A schedule is checked where its request leaves (#2077): the upload and
+            # the gate waits before it can eat the lead, and Telegram publishes a
+            # schedule less than ten seconds ahead at once.
+            awaitable = scheduled_send_file(
+                self._client, entity, files, caption=caption, schedule=schedule, **options
+            )
+        else:
+            awaitable = self._client.send_file(entity, files, caption=caption, schedule=schedule, **options)
+        return await self._run("telegram_publish_files", awaitable, gate_peer=peer)
 
     async def send_message(self, entity: Any, message: Any, **kwargs: Any) -> Any:
         peer = peer_key(entity)

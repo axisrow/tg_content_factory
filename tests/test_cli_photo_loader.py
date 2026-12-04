@@ -467,6 +467,77 @@ def test_schedule_send_action_exits_one_on_a_partial_schedule(tmp_path, cli_init
     assert "cancel" in captured.err
 
 
+def _run_schedule_send(tmp_path, db_name: str, cli_init_patch, capsys, side_effect) -> tuple:
+    """``photo-loader schedule-send`` over a task service whose ``schedule_send``
+    raises ``side_effect``: the exit code and what the command printed."""
+    from tg_agent.cli.main import main
+
+    db = Database(str(tmp_path / db_name))
+    asyncio.run(db.initialize())
+    _setup_photo_db(db)
+
+    async def fake_init_pool(_config, _db):
+        pool = MagicMock()
+        pool.disconnect_all = AsyncMock()
+        return MagicMock(), pool
+
+    fake_task, fake_auto = _create_fake_services(task_methods={"schedule_send": AsyncMock(side_effect=side_effect)})
+    with (
+        cli_init_patch(db, _PHOTO_LOADER_INIT_DB_TARGET),
+        patch("tg_agent.cli.commands.photo_loader.runtime.init_pool", side_effect=fake_init_pool),
+        patch("tg_agent.cli.commands.photo_loader.PhotoTaskService", fake_task),
+        patch("tg_agent.cli.commands.photo_loader.PhotoAutoUploadService", fake_auto),
+        patch(
+            "sys.argv",
+            [
+                "main.py", "photo-loader", "schedule-send",
+                "--phone", "+100", "--target", "100", "--files", "a.jpg",
+                "--at", "2026-12-04T12:00:00",
+            ],
+        ),
+        pytest.raises(SystemExit) as excinfo,
+    ):
+        main()
+
+    captured = capsys.readouterr()
+    return excinfo.value.code, captured.out, captured.err
+
+
+def test_schedule_send_reports_a_time_too_close(tmp_path, cli_init_patch, capsys):
+    """#2077: a time Telegram would publish at once. Nothing was sent — the
+    reason on stderr and exit 1, not ``status=scheduled`` and not a traceback."""
+    from tg_agent.telegram.scheduled_send import ScheduleLeadTooShortError
+
+    code, out, err = _run_schedule_send(
+        tmp_path, "photo_schedule_too_close.db", cli_init_patch, capsys, ScheduleLeadTooShortError(7.0)
+    )
+
+    assert code == 1
+    assert "Error: the scheduled time is only 7.0s away" in err
+    assert "nothing was sent" in err
+    assert "Scheduled photo item" not in out
+    assert "Traceback" not in out + err
+
+
+def test_schedule_send_reports_photos_published_at_once(tmp_path, cli_init_patch, capsys):
+    """#2077: Telegram published the photos instead of scheduling them. The
+    command fails naming the live ids — nothing is queued to cancel, and a
+    rerun would post the files a second time."""
+    from tg_agent.telegram.scheduled_send import SchedulePublishedImmediatelyError
+
+    code, out, err = _run_schedule_send(
+        tmp_path, "photo_schedule_published.db", cli_init_patch, capsys,
+        SchedulePublishedImmediatelyError([901], item_id=2),
+    )
+
+    assert code == 1
+    assert "message ids [901] are live" in err
+    assert "photo item #2" in err
+    assert "Scheduled photo item" not in out
+    assert "cancel" not in err
+    assert "Traceback" not in out + err
+
+
 def test_batch_create_action(tmp_path, cli_init_patch, capsys):
     """Test batch-create action creates photo batch."""
     db_path = str(tmp_path / "photo_batch_create.db")

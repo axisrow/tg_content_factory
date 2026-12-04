@@ -529,6 +529,12 @@ class FakeCliTelethonClient:
             raise self._send_file_side_effect
         return self._send_file_side_effect
 
+    async def send_file(self, *args, **kwargs):
+        # Telethon's ``send_file`` is a method of the class, and a scheduled send
+        # runs it with a stand-in for the client (#2077). Every other send, and
+        # the assertions on it, use the recording ``send_file`` set in __init__.
+        return await self._send_file(*args, **kwargs)
+
     async def _delete_dialog(self, *args, **kwargs):
         if callable(self._delete_dialog_side_effect):
             result = await _maybe_await(self._delete_dialog_side_effect(*args, **kwargs))

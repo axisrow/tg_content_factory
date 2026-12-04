@@ -399,6 +399,41 @@ class TestSchedulePhotos:
         assert "Фото запланированы на" not in text
 
     @pytest.mark.anyio
+    async def test_published_at_once_names_the_live_ids(self, mock_db):
+        """#2077: Telegram published the photos instead of scheduling them. The
+        tool says so — the ids are live, nothing is queued to cancel, and
+        scheduling the files again would post them twice."""
+        from tg_agent.telegram.scheduled_send import SchedulePublishedImmediatelyError
+
+        photo_task_svc, auto_upload_svc = _make_photo_services()
+        photo_task_svc.schedule_send = AsyncMock(
+            side_effect=SchedulePublishedImmediatelyError([901], item_id=7)
+        )
+        mock_pool, _ = _make_mock_pool()
+        mock_db.get_accounts = AsyncMock(return_value=[_make_account()])
+
+        with (
+            _photo_ctx(photo_task_svc, auto_upload_svc),
+            patch("tg_agent.services.photo_task_service.PhotoTarget"),
+        ):
+            handlers = _get_tool_handlers(mock_db, client_pool=mock_pool)
+            result = await handlers["schedule_photos"](
+                {
+                    "phone": "+79001234567",
+                    "target": "12345",
+                    "file_paths": "a.jpg",
+                    "schedule_at": "2025-01-01T10:00:00",
+                    "confirm": True,
+                }
+            )
+        text = _text(result)
+        assert "message ids [901] are live" in text
+        assert "photo item #7" in text
+        assert "not to be scheduled again" in text
+        assert "cancel_photo_item" not in text
+        assert "Фото запланированы на" not in text
+
+    @pytest.mark.anyio
     async def test_me_target_is_resolved_not_int_cast(self, mock_db):
         """target='me' must be resolved like send_photos_now, not int('me') which
         crashes with 'invalid literal for int' (audit #838/10)."""

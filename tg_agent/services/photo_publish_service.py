@@ -5,7 +5,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from telethon_floodgate import run_with_flood_wait
 
@@ -13,6 +13,7 @@ from tg_agent.models import PhotoSendMode
 from tg_agent.services.sent_registry import record_send
 from tg_agent.telegram.backends import adapt_transport_session
 from tg_agent.telegram.client_pool import ClientPool
+from tg_agent.telegram.scheduled_send import SchedulePublishedImmediatelyError
 
 if TYPE_CHECKING:
     from tg_agent.database.facade import Database
@@ -79,6 +80,27 @@ class PhotoPublishService:
             # id lives in the scheduled id space, and the delivered message will
             # carry another one. The registry holds delivered messages only (#1944).
             register = schedule_at is None
+
+            async def _publish(awaitable: Awaitable[Any], operation: str) -> Any:
+                try:
+                    return await run_with_flood_wait(
+                        awaitable, operation=operation, phone=acquired_phone, pool=self._pool, logger_=logger
+                    )
+                except SchedulePublishedImmediatelyError as exc:
+                    # Telegram published the schedule at once (#2077): what came back
+                    # is delivered, so the registry holds it before the error names it.
+                    await record_send(
+                        self._db,
+                        phone=acquired_phone,
+                        entity=entity,
+                        recipient=target_dialog_id,
+                        message_ids=exc.message_ids,
+                        text=caption,
+                        source="photo_publish",
+                        ref=ref,
+                    )
+                    raise
+
             if send_mode == PhotoSendMode.ALBUM and len(file_paths) > 1:
                 album_ids: list[int] = []
                 for start in range(0, len(file_paths), ALBUM_MAX_FILES):
@@ -88,7 +110,7 @@ class PhotoPublishService:
                     # flood wait — in a later group, losing the progress of the
                     # groups before it, and a retry published them twice (#1981).
                     group = file_paths[start : start + ALBUM_MAX_FILES]
-                    sent = await run_with_flood_wait(
+                    sent = await _publish(
                         session.publish_files(
                             entity,
                             group,
@@ -96,10 +118,7 @@ class PhotoPublishService:
                             caption=caption if start == 0 else None,
                             schedule=schedule_at,
                         ),
-                        operation="photo_publish_album",
-                        phone=acquired_phone,
-                        pool=self._pool,
-                        logger_=logger,
+                        "photo_publish_album",
                     )
                     group_ids = [int(msg.id) for msg in sent]
                     if register:
@@ -121,17 +140,9 @@ class PhotoPublishService:
 
             message_ids: list[int] = []
             for path in file_paths:
-                sent = await run_with_flood_wait(
-                    session.publish_files(
-                        entity,
-                        path,
-                        caption=caption,
-                        schedule=schedule_at,
-                    ),
-                    operation="photo_publish_single",
-                    phone=acquired_phone,
-                    pool=self._pool,
-                    logger_=logger,
+                sent = await _publish(
+                    session.publish_files(entity, path, caption=caption, schedule=schedule_at),
+                    "photo_publish_single",
                 )
                 msg_id = int(sent.id)
                 message_ids.append(msg_id)
