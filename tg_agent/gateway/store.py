@@ -94,6 +94,11 @@ def private_key(root: Path, name: str = "gateway.key") -> str:
         temporary.unlink(missing_ok=True)
 
 
+# Events a project reads from the journal at once. A full page tells its consumer
+# that the tail goes on (#2072).
+EVENT_PAGE = 100
+
+
 class GatewayStore:
     """One serialized writer for accounts, grants and DM events."""
 
@@ -327,8 +332,8 @@ class GatewayStore:
                              "(SELECT MAX(id) FROM events WHERE created_at<?),0)) WHERE id=1", (threshold,))
             await db.execute("DELETE FROM events WHERE created_at<?", (threshold,))
 
-    async def events(self, project: str, after: int, *, limit: int = 100) -> list[dict]:
-        if after < 0 or not 1 <= limit <= 100:
+    async def events(self, project: str, after: int, *, limit: int = EVENT_PAGE) -> list[dict]:
+        if after < 0 or not 1 <= limit <= EVENT_PAGE:
             raise ValueError("Invalid event cursor or limit")
         async with self.transaction() as db:
             async with db.execute("SELECT floor FROM event_retention WHERE id=1") as cur:

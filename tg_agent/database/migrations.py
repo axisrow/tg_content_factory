@@ -471,6 +471,73 @@ async def _rebuild_collection_tasks_if_channel_id_notnull(db: aiosqlite.Connecti
     logger.info("Migrated collection_tasks: removed NOT NULL from channel_id")
 
 
+async def _never_reuse_incoming_dm_ids(db: aiosqlite.Connection) -> None:
+    """The DM journal stops handing out a row id twice (#2078).
+
+    A reply draft outlives the 24-hour journal row it answers and points at it by
+    id. A plain rowid restarts from 1 once the prune has emptied the journal, so a
+    new message was answered to as "already drafted" and marked processed. The
+    rebuilt table keeps its counter (AUTOINCREMENT); the counter is seeded above
+    every id a draft references; a live row whose number a draft holds that is
+    older than the row, or answers another conversation, moves out of its way.
+    """
+    cur = await db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='incoming_dms'")
+    row = await cur.fetchone()
+    if row is None or "AUTOINCREMENT" in row[0]:
+        return
+    # Same discipline as _rebuild_collection_tasks: the copy and the swap under one
+    # BEGIN IMMEDIATE, so a concurrent writer cannot lose a row between them.
+    await db.execute("BEGIN IMMEDIATE")
+    try:
+        await db.execute("""
+            CREATE TABLE incoming_dms_tmp (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                phone TEXT NOT NULL,
+                chat_id INTEGER NOT NULL,
+                message_id INTEGER NOT NULL,
+                text TEXT,
+                message_date TEXT,
+                received_at TEXT DEFAULT (datetime('now')),
+                processed INTEGER NOT NULL DEFAULT 0,
+                UNIQUE(phone, chat_id, message_id)
+            )
+        """)
+        await db.execute("INSERT INTO incoming_dms_tmp SELECT * FROM incoming_dms")
+        await db.execute("DROP TABLE incoming_dms")
+        # Legacy mode: a plain RENAME re-parses every trigger body in the schema
+        # (see _rebuild_pipeline_action_log_for_target_scope).
+        await db.execute("PRAGMA legacy_alter_table = 1")
+        try:
+            await db.execute("ALTER TABLE incoming_dms_tmp RENAME TO incoming_dms")
+        finally:
+            await db.execute("PRAGMA legacy_alter_table = 0")
+
+        async def highest(sql: str) -> int:
+            cur = await db.execute(sql)
+            row = await cur.fetchone()
+            return int(row[0]) if row else 0
+
+        above = await highest("SELECT COALESCE(MAX(id), 0) FROM incoming_dms")
+        if await table_exists(db, "dm_reply_drafts"):
+            above = max(above, await highest("SELECT COALESCE(MAX(incoming_dm_id), 0) FROM dm_reply_drafts"))
+            # Not that draft's incoming: the draft is older than the row, or answers
+            # another conversation. The moved rows land above every id in use.
+            await db.execute(
+                "UPDATE incoming_dms SET id = id + ? WHERE EXISTS ("
+                "SELECT 1 FROM dm_reply_drafts d WHERE d.incoming_dm_id = incoming_dms.id "
+                "AND (julianday(d.created_at) < julianday(incoming_dms.received_at) "
+                "OR d.phone != incoming_dms.phone OR d.chat_id != incoming_dms.chat_id))",
+                (above,),
+            )
+        # The copy has given the table its counter row; it only ever goes up.
+        await db.execute("UPDATE sqlite_sequence SET seq=MAX(seq, ?) WHERE name='incoming_dms'", (above,))
+    except Exception:
+        await db.execute("ROLLBACK")
+        raise
+    await db.commit()
+    logger.info("Migrated incoming_dms: a journal row id is never handed out twice")
+
+
 async def _ensure_fts5_available(db: aiosqlite.Connection) -> bool:
     try:
         await db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS temp._fts5_probe USING fts5(content)")
@@ -1029,6 +1096,8 @@ async def run_migrations(db: aiosqlite.Connection) -> bool:
     retained where additive repair cannot preserve existing runtime contracts.
     """
     await _rebuild_collection_tasks_if_channel_id_notnull(db)
+    # Before SCHEMA_SQL, which puts the journal's index back on the rebuilt table.
+    await _never_reuse_incoming_dm_ids(db)
 
     channels_columns_before_repair = await table_columns(db, "channels")
     username_column_known = "username" in channels_columns_before_repair

@@ -164,8 +164,11 @@ CREATE TABLE IF NOT EXISTS runtime_snapshots (
     PRIMARY KEY (snapshot_type, scope)
 );
 
+-- `id` never repeats (AUTOINCREMENT): a reply draft outlives the 24h journal row
+-- it answers and points at it by id. A plain rowid restarts from 1 once the prune
+-- has emptied the journal, and the next message answered to an old draft (#2078).
 CREATE TABLE IF NOT EXISTS incoming_dms (
-    id INTEGER PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     phone TEXT NOT NULL,
     chat_id INTEGER NOT NULL,
     message_id INTEGER NOT NULL,

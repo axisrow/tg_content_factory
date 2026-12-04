@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import cast
 
@@ -22,6 +24,7 @@ from tg_agent.database.repositories.messages import _TransactionWrites
 from tg_agent.database.repositories.observed_deletions import ObservedDeletionsRepository
 from tg_agent.gateway.catalog import ProjectAccountCatalog
 from tg_agent.gateway.client import GatewayRequestError
+from tg_agent.gateway.store import EVENT_PAGE
 from tg_agent.models import DmMessage, IncomingDm
 from tg_agent.telegram.dm_catchup import load_dm_catchup_settings
 from tg_agent.telegram.dm_history import read_dialog_history_since
@@ -36,6 +39,16 @@ _CATALOG_REFRESH_SEC = 60.0
 _RECOVERY_RETRY_SEC = 900.0
 
 
+@dataclass
+class _Recovery:
+    """A history recovery in progress; its inputs are taken once, before anything is read."""
+
+    floor: int
+    seen_until: datetime | None
+    done: set[str] = field(default_factory=set)
+    waiting: dict[str, str] = field(default_factory=dict)
+
+
 class GatewayEventConsumer:
     def __init__(self, pool, db, client):
         self.pool = pool
@@ -44,6 +57,7 @@ class GatewayEventConsumer:
         self._task = None
         self._resync_required = False
         self._recover_not_before = 0.0
+        self._recovery: _Recovery | None = None
         self._events_waiting = asyncio.Event()
 
     async def start(self):
@@ -77,7 +91,8 @@ class GatewayEventConsumer:
                         await self._connect_new_accounts()
                     except Exception as exc:  # DM delivery goes on regardless
                         logger.warning("Gateway accounts not reconnected: %s", type(exc).__name__)
-                await self.consume()
+                if await self.consume():
+                    continue  # a full page: the journal's tail is still waiting behind it
             except GatewayRequestError as exc:
                 self._resync_required = exc.status == 410
                 logger.warning("Gateway DM synchronization delayed: status %s", exc.status)
@@ -97,7 +112,8 @@ class GatewayEventConsumer:
                   if account.flood_wait_until is None or normalize_utc(account.flood_wait_until) <= now]
         await self.pool.initialize(phones=phones)
 
-    async def consume(self):
+    async def consume(self) -> bool:
+        """Store the journal's next page; True when the page was full and the tail goes on."""
         cursor = int(await self.db.get_setting("gateway_event_cursor") or 0)
         try:
             events = await self.client.events(cursor)
@@ -107,18 +123,16 @@ class GatewayEventConsumer:
             self._resync_required = True
             loop = asyncio.get_running_loop()
             if loop.time() < self._recover_not_before:
-                return
+                return False
             try:
-                await self.recover()
+                complete = await self.recover()
             except Exception:
-                # A recovery sweeps every account's dialog list, so a failing one
-                # waits before the next try instead of repeating that on each poll.
+                # A recovery sweeps an account's dialog list, so a failing one waits
+                # before the next try instead of repeating that on each poll.
                 self._recover_not_before = loop.time() + _RECOVERY_RETRY_SEC
                 raise
-            self._resync_required = False
-            return
-        if not events:
-            return
+            self._resync_required = not complete
+            return False
         accounts = {row["id"]: row["phone"] for row in await self.client.accounts()}
         deletions_seen = False
         for event in events:
@@ -141,6 +155,7 @@ class GatewayEventConsumer:
             await self.client.acknowledge(event["id"])
         if deletions_seen:
             await self.db.repos.observed_deletions.prune()
+        return len(events) == EVENT_PAGE
 
     async def _save_deletion(self, conn, phone, payload) -> int:
         """Fan a ``kind: "deleted"`` payload out to one row per message id."""
@@ -162,18 +177,56 @@ class GatewayEventConsumer:
         if not payload["out"]:
             await IncomingDmsRepository(conn, database=writer).record(IncomingDm(**fields), processed=processed)
 
-    async def recover(self):
-        # Capture the retained floor BEFORE reading history. Events arriving during
-        # recovery are subsequently replayed and deduplicated by local unique keys.
-        floor = await self.client.event_floor()
+    async def recover(self) -> bool:
+        """Read what the granted accounts kept while their events were leaving the
+        journal; True once the journal boundary is confirmed.
+
+        An account that cannot be read now — on a flood wait, without a client,
+        or swept only partly — keeps the recovery unfinished: the boundary stays
+        unconfirmed and a later poll reads that account alone.
+        """
+        if self._recovery is None:
+            # Both taken BEFORE anything is read. The retained floor first: events
+            # arriving during recovery are replayed and deduplicated by local keys.
+            # "Seen until" is how far the project had seen before it fell behind —
+            # not how far this recovery has archived by a later pass.
+            self._recovery = _Recovery(floor=await self.client.event_floor(),
+                                       seen_until=await self.db.repos.dm_messages.latest_message_date())
+        recovery = self._recovery
         settings = await load_dm_catchup_settings(self.db)
-        # How far the project had seen before it fell behind, taken before this
-        # recovery archives anything newer.
-        seen_until = await self.db.repos.dm_messages.latest_message_date()
-        for account in await self.client.accounts():
-            if not account["active"]:
-                continue
+        accounts = await self.client.accounts()
+        now = time.time()
+        waiting: dict[str, str] = {}
+        for account in accounts:
             phone = account["phone"]
+            if not account["active"] or phone in recovery.done:
+                continue
+            if account["flood_until"] > now:  # not asked before the wait ends
+                until = datetime.fromtimestamp(account["flood_until"], timezone.utc)
+                waiting[phone] = f"flood wait until {until:%Y-%m-%d %H:%M:%S} UTC"
+            elif reason := await self._recover_account(phone, settings, recovery.seen_until):
+                waiting[phone] = reason
+            else:
+                recovery.done.add(phone)
+        for phone, reason in waiting.items():
+            if recovery.waiting.get(phone) != reason:
+                logger.warning("Gateway DM recovery waits for account %s: %s", phone, reason)
+        recovery.waiting = waiting
+        if waiting:
+            return False
+        await self.db.set_setting("gateway_event_cursor", str(recovery.floor))
+        await self.client.acknowledge(recovery.floor)
+        self._recovery = None
+        return True
+
+    async def _recover_account(self, phone, settings, seen_until) -> str | None:
+        """Read the account's DM dialogs on from what the project has; None once read,
+        else why it could not be."""
+        acquired = await self.pool.get_client_by_phone(phone)
+        if acquired is None:
+            return "no client"  # flooded, suspended or not connected: nothing of it is read
+        session, leased = acquired
+        try:
             dialogs = await self.pool.get_dialogs_for_phone(phone, include_dm=True, refresh=True)
             for dialog in dialogs:
                 if dialog["channel_type"] not in {"dm", "user", "bot"}:
@@ -185,38 +238,34 @@ class GatewayEventConsumer:
                 last = dialog.get("last_message_date")
                 # A conversation started while the project was behind: read on from there.
                 since = seen_until if seen_until and last and normalize_utc(last) > seen_until else None
-                await self._recover_dialog(phone, chat, mode, staleness, since=since)
-        await self.db.set_setting("gateway_event_cursor", str(floor))
-        await self.client.acknowledge(floor)
+                await self._recover_dialog(session.raw_client, phone, chat, mode, staleness, since=since)
+            # A sweep a flood wait or a rate limit cut short hands back a stale
+            # snapshot: the dialogs it does not list were not read.
+            return "cut-short dialog sweep" if getattr(dialogs, "partial", False) else None
+        finally:
+            await self.pool.release_client(leased)
 
-    async def _recover_dialog(self, phone, chat, mode, staleness, *, since=None):
+    async def _recover_dialog(self, raw_client, phone, chat, mode, staleness, *, since=None):
         cursor = await self.db.repos.dm_messages.max_message_id(phone, chat)
         if not cursor and since is None:
             # Nothing of this dialog is archived and nothing in it is newer than what
             # the project saw: no known point to read on from, and starting at zero
             # pulls its whole history. Backfill is the explicit `dialogs archive-history`.
             return
-        acquired = await self.pool.get_client_by_phone(phone)
-        if acquired is None:
-            return
-        session, acquired_phone = acquired
-        try:
-            while True:
-                rows = await read_dialog_history_since(
-                    session.raw_client, api_id=0, api_hash="", peer=chat, min_id=cursor, limit=200,
-                    offset_date=None if cursor else since)
-                if not rows:
-                    break
-                async with self.db.transaction() as conn:
-                    for message in rows:
-                        date = message.date if message.date.tzinfo else message.date.replace(tzinfo=timezone.utc)
-                        stale = datetime.now(timezone.utc) - date > timedelta(seconds=staleness)
-                        payload = {"dialog_id": chat, "message_id": message.id, "text": message.text,
-                                   "out": message.out, "date": date.isoformat()}
-                        await self._save(conn, phone, payload, processed=mode == "journal_only" or stale)
-                next_id = max(message.id for message in rows)
-                if next_id <= cursor:
-                    raise ValueError("Gateway DM history returned a non-advancing page")
-                cursor = next_id
-        finally:
-            await self.pool.release_client(acquired_phone)
+        while True:
+            rows = await read_dialog_history_since(
+                raw_client, api_id=0, api_hash="", peer=chat, min_id=cursor, limit=200,
+                offset_date=None if cursor else since)
+            if not rows:
+                break
+            async with self.db.transaction() as conn:
+                for message in rows:
+                    date = message.date if message.date.tzinfo else message.date.replace(tzinfo=timezone.utc)
+                    stale = datetime.now(timezone.utc) - date > timedelta(seconds=staleness)
+                    payload = {"dialog_id": chat, "message_id": message.id, "text": message.text,
+                               "out": message.out, "date": date.isoformat()}
+                    await self._save(conn, phone, payload, processed=mode == "journal_only" or stale)
+            next_id = max(message.id for message in rows)
+            if next_id <= cursor:
+                raise ValueError("Gateway DM history returned a non-advancing page")
+            cursor = next_id
