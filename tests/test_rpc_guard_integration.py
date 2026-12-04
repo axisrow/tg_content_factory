@@ -1,7 +1,7 @@
 """Offline publication regressions at the real Telethon sender boundary."""
 import asyncio
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -100,6 +100,16 @@ def make_session(pool, *, flood=None, phone=PHONE, send_flood=0, pending_send=Fa
     return session, dispatched
 
 
+async def premium_search(session, flooded):
+    """One premium search RPC: the quota probe, or the search page itself."""
+    if flooded == "CheckSearchPostsFloodRequest":
+        await session.lookup_search_posts_flood("query")
+    else:
+        await session.search_posts_batch(
+            "query", offset_rate=0, offset_peer=types.InputPeerEmpty(), offset_id=0, limit=1
+        )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["send", "edit", "caption"])
 async def test_exhausted_resolve_budget_blocks_hidden_mentions(mode):
@@ -174,41 +184,66 @@ async def test_send_flood_is_attributed_to_sendmessage_and_stays_uncertain():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("flooded", "dispatch"),
-    [
-        ("CheckSearchPostsFloodRequest", "quota_probe"),
-        ("SearchPostsRequest", "search"),
-    ],
-)
-async def test_premium_search_flood_is_reported_account_wide_by_the_guard(flooded, dispatch):
-    """A FloodWait on a premium search RPC closes the whole account on an owned
-    client (#2101; found in the review of #2053, PR #2098).
+@pytest.mark.parametrize("flooded", ["CheckSearchPostsFloodRequest", "SearchPostsRequest"])
+async def test_premium_search_flood_pauses_its_family_alone_on_an_owned_client(flooded):
+    """A FloodWait on a premium search RPC pauses that search alone on a client
+    the pool owns (#2101).
 
     The premium lease asks the adapter for no account-wide report
-    (``report_flood_wait=False``, pool_lifecycle._acquire_from_lease), but
-    telethon-floodgate 0.1.12 does not list the premium search RPCs as
-    read-only, so the bound guard's own report wins: account-wide, never a
-    family row. The premium_search row of #2053 is written next to it; the
-    isolation of that row is real only where no owned guard is bound.
+    (``report_flood_wait=False``, pool_lifecycle._acquire_from_lease), but the
+    bound guard reports on its own, and telethon-floodgate 0.1.12 lists neither
+    premium search RPC as read-only. So the guard scopes them itself: the
+    report is the ``premium_search`` family row of #2053 — never the
+    account-wide ``accounts.flood_wait_until`` — and the guard's own deadline
+    is the family's too: the same client serves everything else at once.
     """
     pool = make_pool()
     session, dispatched = make_session(pool, premium_flood=3600)
     lease = session.with_flood_context(phone=PHONE, pool=pool, report_flood_wait=False)
 
     with pytest.raises(HandledFloodWaitError) as caught:
-        if dispatch == "quota_probe":
-            await lease.lookup_search_posts_flood("query")
-        else:
-            await lease.search_posts_batch(
-                "query", offset_rate=0, offset_peer=types.InputPeerEmpty(), offset_id=0, limit=1
-            )
+        await premium_search(lease, flooded)
 
     assert [type(r).__name__ for r in dispatched] == [flooded]
     assert caught.value.info.rpc == flooded
-    pool.report_flood.assert_awaited_once()
-    assert pool.report_flood.await_args.kwargs["rpc"] == flooded
+    pool.report_family_flood.assert_awaited_once()
+    assert pool.report_family_flood.await_args.args[:3] == (PHONE, 3600, "premium_search")
+    pool.report_flood.assert_not_awaited()
+    # Nothing account-wide is left in the guard's memory, and no account-wide
+    # window reaches the next pick.
+    assert not getattr(pool, "_rpc_account_deadlines", {})
+    assert not getattr(pool, "_rpc_pending_account_deadlines", {})
+
+    await lease.fetch_me()
+    assert [type(r).__name__ for r in dispatched[1:]] == ["GetUsersRequest"]
+
+
+@pytest.mark.asyncio
+async def test_stored_premium_search_pause_holds_the_search_rpc_alone():
+    """A stored ``premium_search`` row (#2053) reaches a fresh owned guard too:
+    on a client that has seen no flood itself, it defers the search RPC and
+    nothing else (#2101) — the family's pause where the account's used to be.
+    """
+    stored = datetime.now(timezone.utc) + timedelta(hours=1)
+
+    async def family_flood_deadline(phone, family):
+        return stored if family == "premium_search" else None
+
+    pool = make_pool()
+    pool.family_flood_deadline = family_flood_deadline
+    session, dispatched = make_session(pool)
+    lease = session.with_flood_context(phone=PHONE, pool=pool, report_flood_wait=False)
+
+    with pytest.raises(TelegramRpcDeferredError) as caught:
+        await premium_search(lease, "SearchPostsRequest")
+    assert dispatched == []
+    assert caught.value.rpc == "SearchPostsRequest"
+    assert caught.value.budget == "flood_backoff"
+    pool.report_flood.assert_not_awaited()
     pool.report_family_flood.assert_not_awaited()
+
+    await lease.fetch_me()
+    assert [type(r).__name__ for r in dispatched] == ["GetUsersRequest"]
 
 
 @pytest.mark.asyncio
