@@ -37,6 +37,10 @@ _LEASE_OWNERSHIP_ALLOWLIST = {
     # The collection picker (#2000): hands the leased session to the pass in
     # _collect_channel, whose finally (_finalize_collection_pass) releases it.
     "tg_agent/telegram/collector_mixins/collection.py:_acquire_collection_client",
+    # The live searches (#2071): both acquire, then hand the lease to
+    # _leased_session, whose finally releases it when the search body exits.
+    "tg_agent/search/telegram_search.py:_acquire_search_client",
+    "tg_agent/search/telegram_search.py:_acquire_own_account_client",
 }
 
 
