@@ -21,6 +21,7 @@ from tg_agent.cli.commands.common import (
     resolve_date_bounds,
     run_async,
 )
+from tg_agent.utils.files import replace_files
 from tg_agent.utils.text_safety import csv_safe_cell, escape_xml_text
 
 ExportMediaFormat = Literal["json", "html", "both"]
@@ -47,15 +48,21 @@ async def export_impl(
     try:
         capped_limit = max(1, min(limit, 10000))
 
-        # Tuple unpacking on purpose: test doubles answer with the legacy (messages, total) pair.
-        messages, _ = await db.search_messages(
+        page = await db.search_messages(
             channel_id=channel_id,
             limit=capped_limit,
         )
+        messages = page.messages
         if not messages:
-            print("No messages found.", file=sys.stderr)
-            return
-        assert isinstance(messages, list)  # unpacking types it list | int; a page yields the list first
+            # #2018: an unknown channel is an error. A known empty selection keeps
+            # its "No messages found." notice on stderr when it prints to stdout, and
+            # with --output it becomes an empty export, so the file always mirrors
+            # the run that reported success.
+            if channel_id is not None and await db.get_channel_by_channel_id(channel_id) is None:
+                cli_error(f"Error: channel {channel_id} not found.")
+            if not output:
+                print("No messages found.", file=sys.stderr)
+                return
 
         if fmt == "json":
             content = _export_json(messages)
@@ -67,8 +74,8 @@ async def export_impl(
             cli_error(f"Unknown format: {fmt}")
 
         if output:
-            with open(output, "w", encoding="utf-8") as f:
-                f.write(content)
+            target = Path(output)
+            replace_files(target.parent, [(target.name, content)])
             print(f"Exported {len(messages)} messages to {output}", file=sys.stderr)
         else:
             print(content, end="")
@@ -96,6 +103,10 @@ async def telegram_impl(
     try:
         if not channel_id:
             cli_error("Error: --channel-id is required for telegram export.")
+        # #2018: an unknown channel is refused here, before a task is queued, so every
+        # form of the command reports it the same way.
+        if await db.get_channel_by_channel_id(int(channel_id)) is None:
+            cli_error(f"Error: channel {channel_id} not found.")
 
         if with_media:
             # Media download needs the live worker (owns the ClientPool); enqueue an
@@ -122,9 +133,7 @@ async def telegram_impl(
             limit=int(limit),
             out_dir=output,
         )
-        if summary is None:
-            print(f"No messages found for channel {channel_id}.", file=sys.stderr)
-            return
+        assert summary is not None  # the channel was found above; None means unknown
         print(
             f"Exported {summary.message_count} messages to {summary.out_dir} "
             f"(files: {', '.join(summary.files)}; media skipped: {summary.media_skipped})",

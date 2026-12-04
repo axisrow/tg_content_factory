@@ -288,6 +288,13 @@ search-query list | get | add | edit | delete | toggle | run | stats
   provider by name and exits 1 with the reason when the catalog could not be
   fetched (a missing key, an HTTP error) — `No models found` is then a real
   empty search (#1961).
+  `export` gives an unknown `--channel-id` exit 1 before anything is queued
+  or written; a known channel without messages keeps exit 0 and, with
+  `--output`, a valid empty export (#2018). A run that exits 0 replaces the
+  previous export in that file or directory — `result.json`,
+  `export_manifest.json` and every `messages<N>.html` (#2019); media folders
+  an earlier `--with-media` export downloaded there stay — and a failed write
+  leaves the previous files intact (#2026).
   This holds repo-wide for `messages`/`dialogs`/`account`/`settings`/`provider`/
   `export`/`scheduler`/`filter`/`photo-loader` (and pre-existing `dm`/`export`
   checks). A command whose target is missing exits 1 in every audited group —

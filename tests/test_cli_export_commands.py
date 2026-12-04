@@ -10,6 +10,7 @@ import typer
 
 from tests.helpers import cli_ns, fake_asyncio_run, make_cli_db
 from tg_agent.cli.commands.export import _export_csv, _export_json, _export_rss, _rfc822, run
+from tg_agent.database.repositories.messages import MessageSearchPage
 
 
 def _args(**overrides):
@@ -17,6 +18,10 @@ def _args(**overrides):
                 "output": None, "channel_id": None}
     defaults.update(overrides)
     return cli_ns(**defaults)
+
+
+def _page(messages):
+    return MessageSearchPage(messages=messages, total=len(messages), has_more=False)
 
 
 def _make_msg(**overrides):
@@ -107,7 +112,7 @@ def test_export_rss_skips_empty_text():
 
 def test_run_json_no_messages(capsys):
     db = make_cli_db()
-    db.search_messages = AsyncMock(return_value=([], 0))
+    db.search_messages = AsyncMock(return_value=_page([]))
     with patch("tg_agent.cli.commands.export.runtime.init_db", AsyncMock(return_value=(MagicMock(), db))), \
          patch("asyncio.run", fake_asyncio_run):
         run(_args(export_action="json"))
@@ -117,7 +122,7 @@ def test_run_json_no_messages(capsys):
 def test_run_json_with_messages(capsys):
     db = make_cli_db()
     msgs = [_make_msg()]
-    db.search_messages = AsyncMock(return_value=(msgs, 1))
+    db.search_messages = AsyncMock(return_value=_page(msgs))
     with patch("tg_agent.cli.commands.export.runtime.init_db", AsyncMock(return_value=(MagicMock(), db))), \
          patch("asyncio.run", fake_asyncio_run):
         run(_args(export_action="json"))
@@ -129,7 +134,7 @@ def test_run_json_with_messages(capsys):
 def test_run_csv_with_messages(capsys):
     db = make_cli_db()
     msgs = [_make_msg()]
-    db.search_messages = AsyncMock(return_value=(msgs, 1))
+    db.search_messages = AsyncMock(return_value=_page(msgs))
     with patch("tg_agent.cli.commands.export.runtime.init_db", AsyncMock(return_value=(MagicMock(), db))), \
          patch("asyncio.run", fake_asyncio_run):
         run(_args(export_action="csv"))
@@ -140,7 +145,7 @@ def test_run_csv_with_messages(capsys):
 def test_run_rss_with_messages(capsys):
     db = make_cli_db()
     msgs = [_make_msg()]
-    db.search_messages = AsyncMock(return_value=(msgs, 1))
+    db.search_messages = AsyncMock(return_value=_page(msgs))
     with patch("tg_agent.cli.commands.export.runtime.init_db", AsyncMock(return_value=(MagicMock(), db))), \
          patch("asyncio.run", fake_asyncio_run):
         run(_args(export_action="rss"))
@@ -150,7 +155,7 @@ def test_run_rss_with_messages(capsys):
 def test_run_to_file(capsys, tmp_path):
     db = make_cli_db()
     msgs = [_make_msg()]
-    db.search_messages = AsyncMock(return_value=(msgs, 1))
+    db.search_messages = AsyncMock(return_value=_page(msgs))
     outfile = str(tmp_path / "out.json")
     with patch("tg_agent.cli.commands.export.runtime.init_db", AsyncMock(return_value=(MagicMock(), db))), \
          patch("asyncio.run", fake_asyncio_run):
@@ -163,7 +168,7 @@ def test_run_to_file(capsys, tmp_path):
 def test_run_unknown_format(capsys):
     db = make_cli_db()
     msgs = [_make_msg()]
-    db.search_messages = AsyncMock(return_value=(msgs, 1))
+    db.search_messages = AsyncMock(return_value=_page(msgs))
     with patch("tg_agent.cli.commands.export.runtime.init_db", AsyncMock(return_value=(MagicMock(), db))), \
          patch("asyncio.run", fake_asyncio_run), \
          pytest.raises(typer.Exit):
@@ -174,7 +179,7 @@ def test_run_unknown_format(capsys):
 def test_run_with_channel_filter(capsys):
     db = make_cli_db()
     msgs = [_make_msg()]
-    db.search_messages = AsyncMock(return_value=(msgs, 1))
+    db.search_messages = AsyncMock(return_value=_page(msgs))
     with patch("tg_agent.cli.commands.export.runtime.init_db", AsyncMock(return_value=(MagicMock(), db))), \
          patch("asyncio.run", fake_asyncio_run):
         run(_args(export_action="json", channel_id=100))
