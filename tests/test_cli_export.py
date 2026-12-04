@@ -251,6 +251,16 @@ def test_telegram_export_unknown_channel_exits_1_and_keeps_previous_tree(export_
     assert {p.name: p.read_bytes() for p in out_dir.iterdir()} == previous
 
 
+def test_telegram_export_with_media_unknown_channel_exits_1_without_task(export_db, capsys):
+    """An unknown channel is refused before a task is queued; `--wait` is not needed for exit 1."""
+    with pytest.raises(typer.Exit) as excinfo:
+        asyncio.run(telegram_impl("config.yaml", channel_id=999, with_media=True))
+
+    assert excinfo.value.exit_code == 1
+    assert "channel 999 not found" in capsys.readouterr().err
+    assert asyncio.run(export_db.repos.tasks.get_collection_tasks()) == []
+
+
 # ── a failed write keeps the previous export (#2026) ───────────────────────
 
 

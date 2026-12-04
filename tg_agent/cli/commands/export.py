@@ -55,8 +55,9 @@ async def export_impl(
         messages = page.messages
         if not messages:
             # #2018: an unknown channel is an error. A known empty selection keeps
-            # its "empty result" notice on stdout, and to --output it becomes an
-            # empty export, so the file always mirrors the run that reported success.
+            # its "No messages found." notice on stderr when it prints to stdout, and
+            # with --output it becomes an empty export, so the file always mirrors
+            # the run that reported success.
             if channel_id is not None and await db.get_channel_by_channel_id(channel_id) is None:
                 cli_error(f"Error: channel {channel_id} not found.")
             if not output:
@@ -102,6 +103,10 @@ async def telegram_impl(
     try:
         if not channel_id:
             cli_error("Error: --channel-id is required for telegram export.")
+        # #2018: an unknown channel is refused here, before a task is queued, so every
+        # form of the command reports it the same way.
+        if await db.get_channel_by_channel_id(int(channel_id)) is None:
+            cli_error(f"Error: channel {channel_id} not found.")
 
         if with_media:
             # Media download needs the live worker (owns the ClientPool); enqueue an
@@ -128,8 +133,7 @@ async def telegram_impl(
             limit=int(limit),
             out_dir=output,
         )
-        if summary is None:
-            cli_error(f"Error: channel {channel_id} not found.")
+        assert summary is not None  # the channel was found above; None means unknown
         print(
             f"Exported {summary.message_count} messages to {summary.out_dir} "
             f"(files: {', '.join(summary.files)}; media skipped: {summary.media_skipped})",

@@ -348,6 +348,7 @@ def test_relative_output_is_resolved_from_the_cli_cwd(tmp_path, cli_init_patch, 
 def test_media_export_without_output_leaves_the_default_to_the_worker(tmp_path, cli_init_patch, capsys):
     db = _file_db(tmp_path)
     try:
+        asyncio.run(_seed(db, 900))  # an unknown channel is refused before the queue (#2018)
         task_id = _run_media_export_cli(db, cli_init_patch, capsys, tmp_path, 900, None)
         task = asyncio.run(_export_task(db, task_id))
         # No --output: the worker's data/exports default stays the worker's decision.

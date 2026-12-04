@@ -355,7 +355,8 @@ class TelegramExportBuilder:
         }
         # The whole tree lands as one step (#2018, #2019, #2026): a write that fails
         # part-way leaves the previous export as it was, and once this one is in
-        # place nothing of an earlier export is left next to it.
+        # place the files of an earlier export are gone. Media folders are not this
+        # builder's and stay.
         summary.files = await asyncio.to_thread(
             replace_files,
             out,
