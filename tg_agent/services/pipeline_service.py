@@ -327,7 +327,7 @@ class PipelineService:
 
         # The graph is authoritative for DAGs. Keep the sidecar relations used
         # by moderation/publication and list/show in sync with its runtime refs.
-        if is_dag:
+        if updated_graph is not None:
             sources, targets = await self._dag_relations(pipeline_id, updated_graph, edited_targets)
         else:
             sources = await self._normalize_sources(source_channel_ids)
