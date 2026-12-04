@@ -37,10 +37,20 @@ def _msg(msg_id: int, *, dialog_id: int = 1001, date: datetime | None = None) ->
 
 
 class FakeActions:
-    """Duck-typed TelegramActionService: paginates a per-chat message store."""
+    """Duck-typed TelegramActionService: paginates a per-chat message store.
 
-    def __init__(self, messages_by_chat: dict[int, list[DialogMessage]]):
+    The store is newest first, as Telegram yields it; a page is at most
+    ``limit`` messages strictly below the exclusive ``offset_id``. By default
+    it comes back oldest first — the order the real ``read_history`` answers
+    (tg_messenger ``history()`` reverses the page), which the export walker
+    used to misread (#2064).
+    """
+
+    def __init__(
+        self, messages_by_chat: dict[int, list[DialogMessage]], *, chronological: bool = True
+    ):
         self._store = messages_by_chat
+        self._chronological = chronological
         self.calls: list[dict] = []
 
     async def read_history(self, *, phone, chat_id, limit=50, offset_id=0):
@@ -50,15 +60,16 @@ class FakeActions:
         dialog_id = self.resolve[chat_id]
         messages = self._store.get(dialog_id, [])
         page = [m for m in messages if m.id < offset_id] if offset_id else list(messages)
-        return MessagesResult(
-            phone=phone, dialog_id=dialog_id, messages=page[:limit]
-        )
+        page = page[:limit]
+        if self._chronological:
+            page.reverse()
+        return MessagesResult(phone=phone, dialog_id=dialog_id, messages=page)
 
     resolve: dict = {}
 
 
-def _fake_actions(messages_by_chat, resolve=None):
-    actions = FakeActions(messages_by_chat)
+def _fake_actions(messages_by_chat, resolve=None, *, chronological=True):
+    actions = FakeActions(messages_by_chat, chronological=chronological)
     actions.resolve = resolve or {
         f"chat-{k}": k for k in messages_by_chat
     }
@@ -91,8 +102,14 @@ def test_parse_offset_date_rejects_garbage():
 # ---------------------------------------------------------------------------
 
 
-async def test_export_walks_full_history_in_pages(tmp_path):
-    actions = _fake_actions({1001: [_msg(i) for i in range(250, 0, -1)]})
+@pytest.mark.parametrize("chronological", [True, False], ids=["oldest-first", "newest-first"])
+async def test_export_walks_full_history_in_pages(tmp_path, chronological):
+    """Pages do not overlap whatever order they come in (#2064): 250 messages
+    at 100/page are 3 reads, each starting at the smallest id of the page
+    before, and every message is written once, newest first."""
+    actions = _fake_actions(
+        {1001: [_msg(i) for i in range(250, 0, -1)]}, chronological=chronological
+    )
     out = tmp_path / "history.json"
 
     report = await export_chat_history(
@@ -102,15 +119,12 @@ async def test_export_walks_full_history_in_pages(tmp_path):
     assert report.chats_processed == 1
     assert report.chats_skipped == 0
     assert report.messages_exported == 250
-    # 250 messages at 100/page = 3 pages.
-    assert len(actions.calls) == 3
+    assert [call["offset_id"] for call in actions.calls] == [0, 151, 51]
     data = json.loads(out.read_text(encoding="utf-8"))
     chat = data["chats"]["1001"]
     assert chat["chat_id"] == 1001
     assert chat["messages_exported"] == 250
-    assert len(chat["messages"]) == 250
-    assert chat["messages"][0]["id"] == 250  # newest first
-    assert chat["messages"][-1]["id"] == 1
+    assert [record["id"] for record in chat["messages"]] == list(range(250, 0, -1))
 
 
 async def test_export_limit_bounds_messages_per_chat(tmp_path):
@@ -123,7 +137,10 @@ async def test_export_limit_bounds_messages_per_chat(tmp_path):
 
     assert report.messages_exported == 25
     data = json.loads(out.read_text(encoding="utf-8"))
-    assert len(data["chats"]["1002"]["messages"]) == 25
+    # The 25 newest (#2064): with the page order misread, the limit kept the
+    # page's oldest messages.
+    ids = [record["id"] for record in data["chats"]["1002"]["messages"]]
+    assert ids == list(range(100, 75, -1))
 
 
 async def test_export_invalid_limit_rejected(tmp_path):

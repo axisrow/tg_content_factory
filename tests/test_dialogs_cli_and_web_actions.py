@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import datetime, timedelta, timezone
+from itertools import islice
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import typer
+from telethon.errors import FloodWaitError
 from telethon_floodgate import FloodWaitInfo, HandledFloodWaitError, TelegramRpcDeferredError
 
 from tests.helpers import cli_ns
@@ -808,6 +811,103 @@ class TestCliRead:
                 "phone": _PHONE, "chat_id": "@ch", "limit": 50, "offset_id": 0, "format": "text",
             })
         assert "Error reading history" in capsys.readouterr().err
+
+
+class TestCliExportHistory:
+    """CLI dialogs export-history over the real read seam (#2064).
+
+    Only the Telethon iterator is synthetic. Everything downstream is real:
+    TelegramActionService, read_dialog_history and tg_messenger's ``history()``,
+    which hands a page back oldest first.
+    """
+
+    def _pool_over_history(self, total, *, flood_on_call=None):
+        """A pool whose client serves a Telegram-faithful history:
+        ``iter_messages`` yields newest→oldest, at most ``limit`` a page,
+        strictly below the exclusive ``offset_id``. Returns the pool and the
+        list every requested ``offset_id`` lands in."""
+        from tg_shared.auth import TelegramAuth
+
+        pool, client = _mock_pool()
+        pool._auth = TelegramAuth(12345, "fakehash")
+        client.get_entity = AsyncMock(return_value=SimpleNamespace(id=1))
+        client.get_input_entity = AsyncMock(return_value=SimpleNamespace(id=1))
+        client.get_peer_id = AsyncMock(return_value=-100777)
+        messages = [
+            SimpleNamespace(
+                id=i, sender_id=42, out=False,
+                date=datetime(2026, 1, 1, tzinfo=timezone.utc),
+                text=f"m{i}", media=None, reply_to=None, forward=None, sender=None,
+            )
+            for i in range(total, 0, -1)
+        ]
+        offsets: list[int] = []
+
+        def _iter_messages(peer, limit=50, offset_id=0):
+            offsets.append(offset_id)
+            flood = FloodWaitError(request=None, capture=68) if len(offsets) == flood_on_call else None
+
+            async def _gen():
+                if flood is not None:
+                    raise flood
+                older = (m for m in messages if not offset_id or m.id < offset_id)
+                for message in islice(older, limit):
+                    yield message
+
+            return _FakeGatedIterator(_gen(), client)
+
+        client.iter_messages = MagicMock(side_effect=_iter_messages)
+        return pool, offsets
+
+    def _export(self, pool, cli_db, out, limit=None):
+        _run_cli("export-history", pool, cli_db, {
+            "phone": _PHONE, "chat_ids": "@ch", "output": str(out),
+            "limit": limit, "offset_date": None, "resume": True,
+        })
+
+    @staticmethod
+    def _exported_ids(out):
+        chats = json.loads(out.read_text(encoding="utf-8"))["chats"]
+        return [record["id"] for record in chats["-100777"]["messages"]]
+
+    def test_each_page_is_read_once(self, cli_db, tmp_path, capsys):
+        """130 messages are two reads and 130 rows. The walk used to page from
+        the newest id of a page it got oldest first: 32 reads, 3199 rows."""
+        pool, offsets = self._pool_over_history(130)
+        out = tmp_path / "history.json"
+
+        self._export(pool, cli_db, out)
+
+        assert offsets == [0, 31]
+        assert self._exported_ids(out) == list(range(130, 0, -1))
+        assert "skipped 0 (already exported), 130 messages" in capsys.readouterr().out
+
+    def test_limit_counts_the_newest_messages(self, cli_db, tmp_path):
+        """`--limit 110` is the 110 newest messages of 250 — not 110 rows of
+        which nine were doubles (#2064)."""
+        pool, offsets = self._pool_over_history(250)
+        out = tmp_path / "limited.json"
+
+        self._export(pool, cli_db, out, limit=110)
+
+        assert offsets == [0, 151]
+        assert self._exported_ids(out) == list(range(250, 140, -1))
+
+    def test_blocking_flood_on_a_later_page_fails_the_export(self, cli_db, tmp_path, capsys):
+        """A 68 s FloodWait ends the export with exit 1 after the refused
+        request — nothing is retried or worked around, and the chat is not
+        left in the file as exported."""
+        pool, offsets = self._pool_over_history(130, flood_on_call=2)
+        out = tmp_path / "flooded.json"
+
+        with pytest.raises(typer.Exit):
+            self._export(pool, cli_db, out)
+
+        err = capsys.readouterr().err
+        assert len(offsets) == 2
+        assert "Error exporting history:" in err
+        assert "flood wait 68s" in err
+        assert not out.exists()
 
 
 class TestCliEditAdmin:

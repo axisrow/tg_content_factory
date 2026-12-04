@@ -914,6 +914,11 @@ class TelegramActionService:
     ) -> MessagesResult:
         """Read live dialog history via tg_messenger, reusing the pool's own client.
 
+        Messages come back oldest first (the order ``dialogs read`` prints)
+        and ``offset_id`` is exclusive — only messages with a smaller id. A
+        caller walking pages starts the next one at the page's smallest id,
+        not at its last element (#2064).
+
         See `tg_agent/telegram/dm_history.py` for why this never opens a second
         Telethon connection on the same session.
         """

@@ -36,3 +36,7 @@ def test_dialogs_export_history_bounded(run_cli, assert_cli_ok, live_channel, li
     assert len(chat["messages"]) == chat["messages_exported"] <= 5
     for message in chat["messages"]:
         assert {"id", "dialog_id", "date", "text"} <= set(message)
+    # #2064: one row per message, newest first — the walk used to misread the
+    # page order and write the page's oldest messages, oldest first.
+    ids = [message["id"] for message in chat["messages"]]
+    assert ids == sorted(set(ids), reverse=True)
