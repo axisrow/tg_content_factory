@@ -55,7 +55,6 @@ def _record_refusal(context: NodeContext, node_id: str, exc: TelegramRateLimited
     )
 
 
-
 def _build_source_messages(messages: list) -> str:
     """Render the ``context_messages`` list into the ``[header] text`` block fed to LLM/agent nodes.
 

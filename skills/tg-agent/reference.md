@@ -391,17 +391,22 @@ search-query list | get | add | edit | delete | toggle | run | stats
   (#1985: a photo upload the gate deferred used to end `photo-loader send`
   as a traceback).
 - **A queued command nothing was dispatched for is deferred, not failed
-  (#2069, #2082, #2066):** when the worker's command queue is refused before any
-  request leaves — by a local guard (the RPC gate, a username budget) or by an
-  account flood the client acquisition would not wait out — the command stays
-  `pending` with `run_after` at the guard's deadline, the receipt line above in
-  `error` and `result_payload.state=waiting_flood_wait`, and runs after the
-  deadline. The oldest ready command goes first, so new arrivals never push a
-  due retry back. A `search.telegram` command Telegram cut short by a flood
-  wait is deferred the same way, and any other failed live search ends `failed`
-  with its reason — never `succeeded` with zero results. A write whose outcome
-  is unknown (a timeout, a relay link that broke after the request) stays
-  terminal: only a refusal that says "not dispatched" is retried on its own.
+  (#2069, #2082, #2066):** when a refusal reaches the worker's command queue as
+  itself — the receipt line above, from a local guard (the RPC gate, a username
+  budget) or from an account flood the client acquisition would not wait out —
+  the command stays `pending` with `run_after` at the guard's deadline, that
+  line in `error` and `result_payload.state=waiting_flood_wait`, and runs after
+  the deadline. The oldest ready command goes first, so new arrivals never push
+  a due retry back. Three things stay terminal. A write whose outcome is unknown
+  (a timeout, a relay link that broke after the request). A refusal a handler
+  folds into its own error on the way up — a username-resolve or gateway flood
+  check inside an entity resolve, a live search without an available account:
+  `failed`, with the reason. And `photo.send_now` / `photo.schedule_send`: their
+  item row is written `failed` before the refusal leaves the service, so the
+  command ends `failed` with the same line — retry it after the deadline; the
+  row is true, nothing went out. A `search.telegram` command Telegram cut short
+  by a flood wait is deferred like any other, and any other failed live search
+  ends `failed` with its reason — never `succeeded` with zero results.
   `dialogs queue status` prints the deadline and the reason per command.
 - `--format json` always emits valid JSON (empty result → `[]`); `--format csv`
   always includes the header row. Errors (e.g. channel not found in DB) go to

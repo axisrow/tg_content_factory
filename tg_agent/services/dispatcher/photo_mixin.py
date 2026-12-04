@@ -8,8 +8,11 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from telethon_floodgate import TelegramRateLimitedError
+
 from tg_agent.services.photo_auto_upload_service import PhotoAutoUploadService
 from tg_agent.services.photo_task_service import PhotoTarget, PhotoTaskService
+from tg_agent.telegram.rpc_guard import describe_rpc_failure
 from tg_agent.utils.datetime import parse_required_schedule_datetime
 
 if TYPE_CHECKING:
@@ -22,6 +25,18 @@ else:
 
 class PhotoCommandsMixin(_Base):
     """``photo.*`` command handlers and their service factories."""
+
+    @staticmethod
+    def _terminal_refusal(exc: TelegramRateLimitedError) -> RuntimeError:
+        """A refusal the queue must not retry, as the error the loop fails a command with.
+
+        ``send_now`` and ``schedule_send`` write the item and its batch as
+        failed before the refusal leaves them — true, nothing was published. A
+        requeued command would deliver from a second batch and leave rows that
+        ask for a retry of a post that is out (#864, #1981). The receipt line
+        says what refused, that nothing left, and when to come back.
+        """
+        return RuntimeError(describe_rpc_failure(exc))
 
     def _photo_task_service(self) -> PhotoTaskService:
         from tg_agent.database.bundles import PhotoLoaderBundle
@@ -42,17 +57,20 @@ class PhotoCommandsMixin(_Base):
         )
 
     async def _handle_photo_send_now(self, payload: dict[str, Any]) -> dict[str, Any]:
-        item = await self._photo_task_service().send_now(
-            phone=str(payload["phone"]),
-            target=PhotoTarget(
-                dialog_id=int(payload["target_dialog_id"]),
-                title=payload.get("target_title"),
-                target_type=payload.get("target_type"),
-            ),
-            file_paths=[str(path) for path in payload.get("file_paths", [])],
-            mode=str(payload.get("mode", "separate")),
-            caption=payload.get("caption"),
-        )
+        try:
+            item = await self._photo_task_service().send_now(
+                phone=str(payload["phone"]),
+                target=PhotoTarget(
+                    dialog_id=int(payload["target_dialog_id"]),
+                    title=payload.get("target_title"),
+                    target_type=payload.get("target_type"),
+                ),
+                file_paths=[str(path) for path in payload.get("file_paths", [])],
+                mode=str(payload.get("mode", "separate")),
+                caption=payload.get("caption"),
+            )
+        except TelegramRateLimitedError as exc:
+            raise self._terminal_refusal(exc) from exc
         if item.error:
             # Some files are live, some were not sent: the item is COMPLETED on
             # purpose (#864), and the command must not read as a full success —
@@ -65,18 +83,21 @@ class PhotoCommandsMixin(_Base):
         return {"item_id": item.id, "batch_id": item.batch_id}
 
     async def _handle_photo_schedule_send(self, payload: dict[str, Any]) -> dict[str, Any]:
-        item = await self._photo_task_service().schedule_send(
-            phone=str(payload["phone"]),
-            target=PhotoTarget(
-                dialog_id=int(payload["target_dialog_id"]),
-                title=payload.get("target_title"),
-                target_type=payload.get("target_type"),
-            ),
-            file_paths=[str(path) for path in payload.get("file_paths", [])],
-            mode=str(payload.get("mode", "separate")),
-            schedule_at=parse_required_schedule_datetime(str(payload["schedule_at"])),
-            caption=payload.get("caption"),
-        )
+        try:
+            item = await self._photo_task_service().schedule_send(
+                phone=str(payload["phone"]),
+                target=PhotoTarget(
+                    dialog_id=int(payload["target_dialog_id"]),
+                    title=payload.get("target_title"),
+                    target_type=payload.get("target_type"),
+                ),
+                file_paths=[str(path) for path in payload.get("file_paths", [])],
+                mode=str(payload.get("mode", "separate")),
+                schedule_at=parse_required_schedule_datetime(str(payload["schedule_at"])),
+                caption=payload.get("caption"),
+            )
+        except TelegramRateLimitedError as exc:
+            raise self._terminal_refusal(exc) from exc
         if item.error:
             # What is scheduled is already queued on Telegram; the command
             # fails naming it and the item that can take it back (#1981).

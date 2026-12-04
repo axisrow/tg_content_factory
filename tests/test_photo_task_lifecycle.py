@@ -780,8 +780,13 @@ async def test_a_caller_waiting_out_a_flood_is_told_how_long_not_no_client(real_
 
     assert caught.value.phone == "+7000"
     assert 7100 < caught.value.retry_after_sec <= 7200
+    # The native path — the one every write takes through the action service —
+    # refuses the same way.
+    with pytest.raises(TelegramRateLimitedError):
+        await harness.pool.get_native_client_by_phone("+7000", wait_for_flood=True)
     # A caller that did not ask to wait out a flood still gets None.
     assert await harness.pool.get_client_by_phone("+7000") is None
+    assert await harness.pool.get_native_client_by_phone("+7000") is None
 
     await harness.pool.clear_flood("+7000")
     acquired = await harness.pool.get_client_by_phone("+7000", wait_for_flood=True)

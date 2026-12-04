@@ -1895,6 +1895,46 @@ async def test_photo_schedule_send_published_at_once_is_not_a_success():
         })
 
 
+# --- an ad-hoc photo command refused before dispatch stays terminal (#2100 review) ---
+#
+# PhotoTaskService.send_now / schedule_send write the item and its batch as
+# failed before the refusal leaves them. Requeueing the command would deliver
+# from a second batch and leave rows that ask for a retry of a post that is out
+# (#864, #1981): the queue retries nothing whose row already says failed.
+
+
+@pytest.mark.parametrize(
+    ("command_type", "service_method"),
+    [("photo.send_now", "send_now"), ("photo.schedule_send", "schedule_send")],
+)
+async def test_ad_hoc_photo_command_refused_before_dispatch_stays_terminal(db, command_type, service_method):
+    repo = db.repos.telegram_commands
+    command_id = await repo.create_command(
+        TelegramCommand(
+            command_type=command_type,
+            payload={
+                "phone": "+1", "target_dialog_id": -100, "file_paths": ["/a.jpg"],
+                "schedule_at": "2030-06-01T00:00:00",
+            },
+        )
+    )
+    service = MagicMock()
+    service.send_now = AsyncMock(side_effect=TelegramRateLimitedError("+1", "flood_wait", 599.0))
+    service.schedule_send = AsyncMock(side_effect=TelegramRateLimitedError("+1", "flood_wait", 599.0))
+    d = TelegramCommandDispatcher(db, _mock_pool())
+
+    with patch.object(type(d), "_photo_task_service", return_value=service):
+        await d._run_iteration()
+
+    getattr(service, service_method).assert_awaited_once()
+    stored = await repo.get_command(command_id)
+    assert stored is not None
+    assert stored.status == TelegramCommandStatus.FAILED
+    assert stored.run_after is None
+    # The receipt line: what refused, that nothing left, and when to come back.
+    assert stored.error == "refused by the local flood guard; retry in 599s"
+
+
 async def test_photo_run_due():
     db = _mock_db()
     pool = _mock_pool()
