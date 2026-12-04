@@ -4,6 +4,7 @@ import asyncio
 import inspect
 import logging
 import time
+from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
@@ -18,11 +19,6 @@ from tg_agent.telegram.flood_scope import OWN_DIALOGS_FAMILIES
 from tg_agent.utils.datetime import normalize_utc
 from tg_agent.utils.errors import error_text
 from tg_agent.utils.safe_logging import elapsed_ms, mask_phone, query_log_fields
-
-try:
-    from telethon.tl.types import PeerChannel
-except ImportError:  # pragma: no cover
-    PeerChannel = None  # type: ignore[assignment,misc]
 
 logger = logging.getLogger(__name__)
 PREMIUM_SEARCH_RPC_TIMEOUT_SEC = 60.0
@@ -220,7 +216,9 @@ class TelegramSearch:
                 operation="check_search_quota",
             )
         except HandledFloodWaitError as exc:
-            reporter = getattr(self._pool, "report_premium_flood", None)
+            reporter: Callable[[str, int], Awaitable[None]] | None = getattr(
+                self._pool, "report_premium_flood", None
+            )
             if callable(reporter):
                 await reporter(phone, exc.info.wait_seconds)
             logger.debug("checkSearchPostsFlood flood-waited for %s: %s", mask_phone(phone), exc.info.detail)
@@ -431,7 +429,9 @@ class TelegramSearch:
                 error=_timeout_error("telegram_rpc"),
             )
         except HandledFloodWaitError as exc:
-            reporter = getattr(self._pool, "report_premium_flood", None)
+            reporter: Callable[[str, int], Awaitable[None]] | None = getattr(
+                self._pool, "report_premium_flood", None
+            )
             if callable(reporter):
                 await reporter(phone, exc.info.wait_seconds)
             logger.warning(
@@ -632,6 +632,8 @@ class TelegramSearch:
             try:
                 entity = None
                 if channel_id:
+                    from telethon.tl.types import PeerChannel
+
                     try:
                         # The pool's resolver: the dialog list is read only when
                         # the peer is a real miss, not before every search (#2000).
