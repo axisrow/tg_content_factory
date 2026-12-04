@@ -1221,6 +1221,17 @@ class CollectionMixin:
 
         # Pre-check: sample 10 posts to detect cross-channel duplicates.
         if is_first_run and not force:
+            # #2005: wait for the sustained history slot AHEAD of the precheck
+            # timer.  A gate wait inside the stream would hit run_with_flood_wait's
+            # 60s timeout, skip the precheck for good, and the main stream would
+            # still advance last_collected_id — the channel would never be
+            # first-run again and cross_channel_spam never evaluated (a dropped
+            # request).  Same hoist as _stream_channel_messages.
+            precheck_wait = getattr(session, "await_history_sustained_slot", None)
+            if callable(precheck_wait):
+                waiting = precheck_wait(cancel_event=cancel_event)
+                if isawaitable(waiting):
+                    await waiting
             try:
                 sample_prefixes = await run_with_flood_wait(
                     self._precheck_sample(

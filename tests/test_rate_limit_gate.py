@@ -587,13 +587,14 @@ def test_history_hour_is_capped_between_the_healthy_night_and_the_storm() -> Non
     assert deferred > HISTORY_CALIBRATED_SPEC.window_sec
 
     # The pool's own gate is built from that spec: sustained 1500/3600,
-    # burst untouched at the #1418 24/30s.
-    pool_gate = ClientPool(MagicMock(api_id=1, api_hash="h"), MagicMock())._rate_limit_gate
+    # burst untouched at the #1418 24/30s, and the pool ships the burst-scale
+    # bound the session's sustained wait reads (client_pool wiring).
+    pool = ClientPool(MagicMock(api_id=1, api_hash="h"), MagicMock())
+    pool_gate = pool._rate_limit_gate
     assert pool_gate._limiters["history"]._sustained_max_calls == 1500
     assert pool_gate._limiters["history"]._sustained_window_sec == 3600.0
     assert pool_gate._limiters["history"]._max_calls == HISTORY_CALIBRATED_SPEC.max_calls
-    # The session reads the burst-scale bound off the pool.
-    assert pool_gate is not None
+    assert pool._history_sustained_defer_bound_sec == HISTORY_BURST_DEFER_BOUND_SEC
 
 
 class _GatePool:
