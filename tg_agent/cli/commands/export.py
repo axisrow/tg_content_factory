@@ -47,6 +47,7 @@ async def export_impl(
     try:
         capped_limit = max(1, min(limit, 10000))
 
+        # Tuple unpacking on purpose: test doubles answer with the legacy (messages, total) pair.
         messages, _ = await db.search_messages(
             channel_id=channel_id,
             limit=capped_limit,
@@ -54,6 +55,7 @@ async def export_impl(
         if not messages:
             print("No messages found.", file=sys.stderr)
             return
+        assert isinstance(messages, list)  # unpacking types it list | int; a page yields the list first
 
         if fmt == "json":
             content = _export_json(messages)

@@ -157,7 +157,7 @@ async def test_handle_with_media_downloads_via_action_service(db, tmp_path, monk
 
 def test_export_payload_rejects_invalid_fmt():
     with pytest.raises(ValidationError):
-        ExportTaskPayload(channel_id=1, fmt="pdf")
+        ExportTaskPayload.model_validate({"channel_id": 1, "fmt": "pdf"})
 
 
 async def test_handle_with_media_uses_username_for_resolve(db, tmp_path, monkeypatch):
