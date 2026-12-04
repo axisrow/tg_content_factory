@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from collections.abc import Callable
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -936,8 +937,8 @@ def test_run_due_action_names_the_auto_jobs_that_failed(tmp_path, cli_init_patch
         pool.disconnect_all = AsyncMock()
         return MagicMock(), pool
 
-    async def _run_auto(*, on_progress=None, dry_run=False):
-        assert dry_run is False
+    async def _run_auto(*, on_progress: Callable[[int, int], None] | None = None, dry_run=False):
+        assert dry_run is False and on_progress is not None
         on_progress(1, 2)  # the healthy job went out; the one with the folder gone did not
         raise ValueError("1 of 2 due auto job(s) failed: job #2: Folder not found: /gone")
 
@@ -975,14 +976,14 @@ def test_run_due_action_prints_progress(tmp_path, cli_init_patch, capsys):
         pool.disconnect_all = AsyncMock()
         return MagicMock(), pool
 
-    async def _run_items(*, item_id=None, on_progress=None):
+    async def _run_items(*, item_id=None, on_progress: Callable[[int, int], None] | None = None):
         assert item_id is None
         assert on_progress is not None
         on_progress(1, 2)
         on_progress(2, 2)
         return 2
 
-    async def _run_auto(*, on_progress=None, dry_run=False):
+    async def _run_auto(*, on_progress: Callable[[int, int], None] | None = None, dry_run=False):
         assert dry_run is False
         assert on_progress is not None
         on_progress(1, 1)

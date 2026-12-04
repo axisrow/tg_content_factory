@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -11,8 +12,8 @@ from tg_agent.models import PhotoAutoUploadJob, PhotoSendMode
 from tg_agent.services.photo_auto_upload_service import PhotoAutoPreview, PhotoAutoUploadService
 
 
-def _make_job(**overrides) -> PhotoAutoUploadJob:
-    defaults = dict(
+def _make_job(**overrides: Any) -> PhotoAutoUploadJob:
+    defaults: dict[str, Any] = dict(
         id=1,
         phone="+1234",
         target_dialog_id=-100,
