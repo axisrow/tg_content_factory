@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 from datetime import datetime, timezone
 from pathlib import Path
-from unittest.mock import MagicMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from pydantic import ValidationError
@@ -38,6 +40,18 @@ async def _seed(db, channel_id=900, *, with_media_msg=False, username="chan", **
         await db.repos.messages.insert_message(
             Message(channel_id=channel_id, message_id=3, text="pic", media_type="photo",
                     date=datetime(2026, 6, 12, 12, 3, tzinfo=timezone.utc))
+        )
+
+
+async def _seed_photos(db, channel_id: int, count: int) -> None:
+    """A public channel whose only messages are *count* photos, 1..count."""
+    await db.repos.channels.add_channel(
+        Channel(channel_id=channel_id, title="Chan", username="chan", channel_type="channel")
+    )
+    for mid in range(1, count + 1):
+        await db.repos.messages.insert_message(
+            Message(channel_id=channel_id, message_id=mid, text=f"pic {mid}", media_type="photo",
+                    date=datetime(2026, 6, 12, 12, mid, tzinfo=timezone.utc))
         )
 
 
@@ -282,6 +296,140 @@ async def test_handle_with_media_skips_oversized_and_records(db, tmp_path, monke
     media_msg = next(m for m in data["messages"] if m["id"] == 3)
     assert "exceeds maximum size" in media_msg["photo"].lower()
 
+
+# ── a confirmed cancel stops a running export (#2038) ───────────────────────
+
+
+def _pool_with_an_account() -> MagicMock:
+    pool = MagicMock()
+    pool.clients = {"+15550001111": object()}
+    return pool
+
+
+def _cancelling_action_service(monkeypatch, db, task_id: int, downloaded: list[int]) -> None:
+    """Stand in for the download service: it notes the message ids it is asked
+    for and writes each file like a finished download. ``scheduler task-cancel``
+    lands while the first download is still in flight — the row flips to
+    cancelled exactly as the CLI's command writes it."""
+    from tg_agent.services.telegram_actions import MediaDownloadOutcome
+
+    class FakeActionService:
+        def __init__(self, pool):
+            pass
+
+        async def download_media_sized(self, *, phone, chat_id, message_id, output_dir, max_size_bytes):
+            downloaded.append(message_id)
+            if len(downloaded) == 1:
+                assert await db.repos.tasks.cancel_collection_task(task_id)
+            photos = Path(output_dir) / "photos"
+            photos.mkdir(parents=True, exist_ok=True)
+            (photos / f"{message_id}.jpg").write_bytes(b"whole picture")
+            return MediaDownloadOutcome(
+                phone=phone, kind="photo", subdir="photos",
+                rel_path=f"photos/{message_id}.jpg", size_bytes=14,
+            )
+
+    monkeypatch.setattr("tg_agent.services.telegram_actions.TelegramActionService", FakeActionService)
+
+
+async def test_handle_with_media_cancelled_mid_run_downloads_no_further_and_publishes_nothing(
+    db, tmp_path, monkeypatch
+):
+    """#2038: the cancel is confirmed while the first of three downloads is in
+    flight. That download may finish; no next one starts and no tree is
+    published over the cancelled task."""
+    await _seed_photos(db, 910, count=3)
+    task = await _make_task(db, ExportTaskPayload(channel_id=910, with_media=True, out_dir=str(tmp_path)))
+    downloaded: list[int] = []
+    _cancelling_action_service(monkeypatch, db, task.id, downloaded)
+
+    await ExportTaskHandler(_context(db, client_pool=_pool_with_an_account())).handle(task)
+
+    row = await _export_task(db, task.id)
+    assert downloaded == [1]  # the download in flight finished; none started after the cancel
+    assert row.status == CollectionTaskStatus.CANCELLED
+    # the row stays as the cancel wrote it
+    assert (row.messages_collected, row.note) == (task.messages_collected, task.note)
+    assert [p.name for p in tmp_path.iterdir()] == ["photos"]  # no result.json, no manifest, no page
+
+
+async def test_handle_with_media_cancelled_during_the_last_download_publishes_nothing(db, tmp_path, monkeypatch):
+    """#2038: the last download is in flight when the cancel lands — the
+    download loop alone would not notice it."""
+    await _seed_photos(db, 911, count=1)
+    task = await _make_task(db, ExportTaskPayload(channel_id=911, with_media=True, out_dir=str(tmp_path)))
+    downloaded: list[int] = []
+    _cancelling_action_service(monkeypatch, db, task.id, downloaded)
+
+    await ExportTaskHandler(_context(db, client_pool=_pool_with_an_account())).handle(task)
+
+    row = await _export_task(db, task.id)
+    assert downloaded == [1]
+    assert row.status == CollectionTaskStatus.CANCELLED
+    assert (row.messages_collected, row.note) == (task.messages_collected, task.note)
+    assert [p.name for p in tmp_path.iterdir()] == ["photos"]
+
+
+# ── a failed download leaves no cut file in the export tree (#2042) ─────────
+
+
+def _telethon_like_client() -> AsyncMock:
+    """A client whose ``download_media(message, file=<dir>)`` runs as Telethon's
+    does: the file is named inside the directory and written as the bytes
+    arrive. The transfer of message 2 dies after its first bytes."""
+
+    def message(mid: int) -> SimpleNamespace:
+        return SimpleNamespace(
+            id=mid, media=object(), photo=True, file=SimpleNamespace(size=100, mime_type="image/jpeg")
+        )
+
+    async def _iter(entity, ids):
+        yield message(ids)
+
+    async def _download(msg, *, file: str):
+        target = Path(file) / f"{msg.id}.jpg"
+        with open(target, "wb") as handle:
+            handle.write(b"whole picture" if msg.id == 1 else b"half a pi")
+        if msg.id == 2:
+            raise OSError("connection reset")
+        return str(target)
+
+    client = AsyncMock()
+    client.iter_messages = _iter
+    client.download_media = _download
+    return client
+
+
+async def test_handle_with_media_a_failed_download_leaves_no_cut_file_in_the_tree(db, tmp_path, caplog):
+    """#2042: through the real download service. The task reports the second
+    photo skipped, the log says why, and the export tree holds the finished
+    photo alone."""
+    from tg_agent.services.telegram_export_builder import MEDIA_NOT_INCLUDED
+
+    await _seed_photos(db, 912, count=2)
+    pool = _pool_with_an_account()
+    pool.get_native_client_by_phone = AsyncMock(return_value=(_telethon_like_client(), "+15550001111"))
+    pool.release_client = AsyncMock()
+    task = await _make_task(db, ExportTaskPayload(channel_id=912, with_media=True, out_dir=str(tmp_path)))
+
+    with caplog.at_level(logging.WARNING, logger="tg_agent.services.task_handlers.export"):
+        await ExportTaskHandler(_context(db, client_pool=pool)).handle(task)
+
+    row = await _export_task(db, task.id)
+    assert row.status == CollectionTaskStatus.COMPLETED
+    assert "media download failed for msg 2; marking not included: connection reset" in caplog.text
+    manifest = json.loads((tmp_path / "export_manifest.json").read_text(encoding="utf-8"))
+    assert (manifest["media_included"], manifest["media_skipped"]) == (1, 1)
+    assert manifest["skipped_files"] == [
+        {"message_id": 2, "media_type": "photo", "reason": "download_failed", "original_size_bytes": None}
+    ]
+    photos = tmp_path / "photos"
+    assert [p.name for p in photos.iterdir()] == ["1.jpg"]
+    assert (photos / "1.jpg").read_bytes() == b"whole picture"
+    data = json.loads((tmp_path / "result.json").read_text(encoding="utf-8"))
+    first, second = data["messages"]
+    assert first["photo"] == "photos/1.jpg"
+    assert second["file"] == MEDIA_NOT_INCLUDED  # a failed download is reported like any missing file
 
 # ── relative --output across the CLI → worker boundary (#2068) ──────────────
 

@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import os
+import re
+import threading
+import time
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -23,6 +29,7 @@ from tg_agent.services.telegram_export_builder import (
     offline_media_resolver,
     telegram_chat_type,
 )
+from tg_agent.utils.files import replace_files
 
 
 def _channel(**kw: Any) -> Channel:
@@ -298,3 +305,128 @@ async def test_write_export_failure_keeps_previous_tree(tmp_path):
         )
 
     assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == previous
+
+
+# ── two exports into one directory publish one after the other (#2092) ──────
+
+
+def _export_as_another_process(
+    out: Path, channel: Channel, messages: list[Message], failures: list[BaseException]
+) -> None:
+    """One export on an event loop of its own, as a second CLI process runs it."""
+    try:
+        asyncio.run(TelegramExportBuilder().write_export(out, channel, messages, fmt="both", page_size=1))
+    except BaseException as exc:  # noqa: BLE001 — re-raised in the test thread
+        failures.append(exc)
+
+
+def test_overlapping_exports_into_one_directory_publish_one_after_the_other(tmp_path, monkeypatch):
+    """#2092: the first export is caught between two of its renames and a
+    second one runs meanwhile. Unserialised, the directory is left with the
+    second export's ``result.json`` and first page and the first export's
+    other pages and manifest, both exports reporting success. Every rename of
+    one publisher must be done before the other's begin."""
+    fcntl = pytest.importorskip("fcntl")
+    events: list[tuple[int, str]] = []  # (thread, "lock" or the target name), in call order
+    renames: dict[int, int] = {}
+    failures: list[BaseException] = []
+    paused, go_on = threading.Event(), threading.Event()
+    replace, flock = os.replace, fcntl.flock
+
+    def recording_replace(temporary, target):
+        me = threading.get_ident()
+        events.append((me, target.name))
+        renames[me] = renames.get(me, 0) + 1
+        if me == events[0][0] and renames[me] == 2:  # result.json and the first page are in place
+            paused.set()
+            assert go_on.wait(10), "the first publisher was never let go on"
+        replace(temporary, target)
+
+    def recording_flock(fd, operation):
+        events.append((threading.get_ident(), "lock"))
+        flock(fd, operation)
+
+    monkeypatch.setattr(os, "replace", recording_replace)
+    monkeypatch.setattr(fcntl, "flock", recording_flock)
+    publishers = [
+        (tmp_path, _channel(title="First"), [_msg(1), _msg(2), _msg(3)]),
+        (tmp_path, _channel(channel_id=2, title="Second"), [_msg(1), _msg(2)]),
+    ]
+    threads = [
+        threading.Thread(target=_export_as_another_process, args=(*args, failures), name=name, daemon=True)
+        for name, *args in (("first", *publishers[0]), ("second", *publishers[1]))
+    ]
+    threads[0].start()
+    assert paused.wait(10), "the first publisher never reached its renames"
+    threads[1].start()
+    # The second publisher has its set on disk and reaches the publication: it
+    # renames at once, or asks for the lock and waits.
+    first_thread = events[0][0]
+    deadline = time.monotonic() + 10
+    while not any(owner != first_thread for owner, _ in events) and time.monotonic() < deadline:
+        time.sleep(0.001)
+    go_on.set()
+    for thread in threads:
+        thread.join(10)
+
+    assert failures == [] and not any(thread.is_alive() for thread in threads)
+    assert any(owner != first_thread for owner, _ in events), "the second publisher never reached the publication"
+    order = ["first" if owner == first_thread else "second" for owner, what in events if what != "lock"]
+    assert order == ["first"] * 5 + ["second"] * 4
+
+    # The tree a reader sees is the second export alone.
+    assert sorted(p.name for p in tmp_path.iterdir()) == [
+        "export_manifest.json",
+        "messages.html",
+        "messages2.html",
+        "result.json",
+    ]
+    for name in (RESULT_JSON_NAME, MANIFEST_JSON_NAME):
+        assert json.loads((tmp_path / name).read_text(encoding="utf-8"))["name"] == "Second"
+    for index in range(2):
+        page = (tmp_path / html_page_name(index)).read_text(encoding="utf-8")
+        assert "Second" in page and "First" not in page
+
+
+async def test_a_publisher_that_cannot_get_the_directory_in_time_refuses_and_leaves_it(tmp_path, monkeypatch):
+    """#2092: a holder that never lets go — a stopped process, a hung disk — is
+    refused by name once the wait is over, not waited on forever."""
+    from tg_agent.utils import files
+
+    fcntl = pytest.importorskip("fcntl")
+    monkeypatch.setattr(files, "_PUBLISH_WAIT_SEC", 0.1)
+    await TelegramExportBuilder().write_export(tmp_path, _channel(), [_msg(1)], fmt="html")
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+    holder = os.open(tmp_path, os.O_RDONLY)
+    try:
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        with pytest.raises(
+            OSError,
+            match=rf"^another export is still writing into {re.escape(str(tmp_path))}; gave up after 0\.1 s$",
+        ):
+            await TelegramExportBuilder().write_export(
+                tmp_path, _channel(title="Second"), [_msg(2)], fmt="both"
+            )
+    finally:
+        os.close(holder)
+
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before  # the tree, and no temporary file
+
+    # The refusal cost the directory nothing: the next export goes through.
+    await TelegramExportBuilder().write_export(tmp_path, _channel(title="Third"), [_msg(3)], fmt="both")
+    assert json.loads((tmp_path / RESULT_JSON_NAME).read_text(encoding="utf-8"))["name"] == "Third"
+
+
+def test_one_file_is_published_without_the_directory_lock(tmp_path, monkeypatch):
+    """A single rename is atomic by itself: ``export json --output`` and an
+    export-history checkpoint never open or wait for their directory."""
+    from tg_agent.utils import files
+
+    def refuse(_directory):
+        raise AssertionError("one file must not take the directory lock")
+
+    monkeypatch.setattr(files, "_one_publisher", refuse, raising=False)
+    assert replace_files(tmp_path, [("data.json", "{}")]) == ["data.json"]
+    assert (tmp_path / "data.json").read_text(encoding="utf-8") == "{}"
+    assert replace_files(tmp_path, [("data.json", "[]")]) == ["data.json"]  # over itself too
+    assert (tmp_path / "data.json").read_text(encoding="utf-8") == "[]"

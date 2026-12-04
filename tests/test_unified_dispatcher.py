@@ -181,6 +181,60 @@ async def test_start_requeues_interrupted_tasks(mock_collector, mock_channel_bun
     mock_tasks_repo.fail_running_generic_tasks_on_startup.assert_called_once()
 
 
+_INTERRUPTED_ERROR = (
+    "Task was interrupted by the worker stopping (restart or crash); "
+    "not retried automatically because it may have external side effects"
+)
+
+
+@pytest.mark.anyio
+async def test_start_fails_interrupted_side_effecting_tasks_with_what_happened(
+    mock_collector, mock_channel_bundle, mock_tasks_repo
+):
+    """#2037: a task still RUNNING when this worker starts was left by the worker
+    that stopped before it finished. The stored reason says so; it used to blame
+    a database lock that never happened."""
+    mock_tasks_repo.fail_running_generic_tasks_on_startup.return_value = 1
+
+    dispatcher = UnifiedDispatcher(
+        mock_collector,
+        mock_channel_bundle,
+        mock_tasks_repo,
+        poll_interval_sec=0.01,
+    )
+    await dispatcher.start()
+    await dispatcher.stop()
+
+    call = mock_tasks_repo.fail_running_generic_tasks_on_startup.await_args
+    assert call.kwargs["error"] == _INTERRUPTED_ERROR
+    assert call.kwargs["note"] == "Not retried after the worker stopped"
+
+
+@pytest.mark.anyio
+async def test_worker_restart_on_the_same_db_fails_an_interrupted_export_with_the_real_reason(db, tmp_path, capsys):
+    """#2037 end to end: the worker is killed mid-export, the next one starts on
+    the same database, and `export telegram --with-media --wait` reports the reason with exit 1."""
+    from tg_agent.cli.commands.export import _poll_export_task
+    from tg_agent.models import ExportTaskPayload
+
+    task_id = await db.repos.tasks.create_generic_task(
+        CollectionTaskType.EXPORT, title="export", payload=ExportTaskPayload(channel_id=1, out_dir=str(tmp_path))
+    )
+    await db.repos.tasks.update_collection_task(task_id, CollectionTaskStatus.RUNNING)  # the row the killed worker left
+    dispatcher = UnifiedDispatcher(MagicMock(), MagicMock(), db.repos.tasks, db=db, poll_interval_sec=0.01)
+    await dispatcher.start()
+    await dispatcher.stop()
+
+    task = await db.repos.tasks.get_collection_task(task_id)
+    assert task is not None and task.status == CollectionTaskStatus.FAILED
+    assert task.error == _INTERRUPTED_ERROR
+    assert task.note == "Not retried after the worker stopped"
+    with pytest.raises(SystemExit) as exc:
+        await _poll_export_task(db, task_id, timeout=1.0, interval=0.01)
+    assert exc.value.code == 1
+    assert f"Export task #{task_id} failed: {_INTERRUPTED_ERROR}" in capsys.readouterr().err
+
+
 @pytest.mark.anyio
 async def test_handle_stats_all_stops_after_cancelled_result(
     mock_collector,
