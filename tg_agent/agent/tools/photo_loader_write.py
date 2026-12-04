@@ -165,10 +165,12 @@ def register_send_tools(db: Any, ctx: Any, client_pool: Any) -> list[Any]:
             return gate
         try:
             svc = photo_task_service(db, client_pool)
-            ok = await svc.cancel_item(int(item_id))
-            if ok:
+            # The service says why a cancel did not happen: the photo may be
+            # out already (#2076), and "maybe already sent" is not the same.
+            result = await svc.cancel_item_result(int(item_id))
+            if result.cancelled:
                 return _text_response(f"Фото item_id={item_id} отменено.")
-            return _text_response(f"Не удалось отменить item_id={item_id} (возможно, уже отправлено).")
+            return _text_response(f"Не удалось отменить item_id={item_id}: {result.reason}")
         except Exception as exc:
             return _text_response(f"Ошибка отмены фото: {exc}")
 

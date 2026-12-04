@@ -22,7 +22,17 @@ IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
 
 #: Why a scheduled item is not cancelled: its schedule time passed before the
 #: cancel reached Telegram, and the post went out.
-_PUBLISHED_REASON = "The scheduled time had passed: Telegram published it as message(s) {}. Nothing was deleted."
+_PUBLISHED_REASON = (
+    "The scheduled time had passed: Telegram published it as message(s) {}. "
+    "No published message was deleted."
+)
+
+#: Added when the answer reports a post and says nothing about other scheduled
+#: ids of the same item.
+_UNSPOKEN_REASON = " The answer says nothing about scheduled message(s) {}."
+
+#: Why an item left SCHEDULED can be cancelled again.
+_RETRY_HINT = " The item keeps its scheduled state and cancel handle; the cancel can be retried."
 
 
 @dataclass(frozen=True)
@@ -515,15 +525,20 @@ class PhotoTaskService:
                 )
                 return await self._keep_scheduled(item_id, f"unschedule failed: {error_text(exc)}")
             # No exception only says Telegram took the request. Its answer
-            # decides what became of the post (#2076).
-            if deletion.sent:
+            # decides what became of the post (#2076). Only the posts that
+            # replace this item's own scheduled ids are this item's: one
+            # answer can report the flush of other scheduled messages too.
+            published = sorted({real for mid in scheduled_ids for real in deletion.sent.get(mid, ())})
+            unaccounted = [mid for mid in scheduled_ids if mid not in deletion.removed and mid not in deletion.sent]
+            if published:
                 # The scheduled time came first: these are posts now, and
                 # nothing here takes them down. The item is COMPLETED like any
                 # other post that is live (#864) — CANCELLED would tell a caller
                 # it may schedule the photo again, SCHEDULED would keep a cancel
                 # handle that no longer exists.
-                published = list(deletion.sent)
                 reason = _PUBLISHED_REASON.format(published)
+                if unaccounted:
+                    reason += _UNSPOKEN_REASON.format(unaccounted)
                 now = datetime.now(timezone.utc)
                 await self._bundle.update_item(
                     item_id,
@@ -535,7 +550,6 @@ class PhotoTaskService:
                 if item.batch_id:
                     await self._sync_batch_status(item.batch_id, last_run_at=now)
                 return CancelItemResult(False, reason)
-            unaccounted = [mid for mid in scheduled_ids if mid not in deletion.removed]
             if unaccounted:
                 return await self._keep_scheduled(
                     item_id,
@@ -549,7 +563,7 @@ class PhotoTaskService:
     async def _keep_scheduled(self, item_id: int, reason: str) -> CancelItemResult:
         """A SCHEDULED item that was not cancelled keeps its ids as the cancel
         handle, with ``reason`` on its row."""
-        reason = f"{reason}. The item is still scheduled — retry the cancel."
+        reason = f"{reason}.{_RETRY_HINT}"
         await self._bundle.update_item(item_id, error=reason)
         return CancelItemResult(False, reason)
 

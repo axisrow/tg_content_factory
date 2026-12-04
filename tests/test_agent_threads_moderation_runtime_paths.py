@@ -11,6 +11,7 @@ import pytest
 
 from tg_agent.database import Database
 from tg_agent.models import SearchParams
+from tg_agent.services.photo_task_service import CancelItemResult
 
 # ---------------------------------------------------------------------------
 # Shared helpers
@@ -720,7 +721,7 @@ def _make_photo_services():
     photo_task_svc.run_due = AsyncMock(return_value=5)
     # What a run with every item sent leaves behind (#1969).
     photo_task_svc.last_run_failed = 0
-    photo_task_svc.cancel_item = AsyncMock(return_value=True)
+    photo_task_svc.cancel_item_result = AsyncMock(return_value=CancelItemResult(True))
 
     auto_upload_svc = MagicMock()
     auto_upload_svc.list_jobs = AsyncMock(return_value=[])
@@ -757,7 +758,6 @@ class TestCancelPhotoItem:
     @pytest.mark.anyio
     async def test_cancel_success(self, mock_db):
         photo_task_svc, auto_upload_svc = _make_photo_services()
-        photo_task_svc.cancel_item = AsyncMock(return_value=True)
         with _photo_patches(photo_task_svc, auto_upload_svc)[0], \
              _photo_patches(photo_task_svc, auto_upload_svc)[1], \
              _photo_patches(photo_task_svc, auto_upload_svc)[2], \
@@ -769,7 +769,9 @@ class TestCancelPhotoItem:
     @pytest.mark.anyio
     async def test_cancel_item_not_found(self, mock_db):
         photo_task_svc, auto_upload_svc = _make_photo_services()
-        photo_task_svc.cancel_item = AsyncMock(return_value=False)
+        photo_task_svc.cancel_item_result = AsyncMock(
+            return_value=CancelItemResult(False, "it is not scheduled or queued")
+        )
         with _photo_patches(photo_task_svc, auto_upload_svc)[0], \
              _photo_patches(photo_task_svc, auto_upload_svc)[1], \
              _photo_patches(photo_task_svc, auto_upload_svc)[2], \
@@ -778,11 +780,12 @@ class TestCancelPhotoItem:
             result = await handlers["cancel_photo_item"]({"item_id": 5, "confirm": True})
         text = _text(result)
         assert "Не удалось отменить" in text
+        assert "it is not scheduled or queued" in text
 
     @pytest.mark.anyio
     async def test_exception(self, mock_db):
         photo_task_svc, auto_upload_svc = _make_photo_services()
-        photo_task_svc.cancel_item = AsyncMock(side_effect=Exception("db"))
+        photo_task_svc.cancel_item_result = AsyncMock(side_effect=Exception("db"))
         with _photo_patches(photo_task_svc, auto_upload_svc)[0], \
              _photo_patches(photo_task_svc, auto_upload_svc)[1], \
              _photo_patches(photo_task_svc, auto_upload_svc)[2], \

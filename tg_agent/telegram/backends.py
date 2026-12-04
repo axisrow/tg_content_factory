@@ -485,16 +485,16 @@ class _GatedMessageIterator:
 
 
 class ScheduledDeletion(NamedTuple):
-    """What Telegram's answer to ``messages.deleteScheduledMessages`` says about
-    the requested scheduled messages.
+    """What Telegram's answer to ``messages.deleteScheduledMessages`` says.
 
-    ``removed`` are the ids that left the schedule; ``sent`` are the posts that
-    went out in their place because the scheduled time came before the request
-    (#2076). A requested id in neither list is not accounted for.
+    ``removed`` are scheduled ids that were deleted. ``sent`` maps a scheduled
+    id to the real ids of the posts that went out in its place, because the
+    schedule time came before the request (#2076). A requested id that is in
+    neither is not accounted for.
     """
 
     removed: list[int]
-    sent: list[int]
+    sent: dict[int, list[int]]
 
 
 def read_scheduled_deletion(result: Any) -> ScheduledDeletion:
@@ -503,15 +503,30 @@ def read_scheduled_deletion(result: Any) -> ScheduledDeletion:
     The answer is an ``Updates`` box: ``updates`` and ``updatesCombined`` carry
     the update in ``updates``, ``updateShort`` in ``update``. An answer without
     the update says nothing — it is not a confirmation (#2076).
+
+    One ``updateDeleteScheduledMessages`` can carry the flush of several
+    scheduled messages, not only the requested ones. Telegram puts a message's
+    scheduled id and its real id at the same index of ``messages`` and
+    ``sent_messages``, which is what tells whose post is whose.
     """
     from telethon.tl.types import UpdateDeleteScheduledMessages
 
     removed: list[int] = []
-    sent: list[int] = []
+    sent: dict[int, list[int]] = {}
     for update in getattr(result, "updates", None) or [getattr(result, "update", None)]:
-        if isinstance(update, UpdateDeleteScheduledMessages):
+        if not isinstance(update, UpdateDeleteScheduledMessages):
+            continue
+        real_ids = list(update.sent_messages or [])
+        if not real_ids:
             removed.extend(update.messages)
-            sent.extend(update.sent_messages or [])
+        elif len(real_ids) == len(update.messages):
+            for scheduled_id, real_id in zip(update.messages, real_ids, strict=True):
+                sent[scheduled_id] = [real_id]
+        else:
+            # Not a shape the documentation describes: which scheduled message
+            # went out as which post is unknown, so each may be any of them.
+            for scheduled_id in update.messages:
+                sent[scheduled_id] = real_ids
     return ScheduledDeletion(removed, sent)
 
 
@@ -1261,7 +1276,7 @@ class TelegramTransportSession:
             from telethon.tl.functions.messages import DeleteScheduledMessagesRequest
         except ImportError:
             # Telethon not available (e.g. test env with stub backend).
-            return ScheduledDeletion([], [])
+            return ScheduledDeletion([], {})
         return read_scheduled_deletion(
             await self._run(
                 "telegram_delete_scheduled_messages",

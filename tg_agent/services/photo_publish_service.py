@@ -177,7 +177,7 @@ class PhotoPublishService:
         says the server took it, not that the post is gone (#2076).
         """
         if not message_ids:
-            return ScheduledDeletion([], [])
+            return ScheduledDeletion([], {})
         async with self._acquire_client_and_resolve(
             phone, target_dialog_id, target_type
         ) as (session, acquired_phone, entity):

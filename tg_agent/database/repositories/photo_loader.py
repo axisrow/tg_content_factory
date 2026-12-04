@@ -397,14 +397,17 @@ class PhotoLoaderRepository:
         )
 
     async def cancel_item(self, item_id: int) -> bool:
-        """Отменить ещё не завершённый элемент (held/pending/scheduled/running); вернуть ``True``, если отменили."""
+        """Отменить ещё не завершённый элемент (held/pending/scheduled/running); вернуть ``True``, если отменили.
+
+        Причина более ранней неудачной отмены стирается: на строке ``cancelled`` ей больше нечего объяснять.
+        """
         assert self._database is not None, (
             "PhotoLoaderRepository.cancel_item requires a Database reference"
         )
         cur = await self._database.execute_write(
             """
             UPDATE photo_batch_items
-            SET status = ?, completed_at = ?
+            SET status = ?, completed_at = ?, error = NULL
             WHERE id = ? AND status IN (?, ?, ?, ?)
             """,
             (

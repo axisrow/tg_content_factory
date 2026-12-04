@@ -561,7 +561,7 @@ class TestPhotoLoaderToolErrors:
 
     async def test_cancel_photo_item_exception(self, photo_setup):
         handlers, _, _ = photo_setup
-        with patch("tg_agent.services.photo_task_service.PhotoTaskService.cancel_item",
+        with patch("tg_agent.services.photo_task_service.PhotoTaskService.cancel_item_result",
                     new_callable=AsyncMock, side_effect=RuntimeError("fail")):
             result = await handlers["cancel_photo_item"]({"item_id": 1, "confirm": True})
             assert "ошибка" in _text(result).lower()
