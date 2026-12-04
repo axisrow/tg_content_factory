@@ -20,7 +20,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from telethon.tl.functions.messages import SendMediaRequest, SendMultiMediaRequest
-from telethon.tl.types import UpdateNewChannelMessage, UpdateNewMessage, UpdateShort, UpdateShortSentMessage
+from telethon.tl.types import UpdateNewChannelMessage, UpdateNewMessage, UpdateShort
 
 #: Telegram publishes a ``schedule_date`` closer than this at once.
 TELEGRAM_IMMEDIATE_SCHEDULE_SEC = 10
@@ -83,9 +83,11 @@ def require_schedule_lead(schedule_date: Any) -> None:
 
 
 def published_at_once(result: Any) -> list[int]:
-    """Ids of the messages in ``result`` that Telegram published instead of scheduling."""
-    if isinstance(result, UpdateShortSentMessage):
-        return [result.id]
+    """Ids of the messages in ``result`` that Telegram published instead of scheduling.
+
+    A schedule is answered with ``updateNewScheduledMessage``; a message published
+    at once with the normal ``updateNewMessage`` / ``updateNewChannelMessage``.
+    """
     updates: list[Any] = list(getattr(result, "updates", ()))
     if isinstance(result, UpdateShort):
         updates.append(result.update)
