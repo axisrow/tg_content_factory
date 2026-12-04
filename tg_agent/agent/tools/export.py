@@ -54,7 +54,7 @@ def register(db, client_pool, embedding_service, **kwargs):
         except Exception as e:
             return _text_response(f"Ошибка экспорта: {e}")
         if summary is None:
-            return _text_response(f"Сообщения для канала {channel_id} не найдены.")
+            return _text_response(f"Канал {channel_id} не найден.")
         return _text_response(
             f"Экспортировано {summary.message_count} сообщений в {summary.out_dir}. "
             f"Файлы: {', '.join(summary.files)}. Медиа пропущено: {summary.media_skipped}."

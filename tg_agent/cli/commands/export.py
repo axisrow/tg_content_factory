@@ -21,6 +21,7 @@ from tg_agent.cli.commands.common import (
     resolve_date_bounds,
     run_async,
 )
+from tg_agent.utils.files import replace_files
 from tg_agent.utils.text_safety import csv_safe_cell, escape_xml_text
 
 ExportMediaFormat = Literal["json", "html", "both"]
@@ -53,8 +54,14 @@ async def export_impl(
             limit=capped_limit,
         )
         if not messages:
-            print("No messages found.", file=sys.stderr)
-            return
+            # #2018: an unknown channel is an error. A known empty selection keeps
+            # its "empty result" notice on stdout, and to --output it becomes an
+            # empty export, so the file always mirrors the run that reported success.
+            if channel_id is not None and await db.get_channel_by_channel_id(channel_id) is None:
+                cli_error(f"Error: channel {channel_id} not found.")
+            if not output:
+                print("No messages found.", file=sys.stderr)
+                return
         assert isinstance(messages, list)  # unpacking types it list | int; a page yields the list first
 
         if fmt == "json":
@@ -67,8 +74,8 @@ async def export_impl(
             cli_error(f"Unknown format: {fmt}")
 
         if output:
-            with open(output, "w", encoding="utf-8") as f:
-                f.write(content)
+            target = Path(output)
+            replace_files(target.parent, [(target.name, content)])
             print(f"Exported {len(messages)} messages to {output}", file=sys.stderr)
         else:
             print(content, end="")
@@ -123,8 +130,7 @@ async def telegram_impl(
             out_dir=output,
         )
         if summary is None:
-            print(f"No messages found for channel {channel_id}.", file=sys.stderr)
-            return
+            cli_error(f"Error: channel {channel_id} not found.")
         print(
             f"Exported {summary.message_count} messages to {summary.out_dir} "
             f"(files: {', '.join(summary.files)}; media skipped: {summary.media_skipped})",

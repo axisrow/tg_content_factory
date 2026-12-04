@@ -105,12 +105,24 @@ async def test_handle_invalid_payload_fails(db):
     assert refreshed.status == CollectionTaskStatus.FAILED
 
 
-async def test_handle_unknown_channel_completes_with_note(db, tmp_path):
+async def test_handle_unknown_channel_fails_without_writing(db, tmp_path):
+    """#2018: nothing to export from is a failed task, not a completed one over an older tree."""
     task = await _make_task(db, ExportTaskPayload(channel_id=12345, out_dir=str(tmp_path)))
     await ExportTaskHandler(_context(db)).handle(task)
     refreshed = await db.repos.tasks.get_collection_task(task.id)
+    assert refreshed.status == CollectionTaskStatus.FAILED
+    assert "not found" in (refreshed.error or "")
+    assert list(tmp_path.iterdir()) == []
+
+
+async def test_handle_empty_channel_writes_empty_export(db, tmp_path):
+    await db.repos.channels.add_channel(Channel(channel_id=907, title="Empty"))
+    task = await _make_task(db, ExportTaskPayload(channel_id=907, fmt="both", out_dir=str(tmp_path)))
+    await ExportTaskHandler(_context(db)).handle(task)
+    refreshed = await db.repos.tasks.get_collection_task(task.id)
     assert refreshed.status == CollectionTaskStatus.COMPLETED
-    assert "not found" in (refreshed.note or "")
+    result = json.loads((tmp_path / "result.json").read_text(encoding="utf-8"))
+    assert result["messages"] == []
 
 
 async def test_handle_with_media_no_pool_falls_back_offline(db, tmp_path):

@@ -95,8 +95,9 @@ async def run_offline_export(
 ) -> ExportSummary | None:
     """Build a Telegram-Desktop export tree from the DB (no media download).
 
-    Returns the ``ExportSummary`` on success, or ``None`` when the channel is
-    unknown or has no matching messages.
+    Returns the ``ExportSummary`` — a channel without messages gives an empty
+    export — or ``None`` when the channel is unknown (#2018). Either way an
+    export never reports success without producing its result.
     """
     channel = await db.get_channel_by_channel_id(int(channel_id))
     if channel is None:
@@ -104,8 +105,6 @@ async def run_offline_export(
     messages, truncated = await gather_channel_messages(
         db, int(channel_id), date_from=date_from, date_to=date_to, limit=limit
     )
-    if not messages:
-        return None
     target = Path(out_dir) if out_dir else default_export_dir(int(channel_id))
     page_size = await resolve_html_page_size(db)
     return await TelegramExportBuilder().write_export(

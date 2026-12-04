@@ -1,11 +1,20 @@
 """Tests for CLI export commands."""
 from __future__ import annotations
 
+import asyncio
+import csv
+import io
 import json
+import xml.etree.ElementTree as ET
+from pathlib import Path
 
 import pytest
+import typer
 
+from tests.export_helpers import disk_full
 from tests.helpers import cli_ns as _ns
+from tg_agent.cli.commands.export import telegram_impl
+from tg_agent.database import Database
 from tg_agent.models import Message
 
 NOW = __import__("datetime").datetime(
@@ -28,6 +37,34 @@ def _add_channel(db, channel_id=100, title="TestCh"):
     return __import__("asyncio").run(
         db.add_channel(Channel(channel_id=channel_id, title=title))
     )
+
+
+def _export(action="json", channel_id=None, output=None):
+    from tg_agent.cli.commands.export import run
+
+    run(_ns(export_action=action, limit=10, channel_id=channel_id, output=output))
+
+
+def _export_telegram(channel_id, output, fmt="html"):
+    asyncio.run(
+        telegram_impl("config.yaml", channel_id=channel_id, export_format=fmt, output=output)
+    )
+
+
+@pytest.fixture
+def export_db(tmp_path, cli_init_patch):
+    """A seeded store whose file survives several commands in one test.
+
+    An export closes the database it was given, so every command here opens its
+    own connection to the same file (``fresh_database=True``).
+    """
+    seed = Database(str(tmp_path / "export.db"), session_encryption_secret="test-session-encryption-key")
+    asyncio.run(seed.initialize())
+    try:
+        with cli_init_patch(seed, "tg_agent.cli.runtime.init_db", fresh_database=True):
+            yield seed
+    finally:
+        asyncio.run(seed.close())
 
 
 def test_export_json(cli_env, capsys):
@@ -137,3 +174,100 @@ def test_export_with_channel_filter(cli_env, capsys):
     data = json.loads(out)
     assert all(m["channel_id"] == 100 for m in data)
     assert any(m["text"] == "from 100" for m in data)
+
+
+# ── the output mirrors the run that reported success (#2018) ───────────────
+
+
+def _is_empty_export(action: str, text: str) -> bool:
+    if action == "json":
+        return json.loads(text) == []
+    if action == "csv":
+        return list(csv.reader(io.StringIO(text))) == [
+            ["id", "channel_id", "message_id", "date", "text", "views", "forwards"]
+        ]
+    return "<item>" not in text and ET.fromstring(text).tag == "rss"
+
+
+@pytest.mark.parametrize("action", ["json", "csv", "rss"])
+def test_export_empty_channel_replaces_previous_file(export_db, tmp_path, action):
+    """A known channel without messages writes its empty export over the previous one."""
+    _add_channel(export_db, channel_id=100)
+    _add_message(export_db, channel_id=100, message_id=1, text="from 100")
+    _add_channel(export_db, channel_id=200, title="Empty")
+    output_path = str(tmp_path / "export.out")
+
+    _export(action, channel_id=100, output=output_path)
+    _export(action, channel_id=200, output=output_path)
+
+    assert _is_empty_export(action, Path(output_path).read_text(encoding="utf-8"))
+
+
+def test_export_unknown_channel_exits_1_and_keeps_previous_file(export_db, tmp_path, capsys):
+    """An unknown channel is an error, not an empty export left to the previous file."""
+    _add_channel(export_db, channel_id=100)
+    _add_message(export_db, channel_id=100, message_id=1, text="from 100")
+    output_path = str(tmp_path / "export.json")
+    _export("json", channel_id=100, output=output_path)
+    previous = Path(output_path).read_bytes()
+
+    with pytest.raises(typer.Exit) as excinfo:
+        _export("json", channel_id=999, output=output_path)
+
+    assert excinfo.value.exit_code == 1
+    assert "channel 999 not found" in capsys.readouterr().err
+    assert Path(output_path).read_bytes() == previous
+
+
+def test_telegram_export_empty_channel_replaces_previous_tree(export_db, tmp_path):
+    """`export telegram` of a known empty channel writes its empty tree over the previous one."""
+    _add_channel(export_db, channel_id=100)
+    _add_message(export_db, channel_id=100, message_id=1, text="from 100")
+    _add_channel(export_db, channel_id=200, title="Empty")
+    out_dir = tmp_path / "out"
+
+    _export_telegram(100, str(out_dir), fmt="both")
+    _export_telegram(200, str(out_dir), fmt="both")
+
+    result = json.loads((out_dir / "result.json").read_text(encoding="utf-8"))
+    assert (result["id"], result["messages"]) == (200, [])
+    manifest = json.loads((out_dir / "export_manifest.json").read_text(encoding="utf-8"))
+    assert manifest["message_count"] == 0
+    assert "from 100" not in (out_dir / "messages.html").read_text(encoding="utf-8")
+
+
+def test_telegram_export_unknown_channel_exits_1_and_keeps_previous_tree(export_db, tmp_path, capsys):
+    _add_channel(export_db, channel_id=100)
+    _add_message(export_db, channel_id=100, message_id=1, text="from 100")
+    out_dir = tmp_path / "out"
+    _export_telegram(100, str(out_dir))
+    previous = {p.name: p.read_bytes() for p in out_dir.iterdir()}
+
+    with pytest.raises(typer.Exit) as excinfo:
+        _export_telegram(999, str(out_dir))
+
+    assert excinfo.value.exit_code == 1
+    assert "channel 999 not found" in capsys.readouterr().err
+    assert {p.name: p.read_bytes() for p in out_dir.iterdir()} == previous
+
+
+# ── a failed write keeps the previous export (#2026) ───────────────────────
+
+
+def test_export_write_failure_keeps_previous_file(export_db, tmp_path):
+    """A write that fails part-way leaves the previous export untouched, with no temp left."""
+    _add_channel(export_db, channel_id=100)
+    _add_message(export_db, channel_id=100, message_id=1, text="previous export")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    output_path = str(out_dir / "export.json")
+    _export("json", channel_id=100, output=output_path)
+    previous = Path(output_path).read_bytes()
+    _add_channel(export_db, channel_id=200)
+    _add_message(export_db, channel_id=200, message_id=2, text="x" * 5000)
+
+    with disk_full(out_dir), pytest.raises(OSError, match="File too large"):
+        _export("json", channel_id=200, output=output_path)
+
+    assert Path(output_path).read_bytes() == previous
+    assert [p.name for p in out_dir.iterdir()] == ["export.json"]

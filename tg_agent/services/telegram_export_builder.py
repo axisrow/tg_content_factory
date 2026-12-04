@@ -16,13 +16,15 @@ from __future__ import annotations
 import asyncio
 import html
 import json
-from collections.abc import Callable, Sequence
+import re
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
 from tg_agent.models import Channel, Message
 from tg_agent.telegram.reactions import parse_reactions_json
+from tg_agent.utils.files import replace_files
 
 # Exact Telegram Desktop placeholder strings for media that is not on disk. The
 # issue (#834) requires these so JSON/HTML stay readable and never break on
@@ -98,6 +100,11 @@ def offline_media_resolver(message: Message) -> MediaArtifact | None:
 def html_page_name(index: int) -> str:
     """messages.html, messages2.html, messages3.html … (Telegram convention)."""
     return "messages.html" if index == 0 else f"messages{index + 1}.html"
+
+
+def is_export_file(name: str) -> bool:
+    """True for a file an export tree is made of: result.json, the manifest or an HTML page."""
+    return name in (RESULT_JSON_NAME, MANIFEST_JSON_NAME) or re.fullmatch(r"messages\d*\.html", name) is not None
 
 
 def telegram_chat_type(channel: Channel) -> str:
@@ -336,16 +343,6 @@ class TelegramExportBuilder:
             else:
                 summary.media_included += 1
 
-        if fmt in ("json", "both"):
-            result = self.build_result_json(channel, messages, artifacts)
-            await self._write_text(out / RESULT_JSON_NAME, json.dumps(result, ensure_ascii=False, indent=2))
-            summary.files.append(RESULT_JSON_NAME)
-        if fmt in ("html", "both"):
-            # Stream pages so only one rendered page is resident at a time.
-            for filename, content in self.iter_html_pages(channel, messages, artifacts, page_size):
-                await self._write_text(out / filename, content)
-                summary.files.append(filename)
-
         manifest = {
             "channel_id": channel.channel_id,
             "name": channel.title or (channel.username or str(channel.channel_id)),
@@ -356,12 +353,31 @@ class TelegramExportBuilder:
             "media_skipped": summary.media_skipped,
             "skipped_files": summary.skipped,
         }
-        await self._write_text(out / MANIFEST_JSON_NAME, json.dumps(manifest, ensure_ascii=False, indent=2))
-        summary.files.append(MANIFEST_JSON_NAME)
+        # The whole tree lands as one step (#2018, #2019, #2026): a write that fails
+        # part-way leaves the previous export as it was, and once this one is in
+        # place nothing of an earlier export is left next to it.
+        summary.files = await asyncio.to_thread(
+            replace_files,
+            out,
+            self._export_files(channel, messages, artifacts, fmt, page_size, manifest),
+            stale=is_export_file,
+        )
         return summary
 
-    @staticmethod
-    async def _write_text(path: Path, content: str) -> None:
-        # Offload the blocking write so the async web request / worker loop isn't
-        # stalled per file (Claude review on #937).
-        await asyncio.to_thread(path.write_text, content, encoding="utf-8")
+    def _export_files(
+        self,
+        channel: Channel,
+        messages: Sequence[Message],
+        artifacts: dict[int, MediaArtifact | None],
+        fmt: str,
+        page_size: int,
+        manifest: dict,
+    ) -> Iterator[tuple[str, str]]:
+        """The tree's files in Telegram-Desktop order, rendered one at a time so only
+        one HTML page is resident (#937)."""
+        if fmt in ("json", "both"):
+            result = self.build_result_json(channel, messages, artifacts)
+            yield RESULT_JSON_NAME, json.dumps(result, ensure_ascii=False, indent=2)
+        if fmt in ("html", "both"):
+            yield from self.iter_html_pages(channel, messages, artifacts, page_size)
+        yield MANIFEST_JSON_NAME, json.dumps(manifest, ensure_ascii=False, indent=2)

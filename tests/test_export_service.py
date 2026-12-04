@@ -53,9 +53,13 @@ async def test_run_offline_export_unknown_channel(db, tmp_path):
     assert await run_offline_export(db, 999, out_dir=tmp_path) is None
 
 
-async def test_run_offline_export_channel_without_messages(db, tmp_path):
+async def test_run_offline_export_channel_without_messages_writes_empty_export(db, tmp_path):
+    """#2018: a known empty channel is an empty export, so an older tree never survives it."""
     await db.repos.channels.add_channel(Channel(channel_id=777, title="Empty"))
-    assert await run_offline_export(db, 777, out_dir=tmp_path) is None
+    summary = await run_offline_export(db, 777, out_dir=tmp_path)
+    assert summary is not None and summary.message_count == 0
+    result = json.loads((tmp_path / "result.json").read_text(encoding="utf-8"))
+    assert result["messages"] == []
 
 
 async def test_gather_messages_sorted_oldest_first(db):

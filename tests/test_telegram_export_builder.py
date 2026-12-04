@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 
 import pytest
 
+from tests.export_helpers import disk_full
 from tg_agent.models import Channel, Message
 from tg_agent.services.telegram_export_builder import (
     MANIFEST_JSON_NAME,
@@ -17,6 +18,7 @@ from tg_agent.services.telegram_export_builder import (
     MediaArtifact,
     TelegramExportBuilder,
     html_page_name,
+    is_export_file,
     offline_media_resolver,
     telegram_chat_type,
 )
@@ -46,6 +48,15 @@ def test_html_page_name_convention():
     assert html_page_name(0) == "messages.html"
     assert html_page_name(1) == "messages2.html"
     assert html_page_name(4) == "messages5.html"
+
+
+def test_is_export_file_matches_the_written_names():
+    """The stale-file cleaner must own every name the builder writes, and nothing else."""
+    written = [RESULT_JSON_NAME, MANIFEST_JSON_NAME, *(html_page_name(i) for i in range(12))]
+    assert all(is_export_file(name) for name in written)
+    assert not any(
+        is_export_file(name) for name in ("photos", "1.jpg", "result.json.bak", "my_messages.html")
+    )
 
 
 def test_telegram_chat_type_public_vs_private():
@@ -247,3 +258,40 @@ async def test_write_export_format_selection(tmp_path, fmt):
     assert (RESULT_JSON_NAME in names) == (fmt in ("json", "both"))
     assert ("messages.html" in names) == (fmt in ("html", "both"))
     assert MANIFEST_JSON_NAME in names  # manifest always written
+
+
+# ── a reused directory holds the last export only (#2019) ──────────────────
+
+
+async def test_write_export_into_used_dir_leaves_only_this_run(tmp_path):
+    (tmp_path / "notes.txt").write_text("not ours")
+    await TelegramExportBuilder().write_export(
+        tmp_path, _channel(title="Long"), [_msg(1), _msg(2), _msg(3)], fmt="both", page_size=1
+    )
+    assert "messages3.html" in {p.name for p in tmp_path.iterdir()}  # three pages and result.json
+
+    summary = await TelegramExportBuilder().write_export(
+        tmp_path, _channel(channel_id=2, title="Short"), [_msg(9)], fmt="html"
+    )
+
+    # The pages and result.json of the longer export are gone; the foreign file stays.
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["export_manifest.json", "messages.html", "notes.txt"]
+    assert summary.files == ["messages.html", MANIFEST_JSON_NAME]
+    page = (tmp_path / "messages.html").read_text(encoding="utf-8")
+    assert "Short" in page and "Long" not in page
+
+
+# ── a failed write keeps the previous export (#2026) ───────────────────────
+
+
+async def test_write_export_failure_keeps_previous_tree(tmp_path):
+    await TelegramExportBuilder().write_export(tmp_path, _channel(), [_msg(1)], fmt="html")
+    previous = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+
+    # The first page is already written when the second one hits the limit.
+    with disk_full(tmp_path, "messages2.html*"), pytest.raises(OSError, match="File too large"):
+        await TelegramExportBuilder().write_export(
+            tmp_path, _channel(title="Rewritten"), [_msg(1), _msg(2)], fmt="html", page_size=1
+        )
+
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == previous

@@ -54,10 +54,13 @@ class ExportTaskHandler:
         try:
             channel = await ctx.db.get_channel_by_channel_id(payload.channel_id)
             if channel is None:
+                # #2018: an export with nothing to export from is a failure, not a
+                # completed task — completion left an older tree in the output directory.
                 await ctx.tasks.update_collection_task(
-                    task.id, CollectionTaskStatus.COMPLETED, note=f"Channel {payload.channel_id} not found"
+                    task.id, CollectionTaskStatus.FAILED, error=f"Channel {payload.channel_id} not found"
                 )
                 return
+            # A channel without messages gives an empty export (#2018).
             messages, truncated = await gather_channel_messages(
                 ctx.db,
                 payload.channel_id,
@@ -65,12 +68,6 @@ class ExportTaskHandler:
                 date_to=payload.date_to,
                 limit=payload.limit,
             )
-            if not messages:
-                await ctx.tasks.update_collection_task(
-                    task.id, CollectionTaskStatus.COMPLETED, note="No messages to export"
-                )
-                return
-
             target = payload.out_dir or str(default_export_dir(payload.channel_id))
             page_size = await resolve_html_page_size(ctx.db)
 
