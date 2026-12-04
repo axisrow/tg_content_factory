@@ -82,12 +82,11 @@ channel import | add-bulk | list-for-import | candidates | pending-list | reject
 filter analyze | apply | reset | precheck | suspects | toggle | flag | purge | purge-messages | hard-delete
 ```
 
-- `channel import FILE_OR_TEXT` reads its file and its text by one rule. A line holding
-  exactly one value is an identifier as written — `@name`, `name` without `@`, a `t.me/`
-  link, an id — what the text argument accepts; `#` lines are comments. Any other line (a
-  csv row, prose) and a spreadsheet are scanned for the unambiguous forms only — `t.me`
-  links, `@usernames`, `-100…` ids: a bare word next to a title or a header is not guessed
-  as a username (#2039).
+- `channel import FILE_OR_TEXT`: in a file, a line holding exactly one value is read as the
+  text argument reads it — `@name`, `name` without `@`, a `t.me/` link, an id — and a `#`
+  line is a comment. Any other line (a csv row, prose) and a spreadsheet are scanned for the
+  unambiguous forms only — `t.me` links, `@usernames`, `-100…` ids — so a bare word next to
+  a title or a header is not guessed as a username (#2039).
 - `channel refresh-card <id|@username>` / `channel refresh-card --all` — refresh ALL open
   channel metadata from Telegram by the stable numeric ID: title, username, channel type,
   about, linked chat, comments flag (+ created_at backfill when empty). Legacy basic groups

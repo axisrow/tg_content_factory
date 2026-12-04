@@ -113,9 +113,9 @@ def parse_file(content: bytes, filename: str = "") -> list[str]:
     In text, a line holding exactly one value is a list row and is taken as
     written, like the text argument of the same command — a bare username
     included (#2039: it used to vanish here, the command reporting success).
-    Any other line — a csv row, prose, a ``#`` comment — keeps the scan, where
-    a bare word is never guessed: next to a title or a header it is far more
-    often one.
+    A ``#`` line is a comment, as for the text argument. Any other line — a
+    csv row, prose — keeps the scan, where a bare word is never guessed: next
+    to a title or a header it is far more often one.
     """
     # Detect xlsx by magic bytes
     if content[:4] == b"PK\x03\x04":
@@ -140,6 +140,8 @@ def parse_file(content: bytes, filename: str = "") -> list[str]:
 
     identifiers: list[str] = []
     for line in text.splitlines():
+        if line.strip().startswith("#"):
+            continue
         values = parse_identifiers(line)
         if len(values) == 1 and len(values[0].split()) == 1:
             identifiers.append(values[0])

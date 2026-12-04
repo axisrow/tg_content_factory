@@ -299,8 +299,11 @@ class TestParseFile:
             "@quoted_chan",
         ]
 
-    def test_comment_line_is_not_a_list_row(self):
-        assert parse_file(b"#TODO\ndevspotting", "channels.txt") == ["devspotting"]
+    def test_comment_line_is_skipped_like_for_the_text_argument(self):
+        """A commented-out channel stays commented out, as when the text is the argument."""
+        content = b"@foo\n# @barred\n# https://t.me/baz\n#TODO\ndevspotting"
+        assert parse_file(content, "channels.txt") == ["@foo", "devspotting"]
+        assert parse_file(content, "channels.txt") == parse_identifiers(content.decode())
 
     def test_list_rows_and_scanned_rows_share_a_file(self):
         content = b"@machine_learning_aws\ndevspotting\n\"Test\",\"https://t.me/ch1\"\n# a comment"

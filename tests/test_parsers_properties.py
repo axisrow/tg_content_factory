@@ -29,16 +29,20 @@ def test_extract_identifiers_finds_generated_usernames(usernames: list[str]):
     assert extract_identifiers(text) == [f"@{username}" for username in usernames]
 
 
-@given(
-    st.lists(
-        st.one_of(_USERNAME, _USERNAME.map(lambda value: f"@{value}")),
-        min_size=1,
-        max_size=40,
-    )
+_LIST_LINES = st.one_of(
+    _USERNAME,
+    _USERNAME.map(lambda value: f"@{value}"),
+    _USERNAME.map(lambda value: f"# @{value}"),
+    _USERNAME.map(lambda value: f"# see https://t.me/{value}"),
+    st.just(""),
 )
-def test_parse_file_reads_a_list_like_the_text_argument(names: list[str]):
-    """#2039: one identifier per line means the same in a file and in the text argument."""
-    text = "\n".join(names)
+
+
+@given(st.lists(_LIST_LINES, min_size=1, max_size=40))
+def test_parse_file_reads_a_list_like_the_text_argument(lines: list[str]):
+    """#2039: one identifier per line — with `#` comments and blank lines — reads the
+    same from a file and from the text argument."""
+    text = "\n".join(lines)
     assert parse_file(text.encode(), "channels.txt") == parse_identifiers(text)
 
 
