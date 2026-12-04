@@ -171,15 +171,17 @@ async def test_sync_search_query_jobs(
         search_query_bundle=mock_sq_bundle,
     )
     await mgr.start()
+    scheduler = mgr._scheduler
+    assert scheduler is not None
     await mgr.sync_search_query_jobs()
 
-    jobs = mgr._scheduler.get_jobs()
+    jobs = scheduler.get_jobs()
     assert any(j.id == "sq_1" for j in jobs)
 
     # Remove job
     mock_sq_bundle.get_all.return_value = []
     await mgr.sync_search_query_jobs()
-    jobs = mgr._scheduler.get_jobs()
+    jobs = scheduler.get_jobs()
     assert not any(j.id == "sq_1" for j in jobs)
 
     await mgr.stop()
