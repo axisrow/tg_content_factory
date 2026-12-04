@@ -3,19 +3,20 @@
 from __future__ import annotations
 
 import logging
+import sqlite3
+from collections.abc import Awaitable
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, ClassVar
 
+from tg_agent.database.pool import ReadConnection
 from tg_agent.models import Message, SearchParams, SearchQuery
 from tg_agent.utils.datetime import (
     parse_date_bound,
     parse_datetime_bound,
 )
+from tg_agent.utils.errors import error_text
 from tg_agent.utils.search_query_chat_filter import parse_chat_filter
-
-if TYPE_CHECKING:
-    from tg_agent.database.repositories.messages import MessagesRepository
 
 logger = logging.getLogger("tg_agent.database.repositories.messages")
 
@@ -64,8 +65,29 @@ def _normalize_username(username: str | None) -> str | None:
 class MessageSearchMixin:
     """Used through MessagesRepository; owns no connection or transaction state."""
 
+    if TYPE_CHECKING:
+        # What the repository that mixes this class in supplies. For the type
+        # checker only: at runtime this block does not exist, so what runs is
+        # always the concrete repository's own definition.
+        _db: ReadConnection
+        _fts_available: bool
+        _BASE_FILTER: ClassVar[str]
+        _FTS_JOIN: ClassVar[str]
+        _CHANNEL_JOIN: ClassVar[str]
+
+        @staticmethod
+        def _normalize_date_from(value: str | None) -> str | None: ...
+
+        @staticmethod
+        def _normalize_date_to(value: str | None) -> tuple[str | None, str]: ...
+
+        @staticmethod
+        def _rows_to_messages(rows: Any) -> list[Message]: ...
+
+        def get_embedding_dimensions(self) -> Awaitable[int | None]: ...
+
     def _build_message_filters(
-        self: "MessagesRepository",
+        self,
         *,
         channel_id: int | None = None,
         date_from: str | None = None,
@@ -104,7 +126,7 @@ class MessageSearchMixin:
         where = (" WHERE " + " AND ".join(conditions)) if conditions else ""
         return where, params
 
-    async def _load_messages_by_ids(self: "MessagesRepository", message_ids: list[int]) -> list[Message]:
+    async def _load_messages_by_ids(self, message_ids: list[int]) -> list[Message]:
         if not message_ids:
             return []
         placeholders = ", ".join("?" for _ in message_ids)
@@ -127,7 +149,7 @@ class MessageSearchMixin:
         await self._attach_topic_titles(messages)
         return messages
 
-    async def get_by_ids(self: "MessagesRepository", message_ids: list[int]) -> list[Message]:
+    async def get_by_ids(self, message_ids: list[int]) -> list[Message]:
         """Fetch ranked candidates in bounded batches, skipping deleted messages."""
         messages: list[Message] = []
         # Each ID uses two parameters in _load_messages_by_ids. Stay below
@@ -136,7 +158,7 @@ class MessageSearchMixin:
             messages.extend(await self._load_messages_by_ids(message_ids[start : start + 400]))
         return messages
 
-    async def _attach_topic_titles(self: "MessagesRepository", messages: list[Message]) -> None:
+    async def _attach_topic_titles(self, messages: list[Message]) -> None:
         """Дозаполнить ``topic_title`` из кэша ``forum_topics`` (#1552).
 
         Один батч-SELECT на выдачу для всех (channel_id, topic_id) пар страницы;
@@ -161,7 +183,7 @@ class MessageSearchMixin:
                 m.topic_title = titles.get((m.channel_id, m.topic_id))
 
     async def _search_text_candidate_ids(
-        self: "MessagesRepository",
+        self,
         query: str,
         *,
         channel_id: int | None = None,
@@ -218,7 +240,7 @@ class MessageSearchMixin:
         rows = await cur.fetchall()
         return [int(row["id"]) for row in rows]
 
-    async def search_messages(self: "MessagesRepository", params: SearchParams) -> MessageSearchPage:
+    async def search_messages(self, params: SearchParams) -> MessageSearchPage:
         """Полнотекстовый поиск (FTS5, при недоступности — LIKE) по фильтрам
         [`SearchParams`][tg_agent.models.SearchParams].
 
@@ -291,7 +313,7 @@ class MessageSearchMixin:
         )
 
     async def get_channel_messages_for_export(
-        self: "MessagesRepository",
+        self,
         channel_id: int,
         *,
         date_from: str | None = None,
@@ -332,7 +354,7 @@ class MessageSearchMixin:
         )
 
     async def _search_semantic_candidates(
-        self: "MessagesRepository",
+        self,
         query_embedding: list[float],
         *,
         channel_id: int | None = None,
@@ -399,7 +421,7 @@ class MessageSearchMixin:
         return [(ids[int(idx)], float(distance)) for distance, idx in zip(distances[0], indices[0], strict=False)]
 
     async def search_semantic_messages(
-        self: "MessagesRepository",
+        self,
         query_embedding: list[float],
         *,
         channel_id: int | None = None,
@@ -435,7 +457,7 @@ class MessageSearchMixin:
         return messages, len(candidates)
 
     async def search_hybrid_messages(
-        self: "MessagesRepository",
+        self,
         query: str,
         query_embedding: list[float],
         *,
@@ -505,6 +527,30 @@ class MessageSearchMixin:
             return query
         return '"' + query.replace('"', '""') + '"'
 
+    async def validate_fts_query(self, query: str) -> None:
+        """Raise ``ValueError`` when FTS5 cannot parse ``query`` (#2027).
+
+        SQLite is the only authority on FTS5 syntax, so the query is run against
+        the real index — its columns decide which ``col:term`` filters are legal —
+        and cut off at the first row. Saved unchecked, a half-typed ``a AND``
+        broke every count: they are one UNION over all tracked queries, so the
+        whole list failed with it. Without the index the search is a quoted LIKE
+        pattern that parses nothing: there is nothing to check.
+        """
+        if not self._fts_available:
+            return
+        try:
+            # LIMIT 0 would skip the match: SQLite never parses the pattern then.
+            await self._db.execute(
+                "SELECT rowid FROM messages_fts WHERE messages_fts MATCH ? LIMIT 1", (query,)
+            )
+        except sqlite3.OperationalError as exc:
+            # SQLITE_ERROR is FTS5 refusing the text. A busy or unreadable database
+            # keeps its own code and fails as it did before.
+            if exc.sqlite_errorcode != sqlite3.SQLITE_ERROR:
+                raise
+            raise ValueError(f"invalid FTS5 query: {error_text(exc)}") from exc
+
     @staticmethod
     def _build_extra_conditions(sq: SearchQuery) -> tuple[list[str], list]:
         conditions: list[str] = []
@@ -537,7 +583,7 @@ class MessageSearchMixin:
                 conditions.append("0 = 1")
         return conditions, params
 
-    def _build_sq_parts(self: "MessagesRepository", sq: SearchQuery) -> tuple[str, list[str], list]:
+    def _build_sq_parts(self, sq: SearchQuery) -> tuple[str, list[str], list]:
         """Build FTS match and WHERE conditions from a SearchQuery.
 
         Single source of truth for SearchQuery → SQL. All *_for_query methods
@@ -550,14 +596,14 @@ class MessageSearchMixin:
         extra_conds, extra_params = self._build_extra_conditions(sq)
         return fts_query, extra_conds, extra_params
 
-    def _require_fts(self: "MessagesRepository") -> None:
+    def _require_fts(self) -> None:
         if not self._fts_available:
             raise RuntimeError(
                 "FTS5 full-text search is unavailable (index build failed at startup)."
             )
 
     async def search_messages_for_query(
-        self: "MessagesRepository",
+        self,
         sq: SearchQuery,
         limit: int = 1,
     ) -> tuple[list[Message], int]:
@@ -588,7 +634,7 @@ class MessageSearchMixin:
         return messages, total
 
     async def search_messages_for_query_since(
-        self: "MessagesRepository",
+        self,
         sq: SearchQuery,
         since: str,
         limit: int = 3,
@@ -620,7 +666,7 @@ class MessageSearchMixin:
         messages = self._rows_to_messages(rows)
         return messages, total
 
-    async def count_fts_matches_for_query(self: "MessagesRepository", sq: SearchQuery) -> int:
+    async def count_fts_matches_for_query(self, sq: SearchQuery) -> int:
         """Точное число FTS-совпадений сохранённого запроса ``sq`` (учитывает его фильтры/исключения)."""
         self._require_fts()
         fts_query, extra_conds, extra_params = self._build_sq_parts(sq)
@@ -635,7 +681,7 @@ class MessageSearchMixin:
         row = await cur.fetchone()
         return row["cnt"] if row else 0
 
-    async def get_fts_daily_stats_for_query(self: "MessagesRepository", sq: SearchQuery, days: int = 30) -> list:
+    async def get_fts_daily_stats_for_query(self, sq: SearchQuery, days: int = 30) -> list:
         """Ряд «день → число совпадений» сохранённого запроса за последние ``days`` дней (по дате сообщений)."""
         self._require_fts()
         from tg_agent.models import SearchQueryDailyStat
@@ -663,7 +709,7 @@ class MessageSearchMixin:
         return [SearchQueryDailyStat(day=r["day"], count=r["count"]) for r in rows]
 
     async def get_fts_daily_stats_batch(
-        self: "MessagesRepository", queries: list[SearchQuery], days: int = 30
+        self, queries: list[SearchQuery], days: int = 30
     ) -> dict[int, list]:
         """Дневная статистика сразу для многих запросов: карта ``sq_id → [SearchQueryDailyStat]`` за ``days`` дней.
 

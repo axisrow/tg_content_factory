@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -19,6 +21,8 @@ class FakeBundle:
         self._stats: dict[int, list[SearchQueryDailyStat]] = {}
         self._last_recorded: dict[int, str] = {}
         self.record_stat_calls: list[tuple[int, int]] = []
+        # Accepts every FTS query: the real parser runs in the CLI and repository tests.
+        self.messages = SimpleNamespace(validate_fts_query=AsyncMock())
 
     async def add(self, sq: SearchQuery) -> int:
         sq_id = self._next_id
