@@ -516,10 +516,10 @@ group, so the echo names it (`Message sent to chat <group id> (comment on post
 `messages wait --message-id` (the registry row knows the chat; the channel's
 id would point it at the wrong one), #1946; `dialogs queue` (with the
 `status`, `cancel`, `clear-pending` subcommands) manages the send queue. A queued
-`dialogs.send`/`dialogs.forward_messages` interrupted by a worker stop ends
-`failed` with `state: interrupted` and is not retried — its message may already
-be out; check the chat (`messages sent`, `messages read`) and enqueue again only
-if it did not go out (#2067).
+`dialogs.send`, `dialogs.forward_messages` or `dialogs.create_channel` interrupted by a
+worker stop ends `failed` with `state: interrupted` and is not retried — the message may
+already be out or the channel already created; check (`messages sent`, `messages read`,
+`dialogs list`) and enqueue again only if it did not happen (#2067).
 `dialogs draft-save <chat> <text> [--parse-mode md|html|plain] [--reply-to N] [--no-webpage]`
 saves a draft to a chat's input box — nothing is sent to anyone; the user opens the chat
 and sends it manually. `html` (<b>, <i>, <u>, <s>, <code>, <pre>, <a href>, <blockquote> —
@@ -556,8 +556,10 @@ archive — no TTL, idempotent/resumable. Each run takes a FRESH dialog snapshot
 (same engine as `dialogs refresh`, rate-limited per page), then reads history per chat;
 a partial snapshot or flood marks the run incomplete — rerun the command, it continues
 from its own per-chat cursors (a single message the live listener archived is not a
-full dump: the old history under it is still read, #2044). Local DB write, no
-Telegram send.
+full dump: the old history under it is still read, #2044). On an archive filled by an
+older version the first run walks every listed dialog from its oldest message again —
+no earlier run recorded where it stopped — so start it knowingly, in a quiet window,
+on a non-primary account first. Local DB write, no Telegram send.
 `dialogs download-media` writes to `--output-dir` (default: current directory); the agent
 tool (which carries no directory by contract) lands files in the runtime data root (`./data/downloads`, overridable via `TG_AGENT_DATA_DIR`) — never inside the
 installed package (#1595).

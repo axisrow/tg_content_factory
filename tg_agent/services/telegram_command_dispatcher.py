@@ -245,8 +245,8 @@ class TelegramCommandDispatcher(
         try:
             result = await self._dispatch(command.command_type, command.payload)
         except asyncio.CancelledError:
-            # A send interrupted before it could store its result may already be
-            # out: failed, not reset for a retry that would send the text twice (#2067).
+            # A once-only command interrupted before it could store its result may already
+            # have happened: failed, not reset for a retry that would do it twice (#2067).
             once_only = command.command_type in ONCE_ONLY_COMMAND_TYPES
             await self._update_command_safely(
                 command.id,

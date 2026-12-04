@@ -89,23 +89,21 @@ class DmMessagesRepository:
         row = await cur.fetchone()
         return int(row["n"]) if row and row["n"] is not None else 0
 
-    async def backfill_cursor(self, phone: str, chat_id: int) -> int | None:
-        """Курсор полной выгрузки (#2044): верх прочитанного снизу.
+    async def backfill_cursor(self, phone: str, chat_id: int) -> int:
+        """Курсор полной выгрузки (#2044): верх прочитанного снизу, 0 если не начинали.
 
-        None — диалог дочитан до новейшего; диалога без строки — 0 (читать с
-        старейшего). Знает только бэкфилл, поэтому запись слушателя его не двигает.
+        Знает только бэкфилл, поэтому запись слушателя его не двигает — и
+        прерванный, и дочитанный диалог следующий прогон продолжает от него же.
         """
         cur = await self._db.execute(
             "SELECT reached_id FROM dm_backfill_cursors WHERE phone = ? AND chat_id = ?",
             (phone, chat_id),
         )
         row = await cur.fetchone()
-        if row is None:
-            return 0
-        return int(row["reached_id"]) if row["reached_id"] is not None else None
+        return int(row["reached_id"]) if row else 0
 
-    async def set_backfill_cursor(self, phone: str, chat_id: int, reached_id: int | None) -> None:
-        """Сдвинуть курсор выгрузки после прочитанной страницы; None — диалог дочитан."""
+    async def set_backfill_cursor(self, phone: str, chat_id: int, reached_id: int) -> None:
+        """Сдвинуть курсор выгрузки до верха прочитанной страницы."""
         assert self._database is not None, (
             "DmMessagesRepository.set_backfill_cursor requires a Database reference"
         )

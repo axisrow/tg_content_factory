@@ -197,11 +197,11 @@ CREATE TABLE IF NOT EXISTS dm_catchup_cursors (
 -- Курсор бэкфилла `dialogs archive-history` знает только бэкфилл; MAX(message_id)
 -- диалога двигают слушатель, догон и шлюзовой потребитель, и одна запись
 -- слушателя закрывала всю старую историю. reached_id — верх прочитанного снизу;
--- NULL — диалог дочитан до новейшего; без строки — выгрузка не начиналась.
+-- без строки выгрузка не начиналась (читать с старейшего).
 CREATE TABLE IF NOT EXISTS dm_backfill_cursors (
     phone TEXT NOT NULL,
     chat_id INTEGER NOT NULL,
-    reached_id INTEGER,
+    reached_id INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT DEFAULT (datetime('now')),
     PRIMARY KEY (phone, chat_id)
 );

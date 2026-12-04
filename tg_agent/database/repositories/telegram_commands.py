@@ -29,13 +29,15 @@ if TYPE_CHECKING:
     from tg_agent.database.facade import Database
 
 
-# A command whose one run is one new message in a chat. Interrupted before it could
-# store its result, it is not run again: the message may already be out, and a second
-# run is a second message (#2067). Everything else is safe to pick up where it stopped.
-# `dm.send_reply` decides a re-send at its own draft claim (#1429, `claim_for_send`).
-ONCE_ONLY_COMMAND_TYPES = frozenset({"dialogs.send", "dialogs.forward_messages"})
+# A command whose one run is one new thing on Telegram: a message in a chat, a channel.
+# Interrupted before it could store its result, it is not run again — the message may
+# already be out, the channel already created, and a second run is a second one (#2067).
+# Everything else is safe to pick up where it stopped. `dm.send_reply` decides a re-send
+# at its own draft claim (#1429, `claim_for_send`).
+ONCE_ONLY_COMMAND_TYPES = frozenset({"dialogs.send", "dialogs.forward_messages", "dialogs.create_channel"})
 INTERRUPTED_ONCE_ONLY_ERROR = (
-    "interrupted before its result was stored; not run again — the message may already be out"
+    "interrupted before its result was stored; not run again — "
+    "the message may already be out or the channel already created"
 )
 INTERRUPTED_ONCE_ONLY_RESULT = {"state": "interrupted", "delivery_state": "uncertain"}
 
@@ -337,8 +339,8 @@ class TelegramCommandsRepository:
         PENDING rows.
 
         A once-only command is failed instead of requeued: the worker stopped
-        between its send and its result, and a second run would send the
-        message twice (#2067). Returns how many RUNNING rows were settled.
+        between the command and its result, and a second run would do it twice
+        (#2067). Returns how many RUNNING rows were settled.
         """
         assert self._database is not None, (
             "TelegramCommandsRepository.reset_running_on_startup requires a Database reference"

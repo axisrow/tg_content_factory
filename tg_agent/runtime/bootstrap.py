@@ -502,8 +502,8 @@ async def _recover_startup_state(
         tc_recovered = await container.db.repos.telegram_commands.reset_running_on_startup()
         if tc_recovered:
             logger.warning(
-                "Settled %d stuck telegram_commands on startup: requeued, or — for a send "
-                "that may have left — failed, not run again (#2067)",
+                "Settled %d stuck telegram_commands on startup: requeued, or — for a once-only "
+                "command that may already have happened — failed, not run again (#2067)",
                 tc_recovered,
             )
         if container.seeding_publisher is not None:
