@@ -48,11 +48,11 @@ async def export_impl(
     try:
         capped_limit = max(1, min(limit, 10000))
 
-        # Tuple unpacking on purpose: test doubles answer with the legacy (messages, total) pair.
-        messages, _ = await db.search_messages(
+        page = await db.search_messages(
             channel_id=channel_id,
             limit=capped_limit,
         )
+        messages = page.messages
         if not messages:
             # #2018: an unknown channel is an error. A known empty selection keeps
             # its "empty result" notice on stdout, and to --output it becomes an
@@ -62,7 +62,6 @@ async def export_impl(
             if not output:
                 print("No messages found.", file=sys.stderr)
                 return
-        assert isinstance(messages, list)  # unpacking types it list | int; a page yields the list first
 
         if fmt == "json":
             content = _export_json(messages)

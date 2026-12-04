@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timezone
+from typing import Any
 
 import pytest
 
@@ -24,14 +25,14 @@ from tg_agent.services.telegram_export_builder import (
 )
 
 
-def _channel(**kw) -> Channel:
-    base = dict(channel_id=100, title="Test Channel", username="testchan", channel_type="channel")
+def _channel(**kw: Any) -> Channel:
+    base: dict[str, Any] = dict(channel_id=100, title="Test Channel", username="testchan", channel_type="channel")
     base.update(kw)
     return Channel(**base)
 
 
-def _msg(message_id: int, **kw) -> Message:
-    base = dict(
+def _msg(message_id: int, **kw: Any) -> Message:
+    base: dict[str, Any] = dict(
         channel_id=100,
         message_id=message_id,
         date=datetime(2026, 6, 12, 15, 4, 5, tzinfo=timezone.utc),
@@ -139,7 +140,7 @@ def test_forwarded_from_marker():
 def test_media_skipped_uses_exact_placeholder_strings():
     ch = _channel()
     msgs = [_msg(20, media_type="photo"), _msg(21, media_type="document")]
-    artifacts = {
+    artifacts: dict[int, MediaArtifact | None] = {
         20: MediaArtifact(kind="photo", skipped=True, reason="not_included"),
         21: MediaArtifact(kind="file", skipped=True, reason=REASON_EXCEEDS_MAX_SIZE, size_bytes=9_000_000),
     }
@@ -152,7 +153,9 @@ def test_media_skipped_uses_exact_placeholder_strings():
 
 def test_media_downloaded_links_relative_path():
     ch = _channel()
-    art = {30: MediaArtifact(kind="photo", rel_path="photos/photo_30.jpg", size_bytes=1234)}
+    art: dict[int, MediaArtifact | None] = {
+        30: MediaArtifact(kind="photo", rel_path="photos/photo_30.jpg", size_bytes=1234)
+    }
     result = TelegramExportBuilder().build_result_json(ch, [_msg(30, media_type="photo")], art)
     assert result["messages"][0]["photo"] == "photos/photo_30.jpg"
 
