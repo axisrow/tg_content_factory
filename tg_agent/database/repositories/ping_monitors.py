@@ -47,6 +47,11 @@ class PingMonitorRepository:
             last_incoming_message_at=parse_datetime(row["last_incoming_message_at"]),
             last_outgoing_message_at=parse_datetime(row["last_outgoing_message_at"]),
             last_nudge_sent_at=parse_datetime(row["last_nudge_sent_at"]),
+            nudge_unconfirmed_at=(
+                parse_datetime(row["nudge_unconfirmed_at"])
+                if "nudge_unconfirmed_at" in row.keys()
+                else None
+            ),
             error=row["error"],
             created_at=parse_datetime(row["created_at"]),
         )
@@ -102,9 +107,16 @@ class PingMonitorRepository:
         last_incoming_message_at: datetime | None = None,
         last_outgoing_message_at: datetime | None = None,
         last_nudge_sent_at: datetime | None = None,
+        nudge_unconfirmed_at: datetime | None = None,
+        clear_nudge_unconfirmed: bool = False,
         error: str | None = None,
     ) -> None:
-        """Частично обновить монитор (текст, порог, прогрессия, отметки); пусто — no-op."""
+        """Частично обновить монитор (текст, порог, прогрессия, отметки); пусто — no-op.
+
+        ``nudge_unconfirmed_at`` ставит отметку пинга без подтверждённого id (#2063);
+        как и прочие отметки, она не снимается через ``None`` — для этого есть
+        ``clear_nudge_unconfirmed=True``.
+        """
         assert self._database is not None, (
             "PingMonitorRepository.update requires a Database reference"
         )
@@ -134,6 +146,11 @@ class PingMonitorRepository:
         if last_nudge_sent_at is not None:
             sets.append("last_nudge_sent_at = ?")
             params.append(last_nudge_sent_at.astimezone(timezone.utc).isoformat())
+        if nudge_unconfirmed_at is not None:
+            sets.append("nudge_unconfirmed_at = ?")
+            params.append(nudge_unconfirmed_at.astimezone(timezone.utc).isoformat())
+        if clear_nudge_unconfirmed:
+            sets.append("nudge_unconfirmed_at = NULL")
         if error is not None:
             sets.append("error = ?")
             params.append(error)

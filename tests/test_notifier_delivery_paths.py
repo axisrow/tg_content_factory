@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
 import pybreaker
 import pytest
+from telethon_floodgate import FloodWaitInfo, HandledFloodWaitError, TelegramRateLimitedError
 
 from tests.helpers import wait_until
 from tests.test_notification_matcher import _FakeNotifiedStore, make_message, make_query
@@ -919,3 +922,249 @@ class TestNotifierSendTimeoutUnconfirmed:
         mock_client.send_message.assert_not_awaited()
 
         assert result is False
+
+
+# --- a remembered wait: a Bot API 429's retry_after (#2060), a Telegram refusal's wait (#2061) ---
+
+
+_RATE_LIMITED_5S = {
+    "ok": False,
+    "error_code": 429,
+    "description": "Too Many Requests: retry after 5",
+    "parameters": {"retry_after": 5},
+}
+_DELIVERED = {"ok": True, "result": {"message_id": 7}}
+
+
+@contextmanager
+def _monotonic(value: float):
+    with patch("tg_agent.telegram.notifier.time.monotonic", return_value=value):
+        yield
+
+
+def _bot_api_session(bodies: list[dict]) -> MagicMock:
+    """A ClientSession double: every POST answers with the next body, in order."""
+    contexts = []
+    for body in bodies:
+        response = AsyncMock()
+        response.json.return_value = body
+        context = AsyncMock()
+        context.__aenter__.return_value = response
+        context.__aexit__.return_value = None
+        contexts.append(context)
+    session = MagicMock()
+    session.__aenter__.return_value = session
+    session.__aexit__.return_value = None
+    session.post.side_effect = contexts
+    return session
+
+
+def _offline_bot() -> NotificationBot:
+    return NotificationBot(tg_user_id=123, bot_username="offline_bot", bot_token="123456:ABC-DEF")
+
+
+def _cached_bot_notifier() -> tuple[Notifier, MagicMock]:
+    """A Notifier that knows its recipient and its bot: every send is one Bot API POST."""
+    bundle = MagicMock(spec=NotificationBundle)
+    bundle.get_bot = AsyncMock(return_value=_offline_bot())
+    notifier = Notifier(MagicMock(), 123, bundle)
+    notifier._cached_me_id = 123
+    return notifier, bundle
+
+
+def _flood_wait(seconds: int) -> HandledFloodWaitError:
+    return HandledFloodWaitError(
+        FloodWaitInfo(
+            operation="telegram_fetch_me",
+            wait_seconds=seconds,
+            next_available_at_utc=datetime.now(timezone.utc) + timedelta(seconds=seconds),
+            detail=f"Flood wait {seconds}s",
+        )
+    )
+
+
+def _cold_notifier(mock_target_service, error: BaseException, **breaker_kwargs) -> Notifier:
+    """A Notifier without a bot: it needs the Telegram client, and the client raises ``error``."""
+    bundle = MagicMock(spec=NotificationBundle)
+    bundle.get_bot = AsyncMock(return_value=None)
+    mock_client = MagicMock()
+    mock_client.get_me = AsyncMock(side_effect=error)
+    mock_cm = AsyncMock()
+    mock_cm.__aenter__ = AsyncMock(return_value=(mock_client, "+70001112233"))
+    mock_cm.__aexit__ = AsyncMock(return_value=None)
+    mock_target_service.use_client.return_value = mock_cm
+    return Notifier(mock_target_service, 789, bundle, **breaker_kwargs)
+
+
+class TestNotifierBotApiRetryAfter:
+    """A Bot API 429 names its wait in ``parameters.retry_after`` (#2060).
+
+    The notifier remembers it as a deadline: until it passes no send reaches
+    HTTP, none is reported as delivered, and none is a breaker failure. The old
+    code sent again at once, collected another 429, and three of them opened the
+    breaker for an hour over a five-second limit.
+    """
+
+    @pytest.mark.anyio
+    async def test_no_send_reaches_the_bot_before_retry_after_expires(self):
+        notifier, _bundle = _cached_bot_notifier()
+        session = _bot_api_session([_RATE_LIMITED_5S, _DELIVERED])
+
+        with patch("tg_agent.telegram.notifier.aiohttp.ClientSession", return_value=session):
+            with _monotonic(1000.0):
+                assert await notifier.notify("refused") is False
+            with _monotonic(1004.9):
+                assert await notifier.notify("inside the window") is False
+                assert await notifier.notify("still inside") is False
+                assert session.post.call_count == 1
+            with _monotonic(1005.0):
+                assert await notifier.notify("after the window") is True
+
+        assert session.post.call_count == 2
+
+    @pytest.mark.anyio
+    async def test_without_a_429_every_notification_is_sent_once(self):
+        notifier, _bundle = _cached_bot_notifier()
+        session = _bot_api_session([_DELIVERED] * 3)
+
+        with patch("tg_agent.telegram.notifier.aiohttp.ClientSession", return_value=session):
+            for text in ("first", "second", "third"):
+                assert await notifier.notify(text) is True
+
+        assert session.post.call_count == 3
+
+    @pytest.mark.anyio
+    async def test_rate_limited_sends_are_waits_not_breaker_failures(self):
+        notifier, _bundle = _cached_bot_notifier()
+        one_second = {**_RATE_LIMITED_5S, "parameters": {"retry_after": 1}}
+        session = _bot_api_session([one_second] * 3 + [_DELIVERED])
+
+        with patch("tg_agent.telegram.notifier.aiohttp.ClientSession", return_value=session):
+            for start in (1000.0, 1002.0, 1004.0):
+                with _monotonic(start):
+                    assert await notifier.notify("x") is False
+            assert notifier.is_degraded is False
+            with _monotonic(1006.0):
+                assert await notifier.notify("x") is True
+
+        assert session.post.call_count == 4
+
+    @pytest.mark.anyio
+    async def test_retry_after_sec_counts_down_the_open_window(self):
+        notifier, _bundle = _cached_bot_notifier()
+        session = _bot_api_session([_RATE_LIMITED_5S])
+
+        with patch("tg_agent.telegram.notifier.aiohttp.ClientSession", return_value=session):
+            with _monotonic(1000.0):
+                await notifier.notify("refused")
+                assert notifier.retry_after_sec == 5.0
+            with _monotonic(1003.0):
+                assert notifier.retry_after_sec == 2.0
+            with _monotonic(1006.0):
+                assert notifier.retry_after_sec == 0.0
+
+    @pytest.mark.anyio
+    async def test_429_answer_raises_the_wait_it_names(self):
+        from tg_agent.telegram.notifier import _BotApiRateLimitedError
+
+        session = _bot_api_session([_RATE_LIMITED_5S])
+
+        with patch("tg_agent.telegram.notifier.aiohttp.ClientSession", return_value=session):
+            with pytest.raises(_BotApiRateLimitedError) as caught:
+                await _send_via_bot_api("123456:ABC-DEF", 789, "Test message")
+
+        assert caught.value.retry_after_sec == 5
+
+    @pytest.mark.anyio
+    async def test_429_without_retry_after_is_a_plain_failure(self):
+        session = _bot_api_session([{"ok": False, "error_code": 429, "description": "Too Many Requests"}])
+
+        with patch("tg_agent.telegram.notifier.aiohttp.ClientSession", return_value=session):
+            assert await _send_via_bot_api("123456:ABC-DEF", 789, "Test message") is False
+
+
+class TestNotifierTelegramRefusal:
+    """A Telegram refusal that names its wait pauses the Telegram leg (#2061).
+
+    The draft alert of a cold notifier is lost while the account's reads are
+    flooded: ``get_me`` is refused, ``notify`` answers ``False``, and nothing
+    keeps the alert. The wait the refusal names is now remembered — the leg is
+    not walked into again before it ends, and ``retry_after_sec`` tells a caller
+    when to come back.
+    """
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize(
+        "refusal",
+        [TelegramRateLimitedError("+70001112233", "default", 7.0), _flood_wait(7)],
+        ids=["local-guard", "telegram-floodwait"],
+    )
+    async def test_a_refusal_that_names_its_wait_pauses_the_telegram_leg(
+        self, mock_target_service, refusal
+    ):
+        notifier = _cold_notifier(mock_target_service, refusal)
+
+        with _monotonic(1000.0):
+            assert await notifier.notify("first") is False
+            assert notifier.retry_after_sec == 7.0
+            assert await notifier.notify("inside the wait") is False
+            assert mock_target_service.use_client.call_count == 1
+        assert notifier._breaker.fail_counter == 0
+
+        with _monotonic(1007.0):
+            assert await notifier.notify("after the wait") is False
+        assert mock_target_service.use_client.call_count == 2
+
+    @pytest.mark.anyio
+    async def test_a_failure_that_names_no_wait_stays_a_breaker_failure(self, mock_target_service):
+        notifier = _cold_notifier(mock_target_service, RuntimeError("Connection failed"))
+
+        assert await notifier.notify("x") is False
+
+        assert notifier.retry_after_sec == 0.0
+        assert notifier._breaker.fail_counter == 1
+
+    @pytest.mark.anyio
+    async def test_retry_after_sec_names_the_open_breaker_cooldown(self, mock_target_service):
+        notifier = _cold_notifier(
+            mock_target_service,
+            RuntimeError("account deleted"),
+            failure_threshold=2,
+            cooldown_seconds=100.0,
+        )
+
+        with _monotonic(1000.0):
+            await notifier.notify("a")
+            await notifier.notify("b")
+            assert notifier.is_degraded is True
+            assert notifier.retry_after_sec == 100.0
+        with _monotonic(1050.0):
+            assert notifier.retry_after_sec == 50.0
+
+    @pytest.mark.anyio
+    async def test_a_telegram_pause_does_not_hold_back_a_cached_bot_send(self, mock_target_service):
+        """The control of #2061: with the recipient already known, the same FloodWait
+        costs nothing — the Bot API leg needs no Telegram client."""
+        bundle = MagicMock(spec=NotificationBundle)
+        bundle.get_bot = AsyncMock(return_value=None)
+        mock_client = MagicMock()
+        mock_client.get_me = AsyncMock(return_value=SimpleNamespace(id=123))
+        mock_client.send_message = AsyncMock(side_effect=_flood_wait(300))
+        mock_cm = AsyncMock()
+        mock_cm.__aenter__ = AsyncMock(return_value=(mock_client, "+70001112233"))
+        mock_cm.__aexit__ = AsyncMock(return_value=None)
+        mock_target_service.use_client.return_value = mock_cm
+        notifier = Notifier(mock_target_service, 789, bundle)
+        session = _bot_api_session([_DELIVERED])
+
+        with _monotonic(1000.0):
+            # No bot yet: the direct send is flooded and pauses the Telegram leg.
+            assert await notifier.notify("direct send") is False
+            assert notifier.retry_after_sec == 300.0
+            bundle.get_bot = AsyncMock(return_value=_offline_bot())
+            with patch(
+                "tg_agent.telegram.notifier.aiohttp.ClientSession", return_value=session
+            ):
+                assert await notifier.notify("over the Bot API") is True
+
+        assert session.post.call_count == 1

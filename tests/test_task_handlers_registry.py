@@ -7,6 +7,7 @@ import pytest
 from tg_agent.models import CollectionTask, CollectionTaskStatus, CollectionTaskType
 from tg_agent.services.task_handlers import (
     ContentTaskHandler,
+    DraftNotifyTaskHandler,
     ExportTaskHandler,
     FilterAnalyzeTaskHandler,
     PhotoTaskHandler,
@@ -48,6 +49,7 @@ def test_handled_types_are_derived_from_task_handlers():
             TranslationTaskHandler,
             ExportTaskHandler,
             SeedingTaskHandler,
+            DraftNotifyTaskHandler,
         )
         for task_type in handler_cls.task_types
     ]
@@ -79,6 +81,7 @@ async def test_dispatcher_routes_each_handled_type_to_compatibility_shim():
         (CollectionTaskType.CONTENT_PUBLISH, "_handle_content_publish"),
         (CollectionTaskType.TRANSLATE_BATCH, "_handle_translate_batch"),
         (CollectionTaskType.EXPORT, "_handle_export"),
+        (CollectionTaskType.DRAFT_NOTIFY, "_handle_draft_notify"),
     ):
         async def shim(task, task_type=task_type):
             called.append(task_type)
@@ -107,6 +110,7 @@ def test_task_handler_metadata_covers_only_supported_task_types():
         TranslationTaskHandler(context),
         ExportTaskHandler(context),
         SeedingTaskHandler(context),
+        DraftNotifyTaskHandler(context),
     ]
 
     handled = [task_type for handler in handlers for task_type in handler.task_types]

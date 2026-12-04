@@ -135,6 +135,38 @@ async def test_task_idempotency_key_migration_is_nullable_unique_and_repeatable(
 
 
 @pytest.mark.anyio
+async def test_run_migrations_adds_the_unconfirmed_nudge_marker_to_legacy_ping_monitors(fresh_db):
+    """#2063: a ping_monitors table from before the marker keeps its rows and gains the column."""
+    await fresh_db.executescript("""
+        CREATE TABLE ping_monitors (
+            id INTEGER PRIMARY KEY,
+            phone TEXT NOT NULL,
+            dialog_id INTEGER NOT NULL,
+            dialog_title TEXT,
+            is_active INTEGER NOT NULL DEFAULT 1,
+            silence_threshold_days INTEGER NOT NULL DEFAULT 30,
+            nudge_text TEXT NOT NULL,
+            cycle_count INTEGER NOT NULL DEFAULT 0,
+            last_checked_at TEXT,
+            last_incoming_message_at TEXT,
+            last_outgoing_message_at TEXT,
+            last_nudge_sent_at TEXT,
+            error TEXT,
+            created_at TEXT DEFAULT (datetime('now')),
+            UNIQUE(phone, dialog_id)
+        );
+        INSERT INTO ping_monitors (id, phone, dialog_id, nudge_text) VALUES (1, '+100', 777, 'hi');
+    """)
+
+    await run_migrations(fresh_db)
+
+    assert "nudge_unconfirmed_at" in await _columns(fresh_db, "ping_monitors")
+    cur = await fresh_db.execute("SELECT phone, nudge_unconfirmed_at FROM ping_monitors WHERE id = 1")
+    assert tuple(await cur.fetchone()) == ("+100", None)
+    await run_migrations(fresh_db)
+
+
+@pytest.mark.anyio
 async def test_run_migrations_creates_schema_owned_tables(fresh_db):
     await run_migrations(fresh_db)
     cur = await fresh_db.execute("SELECT name FROM sqlite_master WHERE type='table'")

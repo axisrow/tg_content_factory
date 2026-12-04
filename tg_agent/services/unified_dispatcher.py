@@ -13,6 +13,7 @@ from tg_agent.models import CollectionTask, CollectionTaskStatus, CollectionTask
 from tg_agent.runtime import wake
 from tg_agent.services.task_handlers import (
     ContentTaskHandler,
+    DraftNotifyTaskHandler,
     ExportTaskHandler,
     FilterAnalyzeTaskHandler,
     PhotoTaskHandler,
@@ -52,6 +53,7 @@ _HANDLER_CLASSES = (
     TranslationTaskHandler,
     ExportTaskHandler,
     SeedingTaskHandler,
+    DraftNotifyTaskHandler,
 )
 
 HANDLED_TYPES = [
@@ -96,9 +98,9 @@ class UnifiedDispatcher:
         seeding_publisher: SeedingPublisherService | None = None,
         poll_interval_sec: float = 5.0,
         channel_timeout_sec: float = 120.0,
-        search_engine: "SearchEngine" | None = None,
+        search_engine: SearchEngine | None = None,
         pipeline_bundle: PipelineBundle | None = None,
-        db: "Database" | None = None,
+        db: Database | None = None,
         client_pool: "ClientPool | None" = None,
         notifier: "Notifier | None" = None,
         config: "AppConfig | None" = None,
@@ -297,6 +299,7 @@ class UnifiedDispatcher:
                 CollectionTaskType.CONTENT_PUBLISH: self._handle_content_publish,
                 CollectionTaskType.TRANSLATE_BATCH: self._handle_translate_batch,
                 CollectionTaskType.EXPORT: self._handle_export,
+                CollectionTaskType.DRAFT_NOTIFY: self._handle_draft_notify,
             }
             return self.__handler_map
 
@@ -347,3 +350,6 @@ class UnifiedDispatcher:
 
     async def _handle_export(self, task: CollectionTask) -> None:
         await self._handler(ExportTaskHandler).handle(task)
+
+    async def _handle_draft_notify(self, task: CollectionTask) -> None:
+        await self._handler(DraftNotifyTaskHandler).handle(task)

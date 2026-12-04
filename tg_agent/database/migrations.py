@@ -233,6 +233,11 @@ SCHEMA_REPAIR_COLUMNS: Mapping[str, ColumnSpec] = {
         "lease_owner": "lease_owner TEXT",
         "lease_until": "lease_until TEXT",
     },
+    # A DM ping whose send answered without a message id (#2063): the next check
+    # reads the history before any retry.
+    "ping_monitors": {
+        "nudge_unconfirmed_at": "nudge_unconfirmed_at TEXT",
+    },
 }
 
 

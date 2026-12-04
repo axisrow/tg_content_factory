@@ -469,6 +469,7 @@ CREATE TABLE IF NOT EXISTS ping_monitors (
     last_incoming_message_at TEXT,
     last_outgoing_message_at TEXT,
     last_nudge_sent_at TEXT,
+    nudge_unconfirmed_at TEXT,
     error TEXT,
     created_at TEXT DEFAULT (datetime('now')),
     UNIQUE(phone, dialog_id)

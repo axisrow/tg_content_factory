@@ -3,9 +3,11 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from typing import Any, cast
 
 import aiohttp
 import pybreaker
+from telethon_floodgate import HandledFloodWaitError, TelegramRateLimitedError
 
 from tg_agent.database.bundles import NotificationBundle
 from tg_agent.services.notification_target_service import NotificationTargetService
@@ -20,6 +22,31 @@ _BOT_API_URL = "https://api.telegram.org/bot{token}/sendMessage"
 # the same persistent error indefinitely.
 _DEFAULT_FAILURE_THRESHOLD = 3
 _DEFAULT_COOLDOWN_SECONDS = 3600.0
+
+
+class _BotApiRateLimitedError(Exception):
+    """A Bot API 429: nothing went out, and Telegram named the wait (#2060)."""
+
+    def __init__(self, retry_after_sec: int) -> None:
+        super().__init__(f"retry_after={retry_after_sec}s")
+        self.retry_after_sec = retry_after_sec
+
+
+def _bot_api_retry_after(data: Any) -> int | None:
+    """The wait a Bot API 429 body names — ``parameters.retry_after`` — else ``None``."""
+    try:
+        return int(data["parameters"]["retry_after"])
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _named_wait_sec(exc: BaseException) -> float:
+    """The wait a Telegram refusal named, in seconds; ``0.0`` when it named none."""
+    if isinstance(exc, HandledFloodWaitError):
+        return float(exc.info.wait_seconds)
+    if isinstance(exc, TelegramRateLimitedError):
+        return float(exc.retry_after_sec)
+    return 0.0
 
 
 class _NotifierProbeError(RuntimeError):
@@ -112,6 +139,12 @@ class Notifier:
         # in sync by the listener on every open/close transition; the cooldown
         # check reads this instead of pybreaker's private opened_at storage.
         self._degraded_until: float | None = None
+        # Two waits the notifier remembers instead of walking into them again,
+        # both deadlines on the monotonic clock. A Bot API 429 names the first
+        # with retry_after (#2060); a Telegram refusal names the second with its
+        # wait (#2061). Either one ends by itself.
+        self._bot_api_retry_until: float | None = None
+        self._telegram_paused_until: float | None = None
         # pybreaker drives the state machine; the previously bespoke semantics
         # map 1:1 — open after `fail_max` consecutive failures, hold the circuit
         # open for `reset_timeout`, then allow a single half-open trial call
@@ -159,12 +192,15 @@ class Notifier:
             # outcome MUST be recorded even if the send is cancelled — otherwise
             # the breaker is stranded half-open and admits every later send with
             # no cooldown. Treat cancellation as a failed probe (re-opens).
-            ok = False
+            ok: bool | None = False
             try:
                 ok = await self._attempt_send(text)
             finally:
-                self._record_outcome(ok)
-            return ok
+                # None is a postponed send: nothing went out, so the breaker has
+                # no outcome to record.
+                if ok is not None:
+                    self._record_outcome(ok)
+            return ok is True
 
     def _enter_attempt(self) -> bool:
         """Decide whether a send may be attempted, advancing the breaker.
@@ -217,8 +253,37 @@ class Notifier:
     def _raise_probe_error() -> None:
         raise _NotifierProbeError
 
-    async def _attempt_send(self, text: str) -> bool:
+    @staticmethod
+    def _remaining(deadline: float | None) -> float:
+        """Seconds left on a monotonic deadline; ``0.0`` when it is absent or over."""
+        return max(0.0, deadline - time.monotonic()) if deadline is not None else 0.0
+
+    @property
+    def retry_after_sec(self) -> float:
+        """Seconds until a send can next go out, as far as the notifier knows.
+
+        The longest of what holds it back: an open breaker's cooldown, a Bot API
+        429 window (#2060) or the wait a Telegram refusal named (#2061). ``0.0``
+        when nothing does. A caller that keeps an unsent notification asks this
+        when to come back.
+        """
+        return max(
+            self._remaining(deadline)
+            for deadline in (
+                self._degraded_until,
+                self._bot_api_retry_until,
+                self._telegram_paused_until,
+            )
+        )
+
+    async def _attempt_send(self, text: str) -> bool | None:
+        """``True`` delivered (or unconfirmed), ``False`` failed before anything went
+        out, ``None`` postponed by a remembered wait."""
         try:
+            # A Bot API 429 window holds every send back until it ends (#2060).
+            if self._remaining(self._bot_api_retry_until) > 0:
+                return None
+
             # Fast path: if me.id is cached and a bot is configured, skip the
             # Telegram client entirely — _send_via_bot_api is a pure HTTP call.
             if self._notification_bundle is not None and self._cached_me_id is not None:
@@ -227,18 +292,23 @@ class Notifier:
                     return await _send_via_bot_api(bot.bot_token, self._cached_me_id, text)
 
             # Slow path: need a client either to populate me.id or to send directly.
+            # The Telegram leg is not walked into while a refusal's wait lasts
+            # (#2061); the Bot API leg above owes that wait nothing.
+            if self._remaining(self._telegram_paused_until) > 0:
+                return None
             async with self._target_service.use_client() as (client, _phone):
                 if self._notification_bundle is not None:
-                    if self._cached_me_id is None:
-                        me = await asyncio.wait_for(client.get_me(), timeout=15.0)
-                        self._cached_me_id = me.id
-                    bot = await self._notification_bundle.get_bot(self._cached_me_id)
+                    me_id = self._cached_me_id
+                    if me_id is None:
+                        me_id = cast(int, (await asyncio.wait_for(client.get_me(), timeout=15.0)).id)
+                        self._cached_me_id = me_id
+                    bot = await self._notification_bundle.get_bot(me_id)
                     if bot is not None:
-                        return await _send_via_bot_api(bot.bot_token, self._cached_me_id, text)
+                        return await _send_via_bot_api(bot.bot_token, me_id, text)
                     logger.warning(
                         "No bot found for account %s, falling back to direct message "
                         "(push notifications will not be delivered)",
-                        self._cached_me_id,
+                        me_id,
                     )
                 target = self._admin_chat_id or "me"
                 # The direct send is bounded by a 30s timeout (issue #1239). The
@@ -266,14 +336,35 @@ class Notifier:
                         target,
                     )
             return True
+        except _BotApiRateLimitedError as exc:
+            # Telegram refused the send and said for how long (#2060): a wait,
+            # not a failure — the next send is due when it ends.
+            self._bot_api_retry_until = time.monotonic() + exc.retry_after_sec
+            logger.warning(
+                "Bot API refused the notification with 429; no send to the bot for the next %ds",
+                exc.retry_after_sec,
+            )
+            return None
         except asyncio.CancelledError:
             raise
         except Exception as e:
+            wait = _named_wait_sec(e)
+            if wait > 0:
+                # The Telegram leg refused and named its wait (#2061): remembered
+                # and waited out, not retried into and not a breaker failure.
+                self._telegram_paused_until = time.monotonic() + wait
+                logger.warning("Notification path refused for %.0fs: %s", wait, e)
+                return None
             logger.error("Failed to send notification: %s", e)
             return False
 
 
 async def _send_via_bot_api(token: str, chat_id: int, text: str) -> bool:
+    """One Bot API send.
+
+    Raises :class:`_BotApiRateLimitedError` when a 429 names its wait: nothing
+    went out, and the notifier decides what happens next.
+    """
     url = _BOT_API_URL.format(token=token)
     may_have_sent = False
     try:
@@ -289,13 +380,16 @@ async def _send_via_bot_api(token: str, chat_id: int, text: str) -> bool:
             may_have_sent = True
             async with request as resp:
                 data = await resp.json()
+                retry_after = _bot_api_retry_after(data)
+                if retry_after is not None:
+                    raise _BotApiRateLimitedError(retry_after)
                 if data.get("ok") is False:
                     logger.error("Bot API rejected notification (code %s)", data.get("error_code"))
                     return False
                 if data.get("ok") is not True:
                     logger.warning("Bot API delivery unconfirmed after an invalid response")
         return True
-    except asyncio.CancelledError:
+    except (_BotApiRateLimitedError, asyncio.CancelledError):
         raise
     except Exception as exc:
         if may_have_sent and not isinstance(exc, (aiohttp.ClientConnectorError, aiohttp.ConnectionTimeoutError)):
