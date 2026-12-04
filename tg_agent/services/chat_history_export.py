@@ -10,7 +10,11 @@ RPC surface.
 
 The output file doubles as resume state: a re-run with ``resume=True``
 skips every chat already present under its marked id, so a partial export
-(flood-wait break, crash, Ctrl-C) continues instead of starting over.
+(flood-wait break, crash, Ctrl-C) continues instead of starting over. A chat
+asked for by numeric id is matched against the file before any request
+(#2081): an exported chat costs no page, and one that became unreadable since
+does not stop the chats after it. Each checkpoint lands whole or not at all,
+so a write the disk refuses leaves the chats exported before it (#2073).
 
 The walker composes only :meth:`TelegramActionService.read_history`, which
 both the native pool and the gateway's ``RemoteActionService`` already serve
@@ -34,6 +38,8 @@ from operator import attrgetter
 from pathlib import Path
 
 from tg_agent.models import DialogMessage
+from tg_agent.parsers import bare_channel_id, marked_channel_id
+from tg_agent.utils.files import replace_files
 
 logger = logging.getLogger(__name__)
 
@@ -143,16 +149,32 @@ def _load_prior_export(path: Path) -> dict:
     return prior if isinstance(prior, dict) else {}
 
 
+def _exported_keys(identifier: str) -> set[str]:
+    """The keys a numeric identifier can be exported under; empty otherwise.
+
+    A chat is keyed by the marked id ``read_history`` answered for it. The
+    pool resolves a numeric id offline as a channel, a user or a small group,
+    so those three marked forms are known before any request (#2081). A
+    username or a link has no offline form: it is resolved by its first page.
+    """
+    if not (identifier.isdecimal() or identifier.removeprefix("-").isdecimal()):
+        return set()
+    bare = bare_channel_id(int(identifier))
+    return {str(marked_channel_id(bare)), str(bare), str(-bare)}
+
+
 async def _persist_export(path: Path, result: dict) -> None:
-    """Write the export file atomically-enough: whole payload, one call.
+    """Write the export file whole or not at all.
 
     Called after every processed chat, so a crash/Ctrl-C/failing page mid-run
     keeps everything exported before the failure — the resume promise holds
-    for interrupted runs, not only completed ones.
+    for interrupted runs, not only completed ones. The payload is written
+    next to the file and renamed into place: a write the disk refuses leaves
+    the checkpoint before it as it was (#2073).
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(result, indent=2, ensure_ascii=False)
-    await asyncio.to_thread(path.write_text, payload, "utf-8")
+    await asyncio.to_thread(replace_files, path.parent, [(path.name, payload)])
 
 
 async def export_chat_history(
@@ -179,11 +201,16 @@ async def export_chat_history(
 
     result = _load_prior_export(out) if resume else {}
     result.setdefault("chats", {})
+    chats = result["chats"]
 
     stats = {"processed": 0, "skipped": 0, "messages": 0}
     for identifier in chat_identifiers:
         identifier = identifier.strip()
         if not identifier:
+            continue
+        # A numeric id is checked against the file before any request (#2081).
+        if resume and _exported_keys(identifier) & chats.keys():
+            stats["skipped"] += 1
             continue
         # The newest page doubles as chat resolution: its dialog_id is the
         # resume key, so a skipped chat costs one page, not an extra RPC.
@@ -191,14 +218,14 @@ async def export_chat_history(
             phone=phone, chat_id=identifier, limit=EXPORT_PAGE_SIZE, offset_id=0
         )
         numeric_id = str(newest.dialog_id)
-        if resume and numeric_id in result["chats"]:
+        if resume and numeric_id in chats:
             stats["skipped"] += 1
             continue
         records = await _walk_chat_history(
             actions, phone=phone, chat_id=identifier, cutoff=cutoff, limit=limit,
             first_page=newest,
         )
-        result["chats"][numeric_id] = {
+        chats[numeric_id] = {
             "chat_id": newest.dialog_id,
             "chat_title": identifier,
             "messages_exported": len(records),
