@@ -327,7 +327,7 @@ class PipelineService:
 
         # The graph is authoritative for DAGs. Keep the sidecar relations used
         # by moderation/publication and list/show in sync with its runtime refs.
-        if is_dag:
+        if updated_graph is not None:
             sources, targets = await self._dag_relations(pipeline_id, updated_graph, edited_targets)
         else:
             sources = await self._normalize_sources(source_channel_ids)
@@ -671,10 +671,13 @@ class PipelineService:
             ab_auto_select=bool(payload.get("ab_auto_select", False)),
         )
         self._inject_runtime_refs(pipeline_json, source_ids, target_refs)
-        # Restore publish_times here (add() persists it) and refinement_steps after
-        # add() (not in the add() INSERT) so an export→import round-trip keeps both
-        # fields instead of resetting them to defaults (audit #837/4).
-        update: dict[str, Any] = {"pipeline_json": pipeline_json}
+        # Restore publish_times and refinement_steps here: add() writes both in the row's
+        # INSERT, so an export→import round-trip keeps them instead of resetting them to
+        # defaults (audit #837/4), and a failed import leaves no half-imported row (#2020).
+        update: dict[str, Any] = {
+            "pipeline_json": pipeline_json,
+            "refinement_steps": payload.get("refinement_steps") or [],
+        }
         if payload.get("publish_times") is not None:
             update["publish_times"] = payload["publish_times"]
         pipeline = pipeline.model_copy(update=update)
@@ -684,11 +687,12 @@ class PipelineService:
         sources = await self._normalize_sources(source_ids) if source_ids else []
         targets = await self._normalize_targets(target_refs) if target_refs else []
 
-        new_id = await self._bundle.add(pipeline, sources, targets)
-        refinement_steps = payload.get("refinement_steps")
-        if refinement_steps:
-            await self._bundle.content_pipelines.set_refinement_steps(new_id, refinement_steps)
-        return new_id
+        try:
+            return await self._bundle.add(pipeline, sources, targets)
+        except ValueError as exc:
+            # add() refused the refinement_steps shape before writing anything: a row of
+            # another shape fails every pipeline listing (#2021).
+            raise PipelineValidationError(str(exc)) from exc
 
     # ------------------------------------------------------------------
     # Template operations

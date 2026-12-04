@@ -32,6 +32,19 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _refinement_steps_json(steps: Any) -> str | None:
+    """Значение колонки ``refinement_steps``: JSON списка объектов, без шагов — ``None``.
+
+    Форма, которую читатель строки не загрузит (модель ждёт ``list[dict]``), отсекается
+    здесь, у записи: одна такая строка срывает чтение всех пайплайнов (#2021).
+    """
+    if not steps:
+        return None
+    if not isinstance(steps, list) or not all(isinstance(step, dict) for step in steps):
+        raise ValueError("refinement_steps must be an array of {name, prompt} objects.")
+    return json.dumps(steps, ensure_ascii=False)
+
+
 class ContentPipelinesRepository:
     """CRUD контент-пайплайнов вместе с их источниками и целями публикации."""
 
@@ -120,10 +133,15 @@ class ContentPipelinesRepository:
         source_channel_ids: list[int],
         targets: list[PipelineTarget],
     ) -> int:
-        """Создать пайплайн вместе с его источниками и целями (одной транзакцией); вернуть новый id."""
+        """Создать пайплайн вместе с его источниками, целями и шагами доработки (одной транзакцией).
+
+        Возвращает новый id. Шаги доработки идут тем же INSERT, что и строка: записанные
+        отдельным UPDATE, они оставались на полпути при сбое (#2020).
+        """
         assert self._database is not None, (
             "ContentPipelinesRepository.add requires a Database reference"
         )
+        refinement_steps_str = _refinement_steps_json(pipeline.refinement_steps)
         async with self._database.transaction() as conn:
             pipeline_json_str = pipeline.pipeline_json.to_json() if pipeline.pipeline_json else None
             cur = await conn.execute(
@@ -131,8 +149,8 @@ class ContentPipelinesRepository:
                 INSERT INTO content_pipelines (
                     name, prompt_template, llm_model, image_model, publish_mode,
                     generation_backend, is_active, last_generated_id, generate_interval_minutes,
-                    publish_times, pipeline_json, account_phone, ab_num_variants, ab_auto_select
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    publish_times, refinement_steps, pipeline_json, account_phone, ab_num_variants, ab_auto_select
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     pipeline.name,
@@ -145,6 +163,7 @@ class ContentPipelinesRepository:
                     pipeline.last_generated_id,
                     pipeline.generate_interval_minutes,
                     pipeline.publish_times,
+                    refinement_steps_str,
                     pipeline_json_str,
                     pipeline.account_phone,
                     pipeline.ab_num_variants,
@@ -242,13 +261,16 @@ class ContentPipelinesRepository:
         return True
 
     async def set_refinement_steps(self, pipeline_id: int, steps: list[dict]) -> None:
-        """Сохранить шаги доработки текста (список ``{name, prompt}``) для пайплайна как JSON."""
+        """Сохранить шаги доработки текста (список ``{name, prompt}``) для пайплайна как JSON.
+
+        Не список объектов — ``ValueError`` до записи (#2021).
+        """
         assert self._database is not None, (
             "ContentPipelinesRepository.set_refinement_steps requires a Database reference"
         )
         await self._database.execute_write(
             "UPDATE content_pipelines SET refinement_steps = ? WHERE id = ?",
-            (json.dumps(steps, ensure_ascii=False), pipeline_id),
+            (_refinement_steps_json(steps), pipeline_id),
         )
 
     async def set_pipeline_json(self, pipeline_id: int, graph: PipelineGraph | None) -> None:
