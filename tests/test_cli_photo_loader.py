@@ -722,6 +722,15 @@ def test_auto_list_action(tmp_path, cli_init_patch, capsys):
                         folder_path="/tmp/photos",
                         interval_minutes=60,
                         is_active=True,
+                        error=None,
+                    ),
+                    MagicMock(
+                        id=2,
+                        target_dialog_id=-100,
+                        folder_path="/tmp/gone",
+                        interval_minutes=60,
+                        is_active=True,
+                        error="Folder not found: /tmp/gone\nfound nowhere else",
                     ),
                 ]
             )
@@ -739,8 +748,10 @@ def test_auto_list_action(tmp_path, cli_init_patch, capsys):
         run(_ns(photo_loader_action="auto-list"))
 
     out = capsys.readouterr().out
-    assert "#1" in out
-    assert "/tmp/photos" in out
+    assert "#1 target=-100 folder=/tmp/photos interval=60 active=True\n" in out  # a healthy job reads as before
+    # A job that could not run says why — the first line of its stored reason (#2048).
+    assert "#2 target=-100 folder=/tmp/gone interval=60 active=True error=Folder not found: /tmp/gone" in out
+    assert "found nowhere else" not in out
 
 
 def test_auto_toggle_action(tmp_path, cli_init_patch, capsys):

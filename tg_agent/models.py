@@ -1193,9 +1193,10 @@ class PhotoAutoUploadJob(BaseModel):
 
     Сканирует `folder_path` каждые `interval_minutes` и шлёт появившиеся файлы в
     `target_dialog_id` под аккаунтом `phone`. Дедуп от повторной отправки ведётся
-    не здесь, а по таблице `photo_auto_upload_files` (`has_sent_auto_file` /
-    `mark_auto_file_sent`); `last_seen_marker` — лишь вспомогательная отметка
-    последнего просмотра (записывается, но сам по себе отправку не блокирует).
+    не здесь, а по таблице `photo_auto_upload_files` (`claim_auto_files` /
+    `has_sent_auto_file` / `mark_auto_file_sent`); `last_seen_marker` — лишь
+    вспомогательная отметка последнего просмотра (записывается, но сам по себе
+    отправку не блокирует).
     `is_active` включает/выключает задание.
     """
 

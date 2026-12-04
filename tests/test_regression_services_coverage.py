@@ -844,6 +844,13 @@ class TestQualityScoringServiceCoverage:
 
 
 
+def _taken_files_ledger(bundle: MagicMock) -> None:
+    """The service takes a file before it sends it (#2046): the repository's
+    claim and release behind the bundle. Nothing else holds a file here."""
+    bundle.photo_loader.claim_auto_files = AsyncMock(side_effect=lambda _job_id, paths: list(paths))
+    bundle.photo_loader.release_auto_files = AsyncMock()
+
+
 class TestPhotoAutoUploadServiceCoverage:
     """Cover remaining lines in photo_auto_upload_service.py."""
 
@@ -878,6 +885,7 @@ class TestPhotoAutoUploadServiceCoverage:
         bundle.get_auto_job = AsyncMock(return_value=job)
         bundle.update_auto_job = AsyncMock()
         bundle.has_sent_auto_file = AsyncMock(return_value=False)
+        _taken_files_ledger(bundle)
         publish = MagicMock()
         publish.send_now = AsyncMock()
 
@@ -900,6 +908,7 @@ class TestPhotoAutoUploadServiceCoverage:
         bundle.get_auto_job = AsyncMock(return_value=job)
         bundle.has_sent_auto_file = AsyncMock(return_value=True)
         bundle.update_auto_job = AsyncMock()
+        _taken_files_ledger(bundle)
         publish = MagicMock()
 
         svc = PhotoAutoUploadService(bundle, publish)
@@ -925,6 +934,7 @@ class TestPhotoAutoUploadServiceCoverage:
         bundle.get_auto_job = AsyncMock(return_value=job)
         bundle.has_sent_auto_file = AsyncMock(return_value=False)
         bundle.update_auto_job = AsyncMock()
+        _taken_files_ledger(bundle)
         publish = MagicMock()
         publish.send_now = AsyncMock(side_effect=RuntimeError("send failed"))
 

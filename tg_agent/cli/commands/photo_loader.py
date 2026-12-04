@@ -396,9 +396,12 @@ async def auto_list_impl(config_path: str) -> None:
     async def _body(s: _Services) -> None:
         jobs = await s.auto.list_jobs()
         for job in jobs:
+            # The stored reason of a job that could not run is the part a reader
+            # needs — as it is for an item (#1943, #2048).
+            error = f" error={str(job.error).splitlines()[0]}" if job.error else ""
             print(
                 f"#{job.id} target={job.target_dialog_id} folder={job.folder_path} "
-                f"interval={job.interval_minutes} active={job.is_active}"
+                f"interval={job.interval_minutes} active={job.is_active}{error}"
             )
     await _run_with_services(config_path, _body)
 

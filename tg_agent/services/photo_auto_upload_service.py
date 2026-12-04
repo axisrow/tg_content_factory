@@ -87,7 +87,10 @@ class PhotoAutoUploadService:
         on_progress: Callable[[int, int], None] | None = None,
     ) -> int | list[PhotoAutoPreview]:
         """Run every due job. In dry-run mode, return a per-job preview list instead of
-        sending — no Telegram I/O, no dedup marking, no job-state mutation."""
+        sending — no Telegram I/O, no dedup marking, no job-state mutation.
+
+        A job that could not run does not stop the jobs behind it (#2048): its
+        reason stays on its own row, and the run ends in a failure naming it."""
         jobs = await self._bundle.list_auto_jobs(active_only=True)
         now = datetime.now(timezone.utc)
         due_jobs = [job for job in jobs if self._is_due(job, now)]
@@ -99,11 +102,20 @@ class PhotoAutoUploadService:
                 previews.append(preview)
             return previews
         processed = 0
+        failures: list[str] = []
         for job in due_jobs:
-            await self.run_job(job.id or 0)
+            try:
+                await self.run_job(job.id or 0)
+            except Exception as exc:
+                failures.append(f"job #{job.id}: {error_text(exc)}")
+                continue
             processed += 1
             if on_progress is not None:
                 on_progress(processed, len(due_jobs))
+        if failures:
+            raise ValueError(
+                f"{len(failures)} of {len(due_jobs)} due auto job(s) failed: " + "; ".join(failures)
+            )
         return processed
 
     async def run_job(self, job_id: int, dry_run: bool = False) -> int | PhotoAutoPreview:
@@ -112,14 +124,24 @@ class PhotoAutoUploadService:
         job = await self._bundle.get_auto_job(job_id)
         if job is None:
             raise ValueError(f"Auto job not found: {job_id}")
-        self._validate_folder(job.folder_path)
-        files = await self._collect_new_files(job)
+        try:
+            self._validate_folder(job.folder_path)
+            files = await self._collect_new_files(job)
+        except Exception as exc:
+            # One job's missing folder is that job's own failure: on its row,
+            # and no one else's — the jobs behind it still run (#2048).
+            if not dry_run:
+                logger.warning("Photo auto upload job %s was not run: %s", job.id, error_text(exc))
+                await self._bundle.update_auto_job(
+                    job.id or 0, error=error_text(exc), last_run_at=datetime.now(timezone.utc)
+                )
+            raise
         send_mode = job.send_mode
         if send_mode == PhotoSendMode.ALBUM and len(files) < 2:
             send_mode = PhotoSendMode.SEPARATE
         if dry_run:
             # Build the plan and bail out before any side effect: no send_now(), no
-            # mark_auto_file_sent(), no update_auto_job() — job state stays frozen.
+            # claim, no mark_auto_file_sent(), no update_auto_job() — job state stays frozen.
             return PhotoAutoPreview(
                 job_id=job.id or 0,
                 target_dialog_id=job.target_dialog_id,
@@ -129,21 +151,28 @@ class PhotoAutoUploadService:
                 files=files,
             )
         now = datetime.now(timezone.utc)
-        if not files:
+        # The files are taken before anything leaves (#2046): a second run of the
+        # job — the worker's tick under a manual run-due — finds them taken and
+        # sends only what is its own.
+        claimed = await self._bundle.photo_loader.claim_auto_files(job.id or 0, files)
+        if not claimed:
             await self._bundle.update_auto_job(job.id or 0, error="", last_run_at=now)
             return 0
-        try:
+        confirmed: set[str] = set()
 
-            async def _mark_sent(file_path: str, _ids: list[int], _jid: int = job.id or 0) -> None:
-                # Mark each file the moment it is published so a mid-batch failure
-                # doesn't re-send already-sent files next cycle (audit #835/4).
-                await self._bundle.mark_auto_file_sent(_jid, file_path)
+        async def _mark_sent(file_path: str, _ids: list[int], _jid: int = job.id or 0) -> None:
+            # Mark each file the moment it is published so a mid-batch failure
+            # doesn't re-send already-sent files next cycle (audit #835/4).
+            confirmed.add(file_path)
+            await self._bundle.mark_auto_file_sent(_jid, file_path)
+
+        try:
 
             await self._publish.send_now(
                 phone=job.phone,
                 target_dialog_id=job.target_dialog_id,
                 target_type=job.target_type,
-                file_paths=files,
+                file_paths=claimed,
                 send_mode=send_mode,
                 caption=job.caption,
                 on_file_sent=_mark_sent,
@@ -153,9 +182,9 @@ class PhotoAutoUploadService:
                 job.id or 0,
                 error="",
                 last_run_at=now,
-                last_seen_marker=files[-1],
+                last_seen_marker=claimed[-1],
             )
-            return len(files)
+            return len(claimed)
         except Exception as exc:
             logger.exception(
                 "Photo auto upload run failed: job_id=%s phone=%s target_dialog_id=%s "
@@ -168,6 +197,12 @@ class PhotoAutoUploadService:
             )
             await self._bundle.update_auto_job(job.id or 0, error=error_text(exc), last_run_at=now)
             raise
+        finally:
+            # What this run took and did not send was never out: free for the
+            # next run after a failure, a cancellation or a stop (#2046).
+            await self._bundle.photo_loader.release_auto_files(
+                job.id or 0, [path for path in claimed if path not in confirmed]
+            )
 
     async def _collect_new_files(self, job: PhotoAutoUploadJob) -> list[str]:
         folder = Path(job.folder_path)

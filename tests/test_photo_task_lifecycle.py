@@ -909,7 +909,13 @@ async def test_run_due_item_refused_after_part_went_out_is_not_run_again():
     assert svc.last_run_deferred == 0
     failed = bundle.update_item.await_args.kwargs
     assert failed["status"] is PhotoBatchStatus.FAILED
-    assert failed["telegram_message_ids"] == [301]  # what is out stays on the row (#2080)
+    # What is out went on the row as it went out, before the refusal (#2080)
+    persisted = [
+        call.kwargs["telegram_message_ids"]
+        for call in bundle.update_item.await_args_list
+        if "telegram_message_ids" in call.kwargs
+    ]
+    assert persisted == [[301]]
     assert svc.last_run_errors[0].startswith(
         "item #3: 1 of 1 file(s) published, message ids [301]; the rest were not sent: "
     )
