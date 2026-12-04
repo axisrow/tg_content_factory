@@ -35,7 +35,7 @@ from tg_agent.services.channel_service import ChannelService
 from tg_agent.services.photo_auto_upload_service import PhotoAutoUploadService
 from tg_agent.services.photo_publish_service import PhotoPublishService
 from tg_agent.services.photo_task_service import PhotoTarget, PhotoTaskService
-from tg_agent.telegram.scheduled_send import SchedulePublishedImmediatelyError
+from tg_agent.telegram.backends import SchedulePublishedImmediatelyError
 from tg_agent.utils.errors import error_text
 
 T = TypeVar("T")

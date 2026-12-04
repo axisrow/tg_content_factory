@@ -506,7 +506,7 @@ def _run_schedule_send(tmp_path, db_name: str, cli_init_patch, capsys, side_effe
 def test_schedule_send_reports_a_time_too_close(tmp_path, cli_init_patch, capsys):
     """#2077: a time Telegram would publish at once. Nothing was sent — the
     reason on stderr and exit 1, not ``status=scheduled`` and not a traceback."""
-    from tg_agent.telegram.scheduled_send import ScheduleLeadTooShortError
+    from tg_agent.telegram.backends import ScheduleLeadTooShortError
 
     code, out, err = _run_schedule_send(
         tmp_path, "photo_schedule_too_close.db", cli_init_patch, capsys, ScheduleLeadTooShortError(7.0)
@@ -523,7 +523,7 @@ def test_schedule_send_reports_photos_published_at_once(tmp_path, cli_init_patch
     """#2077: Telegram published the photos instead of scheduling them. The
     command fails naming the live ids — nothing is queued to cancel, and a
     rerun would post the files a second time."""
-    from tg_agent.telegram.scheduled_send import SchedulePublishedImmediatelyError
+    from tg_agent.telegram.backends import SchedulePublishedImmediatelyError
 
     code, out, err = _run_schedule_send(
         tmp_path, "photo_schedule_published.db", cli_init_patch, capsys,

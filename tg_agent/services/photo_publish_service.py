@@ -11,9 +11,8 @@ from telethon_floodgate import run_with_flood_wait
 
 from tg_agent.models import PhotoSendMode
 from tg_agent.services.sent_registry import record_send
-from tg_agent.telegram.backends import adapt_transport_session
+from tg_agent.telegram.backends import SchedulePublishedImmediatelyError, adapt_transport_session
 from tg_agent.telegram.client_pool import ClientPool
-from tg_agent.telegram.scheduled_send import SchedulePublishedImmediatelyError
 
 if TYPE_CHECKING:
     from tg_agent.database.facade import Database

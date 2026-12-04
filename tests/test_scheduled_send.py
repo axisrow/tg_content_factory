@@ -24,12 +24,12 @@ from tg_agent.database.bundles import PhotoLoaderBundle
 from tg_agent.models import PhotoBatchStatus, PhotoSendMode
 from tg_agent.services.photo_publish_service import PhotoPublishService
 from tg_agent.services.photo_task_service import PhotoTarget, PhotoTaskService
-from tg_agent.telegram import scheduled_send
-from tg_agent.telegram.backends import TelegramTransportSession
-from tg_agent.telegram.scheduled_send import (
+from tg_agent.telegram import backends
+from tg_agent.telegram.backends import (
     MIN_SCHEDULE_LEAD_SEC,
     ScheduleLeadTooShortError,
     SchedulePublishedImmediatelyError,
+    TelegramTransportSession,
 )
 
 _PEER = types.InputPeerChannel(channel_id=1001, access_hash=1)
@@ -144,7 +144,7 @@ class _TelethonBase:
 def clock(monkeypatch) -> dict:
     """A frozen local clock — the one the guard and the doubles read."""
     state = {"now": 1_800_000_000.0}
-    monkeypatch.setattr(scheduled_send, "_now", lambda: state["now"])
+    monkeypatch.setattr(backends, "_now", lambda: state["now"])
     return state
 
 
@@ -233,16 +233,19 @@ async def test_telethons_own_send_file_leaves_through_the_guard(clock):
     must send its request through it — a single file from ``send_file``, an
     album from its helper — or the check where the request leaves is bypassed."""
     base = _TelethonBase()
-    stand_in = scheduled_send._ScheduleDispatch(base)
+    stand_in = backends._ScheduleDispatch(base)
 
-    with pytest.raises(ScheduleLeadTooShortError):
-        await TelegramClient.send_file(stand_in, _PEER, "p.png", schedule=_at(clock, 7))
-    with pytest.raises(ScheduleLeadTooShortError):
-        await TelegramClient.send_file(stand_in, _PEER, ["a.png", "b.png"], schedule=_at(clock, 7))
+    def send(files: Any, ahead: float) -> Any:
+        # Telethon's method is unbound and runs on the stand-in: that is how the guard runs it.
+        return TelegramClient.send_file(stand_in, _PEER, files, schedule=_at(clock, ahead))  # type: ignore[arg-type]
+
+    for too_close in ("p.png", ["a.png", "b.png"]):
+        with pytest.raises(ScheduleLeadTooShortError):
+            await send(too_close, 7)
     assert base.requests == []
 
-    await TelegramClient.send_file(stand_in, _PEER, "p.png", schedule=_at(clock, 60))
-    await TelegramClient.send_file(stand_in, _PEER, ["a.png", "b.png"], schedule=_at(clock, 60))
+    await send("p.png", 60)
+    await send(["a.png", "b.png"], 60)
 
     assert [type(request) for request in base.requests] == [SendMediaRequest, SendMultiMediaRequest]
 
@@ -386,4 +389,5 @@ async def test_live_ids_never_become_the_cancel_handle_of_a_partial_schedule(
     assert item.id is not None
     with patch.object(service._publish, "unschedule", new_callable=AsyncMock) as unschedule:
         assert await service.cancel_item(item.id) is True
+    assert unschedule.await_args is not None
     assert list(unschedule.await_args.kwargs["message_ids"]) == [501]

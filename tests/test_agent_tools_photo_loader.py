@@ -403,7 +403,7 @@ class TestSchedulePhotos:
         """#2077: Telegram published the photos instead of scheduling them. The
         tool says so — the ids are live, nothing is queued to cancel, and
         scheduling the files again would post them twice."""
-        from tg_agent.telegram.scheduled_send import SchedulePublishedImmediatelyError
+        from tg_agent.telegram.backends import SchedulePublishedImmediatelyError
 
         photo_task_svc, auto_upload_svc = _make_photo_services()
         photo_task_svc.schedule_send = AsyncMock(

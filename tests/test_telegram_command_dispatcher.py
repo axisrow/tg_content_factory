@@ -18,7 +18,7 @@ from tg_agent.models import Account, AccountSessionStatus, AccountSummary, Teleg
 from tg_agent.paths import DATA_DIR_ENV
 from tg_agent.services import telegram_command_dispatcher as mod
 from tg_agent.services.telegram_command_dispatcher import TelegramCommandDispatcher, TelegramCommandRetryLaterError
-from tg_agent.telegram.scheduled_send import SchedulePublishedImmediatelyError
+from tg_agent.telegram.backends import SchedulePublishedImmediatelyError
 
 
 def _download_media_path_checks(actual_path: str, expected_file: Path, expected_dir: Path) -> tuple[bool, bool]:

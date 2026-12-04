@@ -12,7 +12,7 @@ import yaml
 from tg_agent.database.bundles import PhotoLoaderBundle
 from tg_agent.models import PhotoBatch, PhotoBatchItem, PhotoBatchStatus, PhotoSendMode
 from tg_agent.services.photo_publish_service import PhotoPublishService
-from tg_agent.telegram.scheduled_send import SchedulePublishedImmediatelyError
+from tg_agent.telegram.backends import SchedulePublishedImmediatelyError
 from tg_agent.utils.datetime import parse_required_schedule_datetime
 from tg_agent.utils.errors import error_text
 
