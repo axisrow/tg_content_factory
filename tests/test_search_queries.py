@@ -6,6 +6,7 @@ import pytest
 
 from tg_agent.database.bundles import SearchQueryBundle
 from tg_agent.models import Channel, Message, SearchQuery
+from tg_agent.services.notification_matcher import message_matches_query
 from tg_agent.services.search_query_service import SearchQueryService
 
 
@@ -257,6 +258,41 @@ async def test_exclude_patterns(bundle, db):
     count = await bundle.count_fts_matches_for_query(sq)
     # "СПАМ реклама" message excluded (contains both patterns, but one is enough)
     assert count == 2
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("texts", "exclude", "kept"),
+    [
+        # LIKE read the underscore as "any character" (#2047).
+        (["release build_prod ready", "release build-prod ready"], "build_prod", ["release build-prod ready"]),
+        (["gain 100%", "gain 100 percent"], "100%", ["gain 100 percent"]),
+        # LIKE folds case for ASCII only.
+        (["Спам здесь", "чисто"], "спам", ["чисто"]),
+        (["SPAM here", "clean"], "spam", ["clean"]),
+        # A pattern is a literal: the search used to strip a trailing star.
+        (["ad* literal", "an ad", "clean"], "ad*", ["an ad", "clean"]),
+        # Several patterns: one match is enough.
+        (["spam offer", "ads offer", "clean"], "spam\nads", ["clean"]),
+        # Blank lines are not patterns.
+        (["anything", "clean"], "\n  \n", ["anything", "clean"]),
+    ],
+)
+async def test_exclusion_is_the_same_for_search_and_notifications(db, texts, exclude, kept):
+    """One stored exclusion, one meaning for the saved-query search and the notification matcher."""
+    await _insert_messages(db, [f"hit {text}" for text in texts])
+    sq = SearchQuery(query="hit", exclude_patterns=exclude)
+    expected = {i + 1 for i, text in enumerate(texts) if text in kept}
+
+    found, total = await db.repos.messages.search_messages_for_query(sq, limit=10)
+    assert {m.message_id for m in found} == expected
+    assert total == len(expected)
+
+    collected = [
+        Message(channel_id=100, message_id=i + 1, text=f"hit {text}", date=datetime.now(timezone.utc))
+        for i, text in enumerate(texts)
+    ]
+    assert {m.message_id for m in collected if message_matches_query(sq, m)} == expected
 
 
 @pytest.mark.anyio

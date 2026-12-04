@@ -22,6 +22,7 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 import pytest
+import typer
 
 from tg_agent.cli.commands.scheduler import status_impl
 from tg_agent.cli.commands.settings import set_impl
@@ -172,11 +173,18 @@ RUNTIME_KEYS = [
     ("collection_queue_paused", "yes", "collection.pause", "1"),
     ("collection_queue_paused", "0", "collection.resume", "0"),
     ("collection_queue_paused", "false", "collection.resume", "0"),
+    ("collection_queue_paused", "no", "collection.resume", "0"),
+    ("collection_queue_paused", "off", "collection.resume", "0"),
+    ("collection_queue_paused", " TRUE ", "collection.pause", "1"),
     ("collect_interval_minutes", "45", "scheduler.reconcile", "45"),
+    ("collect_interval_minutes", "1", "scheduler.reconcile", "1"),
+    ("collect_interval_minutes", "1440", "scheduler.reconcile", "1440"),
     ("warm_dialogs_interval_minutes", "60", "scheduler.reconcile", "60"),
     ("scheduler_autostart", "1", "scheduler.reconcile", "1"),
     ("scheduler_autostart", "true", "scheduler.reconcile", "1"),
+    ("scheduler_autostart", "on", "scheduler.reconcile", "1"),
     ("scheduler_autostart", "false", "scheduler.reconcile", "0"),
+    ("scheduler_autostart", "off", "scheduler.reconcile", "0"),
     ("scheduler_job_disabled:collect_all", "1", "scheduler.reconcile", "1"),
     ("scheduler_job_disabled:collect_all", "true", "scheduler.reconcile", "1"),
 ]
@@ -220,3 +228,70 @@ async def test_settings_set_plain_key_writes_row_only(tmp_path, capsys):
         assert commands == [], "plain keys must not enqueue worker commands"
     finally:
         await verify.close()
+
+
+# ---------------------------------------------------------------------------
+# settings set refuses a value the runtime cannot honor
+# ---------------------------------------------------------------------------
+
+BOOLEAN_RUNTIME_KEYS = [
+    "collection_queue_paused",
+    "scheduler_autostart",
+    "scheduler_job_disabled:collect_all",
+]
+
+# Outside the recognized true/false spellings. Read as ``false``, ``ture`` lifted
+# the pause and enqueued ``collection.resume`` with exit 0 (#2050).
+UNRECOGNIZED_BOOLEANS = ["ture", "flase", "2", "", "  ", "y", "n", "paused", "true!"]
+
+INTERVAL_KEYS = ["collect_interval_minutes", "warm_dialogs_interval_minutes"]
+
+# The documented range is 1–1440 minutes. A raw 0 was stored as-is and the worker
+# scheduled the pass every second (#2051).
+OUT_OF_RANGE_INTERVALS = ["0", "-5", "1441", "abc", "1.5", ""]
+
+
+async def _seed_setting(db_path: str, key: str, value: str) -> None:
+    seed = await _open(db_path)
+    try:
+        await seed.set_setting(key, value)
+    finally:
+        await seed.close()
+
+
+async def _assert_set_refused(db_path: str, capsys, key: str, value: str, previous: str) -> None:
+    """The refusal exits 1 and leaves the stored value and the command queue as they were."""
+    with _patched_init_db(db_path), pytest.raises(typer.Exit) as excinfo:
+        await set_impl("config.yaml", key=key, value=value)
+
+    assert excinfo.value.exit_code == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""  # the refusal goes to stderr — stdout stays clean for results
+    assert f"Invalid value {value!r} for {key}" in captured.err
+    assert "Nothing saved" in captured.err
+
+    verify = await _open(db_path)
+    try:
+        assert await verify.get_setting(key) == previous
+        commands = await verify.repos.telegram_commands.list_commands(limit=100)
+        assert commands == []
+    finally:
+        await verify.close()
+
+
+@pytest.mark.parametrize("key", BOOLEAN_RUNTIME_KEYS)
+@pytest.mark.parametrize("value", UNRECOGNIZED_BOOLEANS)
+async def test_settings_set_boolean_key_refuses_unrecognized_value(tmp_path, capsys, key, value):
+    db_path = str(tmp_path / "impl.db")
+    await _seed_setting(db_path, key, "1")
+
+    await _assert_set_refused(db_path, capsys, key, value, "1")
+
+
+@pytest.mark.parametrize("key", INTERVAL_KEYS)
+@pytest.mark.parametrize("value", OUT_OF_RANGE_INTERVALS)
+async def test_settings_set_interval_key_refuses_value_outside_range(tmp_path, capsys, key, value):
+    db_path = str(tmp_path / "impl.db")
+    await _seed_setting(db_path, key, "10")
+
+    await _assert_set_refused(db_path, capsys, key, value, "10")
