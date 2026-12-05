@@ -68,6 +68,46 @@ async def test_pool_initialize_with_mixed_degraded_and_good_connects_good(teleth
 
 
 @pytest.mark.anyio
+async def test_pool_initialize_records_gate_deferral_not_no_accounts():
+    """#2138: a local-limit refusal at connect (the gate deferring the first
+    RPC) is kept as a deferral with its deadline, not swallowed into a generic
+    failed connect that reads downstream as "no accounts"."""
+    from telethon_floodgate import TelegramRpcDeferredError
+
+    good = Account(phone="+70000000001", session_string="s1", is_active=True, is_primary=True)
+    db = MagicMock()
+    db.get_live_usable_accounts = AsyncMock(return_value=[good])
+    db.update_account_premium = AsyncMock()
+    pool = ClientPool(MagicMock(api_id=12345, api_hash="hash"), db)
+    deferred = TelegramRpcDeferredError(
+        "+70000000001", "GetChannelsRequest", 98.0, "GetChannelsRequest",
+    )
+    pool._connect_account = AsyncMock(side_effect=deferred)  # type: ignore[method-assign]
+
+    await pool.initialize()
+
+    assert pool.clients == {}
+    assert pool._connect_deferrals == {"+70000000001": deferred}
+
+
+@pytest.mark.anyio
+async def test_pool_initialize_generic_connect_failure_is_not_a_deferral():
+    """#2138 acceptance: a genuine connect error (bad auth, network) is signed
+    as before — no deferral is recorded for it."""
+    good = Account(phone="+70000000001", session_string="s1", is_active=True, is_primary=True)
+    db = MagicMock()
+    db.get_live_usable_accounts = AsyncMock(return_value=[good])
+    db.update_account_premium = AsyncMock()
+    pool = ClientPool(MagicMock(api_id=12345, api_hash="hash"), db)
+    pool._connect_account = AsyncMock(side_effect=RuntimeError("auth key invalid"))  # type: ignore[method-assign]
+
+    await pool.initialize()
+
+    assert pool.clients == {}
+    assert pool._connect_deferrals == {}
+
+
+@pytest.mark.anyio
 async def test_pool_initialize_completes_with_accounts(real_pool_harness_factory):
     """initialize() with working accounts completes quickly."""
     import time
