@@ -445,13 +445,17 @@ async def _dialogs_edit_message(args, db, pool) -> None:
     ):
         return
     try:
-        await TelegramActionService(pool).edit_message(
+        result = await TelegramActionService(pool).edit_message(
             phone=phone,
             chat_id=args.chat_id,
             message_id=args.message_id,
             text=args.text,
         )
-        print(f"Message #{args.message_id} edited.")
+        # #2116: the message already carried the text — the same answer the queue gives.
+        if result.note:
+            print(f"Message #{args.message_id} {result.note}.")
+        else:
+            print(f"Message #{args.message_id} edited.")
     except TelegramActionClientUnavailableError:
         cli_error(f"Client for {phone} unavailable (flood-wait or not connected).")
     except (HandledFloodWaitError, TelegramRateLimitedError) as exc:
@@ -1327,11 +1331,15 @@ async def _dialogs_queue(args, db, pool) -> None:
                 # `status=failed` without its reason is a dead end for the
                 # operator: the text is in the row — print its first line (#1934).
                 error = f" error={str(cmd.error).splitlines()[0]}" if cmd.error else ""
+                # A success that sent nothing names itself (#2116: an edit whose
+                # text was already on the message).
+                detail = (cmd.result_payload or {}).get("detail")
+                note = f" detail={detail}" if detail else ""
                 print(
                     f"#{cmd.id} {cmd.command_type} status={cmd.status.value} "
                     # «unassigned», а не '-': команда без аккаунта в payload —
                     # наблюдаемое состояние, а не пустая клетка (#1581).
-                    f"phone={payload_phone or 'unassigned'} run_after={run_after}{error}"
+                    f"phone={payload_phone or 'unassigned'} run_after={run_after}{error}{note}"
                 )
     elif args.queue_action == "cancel":
         if not _confirm_or_abort(args, f"Cancel queue command #{args.command_id}"):

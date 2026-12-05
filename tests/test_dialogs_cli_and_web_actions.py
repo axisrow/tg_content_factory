@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import typer
-from telethon.errors import FloodWaitError
+from telethon.errors import FloodWaitError, MessageNotModifiedError
 from telethon.tl.types import PeerChannel
 from telethon.utils import get_peer_id
 from telethon_floodgate import FloodWaitInfo, HandledFloodWaitError, TelegramRpcDeferredError
@@ -474,6 +474,18 @@ class TestCliEditMessage:
             "phone": _PHONE, "chat_id": "@ch", "message_id": 42, "text": "new text", "yes": True,
         })
         assert "edited" in capsys.readouterr().out
+
+    def test_edit_message_already_applied_is_a_success(self, cli_db, capsys):
+        """#2116: the message already carries the text — the direct path answers
+        like the queue does: nothing to change, and no error."""
+        pool, client = _mock_pool()
+        client.get_entity = AsyncMock(return_value=SimpleNamespace(id=1))
+        client.get_input_entity = AsyncMock(return_value=SimpleNamespace(id=1))
+        client.edit_message = AsyncMock(side_effect=MessageNotModifiedError(None))
+        _run_cli("edit-message", pool, cli_db, {
+            "phone": _PHONE, "chat_id": "@ch", "message_id": 42, "text": "same text", "yes": True,
+        })
+        assert "Message #42 already applied — nothing to change." in capsys.readouterr().out
 
     def test_edit_message_abort(self, cli_db, capsys):
         pool, _ = _mock_pool()
@@ -1420,3 +1432,43 @@ class TestDialogsQueueStatusLog:
             "error=Invalid reaction provided (caused by SendReactionRequest)"
         )
         assert rows[f"#{ok_id}"] == f"#{ok_id} dialogs.refresh status=succeeded phone=+1 run_after=-"
+
+    async def test_an_already_applied_edit_prints_its_detail(self, db, capsys):
+        """#2116: a success that sent nothing is named on the line, not left as a bare
+        `succeeded`; an edit that went out prints no detail."""
+        from tg_agent.cli.commands.dialogs import _dialogs_queue
+        from tg_agent.models import TelegramCommand, TelegramCommandStatus
+
+        applied_id = await db.repos.telegram_commands.create_command(
+            TelegramCommand(command_type="dialogs.edit_message", payload={"phone": "+1"})
+        )
+        await db.repos.telegram_commands.update_command(
+            applied_id,
+            status=TelegramCommandStatus.SUCCEEDED,
+            result_payload={"phone": "+1", "detail": "already applied — nothing to change"},
+        )
+        edited_id = await db.repos.telegram_commands.create_command(
+            TelegramCommand(command_type="dialogs.edit_message", payload={"phone": "+1"})
+        )
+        await db.repos.telegram_commands.update_command(
+            edited_id, status=TelegramCommandStatus.SUCCEEDED, result_payload={"phone": "+1"}
+        )
+
+        await _dialogs_queue(
+            cli_ns(
+                dialogs_action="queue",
+                queue_action="status",
+                command_type=None,
+                phone=None,
+                limit=20,
+            ),
+            db,
+            None,
+        )
+
+        rows = {line.split()[0]: line for line in capsys.readouterr().out.splitlines() if line.startswith("#")}
+        assert rows[f"#{applied_id}"] == (
+            f"#{applied_id} dialogs.edit_message status=succeeded phone=+1 run_after=- "
+            "detail=already applied — nothing to change"
+        )
+        assert rows[f"#{edited_id}"] == f"#{edited_id} dialogs.edit_message status=succeeded phone=+1 run_after=-"

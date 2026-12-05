@@ -12,6 +12,7 @@ from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from telethon.errors import ChatWriteForbiddenError, MessageIdInvalidError, MessageNotModifiedError
 from telethon_floodgate import (
     FloodWaitInfo,
     HandledFloodWaitError,
@@ -653,7 +654,20 @@ async def test_dialogs_edit_message():
     c.edit_message = AsyncMock()
     pool.get_native_client_by_phone.return_value = (c, "+1")
     d = _dispatcher(pool=pool)
-    await d._handle_dialogs_edit_message({"phone": "+1", "chat_id": -100, "message_id": 1, "text": "x"})
+    r = await d._handle_dialogs_edit_message({"phone": "+1", "chat_id": -100, "message_id": 1, "text": "x"})
+    assert r == {"phone": "+1"}  # an edit that went out adds nothing to the row
+    pool.release_client.assert_awaited()
+
+
+async def test_dialogs_edit_message_names_an_already_applied_text():
+    """#2116: the handler's result is what the row keeps, so the note rides in it."""
+    pool = _mock_pool()
+    c = _client_mock()
+    c.edit_message = AsyncMock(side_effect=MessageNotModifiedError(None))
+    pool.get_native_client_by_phone.return_value = (c, "+1")
+    d = _dispatcher(pool=pool)
+    r = await d._handle_dialogs_edit_message({"phone": "+1", "chat_id": -100, "message_id": 1, "text": "x"})
+    assert r == {"phone": "+1", "detail": "already applied — nothing to change"}
     pool.release_client.assert_awaited()
 
 
@@ -980,6 +994,87 @@ async def test_a_refused_command_waits_for_its_deadline_and_keeps_its_payload(db
     assert claimed is not None
     assert claimed.id == command_id
     assert claimed.payload == payload
+
+
+async def _refused_edit_due_again(db, monkeypatch):
+    """The #2116 scene on real rows: a ``dialogs.edit_message`` the session owner's
+    guard refused — the row waits with a deadline — read at the moment it is due
+    again. The real handler and service run; only the transport is a mock. Returns
+    the repository, the dispatcher, the transport mock and the command id."""
+    repo = db.repos.telegram_commands
+    client = _client_mock()
+    client.edit_message = AsyncMock(
+        side_effect=TelegramRpcDeferredError(
+            "+1", "dialogs_edit_message", 600.0, "EditMessageRequest", budget="flood_backoff"
+        )
+    )
+    pool = _mock_pool()
+    pool.get_native_client_by_phone.return_value = (client, "+1")
+    dispatcher = TelegramCommandDispatcher(db, pool)
+    command_id = await repo.create_command(
+        TelegramCommand(
+            command_type="dialogs.edit_message",
+            payload={"phone": "+1", "chat_id": -100, "message_id": 7, "text": "same"},
+        )
+    )
+    await dispatcher._run_iteration()
+    deferred = await repo.get_command(command_id)
+    assert deferred is not None
+    assert deferred.status == TelegramCommandStatus.PENDING
+    deadline = deferred.run_after
+    assert deadline is not None
+
+    class _Later(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return deadline
+
+    monkeypatch.setattr(commands_repo, "datetime", _Later)
+    return repo, dispatcher, client, command_id
+
+
+async def test_a_deferred_edit_whose_text_is_already_on_the_message_succeeds(db, monkeypatch):
+    """#2116 end to end: while this edit waited for the guard, another command brought
+    the message to the requested text. Telegram then answers "not modified"; the row
+    used to end ``failed`` although the goal was reached. It is ``succeeded`` and
+    says what happened, on the row and with nothing left of the refusal."""
+    repo, dispatcher, client, command_id = await _refused_edit_due_again(db, monkeypatch)
+    # The wait is over; another command has brought the message to the requested text.
+    client.edit_message.side_effect = MessageNotModifiedError(None)
+
+    await dispatcher._run_iteration()
+
+    stored = await repo.get_command(command_id)
+    assert stored is not None
+    assert stored.status == TelegramCommandStatus.SUCCEEDED
+    assert stored.error is None
+    assert stored.run_after is None
+    assert stored.result_payload == {"phone": "+1", "detail": "already applied — nothing to change"}
+    assert client.edit_message.await_count == 2  # refused once, answered "not modified" once
+
+
+@pytest.mark.parametrize(
+    "refusal, reason",
+    [
+        (MessageIdInvalidError(None), "The specified message ID is invalid"),
+        (ChatWriteForbiddenError(None), "You can't write in this chat"),
+    ],
+    ids=["message-deleted", "no-rights"],
+)
+async def test_a_deferred_edit_a_real_refusal_still_fails(db, monkeypatch, refusal, reason):
+    """#2116: only "not modified" is a success. A message deleted during the wait or
+    a missing right ends the row ``failed`` with Telegram's reason and no note."""
+    repo, dispatcher, client, command_id = await _refused_edit_due_again(db, monkeypatch)
+    client.edit_message.side_effect = refusal
+
+    await dispatcher._run_iteration()
+
+    stored = await repo.get_command(command_id)
+    assert stored is not None
+    assert stored.status == TelegramCommandStatus.FAILED
+    assert stored.error is not None
+    assert reason in stored.error
+    assert "detail" not in (stored.result_payload or {})
 
 
 async def test_run_loop_executes_a_due_deferred_command_amid_new_arrivals(db):
