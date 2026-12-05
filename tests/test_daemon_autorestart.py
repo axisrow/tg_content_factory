@@ -18,8 +18,24 @@ import subprocess
 import time
 from pathlib import Path
 
+import pytest
+
 from tg_agent.cli import daemon_autorestart
+from tg_agent.cli import process_control as control
 from tg_agent.cli.daemon_autorestart import is_stale
+
+
+@pytest.fixture(autouse=True)
+def worker_lock_released_with_test():
+    """A registration a test makes is released before the test ends (#2136).
+
+    ``register_current_process`` keeps the project lock open until
+    ``unregister_current_process``; one left behind stays open until the worker
+    exits and is reported there as an unclosed file.
+    """
+    held = set(control._WORKER_LOCKS)
+    yield
+    assert not set(control._WORKER_LOCKS) - held, "worker lock left registered"
 
 
 def _touch(path: Path) -> None:
