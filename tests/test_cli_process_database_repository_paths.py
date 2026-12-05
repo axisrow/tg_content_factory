@@ -1437,22 +1437,29 @@ async def test_photo_loader_claim_next_due_item_none(db):
 
 @pytest.mark.anyio
 async def test_photo_loader_requeue_running_items(db):
-    """requeue_running_items_on_startup requeues RUNNING items."""
+    """requeue_running_items_on_startup returns RUNNING items of a gone process
+    to PENDING; the item a live process is still sending stays RUNNING (#2125)."""
     from tg_agent.models import PhotoBatchStatus
 
     batch = _make_photo_batch()
     batch_id = await db.repos.photo_loader.create_batch(batch)
-    item = _make_photo_item(batch_id, status="pending")
-    item_id = await db.repos.photo_loader.create_item(item)
+    held = _make_photo_item(batch_id, status="pending")
+    held_id = await db.repos.photo_loader.create_item(held)
+    running = _make_photo_item(batch_id, status="pending")
+    running_id = await db.repos.photo_loader.create_item(running)
 
-    # Claim it first to set to RUNNING
+    # The claim of this live process stays RUNNING; a RUNNING row nobody vouches
+    # for is due again.
     now = datetime.now(timezone.utc)
     await db.repos.photo_loader.claim_next_due_item(now)
+    await db.repos.photo_loader.update_item(running_id, status=PhotoBatchStatus.RUNNING)
 
     count = await db.repos.photo_loader.requeue_running_items_on_startup(now)
     assert count == 1
 
-    fetched = await db.repos.photo_loader.get_item(item_id)
+    fetched = await db.repos.photo_loader.get_item(held_id)
+    assert fetched.status == PhotoBatchStatus.RUNNING
+    fetched = await db.repos.photo_loader.get_item(running_id)
     assert fetched.status == PhotoBatchStatus.PENDING
 
 

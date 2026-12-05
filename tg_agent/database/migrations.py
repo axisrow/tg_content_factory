@@ -245,6 +245,13 @@ SCHEMA_REPAIR_COLUMNS: Mapping[str, ColumnSpec] = {
         "claim_pid": "claim_pid INTEGER",
         "claim_start_identity": "claim_start_identity TEXT",
     },
+    # Who is sending a RUNNING item (#2125): the pid and the start identity of
+    # the process that claimed it. NULL on a legacy row is read as "held by
+    # nobody" and requeued at the worker's start, as before.
+    "photo_batch_items": {
+        "claim_pid": "claim_pid INTEGER",
+        "claim_start_identity": "claim_start_identity TEXT",
+    },
 }
 
 

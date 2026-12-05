@@ -402,6 +402,11 @@ CREATE TABLE IF NOT EXISTS photo_batch_items (
     created_at TEXT DEFAULT (datetime('now')),
     started_at TEXT,
     completed_at TEXT,
+    -- Who is sending a RUNNING item (#2125): the pid and the start identity of
+    -- the process that claimed it. NULL reads as held by nobody and is requeued
+    -- at the worker's start, as before.
+    claim_pid INTEGER,
+    claim_start_identity TEXT,
     FOREIGN KEY (batch_id) REFERENCES photo_batches(id)
 );
 

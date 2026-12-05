@@ -653,8 +653,9 @@ class PhotoTaskService:
         (#2046) — a claim outlives the process that made it, and nothing else
         frees it. Only those: the row says which process took the file, and a run
         alive at that moment — a manual `run-due` under the daemon's restart —
-        keeps its claims (#2114). A RUNNING item of another process alive at
-        that moment still loses its status."""
+        keeps its claims (#2114). A RUNNING item of a process alive at that
+        moment keeps its status too (#2125); one of a process that is gone is
+        due again."""
         released = await self._bundle.photo_loader.release_abandoned_auto_files()
         if released:
             logger.warning("Released %d photo files an interrupted auto-upload run claimed", released)

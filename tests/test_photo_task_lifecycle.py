@@ -25,7 +25,7 @@ from telethon.tl.functions.messages import DeleteScheduledMessagesRequest
 from tests.helpers import FakeCliTelethonClient
 from tg_agent.cli.commands import photo_loader
 from tg_agent.database.bundles import PhotoLoaderBundle
-from tg_agent.models import PhotoAutoUploadJob, PhotoBatchStatus, PhotoSendMode
+from tg_agent.models import PhotoAutoUploadJob, PhotoBatch, PhotoBatchItem, PhotoBatchStatus, PhotoSendMode
 from tg_agent.services.photo_auto_upload_service import PhotoAutoUploadService
 from tg_agent.services.photo_publish_service import PhotoPublishService
 from tg_agent.services.photo_task_service import PhotoTarget, PhotoTaskService
@@ -1188,6 +1188,101 @@ async def test_a_worker_start_leaves_a_live_manual_run_its_claim(db, tmp_path, r
 
     assert asked == [str(photo)]
     assert await _ledger(db, job_id) == [(str(photo), True)]
+
+
+@pytest.mark.anyio
+async def test_a_worker_start_leaves_the_item_a_live_manual_run_is_sending(db):
+    """#2125: the daemon starts while a manual `run-due` is sending a due item.
+    The start returned the RUNNING item to PENDING, the tick claimed it and sent
+    the files a second time, and the manual run sent them again — the row kept
+    only the manual run's ids. The start leaves a live run its item, as it leaves
+    it its file claims (#2114); an item of a process that is gone is due again,
+    as before."""
+    repo = db.repos.photo_loader
+    batch_id = await repo.create_batch(PhotoBatch(phone="+7000", target_dialog_id=-1001))
+    item_id = await repo.create_item(PhotoBatchItem(
+        batch_id=batch_id, phone="+7000", target_dialog_id=-1001,
+        file_paths=["/tmp/repro/one.jpg"], status=PhotoBatchStatus.PENDING,
+    ))
+    sending, release = asyncio.Event(), asyncio.Event()
+    tick_sends: list[int] = []
+
+    async def _manual_send(item_id, **kwargs):
+        sending.set()
+        await release.wait()
+        return [601]
+
+    async def _tick_send(item_id, **kwargs):
+        tick_sends.append(item_id)
+        return [999]
+
+    manual = PhotoTaskService(PhotoLoaderBundle.from_database(db), MagicMock())
+    manual._send_item = _manual_send
+    run = asyncio.create_task(manual.run_due(item_id=item_id))
+    await _reached(run, sending)
+    # In the field the daemon is another process over the same store.
+    worker = PhotoTaskService(PhotoLoaderBundle.from_database(db), MagicMock())
+    try:
+        assert await worker.recover_running() == 0  # the live run keeps its item
+        item = await repo.get_item(item_id)
+        assert item is not None and item.status is PhotoBatchStatus.RUNNING
+        worker._send_item = _tick_send
+        assert await worker.run_due() == 0  # nothing due: the item is RUNNING, not PENDING
+        release.set()
+        assert await run == 1
+    finally:
+        release.set()
+        await asyncio.gather(run, return_exceptions=True)
+
+    assert tick_sends == []  # the tick sent nothing
+    item = await repo.get_item(item_id)
+    assert item is not None and item.status is PhotoBatchStatus.COMPLETED
+    assert item.telegram_message_ids == [601]  # the manual run's own ids
+
+
+@pytest.mark.anyio
+async def test_the_tick_claims_nothing_while_a_manual_run_holds_its_item(db):
+    """The control of #2125: with no worker start between them the item stays
+    RUNNING, the tick claims nothing, and the manual run finishes the one send."""
+    repo = db.repos.photo_loader
+    batch_id = await repo.create_batch(PhotoBatch(phone="+7000", target_dialog_id=-1001))
+    item_id = await repo.create_item(PhotoBatchItem(
+        batch_id=batch_id, phone="+7000", target_dialog_id=-1001,
+        file_paths=["/tmp/repro/one.jpg"], status=PhotoBatchStatus.PENDING,
+    ))
+    sending, release = asyncio.Event(), asyncio.Event()
+    tick_sends: list[int] = []
+
+    async def _manual_send(item_id, **kwargs):
+        sending.set()
+        await release.wait()
+        return [601]
+
+    async def _tick_send(item_id, **kwargs):
+        tick_sends.append(item_id)
+        return [999]
+
+    manual = PhotoTaskService(PhotoLoaderBundle.from_database(db), MagicMock())
+    manual._send_item = _manual_send
+    run = asyncio.create_task(manual.run_due(item_id=item_id))
+    await _reached(run, sending)
+
+    worker = PhotoTaskService(PhotoLoaderBundle.from_database(db), MagicMock())
+    worker._send_item = _tick_send
+    try:
+        assert await worker.run_due() == 0
+        item = await repo.get_item(item_id)
+        assert item is not None and item.status is PhotoBatchStatus.RUNNING
+        release.set()
+        assert await run == 1
+    finally:
+        release.set()
+        await asyncio.gather(run, return_exceptions=True)
+
+    assert tick_sends == []
+    item = await repo.get_item(item_id)
+    assert item is not None and item.status is PhotoBatchStatus.COMPLETED
+    assert item.telegram_message_ids == [601]
 
 
 @pytest.mark.anyio

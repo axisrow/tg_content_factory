@@ -394,7 +394,10 @@ search-query list | get | add | edit | delete | toggle | run | stats
   (#2046): the worker's tick and a manual `run-due` over one job each send only
   the files they took. A daemon restart leaves a live manual run its files
   (#2114): the worker's start frees only the claims of a run whose process is
-  gone. A relative file path in a `batch-create` manifest is
+  gone. The same holds for the due item that run is sending (#2125): the start
+  requeues only the `running` items of a process that is gone, so the tick does
+  not send the live run's item a second time. A relative file path in a
+  `batch-create` manifest is
   read from the directory the command runs in and stored absolute (#2090) —
   the item is sent from the worker's directory.
   A photo schedule needs lead (#2077): Telegram publishes a time less than ten
