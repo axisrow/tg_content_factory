@@ -15,6 +15,7 @@ from telethon_floodgate import (
     HandledFloodWaitError,
     RateLimitSpec,
     ResolveRateLimiter,
+    RpcDispatchAdmission,
     TelegramRateLimitedError,
     TelegramRateLimitGate,
     TelegramRpcDeferredError,
@@ -309,6 +310,29 @@ def test_a_local_refusal_is_not_dispatched_unless_a_write_is_still_in_flight(tra
         f"local throttling by gate, rpc=SendMessageRequest, operation=telegram_send_message, "
         f"{verdict}; retry in 3127s"
     )
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        TelegramRpcDeferredError(PHONE, "rpc_send", 600.0, "SendMessageRequest", budget="gate"),
+        TelegramRateLimitedError(PHONE, "flood_wait", 600.0),
+    ],
+    ids=["gate-refusal", "flood-pre-check"],
+)
+def test_a_refusal_the_owner_answers_a_dispatched_request_with_is_not_a_write(refusal):
+    """#2117: a relayed client's guard hands a request to the session owner and counts
+    it as a write; the owner's guard may then refuse it before sending. The counted
+    write never left, so the operation stays "not sent"."""
+    session, sent = make_session(make_pool())
+    guard = session.raw_client._tg_owned_rpc_guard
+    with pytest.raises(TelegramRateLimitedError) as caught:
+        with rpc_operation("telegram_send_message") as current:
+            current.tracked, current.writes = True, 1  # handed to the owner
+            guard._result(RpcDispatchAdmission(PHONE, "SendMessageRequest", "rpc_send", "send", None), refusal)
+            raise refusal
+    assert "operation=telegram_send_message, not dispatched; retry in 600s" in describe_rpc_failure(caught.value)
+    assert sent == []
 
 
 @pytest.mark.asyncio

@@ -258,8 +258,13 @@ def error_payload(exc: BaseException) -> dict:
     return payload
 
 
-def rebuild_error(payload: dict, request: Any = None) -> BaseException:
-    """The client-side twin of :func:`error_payload`."""
+def rebuild_error(payload: dict, request: Any = None, *, phone: str | None = None) -> BaseException:
+    """The client-side twin of :func:`error_payload`.
+
+    ``phone`` is the key the caller names the refused account by. The owner
+    knows it under its own (a gateway store id), and its refusal is about the
+    account the request named (#2117).
+    """
     kind = payload.get("kind")
     message = str(payload.get("message") or "")
     if kind == "rpc":
@@ -274,7 +279,8 @@ def rebuild_error(payload: dict, request: Any = None) -> BaseException:
                 return rebuilt
         return RPCError(request, message or "RPC error")
     if kind == "rate_limited":
-        phone = str(payload.get("phone") or "")
+        owner = str(payload.get("phone") or "")
+        phone = str(phone or owner)
         category = str(payload.get("category") or "relay")
         retry_after = float(payload.get("retry_after_sec") or 0.0)
         budget = payload.get("budget")
@@ -283,7 +289,10 @@ def rebuild_error(payload: dict, request: Any = None) -> BaseException:
                 phone, str(payload.get("operation") or category), retry_after,
                 str(payload.get("rpc") or ""), category=category, budget=budget,
             )
-        return TelegramRateLimitedError(phone, category, retry_after, message=message or None)
+        # The owner's text names the account under the owner's key: another
+        # account key gets the line the class writes for it.
+        return TelegramRateLimitedError(phone, category, retry_after,
+                                        message=None if phone != owner else message or None)
     if kind == "unavailable":
         return RelayAccountUnavailableError(message)
     if kind == "forbidden":
@@ -1022,7 +1031,7 @@ class RelaySender:
                 phone=self._phone, dc=self.dc_id, body=body,
             )
         except RelayRemoteError as exc:
-            raise rebuild_error(exc.payload, request) from None
+            raise rebuild_error(exc.payload, request, phone=self._phone) from None
         with BinaryReader(base64.b64decode(raw)) as reader:
             return request.read_result(reader)
 
@@ -1074,7 +1083,7 @@ class RelayTelegramClient(TelegramClient):
         try:
             return await self._relay_connection.call(op, phone=self._relay_phone, **fields)
         except RelayRemoteError as exc:
-            raise rebuild_error(exc.payload) from None
+            raise rebuild_error(exc.payload, phone=self._relay_phone) from None
 
     async def owner_create_bot(self, name: str, username: str) -> str:
         """Create a bot through BotFather on the owner's client; returns its token."""

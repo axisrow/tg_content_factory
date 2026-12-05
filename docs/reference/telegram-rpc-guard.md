@@ -55,7 +55,8 @@ with its HTTP protocol in #1868: a relayed request re-raises the owner's
 Telegram error or floodgate refusal (with its retry delay) in the calling
 process.
 
-`not_sent` means no mutating request reached the sender. `partial` means a
+`not_sent` means no mutating request reached the sender — a refusal is that
+wherever its guard ran, the session owner's included (#2117). `partial` means a
 prior mutation completed before a later failure. `uncertain` preserves the
 existing delivery precaution after a possible send or an untracked failure.
 Partial/uncertain writes keep their original intent and are never
