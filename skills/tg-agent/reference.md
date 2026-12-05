@@ -304,7 +304,16 @@ search-query list | get | add | edit | delete | toggle | run | stats
   previous export in that file or directory — `result.json`,
   `export_manifest.json` and every `messages<N>.html` (#2019); media folders
   an earlier `--with-media` export downloaded there stay — and a failed write
-  leaves the previous files intact (#2026).
+  leaves the previous files intact (#2026). Two exports writing one directory
+  publish one after the other; the second waits up to 30 s for the first and
+  then exits 1 naming the directory (#2092).
+  A `--with-media` export whose download fails leaves no cut file behind
+  (#2042) — a worker killed mid-download leaves a `partial-*` directory
+  inside the media folder, to remove by hand. `scheduler task-cancel` on an
+  export that is running starts no further download and publishes no tree
+  (#2038). A worker that stops mid-export leaves the task `running`; the next
+  worker's start fails it with `Task was interrupted by the worker stopping
+  (restart or crash)`, and `--wait` exits 1 with that reason (#2037).
   This holds repo-wide for `messages`/`dialogs`/`account`/`settings`/`provider`/
   `export`/`scheduler`/`filter`/`photo-loader` (and pre-existing `dm`/`export`
   checks). A command whose target is missing exits 1 in every audited group —

@@ -5,6 +5,7 @@ import asyncio
 import csv
 import io
 import json
+import os
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -281,3 +282,35 @@ def test_export_write_failure_keeps_previous_file(export_db, tmp_path):
 
     assert Path(output_path).read_bytes() == previous
     assert [p.name for p in out_dir.iterdir()] == ["export.json"]
+
+
+# ── a second export waits for the directory, then refuses (#2092) ───────────
+
+
+def test_telegram_export_into_a_held_directory_exits_1_and_keeps_previous_tree(
+    export_db, tmp_path, capsys, monkeypatch
+):
+    """Another export holds the directory past the wait: the reason on stderr
+    and exit 1 — not a traceback — and the tree is as it was."""
+    from tg_agent.utils import files
+
+    fcntl = pytest.importorskip("fcntl")
+    monkeypatch.setattr(files, "_PUBLISH_WAIT_SEC", 0.1, raising=False)
+    _add_channel(export_db, channel_id=100)
+    _add_message(export_db, channel_id=100, message_id=1, text="from 100")
+    out_dir = tmp_path / "out"
+    _export_telegram(100, str(out_dir))
+    previous = {p.name: p.read_bytes() for p in out_dir.iterdir()}
+    _add_channel(export_db, channel_id=200)
+
+    holder = os.open(out_dir, os.O_RDONLY)
+    try:
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        with pytest.raises(typer.Exit) as excinfo:
+            _export_telegram(200, str(out_dir))
+    finally:
+        os.close(holder)
+
+    assert excinfo.value.exit_code == 1
+    assert f"Error: another export is still writing into {out_dir}; gave up after 0.1 s" in capsys.readouterr().err
+    assert {p.name: p.read_bytes() for p in out_dir.iterdir()} == previous

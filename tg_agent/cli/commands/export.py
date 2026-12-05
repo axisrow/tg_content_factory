@@ -21,7 +21,8 @@ from tg_agent.cli.commands.common import (
     resolve_date_bounds,
     run_async,
 )
-from tg_agent.utils.files import replace_files
+from tg_agent.utils.errors import error_text
+from tg_agent.utils.files import DirectoryHeldError, replace_files
 from tg_agent.utils.text_safety import csv_safe_cell, escape_xml_text
 
 ExportMediaFormat = Literal["json", "html", "both"]
@@ -124,15 +125,20 @@ async def telegram_impl(
             )
             return
 
-        summary = await run_offline_export(
-            db,
-            int(channel_id),
-            fmt=export_format,
-            date_from=date_from,
-            date_to=date_to,
-            limit=int(limit),
-            out_dir=output,
-        )
+        try:
+            summary = await run_offline_export(
+                db,
+                int(channel_id),
+                fmt=export_format,
+                date_from=date_from,
+                date_to=date_to,
+                limit=int(limit),
+                out_dir=output,
+            )
+        except DirectoryHeldError as exc:
+            # Another export is still publishing into this directory (#2092):
+            # a reason, not a crash.
+            cli_error(f"Error: {error_text(exc)}")
         assert summary is not None  # the channel was found above; None means unknown
         print(
             f"Exported {summary.message_count} messages to {summary.out_dir} "
