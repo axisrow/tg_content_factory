@@ -207,8 +207,9 @@ async def build_runtime_container(
     log_buffer: LogBuffer,
     runtime_mode: str = "worker",
 ) -> RuntimeContainer:
-    if _is_dev:
-        t_build = time.monotonic()
+    # The dev timing marks are taken unconditionally: a clock read is cheaper
+    # than a second spelling of each guard for the type checker.
+    t_build = time.monotonic()
 
     # #1770: absent real DB -> fixture test DB + "test mode is on" warning
     # (TGCF_DISABLE_TEST_DB_FALLBACK=1 restores the previous behavior).
@@ -220,8 +221,7 @@ async def build_runtime_container(
         cache_size_kb=config.database.cache_size_kb,
         mmap_size_mb=config.database.mmap_size_mb,
     )
-    if _is_dev:
-        t1 = time.monotonic()
+    t1 = time.monotonic()
     await db.initialize()
     if _is_dev:
         logger.info("startup/build: db_init %.2fs", time.monotonic() - t1)
@@ -534,8 +534,7 @@ async def _initialize_startup_telegram_pool(
     runtime_mode: str,
     t_start: float,
 ) -> None:
-    if _is_dev:
-        t1 = time.monotonic()
+    t1 = time.monotonic()
 
     if runtime_mode == "worker" and (container.auth.is_configured or _pool_is_relayed(container.pool)):
         pool = cast(ClientPool, container.pool)
@@ -589,6 +588,13 @@ async def _start_collection_queue(
     t_start: float,
 ) -> None:
     if runtime_mode == "worker" and container.collection_queue is not None:
+        # The stored pause is restored whatever the pool looks like (#2031): a
+        # worker that starts without a connected client restores it too, so the
+        # client the pool retry brings up finds the queue already paused. It is
+        # restored ahead of the ingest, or a PENDING row would be buffered first.
+        if (await container.db.repos.settings.get_setting("collection_queue_paused")) == "1":
+            container.collection_queue.pause()
+            logger.info("Collection queue restored to paused state from settings")
         if (
             container.auth.is_configured or _pool_is_relayed(container.pool)
         ) and _connected_pool_count(container.pool) == 0:
@@ -596,9 +602,6 @@ async def _start_collection_queue(
                 "Skipping startup collection requeue because telegram pool has no connected clients"
             )
         else:
-            if (await container.db.repos.settings.get_setting("collection_queue_paused")) == "1":
-                container.collection_queue.pause()
-                logger.info("Collection queue restored to paused state from settings")
             requeued = await container.collection_queue.requeue_startup_tasks()
             if requeued:
                 logger.info("Re-enqueued %d pending collection tasks on startup", requeued)
@@ -615,8 +618,7 @@ async def _start_dispatchers_ai_and_agent(
     runtime_mode: str,
     t_start: float,
 ) -> float | None:
-    if _is_dev:
-        t1 = time.monotonic()
+    t1 = time.monotonic()
 
     if runtime_mode == "worker" and container.unified_dispatcher is not None:
         result = container.unified_dispatcher.start()
