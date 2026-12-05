@@ -129,6 +129,11 @@ class ABTestingService:
         Args:
             run_id: The generation run ID
             variant_index: Index of the selected variant
+
+        Raises:
+            ValueError: the run or the variant is unknown, or the run is
+                publishing/published — what was sent stays what the run shows
+                (#2023); choose a variant before ``approve``.
         """
         run = await self._db.repos.generation_runs.get(run_id)
         if run is None:
@@ -143,7 +148,9 @@ class ABTestingService:
 
         selected_text = variants[variant_index]
 
-        await self._db.repos.generation_runs.select_variant(run_id, variant_index, selected_text)
+        changed = await self._db.repos.generation_runs.select_variant(run_id, variant_index, selected_text)
+        if not changed:
+            raise ValueError(f"Run id={run_id} is publishing/published, its variant cannot be changed")
 
     async def get_variants(self, run_id: int) -> ABTestResult | None:
         """Get variants for a generation run.
@@ -189,6 +196,10 @@ class ABTestingService:
 
         Returns:
             Index of the selected variant
+
+        Raises:
+            ValueError: the run is publishing/published — the choice is written
+                through :meth:`select_variant` and refused the same way (#2023).
         """
         result = await self.get_variants(run_id)
         if result is None or len(result.variants) <= 1:

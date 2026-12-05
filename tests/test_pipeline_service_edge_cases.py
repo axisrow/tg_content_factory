@@ -442,6 +442,7 @@ async def test_export_json(svc, pipeline_id):
     assert data["source_ids"] == [1001, 1002]
     assert data["target_refs"] == ["+100|77"]
     assert data["publish_mode"] == "moderated"
+    assert data["account_phone"] is None
 
 
 @pytest.mark.anyio
@@ -528,6 +529,28 @@ async def test_export_import_roundtrip_keeps_ab_settings(svc):
     assert imported is not None
     assert imported.ab_num_variants == 3
     assert imported.ab_auto_select is True
+
+
+@pytest.mark.anyio
+async def test_export_import_roundtrip_keeps_the_account_phone(svc):
+    """#2032: the export names the account chosen for the pipeline, and the import restores it."""
+    pid = await svc.import_json(
+        {
+            "name": "WithAccount",
+            "prompt_template": "Summarize {source_messages}",
+            "source_ids": [],
+            "target_refs": [],
+            "account_phone": "+100",
+            "generate_interval_minutes": 17,
+        }
+    )
+    export = await svc.export_json(pid)
+    assert export["account_phone"] == "+100"
+
+    new_id = await svc.import_json(export, name_override="Restored")
+    imported = await svc.get(new_id)
+    assert imported is not None
+    assert (imported.account_phone, imported.generate_interval_minutes) == ("+100", 17)
 
 
 @pytest.mark.anyio

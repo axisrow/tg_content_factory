@@ -612,6 +612,10 @@ class PipelineService:
             "publish_mode": pipeline.publish_mode.value,
             "generation_backend": pipeline.generation_backend.value,
             "generate_interval_minutes": pipeline.generate_interval_minutes,
+            # The account chosen for the pipeline travels with the backup: the
+            # import reads this key, so a round trip keeps it instead of
+            # dropping the account (#2032).
+            "account_phone": pipeline.account_phone,
             "publish_times": pipeline.publish_times,
             "refinement_steps": pipeline.refinement_steps,
             "ab_num_variants": pipeline.ab_num_variants,

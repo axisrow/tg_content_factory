@@ -478,11 +478,16 @@ class GenerationRunsRepository:
             (safe_json_dumps(variants, ensure_ascii=False), run_id),
         )
 
-    async def select_variant(self, run_id: int, variant_index: int, generated_text: str) -> None:
+    async def select_variant(self, run_id: int, variant_index: int, generated_text: str) -> bool:
         """Сделать выбранный A/B-вариант финальным текстом запуска (issue #1068).
 
         Заодно обнуляет ``quality_score``/``quality_issues`` — они относились к
         прежнему тексту и были бы устаревшими (см. комментарий ниже).
+
+        ``False`` — запуск ``publishing``/``published``, текст не изменён: что ушло
+        в Telegram, то и показывает запуск (#2023). Условие стоит в ``WHERE``:
+        проверка и запись — одно выражение, и публикация, случившаяся между чтением
+        вызывающего и этой записью, не оставляет запуск с текстом, отличным от поста.
         """
         assert self._database is not None, (
             "GenerationRunsRepository.select_variant requires a Database reference"
@@ -494,12 +499,14 @@ class GenerationRunsRepository:
         # every selection; ContentGenerationService re-scores the selected text
         # in its auto-select path, and a manual selection leaves the run
         # honestly unscored until re-evaluated.
-        await self._database.execute_write(
+        cur = await self._database.execute_write(
             ("UPDATE generation_runs SET generated_text = ?, selected_variant = ?, "
              "quality_score = NULL, quality_issues = NULL, "
-             "updated_at = datetime('now') WHERE id = ?"),
+             "updated_at = datetime('now') WHERE id = ? "
+             "AND moderation_status NOT IN ('publishing', 'published')"),
             (generated_text, variant_index, run_id),
         )
+        return cur.rowcount > 0
 
     async def list_pending_moderation(
         self,

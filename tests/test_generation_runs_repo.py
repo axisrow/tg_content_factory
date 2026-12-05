@@ -432,7 +432,7 @@ async def test_generation_runs_repo_hydrates_variant_fields(db):
 
     await repo.save_result(run_id, "base")
     await repo.set_variants(run_id, ["base", "variant 2"])
-    await repo.select_variant(run_id, 1, "variant 2")
+    assert await repo.select_variant(run_id, 1, "variant 2") is True
 
     run = await repo.get(run_id)
     assert run is not None
@@ -442,6 +442,31 @@ async def test_generation_runs_repo_hydrates_variant_fields(db):
     rows = await repo.list_by_pipeline(42)
     assert rows[0].variants == ["base", "variant 2"]
     assert rows[0].selected_variant == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("moderation_status", ["publishing", "published"])
+async def test_select_variant_leaves_a_run_that_is_publishing_or_published(db, moderation_status):
+    """#2023: what went out stays what the run shows.
+
+    The guard is the UPDATE's WHERE clause, so the check and the write are one
+    statement — a publish that lands between the caller's read and its write
+    cannot end with a run whose text differs from the post.
+    """
+    repo = db.repos.generation_runs
+    run_id = await repo.create_run(42, "prompt")
+    await repo.save_result(run_id, "text A")
+    await repo.set_moderation_status(run_id, "approved")
+    if moderation_status == "published":
+        await repo.set_published_at(run_id)
+    else:
+        assert await repo.claim_for_publish(run_id, "approved")
+
+    assert await repo.select_variant(run_id, 1, "text B") is False
+
+    run = await repo.get(run_id)
+    assert run is not None
+    assert (run.generated_text, run.selected_variant, run.moderation_status) == ("text A", None, moderation_status)
 
 
 @pytest.mark.anyio

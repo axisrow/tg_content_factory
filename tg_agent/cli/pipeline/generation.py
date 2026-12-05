@@ -294,7 +294,11 @@ async def _pipeline_auto_select(args: requests.PipelineAutoSelectCommand, db, co
     provider_svc = await build_provider_service(db, config)
     quality_service = QualityScoringService(db, provider_service=provider_svc)
     ab_service = ABTestingService(db, provider_service=provider_svc, config=config)
-    best_index = await ab_service.auto_select_best(args.run_id, scoring_service=quality_service)
+    try:
+        best_index = await ab_service.auto_select_best(args.run_id, scoring_service=quality_service)
+    except ValueError as exc:
+        # The run is publishing/published: its variant stays what was sent (#2023).
+        cli_error(error_text(exc))
     print(f"Auto-selected variant {best_index} for run id={args.run_id}")
 
 

@@ -735,6 +735,7 @@ safe to run while the daemon is up.
 ```
 pipeline list | show | add | dry-run-count | edit | delete | toggle
 pipeline run | generate | generate-stream | runs | run-show
+pipeline variants | select-variant | auto-select
 pipeline queue | moderation-list | moderation-view | publish | approve | reject
 pipeline bulk-approve | bulk-reject | refinement-steps
 pipeline export | import | templates | from-template | ai-edit | filter | node | edge | graph
@@ -752,8 +753,21 @@ recovers, or not at all once the run is moderated (#2061).
 (`moderation_origin='human'`, journaled in `decisions`): automation never overrides
 them — the AUTO pipeline and agent tools cannot re-approve a run the operator
 rejected; the suppressed attempt is journaled instead (#1315).
-`bulk-approve | bulk-reject` print a `Run id=N is publishing/published, skipping.` line
-for every run already in a terminal state and leave it out of the `Bulk …: N/M` count.
+None of the four changes a run that is publishing or published: each names it
+(`Run id=N is publishing/published` on stderr, exit 1; a bulk summary line stays on
+stdout) and leaves it out of its count — `approve | reject` print no `Approved` /
+`Rejected` line for such a run (#2024).
+
+Choose a run's A/B variant before it goes out. Once the run is `publishing` or
+`published`, `pipeline select-variant | auto-select` and the `select_variant` /
+`auto_select_best` tools refuse the change (`Run id=N is publishing/published`, exit 1
+from the CLI) and the run keeps showing the text that was sent (#2023).
+
+`pipeline export` carries the account chosen for the pipeline (`account_phone`) and
+`pipeline import` restores it (#2032). `pipeline add --run-after` queues one
+`pipeline_run` task right after the row is written; when the run could not be
+queued, the command exits 1 and names the pipeline that was added. A run already
+queued for that pipeline is said on stdout and is not an error (#2034).
 
 ## scheduling & background
 

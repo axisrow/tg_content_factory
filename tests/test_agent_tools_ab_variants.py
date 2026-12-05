@@ -83,6 +83,22 @@ async def test_select_variant_invalid_index_reports_error(db):
 
 
 @pytest.mark.anyio
+async def test_select_variant_after_publish_reports_the_refusal(db):
+    """#2023: the tool does not report a choice that would never reach the post."""
+    run_id = await _seed_run(db, ["base", "winner"])
+    await db.repos.generation_runs.set_published_at(run_id)
+    handlers = _get_tool_handlers(db)
+
+    result = await handlers["select_variant"](
+        {"run_id": run_id, "variant_index": 1, "confirm": "true"}
+    )
+
+    assert "is publishing/published" in _text(result)
+    run = await db.repos.generation_runs.get(run_id)
+    assert (run.generated_text, run.selected_variant) == ("base", None)
+
+
+@pytest.mark.anyio
 async def test_auto_select_best_requires_confirm(db):
     run_id = await _seed_run(db, ["base", "longer variant text"])
     handlers = _get_tool_handlers(db)

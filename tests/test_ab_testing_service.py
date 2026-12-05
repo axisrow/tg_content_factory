@@ -179,6 +179,74 @@ async def test_ab_testing_service_select_variant_missing_run(db):
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("moderation_status", ["pending", "approved", "rejected"])
+async def test_select_variant_is_allowed_until_the_run_is_published(db, moderation_status):
+    """Control for the refusal below: a run nothing was sent for still takes another
+    variant, whatever was decided about it, and the decision itself is not touched."""
+    repo = db.repos.generation_runs
+    service = ABTestingService(db)
+    run_id = await repo.create_run(42, "prompt")
+    await repo.save_result(run_id, "text A")
+    await service.save_variants(run_id, ["text A", "text B"])
+    if moderation_status != "pending":
+        await repo.set_moderation_status(run_id, moderation_status, origin="human")
+
+    await service.select_variant(run_id, 1)
+
+    run = await repo.get(run_id)
+    assert run is not None
+    assert (run.generated_text, run.selected_variant, run.moderation_status) == (
+        "text B",
+        1,
+        moderation_status,
+    )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("moderation_status", ["publishing", "published"])
+async def test_select_variant_refuses_a_run_that_is_being_or_has_been_sent(db, moderation_status):
+    """#2023: what went out stays what the run shows. A later choice is refused, and
+    the refusal writes nothing — not the text, not the choice, not a cleared score."""
+    repo = db.repos.generation_runs
+    service = ABTestingService(db)
+    run_id = await repo.create_run(42, "prompt")
+    await repo.save_result(run_id, "text A")
+    await service.save_variants(run_id, ["text A", "text B"])
+    await repo.set_moderation_status(run_id, "approved")
+    await repo.set_quality_score(run_id, 0.9, ["scored before the send"])
+    if moderation_status == "published":
+        await repo.set_published_at(run_id)
+    else:
+        assert await repo.claim_for_publish(run_id, "approved")
+
+    with pytest.raises(ValueError, match="is publishing/published"):
+        await service.select_variant(run_id, 1)
+
+    run = await repo.get(run_id)
+    assert run is not None
+    assert (run.generated_text, run.selected_variant) == ("text A", None)
+    assert (run.quality_score, run.quality_issues) == (0.9, ["scored before the send"])
+
+
+@pytest.mark.anyio
+async def test_auto_select_best_refuses_a_published_run(db):
+    """#2023: the automatic choice goes through the same refusal and records no score."""
+    repo = db.repos.generation_runs
+    service = ABTestingService(db)
+    run_id = await repo.create_run(42, "prompt")
+    await repo.save_result(run_id, "text A")
+    await service.save_variants(run_id, ["text A", "text B"])
+    await repo.set_published_at(run_id)
+
+    with pytest.raises(ValueError, match="is publishing/published"):
+        await service.auto_select_best(run_id, scoring_service=FakeQualityScoringService([0.2, 0.95]))
+
+    run = await repo.get(run_id)
+    assert run is not None
+    assert (run.generated_text, run.selected_variant, run.quality_score) == ("text A", None, None)
+
+
+@pytest.mark.anyio
 async def test_ab_testing_service_get_variants_missing_run(db):
     """get_variants returns None for missing run."""
     service = ABTestingService(db)

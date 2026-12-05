@@ -44,20 +44,28 @@ async def _pipeline_moderation_view(
     return responses.render_pipeline_moderation_view(args, run)
 
 
-async def _pipeline_approve(args: requests.PipelineApproveCommand, db, config, svc: PipelineService) -> None:
+async def _single_moderate(
+    args: requests.PipelineApproveCommand | requests.PipelineRejectCommand, db, status: str, label: str
+) -> None:
+    """Write one operator decision; a run the store left as it was is refused, not reported done."""
     run = await db.repos.generation_runs.get(args.run_id)
     if run is None:
         cli_error(f"Run id={args.run_id} not found")
-    await db.repos.generation_runs.set_moderation_status(args.run_id, "approved", origin="human", actor="cli")
-    print(f"Approved run id={args.run_id}")
+    changed = await db.repos.generation_runs.set_moderation_status(args.run_id, status, origin="human", actor="cli")
+    if not changed:
+        # The store keeps a run that is publishing/published as it is (#1234). The
+        # bulk commands report those; the single ones printed "Approved" over the
+        # row they had not touched (#2024).
+        cli_error(f"Run id={args.run_id} is publishing/published")
+    print(f"{label} run id={args.run_id}")
+
+
+async def _pipeline_approve(args: requests.PipelineApproveCommand, db, config, svc: PipelineService) -> None:
+    await _single_moderate(args, db, "approved", "Approved")
 
 
 async def _pipeline_reject(args: requests.PipelineRejectCommand, db, config, svc: PipelineService) -> None:
-    run = await db.repos.generation_runs.get(args.run_id)
-    if run is None:
-        cli_error(f"Run id={args.run_id} not found")
-    await db.repos.generation_runs.set_moderation_status(args.run_id, "rejected", origin="human", actor="cli")
-    print(f"Rejected run id={args.run_id}")
+    await _single_moderate(args, db, "rejected", "Rejected")
 
 
 async def _pipeline_resolve_unconfirmed(
