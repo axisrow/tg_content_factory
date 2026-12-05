@@ -52,6 +52,7 @@ def test_registration_records_owner_and_cleanup_removes_it(tmp_path):
     path = tmp_path / "worker.pid"
     control.register_current_process(path)
     owner = control.read_process_owner(path)
+    assert owner is not None
     assert owner["pid"] == os.getpid()
     assert owner["project_root"] == str(Path.cwd().resolve())
     assert owner["executable"] == str(Path(sys.executable).resolve())
@@ -119,7 +120,9 @@ def test_stop_accepts_the_process_own_ps_executable_view(tmp_path, monkeypatch):
             registration.setattr(control.os, "getpid", lambda: child.pid)
             registration.setattr(control, "process_executable", lambda pid: bundle_view)
             control.register_current_process(path)
-        assert control.read_process_owner(path)["executable_observed"] == bundle_view
+        owner = control.read_process_owner(path)
+        assert owner is not None
+        assert owner["executable_observed"] == bundle_view
         monkeypatch.setattr(control, "is_expected_server_process", lambda pid: pid == child.pid)
         monkeypatch.setattr(control, "is_process_alive", lambda pid: child.poll() is None)
         monkeypatch.setattr(control, "process_executable", lambda pid: bundle_view)
