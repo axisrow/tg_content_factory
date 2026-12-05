@@ -456,6 +456,16 @@ search-query list | get | add | edit | delete | toggle | run | stats
   by a flood wait is deferred like any other, and any other failed live search
   ends `failed` with its reason — never `succeeded` with zero results.
   `dialogs queue status` prints the deadline and the reason per command.
+- **An edit that changed nothing is a success (#2116):** `dialogs
+  edit-message` — direct or queued — and the agent tool `edit_message` answer
+  Telegram's `MESSAGE_NOT_MODIFIED` (the message already carries the requested
+  text, formatting and preview) with `already applied — nothing to change`:
+  exit 0 for the CLI, `succeeded` for a queued command, with that text in
+  `result_payload.detail` on its row. `dialogs queue status` prints it as
+  `detail=`, `get_telegram_queue_status` shows it in parentheses. A deferred
+  edit whose text another command put on the message during the wait is no
+  longer `failed`. Any other refusal of an edit — a deleted message, a missing
+  right — stays `failed` with its reason (CLI: exit 1).
 - `--format json` always emits valid JSON (empty result → `[]`); `--format csv`
   always includes the header row. Errors (e.g. channel not found in DB) go to
   **stderr** with exit code 1. With `--live`, `--format json` emits the #1872
