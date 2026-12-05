@@ -158,7 +158,6 @@ async def test_stream_idle_leaves_the_task_pending_with_its_reason(tmp_path, cap
         queue = CollectionQueue(collector, db)
         before = datetime.now(timezone.utc)
 
-        queue = CollectionQueue(collector, db)
         with caplog.at_level(logging.DEBUG, logger="tg_agent.collection_queue"):
             task_id = await queue.enqueue(stored, force=True)
             assert task_id is not None
@@ -170,7 +169,7 @@ async def test_stream_idle_leaves_the_task_pending_with_its_reason(tmp_path, cap
         assert task.run_after is not None
         assert task.run_after >= before + timedelta(seconds=CollectionQueue.RETRY_PASS_DELAY_SEC - 1)
         assert "таймаут" in (task.note or "")
-        assert "5" in (task.note or "")
+        assert "сохранено 5 сообщ." in (task.note or "")  # the count, not a digit of the time stamp
         assert task.messages_collected == 5
         assert await _stored_message_ids(db, -100201) == [1, 2, 3, 4, 5]
         refreshed = await db.get_channel_by_channel_id(-100201)
@@ -417,7 +416,7 @@ def test_channel_collect_in_process_fails_on_an_interrupted_read(channel_cli, ca
     assert requests == [0]
     captured = capsys.readouterr()
     assert "Collected" not in captured.out
-    assert "5" in captured.err  # what the cut pass saved
+    assert "5 message(s) saved by this pass" in captured.err  # what the cut pass saved, by name
     _assert_rerun_advice(captured.err, full=full)
     _ensure_db_open(db)
     tasks = asyncio.run(db.get_collection_tasks(limit=1))
@@ -447,7 +446,7 @@ def test_collect_channel_id_in_process_fails_on_an_interrupted_read(collect_cli,
 
     assert requests == [0 if full else 10]
     captured = capsys.readouterr()
-    assert "5" in captured.err
+    assert "5 message(s) saved by this pass" in captured.err
     assert "Collected 5 messages from channel 5012" not in captured.out
     _assert_rerun_advice(captured.err, full=full)
 
