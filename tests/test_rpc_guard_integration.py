@@ -3,6 +3,7 @@ import asyncio
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import AsyncMock
 
 import pytest
@@ -48,7 +49,7 @@ def make_pool(*, send_cap=100, resolve_cap=2):
 
 def make_session(pool, *, flood=None, phone=PHONE, send_flood=0, pending_send=False, premium_flood=0):
     client = TelegramClient(MemorySession(), 1, "offline", flood_sleep_threshold=0)
-    client.session.process_entities([types.User(id=42, access_hash=42, first_name="Known")])
+    cast(Any, client.session).process_entities([types.User(id=42, access_hash=42, first_name="Known")])
     dispatched = []
 
     def send(request, ordered=False):
@@ -399,7 +400,7 @@ async def test_rebinding_keeps_guard_and_budget_and_independent_accounts_stay_in
 @pytest.mark.asyncio
 async def test_owned_custom_client_cannot_silently_bypass_native_dispatch_contract():
     class CustomClient(TelegramClient):
-        async def __call__(self, request, ordered=False):
+        async def __call__(self, request, ordered=False, flood_sleep_threshold=None):
             return None
 
     pool = make_pool()
@@ -434,8 +435,8 @@ async def test_botfather_happy_flow_paces_short_peer_limits_without_replaying(mo
         SimpleNamespace(text="Choose a username"),
         SimpleNamespace(text=token),
     ]))
-    assert await botfather.create_bot(session, "Audit Name", "audit_test_bot") == token
+    assert await botfather.create_bot(cast(Any, session), "Audit Name", "audit_test_bot") == token
     assert [type(r).__name__ for r in sent] == ["SendMessageRequest"] * 3
-    assert [r.message for r in sent] == ["/newbot", "Audit Name", "audit_test_bot"]
+    assert [cast(Any, r).message for r in sent] == ["/newbot", "Audit Name", "audit_test_bot"]
     assert len(waits) == 2 and all(0 < seconds <= 5 for seconds in waits)
-    assert pool._rate_limit_gate.snapshot(PHONE)["categories"]["send"]["used"] == 3
+    assert cast(dict[str, Any], pool._rate_limit_gate.snapshot(PHONE))["categories"]["send"]["used"] == 3

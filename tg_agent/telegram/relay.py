@@ -698,7 +698,7 @@ class RelayServer:
         view: Any = getattr(getattr(self._owner, "_pool", None), "_breaker_suspended_phones", None)
         if not callable(view):
             return {}
-        return await view()
+        return await cast(Any, view)()
 
 
 class PoolRelayOwner:
