@@ -465,6 +465,53 @@ async def test_resolve_channel_rate_limit_rotates(real_pool_harness_factory, mon
 
 
 @pytest.mark.anyio
+async def test_resolve_channel_username_ignores_unrelated_family_pause(real_pool_harness_factory):
+    """#2059: a stored history-family pause must not veto the username-lookup
+    pick — the #1889 lookup ruler (only the account-wide flood and the
+    lookup's own families block) applies to the first pick too, so channel
+    add by @name proceeds on the connected account."""
+    harness = real_pool_harness_factory()
+    harness.queue_cli_client(
+        phone="+70001111111",
+        client=FakeCliTelethonClient(
+            entity_resolver=lambda _peer: _channel_entity(123456, title="Test", username="test"),
+        ),
+    )
+    await harness.add_account("+70001111111", session_string="s1", is_primary=True)
+    await harness.initialize_connected_accounts()
+    await harness.pool.report_family_flood("+70001111111", 3600, "history")
+
+    result = await harness.pool.resolve_channel("@test_chan")
+
+    assert result is not None
+    assert result["channel_id"] == 123456
+
+
+@pytest.mark.anyio
+async def test_resolve_channel_refuses_with_reason_when_lookup_paused(real_pool_harness_factory):
+    """#2059: when the lookup's own family is paused, resolve_channel names
+    the local refusal with its deadline (the `Refused:` receipt family of
+    main()) instead of the no-accounts signature."""
+    from telethon_floodgate import TelegramRateLimitedError
+
+    harness = real_pool_harness_factory()
+    harness.queue_cli_client(
+        phone="+70001111111",
+        client=FakeCliTelethonClient(
+            entity_resolver=lambda _peer: _channel_entity(123456, title="Test", username="test"),
+        ),
+    )
+    await harness.add_account("+70001111111", session_string="s1", is_primary=True)
+    await harness.initialize_connected_accounts()
+    await harness.pool.report_family_flood("+70001111111", 3600, "resolve")
+
+    with pytest.raises(TelegramRateLimitedError) as excinfo:
+        await harness.pool.resolve_channel("@test_chan")
+
+    assert 0 < excinfo.value.retry_after_sec <= 3600
+
+
+@pytest.mark.anyio
 async def test_resolve_channel_user_returns_none(real_pool_harness_factory):
     harness = real_pool_harness_factory()
     harness.queue_cli_client(
