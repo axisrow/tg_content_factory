@@ -5,12 +5,16 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from telethon.errors import ChatWriteForbiddenError, MessageIdInvalidError, MessageNotModifiedError
+from telethon.tl.functions.messages import EditMessageRequest
+from telethon.tl.types import InputPeerChannel
 
 from tg_agent.services.telegram_actions import (
     TelegramActionClientUnavailableError,
     TelegramActionMessageNotFoundError,
     TelegramActionService,
 )
+from tg_agent.telegram.relay import error_payload, rebuild_error
 
 
 def _pool_with_client(client):
@@ -475,11 +479,64 @@ async def test_edit_message_disables_link_preview_by_default():
     client.edit_message = AsyncMock()
     pool = _pool_with_client(client)
 
-    await TelegramActionService(pool).edit_message(
+    result = await TelegramActionService(pool).edit_message(
         phone="+1", chat_id="@chat", message_id=9, text="new"
     )
 
     client.edit_message.assert_awaited_once_with("entity", 9, "new", link_preview=False)
+    pool.release_client.assert_awaited_once_with("+1")
+    assert result.note is None  # an edit that went out carries no note
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("arrives_through_the_relay", [False, True], ids=["owned-client", "relay"])
+async def test_edit_message_answers_an_already_applied_text_as_a_success(arrives_through_the_relay):
+    """#2116: Telegram's MESSAGE_NOT_MODIFIED means the message already carries the
+    requested content — the goal of the edit. The action succeeds and says that
+    nothing was sent. A gateway-bound worker gets the owner's answer through the
+    relay, which rebuilds it as the same class."""
+    client = AsyncMock()
+    client.get_entity = AsyncMock(return_value="entity")
+    client.get_input_entity = AsyncMock(return_value="entity")
+    refused: BaseException = MessageNotModifiedError(
+        EditMessageRequest(peer=InputPeerChannel(channel_id=100, access_hash=1), id=9, message="same")
+    )
+    assert str(refused) == "Content of the message was not modified (caused by EditMessageRequest)"
+    if arrives_through_the_relay:
+        refused = rebuild_error(error_payload(refused))
+    client.edit_message = AsyncMock(side_effect=refused)
+    pool = _pool_with_client(client)
+
+    result = await TelegramActionService(pool).edit_message(
+        phone="+1", chat_id="@chat", message_id=9, text="same"
+    )
+
+    assert result.phone == "+1"
+    assert result.note == "already applied — nothing to change"
+    client.edit_message.assert_awaited_once_with("entity", 9, "same", link_preview=False)
+    pool.release_client.assert_awaited_once_with("+1")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "refusal",
+    [MessageIdInvalidError(None), ChatWriteForbiddenError(None)],
+    ids=["message-deleted", "no-rights"],
+)
+async def test_edit_message_keeps_a_real_refusal_an_error(refusal):
+    """#2116: only "not modified" is an idempotent success — a deleted message or a
+    missing right is still an error, with Telegram's own reason."""
+    client = AsyncMock()
+    client.get_entity = AsyncMock(return_value="entity")
+    client.get_input_entity = AsyncMock(return_value="entity")
+    client.edit_message = AsyncMock(side_effect=refusal)
+    pool = _pool_with_client(client)
+
+    with pytest.raises(type(refusal)):
+        await TelegramActionService(pool).edit_message(
+            phone="+1", chat_id="@chat", message_id=9, text="new"
+        )
+
     pool.release_client.assert_awaited_once_with("+1")
 
 

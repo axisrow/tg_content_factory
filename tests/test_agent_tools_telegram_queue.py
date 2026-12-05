@@ -95,6 +95,31 @@ async def test_get_telegram_queue_status_shows_flood_wait_reason(tmp_path):
 
 
 @pytest.mark.anyio
+async def test_get_telegram_queue_status_names_an_already_applied_edit(tmp_path):
+    """#2116: the agent reading the queue sees why an edit succeeded without a send."""
+    db = await _open_db(tmp_path)
+    try:
+        command_id = await db.repos.telegram_commands.create_command(
+            TelegramCommand(
+                command_type="dialogs.edit_message",
+                payload={"phone": "+1", "chat_id": "-100123", "message_id": 7, "text": "same"},
+            )
+        )
+        await db.repos.telegram_commands.update_command(
+            command_id,
+            status=TelegramCommandStatus.SUCCEEDED,
+            result_payload={"phone": "+1", "detail": "already applied — nothing to change"},
+        )
+        handlers = _get_tool_handlers(db)
+
+        result = await handlers["get_telegram_queue_status"]({"command_type": "dialogs.edit_message"})
+
+        assert "— выполнено (already applied — nothing to change)" in _text(result)
+    finally:
+        await db.close()
+
+
+@pytest.mark.anyio
 async def test_get_telegram_queue_status_does_not_create_commands(tmp_path):
     db = await _open_db(tmp_path)
     try:

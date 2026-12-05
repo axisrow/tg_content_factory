@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from telethon.errors import MessageNotModifiedError
 
 from tests.agent_tools_helpers import _get_tool_handlers, _text, assert_tool_text
 from tg_agent.models import Account, TelegramCommandStatus
@@ -321,6 +322,20 @@ class TestEditMessage:
         )
         text = _text(result)
         assert "отредактировано" in text
+
+    @pytest.mark.anyio
+    async def test_already_applied_text_names_itself(self, mock_db):
+        """#2116: an edit that had nothing to change is a success that says so."""
+        mock_pool, mock_client = _make_mock_pool()
+        mock_client.edit_message = AsyncMock(side_effect=MessageNotModifiedError(None))
+        mock_db.get_accounts = AsyncMock(return_value=[_make_account()])
+        handlers = _get_tool_handlers(mock_db, client_pool=mock_pool)
+        result = await handlers["edit_message"](
+            {"phone": "+79001234567", "chat_id": "123", "message_id": 5, "text": "updated text", "confirm": True}
+        )
+        text = _text(result)
+        assert "already applied — nothing to change" in text
+        assert "отредактировано" not in text
 
     @pytest.mark.anyio
     async def test_missing_message_id_returns_error(self, mock_db):
