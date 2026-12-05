@@ -19,10 +19,12 @@ from tg_agent.database.repositories.telegram_commands import (
     INTERRUPTED_ONCE_ONLY_ERROR,
     INTERRUPTED_ONCE_ONLY_RESULT,
     ONCE_ONLY_COMMAND_TYPES,
+    STEP_JOURNALED_COMMAND_TYPES,
 )
 from tg_agent.live_runtime_pause import LiveRuntimePauseGate
 from tg_agent.models import (  # noqa: F401  (RuntimeSnapshot re-exported for tests)
     RuntimeSnapshot,
+    TelegramCommand,
     TelegramCommandStatus,
 )
 from tg_agent.paths import data_root
@@ -48,6 +50,7 @@ from tg_agent.services.dispatcher.photo_mixin import PhotoCommandsMixin
 from tg_agent.services.dispatcher.scheduler_mixin import SchedulerCommandsMixin
 from tg_agent.services.dispatcher.search_mixin import SearchCommandsMixin
 from tg_agent.services.notification_target_service import NotificationTargetService
+from tg_agent.services.step_journal import StepJournal
 from tg_agent.services.telegram_actions import (
     TelegramActionMessageNotFoundError,
     TelegramActionNoMediaError,
@@ -79,6 +82,10 @@ logger = logging.getLogger(__name__)
 
 def _downloads_dir() -> Path:
     return data_root() / "downloads"
+
+
+#: Why a command failed with a step that left and got no answer (#2141).
+_UNCERTAIN_ERROR = "{}; delivery uncertain — it may already be out: check before sending it again"
 
 
 # Re-exported so existing patch points keep working:
@@ -223,6 +230,7 @@ class TelegramCommandDispatcher(
         is_auth_command = command.command_type.startswith("auth.")
         is_search_command = command.command_type == "search.telegram"
         phone = str(command.payload.get("phone", "")).strip()
+        steps = await self._command_steps(command)
         if is_auth_command:
             logger.info(
                 "telegram_auth_command start command_id=%s command_type=%s phone=%s",
@@ -243,17 +251,19 @@ class TelegramCommandDispatcher(
                 search_fields["query_len"],
             )
         try:
-            result = await self._dispatch(command.command_type, command.payload)
+            result = await self._dispatch_journaled(command.command_type, command.payload, steps)
         except asyncio.CancelledError:
             # A once-only command interrupted before it could store its result may already
             # have happened: failed, not reset for a retry that would do it twice (#2067).
-            once_only = command.command_type in ONCE_ONLY_COMMAND_TYPES
+            # On the step journal the journal says which it is: a command that stopped
+            # before anything left runs again and happens once (#2141).
+            unknown = self._may_have_happened(steps, command.command_type)
             await self._update_command_safely(
                 command.id,
-                status=TelegramCommandStatus.FAILED if once_only else TelegramCommandStatus.PENDING,
-                error=INTERRUPTED_ONCE_ONLY_ERROR if once_only else "cancelled while running; reset for retry",
-                result_payload=INTERRUPTED_ONCE_ONLY_RESULT if once_only else None,
-                log_action="failed after interruption" if once_only else "pending after cancellation",
+                status=TelegramCommandStatus.FAILED if unknown else TelegramCommandStatus.PENDING,
+                error=INTERRUPTED_ONCE_ONLY_ERROR if unknown else "cancelled while running; reset for retry",
+                result_payload=INTERRUPTED_ONCE_ONLY_RESULT if unknown else None,
+                log_action="failed after interruption" if unknown else "pending after cancellation",
                 retry_busy=False,
             )
             raise
@@ -389,10 +399,14 @@ class TelegramCommandDispatcher(
                 )
             else:
                 logger.exception("Telegram command failed: id=%s type=%s", command.id, command.command_type)
+            # A step that left and got no answer is why the run ended: the row says
+            # the delivery is uncertain — neither a failure to retry nor a success (#2141).
+            uncertain = self._may_have_happened(steps, command.command_type)
             await self._update_command_safely(
                 command.id,
                 status=TelegramCommandStatus.FAILED,
-                error=error_text(exc),
+                error=_UNCERTAIN_ERROR.format(error_text(exc)) if uncertain else error_text(exc),
+                result_payload=INTERRUPTED_ONCE_ONLY_RESULT if uncertain else None,
                 payload=command.payload,
                 log_action="failed after dispatch error",
             )
@@ -501,6 +515,46 @@ class TelegramCommandDispatcher(
                 log_action,
                 exc,
             )
+
+    async def _command_steps(self, command: TelegramCommand) -> StepJournal | None:
+        """The step journal of a command on it — what left for Telegram and what
+        it confirmed (#2141); ``None`` for any other command."""
+        if command.command_type not in STEP_JOURNALED_COMMAND_TYPES or command.id is None:
+            return None
+        return await StepJournal.load(self._db.repos.telegram_commands, command.id)
+
+    @staticmethod
+    def _may_have_happened(steps: StepJournal | None, command_type: str) -> bool:
+        """Whether a run that ended may already have happened (#2067): its journal
+        says a step left and was not answered, or — without a journal — the
+        command is once-only."""
+        if steps is not None:
+            return bool(steps.unsettled())
+        return command_type in ONCE_ONLY_COMMAND_TYPES
+
+    async def _dispatch_journaled(
+        self, command_type: str, payload: dict[str, Any], steps: StepJournal | None
+    ) -> dict[str, Any]:
+        """``_dispatch`` with the run's step journal settled by whatever ends the
+        run (#2141): a refused step is dropped — nothing left, it may run again —
+        and a step that got no answer stays marked, its delivery unknown."""
+        try:
+            if steps is None:
+                return await self._dispatch(command_type, payload)
+            return await self._dispatch_steps(command_type, payload, steps)
+        except BaseException as exc:
+            if steps is not None:
+                await steps.failed(exc)
+            raise
+
+    async def _dispatch_steps(self, command_type: str, payload: dict[str, Any], steps: StepJournal) -> dict[str, Any]:
+        """A command on the step journal: its handler gets the journal and marks
+        the steps it sends through it (#2141)."""
+        handler = getattr(self, f"_handle_{command_type.replace('.', '_')}", None)
+        if not callable(handler):
+            raise RuntimeError(f"Unsupported telegram command: {command_type}")
+        journaled = cast("Callable[[dict[str, Any], StepJournal], Awaitable[dict[str, Any]]]", handler)
+        return await journaled(payload, steps)
 
     async def _dispatch(self, command_type: str, payload: dict[str, Any]) -> dict[str, Any]:
         if self._gateway is not None:

@@ -5,6 +5,7 @@ import asyncio
 import inspect
 import logging
 import tempfile
+from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -602,6 +603,7 @@ class TelegramActionService:
         verify_reply_to: bool = False,
         source: str = "unknown",
         ref: str | None = None,
+        before_send: Callable[[], Awaitable[None]] | None = None,
     ) -> SendMessageResult:
         # Operator channels never render web previews on links (#1584-adjacent
         # digest flow: a bare URL silently produced one); opt in explicitly.
@@ -618,6 +620,8 @@ class TelegramActionService:
         # the text; given, the text is parsed here and the client is told not
         # to — `plain` sends it verbatim. Parsed before any Telegram request:
         # an unknown mode raises here and costs no resolve.
+        # before_send (#2141): awaited where the request leaves — the step
+        # journal's marker; after every resolve and read above.
         entities: list | None = None
         if parse_mode is not None:
             text, entities = parse_outgoing_text(text, parse_mode)
@@ -654,6 +658,8 @@ class TelegramActionService:
             if parse_mode is not None:
                 # An empty list is "provided": Telethon skips its own parsing.
                 options["formatting_entities"] = entities or []
+            if before_send is not None:
+                await before_send()
             message = await client.send_message(entity, text, **options)
             message_id = getattr(message, "id", None)
             # A comment physically lands in the linked discussion group, so the
@@ -834,6 +840,7 @@ class TelegramActionService:
         collapse_single_message_id: bool = False,
         source: str = "unknown",
         ref: str | None = None,
+        before_send: Callable[[], Awaitable[None]] | None = None,
     ) -> ForwardMessagesResult:
         async with self._client(phone=phone, native=native) as (client, acquired_phone):
             from_entity = (
@@ -848,6 +855,8 @@ class TelegramActionService:
             )
             ids = [int(value) for value in message_ids]
             messages: Any = ids[0] if collapse_single_message_id and len(ids) == 1 else ids
+            if before_send is not None:
+                await before_send()
             forwarded = await client.forward_messages(to_entity, messages, from_entity)
             if not isinstance(forwarded, (list, tuple)):
                 forwarded = [forwarded] if forwarded is not None else []
@@ -1288,6 +1297,7 @@ class TelegramActionService:
         username: str = "",
         broadcast: bool = True,
         megagroup: bool = False,
+        before_send: Callable[[], Awaitable[None]] | None = None,
     ) -> CreateChannelResult:
         async with self._client(phone=phone, native=True) as (client, acquired_phone):
             requested_username = (username or "").strip()
@@ -1309,6 +1319,8 @@ class TelegramActionService:
             }
             if slots_reserved:
                 create_kwargs["_rate_limit_reserved"] = True
+            if before_send is not None:
+                await before_send()
             result = await create_channel(
                 **create_kwargs,
             )

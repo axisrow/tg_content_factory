@@ -156,6 +156,18 @@ CREATE INDEX IF NOT EXISTS idx_telegram_commands_status_run_after_id
 CREATE INDEX IF NOT EXISTS idx_telegram_commands_created_id
     ON telegram_commands(created_at DESC, id DESC);
 
+-- The step journal of a task on the shared recovery contract (#2141): per
+-- step whether Telegram confirmed it (with the ids) or it left without an
+-- answer. One row per task a run holds, `(owner_kind, owner_id)`; it goes
+-- with the task's clean terminal write, and a row that ends failed keeps it.
+CREATE TABLE IF NOT EXISTS task_journals (
+    owner_kind TEXT NOT NULL,
+    owner_id INTEGER NOT NULL,
+    journal TEXT NOT NULL DEFAULT '{}',
+    updated_at TEXT,
+    PRIMARY KEY (owner_kind, owner_id)
+);
+
 CREATE TABLE IF NOT EXISTS runtime_snapshots (
     snapshot_type TEXT NOT NULL,
     scope TEXT NOT NULL DEFAULT 'global',

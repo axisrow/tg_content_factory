@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 import aiosqlite
 
 from tg_agent.database.pool import ReadConnection
+from tg_agent.database.repositories.task_journal import COMMAND, Journal, TaskJournalMixin
 from tg_agent.models import TelegramCommand, TelegramCommandStatus
 from tg_agent.runtime import wake
 from tg_agent.utils.datetime import parse_datetime
@@ -41,8 +42,17 @@ INTERRUPTED_ONCE_ONLY_ERROR = (
 )
 INTERRUPTED_ONCE_ONLY_RESULT = {"state": "interrupted", "delivery_state": "uncertain"}
 
+#: The commands whose run keeps a step journal (#2141). What the journal says
+#: settles an interrupted run: nothing left — it runs again and happens once;
+#: a step that left without an answer — failed, not run again. A row of one of
+#: these types that holds no journal was left by the older version and keeps
+#: the rule of ``ONCE_ONLY_COMMAND_TYPES``.
+STEP_JOURNALED_COMMAND_TYPES = frozenset({"dialogs.send", "dialogs.forward_messages", "dialogs.create_channel"})
 
-class TelegramCommandsRepository:
+_TERMINAL = (TelegramCommandStatus.SUCCEEDED, TelegramCommandStatus.FAILED, TelegramCommandStatus.CANCELLED)
+
+
+class TelegramCommandsRepository(TaskJournalMixin):
     """Очередь команд Telegram-воркеру (BotFather, отправка, auth и т.п.).
 
     Web/CLI ставят команды в очередь (`create_command`), воркер атомарно
@@ -50,6 +60,10 @@ class TelegramCommandsRepository:
     обновляет статус/результат (`update_command`). Поддерживает фильтрацию по
     типу/статусу/телефону и счётчики для панели мониторинга.
     """
+
+    JOURNAL_OWNER = COMMAND
+    JOURNAL_TABLE = "telegram_commands"
+    JOURNAL_ACTIVE = (TelegramCommandStatus.RUNNING.value,)
 
     def __init__(
         self,
@@ -274,20 +288,24 @@ class TelegramCommandsRepository:
             "TelegramCommandsRepository.cancel_command requires a Database reference"
         )
         finished_at = datetime.now(timezone.utc).isoformat()
-        cur = await self._database.execute_write(
-            """
-            UPDATE telegram_commands
-            SET status = ?, finished_at = ?, run_after = NULL
-            WHERE id = ? AND status = ?
-            """,
-            (
-                TelegramCommandStatus.CANCELLED.value,
-                finished_at,
-                command_id,
-                TelegramCommandStatus.PENDING.value,
-            ),
-        )
-        return (cur.rowcount or 0) > 0
+        async with self._database.transaction() as conn:
+            cur = await conn.execute(
+                """
+                UPDATE telegram_commands
+                SET status = ?, finished_at = ?, run_after = NULL
+                WHERE id = ? AND status = ?
+                """,
+                (
+                    TelegramCommandStatus.CANCELLED.value,
+                    finished_at,
+                    command_id,
+                    TelegramCommandStatus.PENDING.value,
+                ),
+            )
+            if not cur.rowcount:
+                return False
+            await self._write_journal(conn, command_id, None)  # a cancelled command carries no journal
+            return True
 
     async def cancel_pending_commands(
         self,
@@ -320,14 +338,21 @@ class TelegramCommandsRepository:
             "SET status = ?, finished_at = ?, run_after = NULL "
             f"WHERE {' AND '.join(where)}"
         )
-        cur = await self._database.execute_write(
-            sql,
-            (
-                TelegramCommandStatus.CANCELLED.value,
-                finished_at,
-                *params,
-            ),
-        )
+        async with self._database.transaction() as conn:
+            cur = await conn.execute(
+                sql,
+                (
+                    TelegramCommandStatus.CANCELLED.value,
+                    finished_at,
+                    *params,
+                ),
+            )
+            await conn.execute(
+                # the journals of the rows this call cancelled (same stamp)
+                "DELETE FROM task_journals WHERE owner_kind = ? AND owner_id IN "
+                "(SELECT id FROM telegram_commands WHERE status = ? AND finished_at = ?)",
+                (COMMAND, TelegramCommandStatus.CANCELLED.value, finished_at),
+            )
         return cur.rowcount or 0
 
     async def reset_running_on_startup(self) -> int:
@@ -340,12 +365,45 @@ class TelegramCommandsRepository:
 
         A once-only command is failed instead of requeued: the worker stopped
         between the command and its result, and a second run would do it twice
-        (#2067). Returns how many RUNNING rows were settled.
+        (#2067). A run that keeps a step journal is settled by what it says
+        (#2141): a step that left without an answer is unknown — failed, not
+        run again — and a run nothing left runs again. Returns how many RUNNING
+        rows were settled.
         """
         assert self._database is not None, (
             "TelegramCommandsRepository.reset_running_on_startup requires a Database reference"
         )
+        finished_at = datetime.now(timezone.utc).isoformat()
         async with self._database.transaction() as conn:
+            journaled = await conn.execute(
+                "SELECT j.owner_id, j.journal FROM task_journals j WHERE j.owner_kind = ? AND EXISTS "
+                "(SELECT 1 FROM telegram_commands t WHERE t.id = j.owner_id AND t.status = ?)",
+                (COMMAND, TelegramCommandStatus.RUNNING.value),
+            )
+            settled = [
+                (row["owner_id"], Journal.load(row["journal"]).unsettled()) for row in await journaled.fetchall()
+            ]
+            await conn.executemany(
+                "UPDATE telegram_commands SET status = ?, error = ?, result_payload = ?, finished_at = ?, "
+                "run_after = NULL WHERE id = ?",
+                [
+                    (
+                        TelegramCommandStatus.FAILED.value,
+                        INTERRUPTED_ONCE_ONLY_ERROR,
+                        safe_json_dumps(INTERRUPTED_ONCE_ONLY_RESULT),
+                        finished_at,
+                        owner_id,
+                    )
+                    for owner_id, unsettled in settled
+                    if unsettled
+                ],
+            )
+            await conn.executemany(
+                "UPDATE telegram_commands SET status = ?, started_at = NULL WHERE id = ?",
+                [(TelegramCommandStatus.PENDING.value, owner_id) for owner_id, unsettled in settled if not unsettled],
+            )
+            # What is still RUNNING holds no journal — a row of the older
+            # version: the once-only rule.
             failed = await conn.execute(
                 f"""
                 UPDATE telegram_commands
@@ -356,7 +414,7 @@ class TelegramCommandsRepository:
                     TelegramCommandStatus.FAILED.value,
                     INTERRUPTED_ONCE_ONLY_ERROR,
                     safe_json_dumps(INTERRUPTED_ONCE_ONLY_RESULT),
-                    datetime.now(timezone.utc).isoformat(),
+                    finished_at,
                     TelegramCommandStatus.RUNNING.value,
                     *sorted(ONCE_ONLY_COMMAND_TYPES),
                 ),
@@ -369,7 +427,7 @@ class TelegramCommandsRepository:
                 """,
                 (TelegramCommandStatus.PENDING.value, TelegramCommandStatus.RUNNING.value),
             )
-            return (failed.rowcount or 0) + (requeued.rowcount or 0)
+            return len(settled) + (failed.rowcount or 0) + (requeued.rowcount or 0)
 
     async def requeue_running_dialogs_on_startup(self) -> int:
         """Requeue interrupted idempotent dialogs delete/leave commands."""
@@ -403,6 +461,10 @@ class TelegramCommandsRepository:
         с отложенным повтором или без него. Сортировка по `run_after` ставила
         строки без него впереди любой наступившей даты, и поток новых команд
         отодвигал готовый повтор без границы (#2082).
+
+        Захват команды из ``STEP_JOURNALED_COMMAND_TYPES`` заводит её журнал
+        шагов, если у строки его ещё нет: пустой журнал у RUNNING-строки значит
+        «ещё ничего не ушло», а журнал, который строка уже держит, захват не трогает.
         """
         assert self._database is not None, (
             "TelegramCommandsRepository.claim_next_command requires a Database reference"
@@ -436,6 +498,11 @@ class TelegramCommandsRepository:
                     TelegramCommandStatus.PENDING.value,
                 ),
             )
+            if row["command_type"] in STEP_JOURNALED_COMMAND_TYPES:
+                # The run follows the contract: an empty journal says nothing has left.
+                # A journal the row already holds stays — a step that left without an
+                # answer must survive the claim to be refused by the handler.
+                await self._write_journal(conn, row["id"], Journal(), keep=True)
             claimed_id = row["id"]
         return await self.get_command(claimed_id) if claimed_id is not None else None
 
@@ -456,6 +523,9 @@ class TelegramCommandsRepository:
         чтобы ретрай показывал свежий запуск, а не прерванную попытку. `result_payload`
         и `finished_at` пишутся через COALESCE — терминальный апдейт без свежего payload
         сохраняет прежнюю диагностику, а не затирает её в NULL (audit #835/15).
+
+        Чистый конец (без ошибки) уносит журнал шагов той же транзакцией; строка,
+        окончившаяся с ошибкой, держит его как запись о том, что подтверждено (#2141).
         """
         assert self._database is not None, (
             "TelegramCommandsRepository.update_command requires a Database reference"
@@ -507,7 +577,10 @@ class TelegramCommandsRepository:
             sets.append("payload = ?")
             params.append(payload_json)
         params.append(command_id)
-        await self._database.execute_write(
-            f"UPDATE telegram_commands SET {', '.join(sets)} WHERE id = ?",
-            tuple(params),
-        )
+        sql = f"UPDATE telegram_commands SET {', '.join(sets)} WHERE id = ?"
+        if status in _TERMINAL and not error:
+            async with self._database.transaction() as conn:
+                await conn.execute(sql, tuple(params))
+                await self._write_journal(conn, command_id, None)
+            return
+        await self._database.execute_write(sql, tuple(params))

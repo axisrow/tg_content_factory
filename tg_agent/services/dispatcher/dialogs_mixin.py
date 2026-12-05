@@ -28,6 +28,7 @@ from tg_agent.services.dispatcher._constants import (
     REACTION_MIN_INTERVAL_SETTING,
 )
 from tg_agent.services.dispatcher._errors import TelegramCommandRetryLaterError
+from tg_agent.services.step_journal import StepJournal, leaving
 from tg_agent.services.telegram_actions import TelegramActionService
 from tg_agent.settings_utils import parse_float_setting
 from tg_agent.telegram.reactions import normalize_outgoing_reaction_emoji
@@ -112,13 +113,16 @@ class DialogsCommandsMixin(_Base):
         result = await TelegramActionService(self._pool).delete_dialogs(phone=phone, dialogs=dialogs)
         return {"deleted": result.success_count, "failed": result.failed_count}
 
-    async def _handle_dialogs_send(self, payload: dict[str, Any]) -> dict[str, Any]:
+    async def _handle_dialogs_send(
+        self, payload: dict[str, Any], steps: StepJournal | None = None
+    ) -> dict[str, Any]:
         result = await TelegramActionService(self._pool, db=self._db).send_message(
             phone=str(payload["phone"]),
             recipient=payload["recipient"],
             text=payload["text"],
             silent=bool(payload.get("silent", False)),
             source="dialogs_queue",
+            before_send=leaving(steps, "send"),
         )
         return {"phone": result.phone, "message_id": result.message_id}
 
@@ -166,13 +170,16 @@ class DialogsCommandsMixin(_Base):
         )
         return {"phone": result.phone, "deleted": result.count}
 
-    async def _handle_dialogs_forward_messages(self, payload: dict[str, Any]) -> dict[str, Any]:
+    async def _handle_dialogs_forward_messages(
+        self, payload: dict[str, Any], steps: StepJournal | None = None
+    ) -> dict[str, Any]:
         result = await TelegramActionService(self._pool, db=self._db).forward_messages(
             phone=str(payload["phone"]),
             from_chat=payload["from_chat"],
             to_chat=payload["to_chat"],
             message_ids=[int(value) for value in payload["message_ids"]],
             source="dialogs_queue_forward",
+            before_send=leaving(steps, "forward"),
         )
         return {"phone": result.phone, "forwarded": result.count}
 
@@ -523,12 +530,15 @@ class DialogsCommandsMixin(_Base):
         )
         return {"phone": result.phone}
 
-    async def _handle_dialogs_create_channel(self, payload: dict[str, Any]) -> dict[str, Any]:
+    async def _handle_dialogs_create_channel(
+        self, payload: dict[str, Any], steps: StepJournal | None = None
+    ) -> dict[str, Any]:
         result = await TelegramActionService(self._pool).create_channel(
             phone=str(payload["phone"]),
             title=str(payload["title"]).strip(),
             about=str(payload.get("about", "")).strip(),
             username=str(payload.get("username", "")).strip(),
+            before_send=leaving(steps, "create_channel"),
         )
         return {
             "phone": result.phone,
