@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import enum
 import json
 import logging
 import re
 from collections import defaultdict
 from dataclasses import dataclass
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, TypeVar
 
 from tg_agent.agent.prompt_template import PromptTemplateError, validate_prompt_template
 from tg_agent.database import Database
@@ -149,6 +150,21 @@ class PipelineValidationError(ValueError):
     """Raised when pipeline configuration is invalid."""
 
 
+class _Unset(enum.Enum):
+    """An argument the caller left out: the field keeps its stored value."""
+
+    TOKEN = 0
+
+
+_UNSET = _Unset.TOKEN
+_T = TypeVar("_T")
+
+
+def _or_stored(passed: _T | _Unset, stored: _T) -> _T:
+    """The value that was passed; the stored one when the argument was left out."""
+    return stored if passed is _UNSET else passed
+
+
 class PipelineService:
     def __init__(self, bundle: PipelineBundle | Database):
         if isinstance(bundle, Database):
@@ -236,21 +252,43 @@ class PipelineService:
         prompt_template: str,
         source_channel_ids: list[int],
         target_refs: list[PipelineTargetRef],
-        llm_model: str | None = None,
-        image_model: str | None = None,
-        publish_mode: PipelinePublishMode | str = PipelinePublishMode.MODERATED,
-        generation_backend: PipelineGenerationBackend | str = PipelineGenerationBackend.CHAIN,
-        generate_interval_minutes: int = 60,
-        is_active: bool = True,
+        llm_model: str | None | _Unset = _UNSET,
+        image_model: str | None | _Unset = _UNSET,
+        publish_mode: PipelinePublishMode | str | _Unset = _UNSET,
+        generation_backend: PipelineGenerationBackend | str | _Unset = _UNSET,
+        generate_interval_minutes: int | _Unset = _UNSET,
+        is_active: bool | _Unset = _UNSET,
         react_emoji: str | None = None,
         filter_config: dict | None = None,
         dag_source_channel_ids: list[int] | None = None,
         dag_target_refs: list[PipelineTargetRef] | None = None,
-        account_phone: str | None = None,
-        ab_num_variants: int = 1,
-        ab_auto_select: bool = False,
+        account_phone: str | None | _Unset = _UNSET,
+        publish_times: str | None | _Unset = _UNSET,
+        ab_num_variants: int | _Unset = _UNSET,
+        ab_auto_select: bool | _Unset = _UNSET,
     ) -> bool:
+        """Change the fields the arguments name; every other field keeps its stored value.
+
+        Returns ``False`` when there is no pipeline with this id.
+        """
         existing = await self.get(pipeline_id)
+        # The arguments patch the stored row: one left out is not a change and keeps the
+        # stored value. Each of these used to default to a reset value, so a caller
+        # without an option for the field wrote that value back — a rename cleared the
+        # account and the publish times (#2109). A missing pipeline keeps nothing: the
+        # defaults stand in for its row, and the update answers False below, as it did.
+        base = existing or ContentPipeline(name=name, generate_interval_minutes=60, ab_num_variants=1)
+        llm_model = _or_stored(llm_model, base.llm_model)
+        image_model = _or_stored(image_model, base.image_model)
+        publish_mode = _or_stored(publish_mode, base.publish_mode)
+        generation_backend = _or_stored(generation_backend, base.generation_backend)
+        generate_interval_minutes = _or_stored(generate_interval_minutes, base.generate_interval_minutes)
+        is_active = _or_stored(is_active, base.is_active)
+        account_phone = _or_stored(account_phone, base.account_phone)
+        publish_times = _or_stored(publish_times, base.publish_times)
+        ab_num_variants = _or_stored(ab_num_variants, base.ab_num_variants)
+        ab_auto_select = _or_stored(ab_auto_select, base.ab_auto_select)
+
         existing_pipeline_json = existing.pipeline_json if existing else None
         is_dag = existing_pipeline_json is not None
 
@@ -324,7 +362,7 @@ class PipelineService:
                 for node in updated_graph.nodes:
                     if node.type == PipelineNodeType.FILTER:
                         node.config = normalized_filter
-        pipeline = pipeline.model_copy(update={"pipeline_json": updated_graph})
+        pipeline = pipeline.model_copy(update={"pipeline_json": updated_graph, "publish_times": publish_times})
 
         # The graph is authoritative for DAGs. Keep the sidecar relations used
         # by moderation/publication and list/show in sync with its runtime refs.
