@@ -6,14 +6,21 @@ from __future__ import annotations
 
 import asyncio
 from types import SimpleNamespace
+from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from tests.helpers import wait_until
+from tg_agent.collection_queue import CollectionQueue
 from tg_agent.database import Database
 from tg_agent.database.repositories.accounts import AccountSessionDecryptError
-from tg_agent.models import TelegramCommand, TelegramCommandStatus
+from tg_agent.models import Channel, CollectionTaskStatus, TelegramCommand, TelegramCommandStatus
+from tg_agent.runtime import bootstrap
 from tg_agent.runtime.bootstrap import _log_task_exception, start_container, stop_container
+
+if TYPE_CHECKING:
+    from tg_agent.telegram.collector import Collector
 
 
 def _make_container(db: Database) -> MagicMock:
@@ -339,6 +346,132 @@ async def test_start_container_empty_pool_skips_collection_requeue_and_schedules
         for task in list(container.bg_tasks):
             task.cancel()
         await asyncio.gather(*container.bg_tasks, return_exceptions=True)
+        await db.close()
+
+
+# ---------------------------------------------------------------------------
+# The stored queue pause at startup (#2031)
+# ---------------------------------------------------------------------------
+
+
+class _PoolStand:
+    """No client until the account is granted again; the next initialize() connects it."""
+
+    def __init__(self) -> None:
+        self.clients: dict[str, object] = {}
+        self.granted = False
+
+    async def initialize(self) -> None:
+        if self.granted:
+            self.clients["+70000000001"] = object()
+
+
+class _CollectorStand:
+    """Answers the queue the way the collector does: no connected client, no collection."""
+
+    def __init__(self, pool: _PoolStand) -> None:
+        self._pool = pool
+        self.calls: list[int] = []
+
+    async def get_collection_availability(self):
+        state = "available" if self._pool.clients else "no_connected_active"
+        return SimpleNamespace(state=state, retry_after_sec=None, next_available_at_utc=None)
+
+    async def collect_single_channel(
+        self, channel, *, full=False, progress_callback=None, force=False, cancel_event=None
+    ):
+        self.calls.append(channel.channel_id)
+        return 0
+
+    async def cancel(self):
+        return None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("client_at_startup", [True, False], ids=["client-at-startup", "client-after-retry"])
+async def test_saved_queue_pause_holds_pending_tasks_however_the_pool_comes_up(
+    tmp_path, monkeypatch, client_at_startup
+):
+    """#2031: the stored queue pause is applied at startup whether or not a client is
+    connected yet. A worker started without its account restored nothing, and the
+    client the pool retry brought up ran the task that had waited through it."""
+    db = Database(str(tmp_path / "test.db"))
+    await db.initialize()
+    await db.set_setting("collection_queue_paused", "1")
+    channel_id = -1001234
+    await db.add_channel(Channel(channel_id=channel_id, title="t", is_active=True))
+    task_id = await db.repos.tasks.create_collection_task_if_not_active(
+        channel_id, "t", channel_username=None, payload=None
+    )
+    assert task_id is not None
+    # The retry waits a minute and the pull loop three seconds; both tick at once here.
+    monkeypatch.setattr(bootstrap, "_POOL_RETRY_INTERVAL_SEC", 0.05)
+    monkeypatch.setattr(CollectionQueue, "DB_PULL_INTERVAL_SEC", 0.02)
+    pool = _PoolStand()
+    pool.granted = client_at_startup
+    collector = _CollectorStand(pool)
+    queue = CollectionQueue(cast("Collector", collector), db)
+    container = _make_container(db)
+    container.auth.is_configured = True
+    container.pool = pool
+    container.collection_queue = queue
+    container.bg_tasks = set()
+    container.scheduler = AsyncMock()
+
+    try:
+        await start_container(container)
+        if not client_at_startup:
+            pool.granted = True  # the account is back — the pool retry connects it
+            retry = next(t for t in container.bg_tasks if t.get_name() == "telegram_pool_reconnect_retry")
+            await asyncio.wait_for(retry, timeout=5)
+        assert pool.clients
+
+        # The pull loop keeps meeting the PENDING row; the pause keeps holding it.
+        await asyncio.sleep(0.2)
+        assert collector.calls == []
+        task = await db.get_collection_task(task_id)
+        assert task is not None
+        assert task.status == CollectionTaskStatus.PENDING
+
+        # Control for the stand: the same pool runs the task once resumed.
+        queue.resume()
+        await wait_until(lambda: bool(collector.calls), timeout=5, interval=0.02)
+        assert collector.calls == [channel_id]
+    finally:
+        await queue.shutdown()
+        await bootstrap._cancel_bg_tasks(container.bg_tasks)
+        await db.close()
+
+
+@pytest.mark.anyio
+async def test_start_container_restores_saved_queue_pause_before_the_startup_ingest(tmp_path):
+    """The restore comes first: behind the ingest, a PENDING row would be buffered and
+    taken by a worker ahead of the pause (#2031)."""
+    db = Database(str(tmp_path / "test.db"))
+    await db.initialize()
+    await db.set_setting("collection_queue_paused", "1")
+    order: list[str] = []
+
+    async def _requeue():
+        order.append("requeue")
+        return 0
+
+    container = _make_container(db)
+    container.auth.is_configured = True
+    container.pool.clients = {"connected": object()}
+    container.pool.initialize = AsyncMock()
+    container.pool.warm_all_dialogs = AsyncMock()
+    container.collection_queue = SimpleNamespace(
+        pause=lambda: order.append("pause"),
+        requeue_startup_tasks=_requeue,
+        start_db_pull=lambda: None,
+    )
+    container.scheduler = AsyncMock()
+
+    try:
+        await start_container(container)
+        assert order == ["pause", "requeue"]
+    finally:
         await db.close()
 
 
