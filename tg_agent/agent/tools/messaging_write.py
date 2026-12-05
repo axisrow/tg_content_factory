@@ -164,12 +164,15 @@ def register_message_write_tools(ctx: Any, client_pool: Any) -> list[Any]:
         if gate:
             return gate
         try:
-            await TelegramActionService(client_pool).edit_message(
+            result = await TelegramActionService(client_pool).edit_message(
                 phone=phone,
                 chat_id=chat_id,
                 message_id=int(message_id),
                 text=text,
             )
+            # #2116: an edit that had nothing to change says so instead of "edited".
+            if result.note:
+                return _text_response(f"Сообщение #{message_id}: {result.note}.")
             return _text_response(f"Сообщение #{message_id} отредактировано.")
         except TelegramActionClientUnavailableError:
             return _text_response(f"Клиент для {phone} не найден или flood-wait активен.")

@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
+from telethon.errors import MessageNotModifiedError
 from telethon_floodgate import (
     HandledFloodWaitError,
     TelegramRpcDeferredError,
@@ -96,9 +97,17 @@ class TelegramActionPathEscapeError(TelegramActionError):
     """Raised when a media download returns a path outside the requested directory."""
 
 
+# The outcome of an edit that had nothing to change (#2116): the message already
+# carried the requested content, so nothing was sent and the goal is reached.
+EDIT_ALREADY_APPLIED_NOTE = "already applied — nothing to change"
+
+
 @dataclass(frozen=True)
 class TelegramActionResult:
     phone: str
+    # Set when the action succeeded by having nothing to do — for the caller to
+    # show or store. None for an action that went out.
+    note: str | None = None
 
 
 @dataclass(frozen=True)
@@ -688,7 +697,16 @@ class TelegramActionService:
     ) -> TelegramActionResult:
         async with self._client(phone=phone, native=True) as (client, acquired_phone):
             entity = await self._resolve_entity(client, phone=acquired_phone, identifier=chat_id)
-            await client.edit_message(entity, int(message_id), text, link_preview=link_preview)
+            try:
+                await client.edit_message(entity, int(message_id), text, link_preview=link_preview)
+            except MessageNotModifiedError:
+                # #2116: Telegram's own verdict that the message already carries this
+                # content — text, formatting and preview alike, which no local
+                # comparison of the text would tell. The goal of the edit is reached,
+                # so it is a success that says nothing was sent. A deferred command
+                # used to end ``failed`` here when its text reached the message while
+                # it waited; every other refusal stays an error.
+                return TelegramActionResult(phone=acquired_phone, note=EDIT_ALREADY_APPLIED_NOTE)
             return TelegramActionResult(phone=acquired_phone)
 
     async def edit_message_media(

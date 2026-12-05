@@ -138,7 +138,10 @@ class DialogsCommandsMixin(_Base):
             message_id=int(payload["message_id"]),
             text=payload["text"],
         )
-        return {"phone": result.phone}
+        # #2116: an edit that had nothing to change (the message already carried the
+        # text when a deferred command ran) is ``succeeded`` — and the row says why,
+        # in the key the queue status reads (``dialogs queue status``, the agent tool).
+        return {"phone": result.phone} | ({"detail": result.note} if result.note else {})
 
     async def _handle_dialogs_draft_save(self, payload: dict[str, Any]) -> dict[str, Any]:
         result = await TelegramActionService(self._pool).save_draft(
