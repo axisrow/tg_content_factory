@@ -821,6 +821,12 @@ title is headed by its username or its id (#2041). `Channel <id> not found`
 (exit 1) is only for an id the store has no row for; the agent tool
 `get_channel_analytics` decides the same way.
 
+`analytics trending-emojis [--days N] [--limit N]` — the most-used reactions of
+the window (default 7 days) over the channels that are not excluded from
+analytics: a channel with `is_filtered=1` stays out of the top, as it does in
+`top`, `content-types` and `hourly` (#2035). The agent tool
+`get_trending_emojis` reads the same rows. DB-only.
+
 `analytics usefulness` — content rating per channel, «полезное vs вода»
 (scenario 4): deterministic heuristics over each channel's last 200 posts —
 `water_score` (stamp/filler density, Ильяхов «Пиши, сокращай»), authorship

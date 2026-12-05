@@ -258,8 +258,11 @@ class TrendService:
             return []
 
         vectorizer = TfidfVectorizer(
-            analyzer=self._identity_analyzer,
-            token_pattern=None,
+            # sklearn's __init__ is unannotated, so pyright types both parameters
+            # by their defaults (a str). A callable analyzer without a token
+            # pattern is the documented combination.
+            analyzer=self._identity_analyzer,  # pyright: ignore[reportArgumentType]
+            token_pattern=None,  # pyright: ignore[reportArgumentType]
             max_df=0.85,
             min_df=2,
         )
@@ -276,7 +279,9 @@ class TrendService:
             return []
 
         feature_names = vectorizer.get_feature_names_out()
-        scores = tfidf_matrix.sum(axis=0).A1
+        # sklearn's stubs give the fitted matrix a union of tuple types; at runtime
+        # the column sums are a numpy matrix, and A1 is their flat array.
+        scores = tfidf_matrix.sum(axis=0).A1  # pyright: ignore[reportAttributeAccessIssue]
         mention_counts: Counter[str] = Counter()
 
         for tokens in tokenized_texts:
@@ -285,7 +290,7 @@ class TrendService:
         top_indices = scores.argsort()[::-1]
         topics: list[TrendingTopic] = []
         for index in top_indices:
-            keyword = feature_names[index]
+            keyword = str(feature_names[index])
             topics.append(TrendingTopic(keyword=keyword, count=mention_counts[keyword]))
             if len(topics) >= limit:
                 break
@@ -347,17 +352,27 @@ class TrendService:
         ]
 
     async def get_trending_emojis(self, days: int = 7, limit: int = 15) -> list[TrendingEmoji]:
-        """Return most-used reaction emojis from the last N days."""
+        """Return most-used reaction emojis from the last N days.
+
+        A channel excluded from analytics (``channels.is_filtered``) stays out of
+        the top, as it does in the other analytics reports (#2035).
+        """
         # Filter on the reaction's own date (denormalized from the parent message,
         # #760) so the period predicate is index-served by idx_message_reactions_date_emoji
         # instead of joining every reaction against messages — that JOIN took ~3m43s
         # on a 6.8M-row table; this resolves in milliseconds.
+        # The exclusion guard needs the channel row: this joins `channels` (small,
+        # one probe per reaction of the window), never `messages`. A LEFT JOIN keeps
+        # the reactions the outer table, and a channel the store has no row for
+        # counts — as in the other reports.
         rows = await self._db.execute_fetchall(
             """
-            SELECT emoji, SUM(count) AS total
-            FROM message_reactions
-            WHERE date >= strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now', ?)
-            GROUP BY emoji
+            SELECT mr.emoji, SUM(mr.count) AS total
+            FROM message_reactions mr
+            LEFT JOIN channels c ON c.channel_id = mr.channel_id
+            WHERE mr.date >= strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now', ?)
+              AND (c.is_filtered IS NULL OR c.is_filtered = 0)
+            GROUP BY mr.emoji
             ORDER BY total DESC
             LIMIT ?
             """,
