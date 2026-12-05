@@ -1467,7 +1467,7 @@ async def test_retry_pass_flaky_then_success_completes(tmp_path, monkeypatch):
         assert collector.calls.count(channel.channel_id) == 2
         assert task_id not in queue._retry_pass
         task = await _get_task(db, task_id)
-        assert "Retry pass 2/3" in (task.note or "")
+        assert task.note is None  # the retry's deferral is closed on the finished task (#2017)
     finally:
         if queue is not None:
             await queue.shutdown()
