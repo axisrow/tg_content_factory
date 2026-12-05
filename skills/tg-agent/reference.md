@@ -86,7 +86,10 @@ filter analyze | apply | reset | precheck | suspects | toggle | flag | purge | p
   text argument reads it — `@name`, `name` without `@`, a `t.me/` link, an id — and a `#`
   line is a comment. Any other line (a csv row, prose) and a spreadsheet are scanned for the
   unambiguous forms only — `t.me` links, `@usernames`, `-100…` ids — so a bare word next to
-  a title or a header is not guessed as a username (#2039).
+  a title or a header is not guessed as a username (#2039). A `.csv` opens with the row that
+  names its column: when that row holds no identifier, it is not read as a channel, though it
+  has the shape of a bare username (#2106). A csv whose first row is an identifier has no
+  header and imports in full; a list of bare names without a header is a `.txt` file.
 - `channel refresh-card <id|@username>` / `channel refresh-card --all` — refresh ALL open
   channel metadata from Telegram by the stable numeric ID: title, username, channel type,
   about, linked chat, comments flag (+ created_at backfill when empty). Legacy basic groups

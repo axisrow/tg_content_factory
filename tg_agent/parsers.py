@@ -103,6 +103,16 @@ def extract_identifiers(text: str) -> list[str]:
     return _IDENTIFIER_RE.findall(text)
 
 
+def _is_header_row(value: str) -> bool:
+    """``True`` for a row that names a column instead of holding an identifier.
+
+    A header is a word, which has the shape of a bare username. A row that is an
+    identifier — a ``t.me/`` link, an ``@username``, an id — is a channel, also
+    when it comes first in a csv without a header.
+    """
+    return not extract_identifiers(value) and not value.lstrip("-").isdigit()
+
+
 def parse_file(content: bytes, filename: str = "") -> list[str]:
     """Universal file parser: extract Telegram identifiers from any file bytes.
 
@@ -116,6 +126,10 @@ def parse_file(content: bytes, filename: str = "") -> list[str]:
     A ``#`` line is a comment, as for the text argument. Any other line — a
     csv row, prose — keeps the scan, where a bare word is never guessed: next
     to a title or a header it is far more often one.
+
+    The first row of a ``.csv`` is a header when it holds no identifier
+    (#2106): in a single-column csv it stands alone on its line, like a bare
+    username in a list. Only the file's name tells that csv from a list.
     """
     # Detect xlsx by magic bytes
     if content[:4] == b"PK\x03\x04":
@@ -139,11 +153,14 @@ def parse_file(content: bytes, filename: str = "") -> list[str]:
         text = content.decode("latin-1")
 
     identifiers: list[str] = []
-    for line in text.splitlines():
+    is_csv = filename.lower().endswith(".csv")
+    for index, line in enumerate(text.splitlines()):
         if line.strip().startswith("#"):
             continue
         values = parse_identifiers(line)
         if len(values) == 1 and len(values[0].split()) == 1:
+            if index == 0 and is_csv and _is_header_row(values[0]):
+                continue
             identifiers.append(values[0])
         else:
             identifiers.extend(extract_identifiers(line))
