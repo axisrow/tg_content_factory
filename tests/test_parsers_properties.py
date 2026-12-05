@@ -46,6 +46,17 @@ def test_parse_file_reads_a_list_like_the_text_argument(lines: list[str]):
     assert parse_file(text.encode(), "channels.txt") == parse_identifiers(text)
 
 
+@given(_USERNAME, st.lists(_LIST_LINES, min_size=1, max_size=40))
+def test_parse_file_reads_a_csv_with_a_header_like_the_rows_are_the_text_argument(
+    header: str, lines: list[str]
+):
+    """#2106: a csv opens with the row naming its column. Whatever it looks like —
+    a bare username included — it is not read as one; the rows below it read like
+    the text argument."""
+    text = "\n".join(lines)
+    assert parse_file(f"{header}\n{text}".encode(), "list.csv") == parse_identifiers(text)
+
+
 @given(_USERNAME, st.sampled_from(["", " ", "\t", "\n"]))
 def test_normalize_identifier_is_case_insensitive_and_trims(username: str, padding: str):
     value, kind = normalize_identifier(f"{padding}@{username}{padding}")

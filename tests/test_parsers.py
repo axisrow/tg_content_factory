@@ -326,6 +326,37 @@ class TestParseFile:
         content = b"Visit https://t.me/channel1 for more\nAlso see t.me/another_one here"
         assert parse_file(content, "notes.txt") == ["https://t.me/channel1", "t.me/another_one"]
 
+    # #2106: a csv opens with the row naming its column. In a single-column csv
+    # that row stands alone on its line, exactly like a bare username in a list.
+    @pytest.mark.parametrize("filename", ["channels.csv", "channels.CSV"])
+    def test_single_column_csv_header_is_not_an_identifier(self, filename):
+        content = b"username\n@chan_one\n@chan_two"
+        assert parse_file(content, filename) == ["@chan_one", "@chan_two"]
+
+    def test_csv_header_is_skipped_over_bare_usernames(self):
+        content = b"delay_RAG\nchan_one\nchan_two"
+        assert parse_file(content, "channels.csv") == ["chan_one", "chan_two"]
+
+    def test_csv_header_that_is_no_channel_is_skipped(self):
+        content = "Канал\n@chan_one\n@chan_two".encode()
+        assert parse_file(content, "channels.csv") == ["@chan_one", "@chan_two"]
+
+    def test_the_name_tells_a_csv_from_a_list(self):
+        content = b"username\n@chan_one\n@chan_two"
+        assert parse_file(content, "channels.txt") == ["username", "@chan_one", "@chan_two"]
+
+    def test_txt_list_keeps_a_bare_first_line(self):
+        content = b"chan_one\n@chan_two"
+        assert parse_file(content, "channels.txt") == ["chan_one", "@chan_two"]
+
+    @pytest.mark.parametrize(
+        "first",
+        ["@chan_one", "https://t.me/chan_one", "t.me/+AbCdEf123", "-1001234567890", "123456789"],
+    )
+    def test_headerless_csv_keeps_its_first_channel(self, first):
+        content = f"{first}\n@chan_two".encode()
+        assert parse_file(content, "channels.csv") == [first, "@chan_two"]
+
 
 class TestDeduplicateIdentifiers:
     def test_case_insensitive(self):

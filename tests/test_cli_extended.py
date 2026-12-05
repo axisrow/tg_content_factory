@@ -329,6 +329,57 @@ class TestCLIChannelExtended:
         _ensure_db_open(db)
         assert {ch.channel_id for ch in asyncio.run(db.get_channels())} == {10, 20}
 
+    def test_import_from_csv_does_not_take_the_header_for_a_channel(
+        self, cli_env_with_mock_pool, capsys, tmp_path
+    ):
+        """#2106: a single-column csv opens with the row naming its column. Like
+        Telegram, the resolver answers the header too — by its shape it is a
+        channel — and must never be asked for it."""
+        db, pool = cli_env_with_mock_pool
+        import_file = tmp_path / "channels.csv"
+        import_file.write_text("username\n@chan_one\n@chan_two")
+
+        asked: list[str] = []
+
+        async def resolve(identifier: str):
+            asked.append(identifier)
+            return _chan(100 + len(asked), f"Chan {len(asked)}", identifier.lstrip("@"))
+
+        pool.resolve_channel.side_effect = resolve
+        from tg_agent.cli.commands.channel import run
+
+        run(_ns(channel_action="import", source=str(import_file)))
+        out = capsys.readouterr().out
+        assert asked == ["@chan_one", "@chan_two"]
+        assert "Total: 2, Added: 2, Skipped: 0, Failed: 0" in out
+
+        _ensure_db_open(db)
+        assert {ch.channel_id for ch in asyncio.run(db.get_channels())} == {101, 102}
+
+    def test_import_from_csv_header_does_not_fail_the_command(
+        self, cli_env_with_mock_pool, capsys, tmp_path
+    ):
+        """A header that is no channel at all is not a failed identifier: the two
+        rows of the file are imported and the command exits 0."""
+        db, pool = cli_env_with_mock_pool
+        import_file = tmp_path / "channels.csv"
+        import_file.write_text("Канал\n@chan_one\n@chan_two")
+
+        channels = {
+            "@chan_one": _chan(10, "C1", "chan_one"),
+            "@chan_two": _chan(20, "C2", "chan_two"),
+        }
+        pool.resolve_channel.side_effect = lambda identifier: channels.get(identifier)
+        from tg_agent.cli.commands.channel import run
+
+        run(_ns(channel_action="import", source=str(import_file)))
+        out = capsys.readouterr().out
+        assert "FAIL" not in out
+        assert "Total: 2, Added: 2, Skipped: 0, Failed: 0" in out
+
+        _ensure_db_open(db)
+        assert {ch.channel_id for ch in asyncio.run(db.get_channels())} == {10, 20}
+
     def test_import_no_client_error(self, cli_env_with_mock_pool, capsys):
         db, pool = cli_env_with_mock_pool
         pool.resolve_channel.side_effect = RuntimeError("no_client")
