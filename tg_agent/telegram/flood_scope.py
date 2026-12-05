@@ -51,14 +51,17 @@ COLLECTION_ALLOWED_FAMILIES = LOOKUP_FAMILIES
 OWN_DIALOGS_FAMILIES = frozenset({"history"})
 
 # The Premium search's own pause family (#2053). The row gates one pick —
-# ``get_premium_client`` — and nothing else, so the general account pick
-# ignores it. That is all the row does. On a client the pool owns, the RPC
-# guard also reports the same FloodWait account-wide, because
-# telethon-floodgate lists neither premium search RPC as read-only (#2101):
-# there the whole account pauses regardless. The row's isolation is the whole
-# effect only where no owned guard sees the request — a transport double; in a
-# live deployment the session owner's client always carries the guard.
+# ``get_premium_client`` — and the general account pick ignores it. Its only
+# other reader is the owned guard, which holds the account's search RPCs back
+# by the same row (``_prepare`` / ``_peek_state``, #2101).
 PREMIUM_SEARCH_FAMILY = "premium_search"
+
+# The RPC constructors of the Premium search. telethon-floodgate lists neither
+# as read-only, so ``OwnedRpcGuard`` scopes their FloodWait to
+# ``PREMIUM_SEARCH_FAMILY`` itself (#2101). Left to the library's verdict, the
+# guard read a search's FloodWait as a write-family one and paused the whole
+# account — the general pick, collection and publishing.
+PREMIUM_SEARCH_RPCS = frozenset({"SearchPostsRequest", "CheckSearchPostsFloodRequest"})
 
 
 def resolve_operation_family(

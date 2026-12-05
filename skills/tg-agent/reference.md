@@ -468,13 +468,16 @@ search-query list | get | add | edit | delete | toggle | run | stats
   `--mode telegram` is stored per account (family `premium_search`) and every
   later run honours it until the deadline, a restarted daemon and a new CLI
   run included. Outside gateway mode `account flood-status` lists that row
-  and `account flood-clear` clears it. A project behind a gateway keeps the
-  row in its own database: in gateway mode both commands act on the gateway's
-  timers, so there the row is not listed and ends with its deadline. The row
-  pauses the Premium lease only (the search and the Premium lease pick of
-  `dialogs transcribe`); on an account whose client the pool owns the RPC
-  guard also reports the same FloodWait account-wide, and the whole account
-  pauses until the same deadline (#2101).
+  and `account flood-clear` clears it. Behind a gateway the row exists twice:
+  the project keeps its own copy, and the gateway's RPC guard writes another
+  (#2101). In gateway mode both commands act on the gateway copy only — it is
+  listed, and `account flood-clear` reports it as cleared — while the project
+  copy, the one that pauses the Premium pick, is neither listed nor cleared
+  and ends with its deadline: a cleared `premium_search` there does not lift
+  the pause. The row pauses the Premium lease pick only (the search and the
+  Premium pick of `dialogs transcribe`); the account's other work —
+  collection, publishing, general picks — goes on. That holds on a client
+  the pool owns too: its RPC guard reports the FloodWait as this family.
 
 ## dialogs — real actions in real chats
 
