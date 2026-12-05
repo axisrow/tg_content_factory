@@ -1154,6 +1154,43 @@ async def test_a_second_run_of_a_job_leaves_the_files_the_first_run_is_sending(
 
 
 @pytest.mark.anyio
+async def test_a_worker_start_leaves_a_live_manual_run_its_claim(db, tmp_path, real_pool_harness_factory):
+    """#2114: the daemon restarts while a manual `run-due` is inside its send. The
+    start freed the claim of the live run, the worker's tick took the file and
+    sent it, and the manual run sent it again."""
+    photo = tmp_path / "folder" / "one.jpg"
+    _photos(photo.parent, "one.jpg")
+    sending, release = asyncio.Event(), asyncio.Event()
+    asked: list[str] = []
+
+    async def _send_file(entity, file, **kwargs):
+        asked.append(str(file))
+        if len(asked) == 1:
+            sending.set()
+            await release.wait()
+        return SimpleNamespace(id=500 + len(asked))
+
+    auto = await _auto_service(real_pool_harness_factory, db, _send_file)
+    job_id = await _job(auto, photo.parent)
+    manual = asyncio.create_task(auto.run_job(job_id))
+    await _reached(manual, sending)
+    # In the field the daemon is another process over the same store.
+    worker = PhotoAutoUploadService(auto._bundle, auto._publish)
+    try:
+        assert await PhotoTaskService(auto._bundle, auto._publish).recover_running() == 0
+        assert await _ledger(db, job_id) == [(str(photo), False)]  # the live run still holds the file
+        assert await worker.run_job(job_id) == 0
+        release.set()
+        assert await manual == 1
+    finally:
+        release.set()
+        await asyncio.gather(manual, return_exceptions=True)
+
+    assert asked == [str(photo)]
+    assert await _ledger(db, job_id) == [(str(photo), True)]
+
+
+@pytest.mark.anyio
 async def test_a_cancelled_run_frees_the_files_it_did_not_send(db, tmp_path, real_pool_harness_factory):
     """#2046: a run cancelled mid-send (the worker stopping) frees what it
     claimed and did not send — as a failed run does — for the next run."""
@@ -1200,6 +1237,11 @@ async def test_worker_start_frees_the_files_a_dead_run_claimed(db, tmp_path):
     assert await repo.claim_auto_files(job_id, [claimed]) == []  # taken: the second run gets nothing
     assert await repo.has_sent_auto_file(job_id, claimed) is True  # …and does not send it
 
+    # The run that claimed it is gone: its pid now belongs to a process started at another time.
+    await db.execute_write(
+        "UPDATE photo_auto_upload_files SET claim_start_identity = ? WHERE job_id = ? AND file_path = ?",
+        ("Fri Nov 20 21:58:19 2026", job_id, claimed),
+    )
     assert await PhotoTaskService(PhotoLoaderBundle.from_database(db), MagicMock()).recover_running() == 0
 
     assert [path for path, _sent in await _ledger(db, job_id)] == [sent]
