@@ -400,10 +400,15 @@ class CollectionTasksRepository:
         note: str | None = None,
         run_after: datetime | None = None,
         result_payload: dict[str, Any] | None = None,
+        close_deferral: bool = False,
     ) -> int:
         """Update a task's status (and optional fields). Returns affected rowcount,
         so callers can tell a real update apart from a no-op (missing id, or a
-        CANCELLED row protected by the guard below)."""
+        CANCELLED row protected by the guard below).
+
+        ``close_deferral`` also closes what a deferral left open (#2017): the
+        stored ``run_after`` is cleared and the note becomes ``note``, or none.
+        """
         assert self._database is not None, (
             "CollectionTasksRepository.update_collection_task requires a Database reference"
         )
@@ -428,9 +433,11 @@ class CollectionTasksRepository:
         if error is not None:
             sets.append("error = ?")
             params.append(error)
-        if note is not None:
+        if note is not None or close_deferral:
             sets.append("note = ?")
             params.append(note)
+        if close_deferral:
+            sets.append("run_after = NULL")
         if run_after is not None:
             sets.append("run_after = ?")
             params.append(run_after.astimezone(timezone.utc).isoformat())
@@ -457,11 +464,13 @@ class CollectionTasksRepository:
         *,
         run_after: datetime,
         note: str | None = None,
-        messages_collected: int = 0,
+        messages_collected: int | None = None,
         payload: dict[str, Any] | None = None,
     ) -> None:
         """Вернуть задачу в PENDING с новым ``run_after`` (отложить и сбросить отметки выполнения).
 
+        ``messages_collected`` — сколько задача сохранила; ``None`` оставляет записанное:
+        отложение не сбрасывает счётчик задачи, следующий проход прибавляет к нему (#2017).
         ``payload`` заменяет нагрузку задачи, когда продолжение должно идти иначе, чем первый запуск.
         Терминальный CANCELLED не трогается (#633).
         """
@@ -475,13 +484,14 @@ class CollectionTasksRepository:
             "completed_at = NULL",
             "last_progress_at = NULL",
             "error = NULL",
-            "messages_collected = ?",
         ]
         params: list[Any] = [
             CollectionTaskStatus.PENDING.value,
             run_after.astimezone(timezone.utc).isoformat(),
-            messages_collected,
         ]
+        if messages_collected is not None:
+            sets.append("messages_collected = ?")
+            params.append(messages_collected)
         if note is not None:
             sets.append("note = ?")
             params.append(note)

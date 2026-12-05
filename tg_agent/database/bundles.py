@@ -460,8 +460,12 @@ class ChannelBundle(_ChannelOps, _CollectionTaskCreateOps, _CollectionTaskReadOp
         error: str | None = None,
         note: str | None = None,
         run_after: datetime | None = None,
+        close_deferral: bool = False,
     ) -> None:
-        """Обновить статус задачи сбора и сопутствующие поля (счётчик, ошибка, заметка, run_after)."""
+        """Обновить статус задачи сбора и сопутствующие поля (счётчик, ошибка, заметка, run_after).
+
+        ``close_deferral`` закрывает и то, что оставила открытой отложка: ``run_after`` и заметку (#2017).
+        """
         await self.tasks.update_collection_task(
             task_id,
             status,
@@ -469,6 +473,7 @@ class ChannelBundle(_ChannelOps, _CollectionTaskCreateOps, _CollectionTaskReadOp
             error,
             note,
             run_after,
+            close_deferral=close_deferral,
         )
 
     async def reschedule_collection_task(
@@ -477,10 +482,10 @@ class ChannelBundle(_ChannelOps, _CollectionTaskCreateOps, _CollectionTaskReadOp
         *,
         run_after: datetime,
         note: str | None = None,
-        messages_collected: int = 0,
+        messages_collected: int | None = None,
         payload: dict[str, Any] | None = None,
     ) -> None:
-        """Перенести задачу сбора на `run_after` (например после FLOOD_WAIT)."""
+        """Перенести задачу сбора на `run_after` (например после FLOOD_WAIT); счётчик задачи остаётся."""
         await self.tasks.reschedule_collection_task(
             task_id,
             run_after=run_after,

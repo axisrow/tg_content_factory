@@ -1181,6 +1181,7 @@ class Database:
         error: str | None = None,
         note: str | None = None,
         run_after: datetime | None = None,
+        close_deferral: bool = False,
     ) -> None:
         self._require()
         assert self._tasks is not None, (
@@ -1193,6 +1194,7 @@ class Database:
             error,
             note,
             run_after,
+            close_deferral=close_deferral,
         )
 
     async def reschedule_collection_task(
@@ -1201,7 +1203,7 @@ class Database:
         *,
         run_after: datetime,
         note: str | None = None,
-        messages_collected: int = 0,
+        messages_collected: int | None = None,
         payload: dict[str, Any] | None = None,
     ) -> None:
         self._require()
