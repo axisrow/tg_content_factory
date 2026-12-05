@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import os
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
@@ -25,10 +26,24 @@ from tg_agent.models import (
 )
 from tg_agent.utils.datetime import parse_datetime
 from tg_agent.utils.json import safe_json_dumps, safe_json_loads_list
+from tg_agent.utils.process_identity import process_start_identity, same_start_identity
 
 
 def _json_loads_list(raw: str | None) -> list:
     return safe_json_loads_list(raw)
+
+
+def _start_identity(pid: int) -> str | None:
+    """Когда процесс ``pid`` стартовал; ``None`` — там, где спросить нечем (нет `ps`)."""
+    try:
+        return process_start_identity(pid)
+    except OSError:
+        return None
+
+
+def _holder_alive(pid: int | None, start_identity: str | None) -> bool:
+    """Жив ли процесс, взявший захват: ``pid`` занят процессом с тем же временем старта."""
+    return pid is not None and same_start_identity(start_identity, _start_identity(pid))
 
 
 if TYPE_CHECKING:
@@ -660,18 +675,22 @@ class PhotoLoaderRepository:
 
         Строка без ``sent_at`` — файл взят запуском, но ещё не отправлен: другой
         запуск того же задания (фоновый тик под ручным run-due) не получает его и
-        не шлёт повторно (#2046)."""
+        не шлёт повторно (#2046). Строка хранит и владельца захвата — pid и время
+        старта процесса, — по нему старт воркера отличает живой запуск от
+        завершившегося (#2114)."""
         if not file_paths:
             return []
         assert self._database is not None, (
             "PhotoLoaderRepository.claim_auto_files requires a Database reference"
         )
+        pid, started = os.getpid(), _start_identity(os.getpid())
         claimed: list[str] = []
         async with self._database.transaction() as conn:
             for file_path in file_paths:
                 cur = await conn.execute(
-                    "INSERT OR IGNORE INTO photo_auto_upload_files (job_id, file_path, sent_at) VALUES (?, ?, NULL)",
-                    (job_id, file_path),
+                    "INSERT OR IGNORE INTO photo_auto_upload_files "
+                    "(job_id, file_path, sent_at, claim_pid, claim_start_identity) VALUES (?, ?, NULL, ?, ?)",
+                    (job_id, file_path, pid, started),
                 )
                 if cur.rowcount:
                     claimed.append(file_path)
@@ -693,16 +712,29 @@ class PhotoLoaderRepository:
         )
 
     async def release_abandoned_auto_files(self) -> int:
-        """На старте воркера освободить файлы, взятые процессом, который не
-        дожил до конца отправки; вернуть число.
+        """На старте воркера освободить файлы, взятые процессом, которого уже нет; вернуть число.
 
         Захват переживает процесс, сделавший его, и больше никто его не
-        освобождает: без этого такие файлы никогда не были бы отправлены."""
+        освобождает: без этого такие файлы никогда не были бы отправлены. Живому
+        запуску — ручному `run-due` под рестартом демона — захват остаётся: иначе
+        тик воркера отправлял тот же файл второй раз (#2114). Строка без
+        владельца — захват старой версии, за него никто не ручается —
+        освобождается, как раньше."""
         assert self._database is not None, (
             "PhotoLoaderRepository.release_abandoned_auto_files requires a Database reference"
         )
-        cur = await self._database.execute_write(
-            "DELETE FROM photo_auto_upload_files WHERE sent_at IS NULL"
+        cur = await self._db.execute(
+            "SELECT DISTINCT claim_pid, claim_start_identity FROM photo_auto_upload_files WHERE sent_at IS NULL"
+        )
+        gone = [
+            (pid, started) for pid, started in await cur.fetchall() if not _holder_alive(pid, started)
+        ]
+        if not gone:
+            return 0
+        cur = await self._database.executemany_write(
+            "DELETE FROM photo_auto_upload_files "
+            "WHERE sent_at IS NULL AND claim_pid IS ? AND claim_start_identity IS ?",
+            gone,
         )
         return cur.rowcount or 0
 

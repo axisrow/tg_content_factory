@@ -465,6 +465,8 @@ CREATE TABLE IF NOT EXISTS photo_auto_upload_files (
     job_id INTEGER NOT NULL,
     file_path TEXT NOT NULL,
     sent_at TEXT DEFAULT (datetime('now')),
+    claim_pid INTEGER,
+    claim_start_identity TEXT,
     UNIQUE(job_id, file_path),
     FOREIGN KEY (job_id) REFERENCES photo_auto_upload_jobs(id)
 );

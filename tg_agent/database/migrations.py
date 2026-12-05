@@ -238,6 +238,13 @@ SCHEMA_REPAIR_COLUMNS: Mapping[str, ColumnSpec] = {
     "ping_monitors": {
         "nudge_unconfirmed_at": "nudge_unconfirmed_at TEXT",
     },
+    # Who holds an unstamped auto-upload claim (#2114): the pid and the start
+    # identity of the run that took the file. NULL on a legacy row is read as
+    # "held by nobody" and freed at the worker's start, as before.
+    "photo_auto_upload_files": {
+        "claim_pid": "claim_pid INTEGER",
+        "claim_start_identity": "claim_start_identity TEXT",
+    },
 }
 
 
