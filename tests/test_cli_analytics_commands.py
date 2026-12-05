@@ -340,6 +340,8 @@ def test_trending_emojis_with_reaction_emojis(capsys):
 
 
 def test_channel_not_found(capsys):
+    # make_cli_db answers None for get_channel_by_channel_id: the store has no such
+    # row. A titleless overview alone is not a miss any more (#2041).
     db = make_cli_db()
     ov = MagicMock(title=None, username=None)
     mock_svc = MagicMock()
@@ -353,7 +355,7 @@ def test_channel_not_found(capsys):
 
 
 def test_channel_found(capsys):
-    db = make_cli_db()
+    db = make_cli_db(get_channel_by_channel_id=AsyncMock(return_value=object()))
     ov = MagicMock(
         title="TestCh", username="testch", subscriber_count=1000,
         subscriber_delta_week=50, subscriber_delta_month=200,

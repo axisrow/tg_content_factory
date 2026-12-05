@@ -451,6 +451,46 @@ class TestGetChannelAnalyticsTool:
         assert "1000" in text
 
     @pytest.mark.anyio
+    async def test_a_channel_without_a_title_is_reported_not_missed(self, mock_db):
+        """The answer follows the row, not its title (#2041).
+
+        A collected channel may carry no title — and without a stats pass it has no
+        subscriber count either. Its posts are in the store all the same.
+        """
+        overview = SimpleNamespace(
+            channel_id=3553566928, title=None, username="routmy",
+            subscriber_count=None, subscriber_delta=None, err=None,
+            total_posts=149, posts_today=0, posts_week=0, posts_month=10,
+            avg_views=None, avg_forwards=None, avg_reactions=None,
+        )
+        mock_db.get_channel_by_channel_id = AsyncMock(return_value=object())
+        with patch("tg_agent.services.channel_analytics_service.ChannelAnalyticsService") as mock_svc:
+            mock_svc.return_value.get_channel_overview = AsyncMock(return_value=overview)
+            handlers = _get_tool_handlers(mock_db)
+            result = await handlers["get_channel_analytics"]({"channel_id": 3553566928, "days": 30})
+        text = _text(result)
+        assert "не найден" not in text
+        assert "Аналитика канала: routmy (channel_id=3553566928)" in text
+        assert "всего 149" in text
+
+    @pytest.mark.anyio
+    async def test_a_channel_the_store_does_not_know_is_a_miss(self, mock_db):
+        """A row the store does not have is the one case refused — by the row itself."""
+        empty = SimpleNamespace(
+            channel_id=999, title=None, username=None, subscriber_count=None, subscriber_delta=None,
+            err=None, total_posts=0, posts_today=0, posts_week=0, posts_month=0,
+            avg_views=None, avg_forwards=None, avg_reactions=None,
+        )
+        mock_db.get_channel_by_channel_id = AsyncMock(return_value=None)
+        with patch("tg_agent.services.channel_analytics_service.ChannelAnalyticsService") as mock_svc:
+            mock_svc.return_value.get_channel_overview = AsyncMock(return_value=empty)
+            handlers = _get_tool_handlers(mock_db)
+            result = await handlers["get_channel_analytics"]({"channel_id": 999})
+        text = _text(result)
+        assert "Канал channel_id=999 не найден" in text
+        assert "всего" not in text
+
+    @pytest.mark.anyio
     async def test_error(self, mock_db):
         with patch("tg_agent.services.channel_analytics_service.ChannelAnalyticsService") as mock_svc:
             mock_svc.return_value.get_channel_overview = AsyncMock(side_effect=Exception("boom"))

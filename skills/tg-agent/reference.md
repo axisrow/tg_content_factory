@@ -766,6 +766,14 @@ analytics usefulness [--limit 100] [--json]
 analytics authority [--days 30] [--apply] [--json] [--limit 100]
 ```
 
+`analytics channel <channel_id> [--days N]` — overview of one collected channel
+over the window (default 30 days): subscribers and deltas, ERR, post counts,
+average views/forwards/reactions, forward citations and the hour × weekday
+heatmap. The report follows the row, not its title: a channel that carries no
+title is headed by its username or its id (#2041). `Channel <id> not found`
+(exit 1) is only for an id the store has no row for; the agent tool
+`get_channel_analytics` decides the same way.
+
 `analytics usefulness` — content rating per channel, «полезное vs вода»
 (scenario 4): deterministic heuristics over each channel's last 200 posts —
 `water_score` (stamp/filler density, Ильяхов «Пиши, сокращай»), authorship
