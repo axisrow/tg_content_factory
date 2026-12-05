@@ -589,6 +589,13 @@ async def _start_collection_queue(
     t_start: float,
 ) -> None:
     if runtime_mode == "worker" and container.collection_queue is not None:
+        # The stored pause is restored whatever the pool looks like (#2031): a
+        # worker that starts without a connected client restores it too, so the
+        # client the pool retry brings up finds the queue already paused. It is
+        # restored ahead of the ingest, or a PENDING row would be buffered first.
+        if (await container.db.repos.settings.get_setting("collection_queue_paused")) == "1":
+            container.collection_queue.pause()
+            logger.info("Collection queue restored to paused state from settings")
         if (
             container.auth.is_configured or _pool_is_relayed(container.pool)
         ) and _connected_pool_count(container.pool) == 0:
@@ -596,9 +603,6 @@ async def _start_collection_queue(
                 "Skipping startup collection requeue because telegram pool has no connected clients"
             )
         else:
-            if (await container.db.repos.settings.get_setting("collection_queue_paused")) == "1":
-                container.collection_queue.pause()
-                logger.info("Collection queue restored to paused state from settings")
             requeued = await container.collection_queue.requeue_startup_tasks()
             if requeued:
                 logger.info("Re-enqueued %d pending collection tasks on startup", requeued)
