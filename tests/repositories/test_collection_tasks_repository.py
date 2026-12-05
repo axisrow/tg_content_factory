@@ -77,6 +77,7 @@ def test_serialize_payload_stats_all():
     """Test serializing StatsAllTaskPayload."""
     payload = StatsAllTaskPayload(channel_ids=[1, 2, 3], next_index=5)
     result = CollectionTasksRepository._serialize_payload(payload)
+    assert result is not None
     assert "channel_ids" in result
     assert "next_index" in result
 
@@ -961,8 +962,8 @@ async def test_expired_lease_is_reclaimed(collection_tasks_repo):
 
 
 async def test_expired_lease_reclaim_keeps_id_ordering(collection_tasks_repo):
-    """Ordering stays COALESCE(run_after,''), id: the older stranded task is
-    re-claimed before newer pending work, both within one recovery flow."""
+    """Ready rows go oldest first: the older stranded task is re-claimed
+    before newer pending work, both within one recovery flow."""
     first_id = await _create_interop_task(collection_tasks_repo)
     second_id = await _create_interop_task(collection_tasks_repo)
     t0 = datetime.now(tz=timezone.utc)

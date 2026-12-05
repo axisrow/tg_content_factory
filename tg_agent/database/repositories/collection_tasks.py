@@ -995,8 +995,14 @@ class CollectionTasksRepository:
         """Атомарно захватить следующую готовую задачу из ``handled_types``, переведя её в RUNNING.
 
         Один UPDATE…RETURNING исключает гонку двух воркеров за одну задачу. Берётся
-        самая ранняя PENDING с наступившим ``run_after``; возвращает ``None``, если
-        готовых нет или список типов пуст.
+        самая старая из готовых задач — PENDING с наступившим (или отсутствующим)
+        ``run_after``; возвращает ``None``, если готовых нет или список типов пуст.
+
+        Порядок — по поступлению: среди готовых строк первой идёт самая старая,
+        с отложенным повтором или без него. Сортировка по ``run_after`` ставила
+        строки без него впереди любой наступившей даты, и поток новых задач
+        отодвигал готовый повтор без границы (#2104) — то же правило, что у
+        ``TelegramCommandsRepository.claim_next_command`` (#2082).
 
         С ``claimed_by`` + ``lease_seconds`` (interop API, #1468) захват ещё и
         записывает владельца и его lease, а RUNNING-задача, чей lease истёк
@@ -1013,6 +1019,10 @@ class CollectionTasksRepository:
         )
         now_iso = now.astimezone(timezone.utc).isoformat()
         placeholders = ", ".join("?" for _ in handled_types)
+        # Ready rows go oldest first (#2104): a sort led by ``run_after`` put the
+        # rows without one ahead of any due date, and a stream of new tasks kept
+        # a due retry waiting without bound.
+        oldest_ready_first = "ORDER BY id ASC LIMIT 1"
         if claimed_by is not None:
             assert lease_seconds is not None, "claimed_by requires lease_seconds"
             lease_cutoff = (
@@ -1029,7 +1039,7 @@ class CollectionTasksRepository:
                 f"        (status = ? AND (run_after IS NULL OR run_after <= ?)) "
                 f"        OR (status = ? AND claimed_at IS NOT NULL AND claimed_at <= ?)"
                 f"    ) "
-                f"    ORDER BY COALESCE(run_after, ''), id ASC LIMIT 1"
+                f"    {oldest_ready_first}"
                 f") RETURNING *",
                 (
                     now_iso,
@@ -1052,7 +1062,7 @@ class CollectionTasksRepository:
                 f"    WHERE task_type IN ({placeholders}) "
                 f"    AND status = ? "
                 f"    AND (run_after IS NULL OR run_after <= ?) "
-                f"    ORDER BY COALESCE(run_after, ''), id ASC LIMIT 1"
+                f"    {oldest_ready_first}"
                 f") RETURNING *",
                 (now_iso, now_iso, *handled_types, CollectionTaskStatus.PENDING.value, now_iso),
             )

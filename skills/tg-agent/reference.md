@@ -148,7 +148,9 @@ filter analyze | apply | reset | precheck | suspects | toggle | flag | purge | p
   alike) is not a processed channel (#2062): the task stays `pending` until the
   refusal's window with those channels still to do, and continues there without
   repeating what it refreshed; until it ends, `--all` answers that a stats task is
-  already active.
+  already active. When its time has come, no task that arrived after it is taken
+  before it any more (#2104): the worker's task queue takes the oldest ready task
+  first.
 - `channel candidates [--json] [--limit N] [--query TEXT]` — read-only list of channels discovered by
   premium search (`search --mode telegram`): pending-approval rows whose cached messages carry the
   search-query tag. `--query` filters by case-insensitive substring on title/username
