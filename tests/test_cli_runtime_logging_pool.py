@@ -6,6 +6,8 @@ import logging
 from logging.handlers import RotatingFileHandler, WatchedFileHandler
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
+
 from tg_agent.cli.runtime import (
     ensure_data_dirs,
     install_log_redaction,
@@ -394,5 +396,67 @@ class TestInitPool:
                 loop.run_until_complete(init_pool(config, db, phones=("+1000",)))
 
                 mock_pool.initialize.assert_awaited_once_with(phones=("+1000",))
+        finally:
+            loop.close()
+
+    def test_init_pool_refuses_after_gate_deferred_connect(self, tmp_path):
+        """#2138: a pool left empty by a local-limit refusal at connect raises
+        that refusal — main() then prints the curated `Refused:` line and exits
+        1, the contract of every other local-limit refusal — instead of leaving
+        the command to print the add-an-account hint."""
+        from telethon_floodgate import TelegramRateLimitedError, TelegramRpcDeferredError
+
+        from tg_agent.cli.runtime import init_pool
+        from tg_agent.config import AppConfig, TelegramRuntimeConfig
+
+        config = AppConfig()
+        config.telegram.api_id = 12345
+        config.telegram.api_hash = "test_hash_123"
+        config.telegram_runtime = TelegramRuntimeConfig()
+
+        db = MagicMock()
+        db.get_setting = AsyncMock(return_value=None)
+
+        deferred = TelegramRpcDeferredError(
+            "+1000", "GetChannelsRequest", 98.0, "GetChannelsRequest",
+        )
+        mock_pool = MagicMock()
+        mock_pool.initialize = AsyncMock()
+        mock_pool.clients = {}
+        mock_pool._connect_deferrals = {"+1000": deferred}
+
+        loop = asyncio.new_event_loop()
+        try:
+            with patch("tg_agent.cli.runtime.ClientPool", return_value=mock_pool):
+                with pytest.raises(TelegramRateLimitedError) as excinfo:
+                    loop.run_until_complete(init_pool(config, db))
+            assert excinfo.value is deferred
+        finally:
+            loop.close()
+
+    def test_init_pool_empty_pool_without_deferrals_stays_no_accounts(self, tmp_path):
+        """#2138 acceptance: genuinely no accounts — init_pool returns and the
+        command goes on printing NO_ACCOUNTS_HINT as before."""
+        from tg_agent.cli.runtime import init_pool
+        from tg_agent.config import AppConfig, TelegramRuntimeConfig
+
+        config = AppConfig()
+        config.telegram.api_id = 12345
+        config.telegram.api_hash = "test_hash_123"
+        config.telegram_runtime = TelegramRuntimeConfig()
+
+        db = MagicMock()
+        db.get_setting = AsyncMock(return_value=None)
+
+        mock_pool = MagicMock()
+        mock_pool.initialize = AsyncMock()
+        mock_pool.clients = {}
+        mock_pool._connect_deferrals = {}
+
+        loop = asyncio.new_event_loop()
+        try:
+            with patch("tg_agent.cli.runtime.ClientPool", return_value=mock_pool):
+                auth, pool = loop.run_until_complete(init_pool(config, db))
+            assert pool is mock_pool
         finally:
             loop.close()
