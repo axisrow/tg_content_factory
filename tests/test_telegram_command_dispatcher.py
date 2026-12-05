@@ -269,6 +269,8 @@ def _mock_db():
     db.repos = MagicMock()
     db.repos.telegram_commands = MagicMock()
     db.repos.telegram_commands.claim_next_command = AsyncMock(return_value=None)
+    # A command on the step journal (#2141) reads its journal before it runs.
+    db.repos.telegram_commands.task_journal = AsyncMock(return_value=None)
     db.repos.telegram_commands.update_command = AsyncMock()
     db.repos.dialog_cache = MagicMock()
     db.repos.dialog_cache.replace_dialogs = AsyncMock()
@@ -1081,7 +1083,10 @@ async def test_run_loop_executes_a_due_deferred_command_amid_new_arrivals(db):
     """#2082: a command deferred by a FloodWait is due again, and one fresh command
     arrives before every dispatcher pass. The due one goes first: the sort used to
     put every never-deferred row ahead of it, so it waited as long as arrivals
-    lasted — and would have been delivered twice had it gone out with a retry."""
+    lasted — and would have been delivered twice had it gone out with a retry.
+
+    The commands are of a type off the step journal: one on it (`dialogs.send`)
+    goes to its handler with the journal, past the `_dispatch` double of this test."""
     repo = db.repos.telegram_commands
     d = TelegramCommandDispatcher(db, _mock_pool())
     executed: list[dict] = []
@@ -1093,13 +1098,13 @@ async def test_run_loop_executes_a_due_deferred_command_amid_new_arrivals(db):
     d._dispatch = _dispatch
     deferred_id = await repo.create_command(
         TelegramCommand(
-            command_type="dialogs.send",
+            command_type="dialogs.react",
             payload={"n": 0},
             run_after=datetime.now(timezone.utc) - timedelta(seconds=1),
         )
     )
     for n in range(1, 6):
-        await repo.create_command(TelegramCommand(command_type="dialogs.send", payload={"n": n}))
+        await repo.create_command(TelegramCommand(command_type="dialogs.react", payload={"n": n}))
         await d._run_iteration()
 
     assert executed[0] == {"n": 0}
@@ -1127,7 +1132,10 @@ async def test_a_send_the_worker_was_stopped_from_is_not_sent_again(db, monkeypa
         def __init__(self, pool, db=None):
             pass
 
-        async def send_message(self, *, phone, recipient, text, **_options):
+        async def send_message(self, *, phone, recipient, text, before_send=None, **_options):
+            # The service layer's seam (#2141): the step is marked where its request leaves.
+            if before_send is not None:
+                await before_send()
             delivered.append(text)
             if len(delivered) == 2:
                 settled.set()
