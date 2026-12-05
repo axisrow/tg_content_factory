@@ -45,6 +45,7 @@ from tg_agent.telegram.collector_types import (
     _ACQUIRE_RETRY,
     AllCollectionClientsFloodedError,
     AllStatsClientsFloodedError,
+    CollectionStreamIdleError,
     NoActiveCollectionClientsError,
     NoActiveStatsClientsError,
     _format_channel_log_name,
@@ -62,6 +63,7 @@ _ResolveOutcome = ResolveOutcome
 __all__ = [
     "AllCollectionClientsFloodedError",
     "AllStatsClientsFloodedError",
+    "CollectionStreamIdleError",
     "Collector",
     "MESSAGE_FLUSH_BATCH_SIZE",
     "NOTIFICATION_BACKLOG_LOOKBACK_HOURS",

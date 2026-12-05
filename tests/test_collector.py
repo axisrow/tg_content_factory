@@ -19,6 +19,7 @@ from tg_agent.models import Channel, ChannelStats, CollectionTaskStatus, Message
 from tg_agent.telegram.backends import TelegramTransportSession
 from tg_agent.telegram.collector import (
     AllCollectionClientsFloodedError,
+    CollectionStreamIdleError,
     Collector,
     NoActiveCollectionClientsError,
     UsernameResolveFloodWaitDeferredError,
@@ -1667,12 +1668,18 @@ async def test_collect_channel_hanging_stream_times_out_and_releases_client(db):
     config = SchedulerConfig(delay_between_requests_sec=0, collection_stream_timeout_sec=0.02)
     collector = Collector(pool, db, config)
 
-    count = await asyncio.wait_for(
-        collector._collect_channel(stored, force=True),
-        timeout=_HANG_GUARD_SEC,
-    )
+    # An idle timeout is not a finished pass: it raises instead of returning a
+    # count (#2015) — with the reason and nothing saved.
+    with pytest.raises(CollectionStreamIdleError) as cut:
+        await asyncio.wait_for(
+            collector._collect_channel(stored, force=True),
+            timeout=_HANG_GUARD_SEC,
+        )
 
-    assert count == 0
+    assert cut.value.collected == 0
+    assert cut.value.blocked is None
+    assert cut.value.retry_at is None
+    assert "Stream idle timeout" in str(cut.value)
     pool.release_client.assert_awaited_with("+7000")
     updated = await db.get_channel_by_pk(ch_id)
     assert updated is not None
@@ -1710,12 +1717,16 @@ async def test_collect_channel_idle_while_blocked_names_the_block(db, caplog):
     collector = Collector(pool, db, config)
 
     with caplog.at_level(logging.WARNING, logger="tg_agent.telegram.collector"):
-        count = await asyncio.wait_for(
-            collector._collect_channel(stored, force=True),
-            timeout=_HANG_GUARD_SEC,
-        )
+        with pytest.raises(CollectionStreamIdleError) as cut:
+            await asyncio.wait_for(
+                collector._collect_channel(stored, force=True),
+                timeout=_HANG_GUARD_SEC,
+            )
 
-    assert count == 0
+    # The reason travels with the cut pass too: the guard, and when it opens.
+    assert "rpc:GetHistoryRequest" in (cut.value.blocked or "")
+    assert cut.value.retry_at is not None
+    assert cut.value.retry_at > datetime.now(timezone.utc)
     blocked_lines = [
         record.getMessage()
         for record in caplog.records
@@ -1757,12 +1768,12 @@ async def test_collect_channel_hanging_stream_close_times_out_and_releases_clien
     config = SchedulerConfig(delay_between_requests_sec=0, collection_stream_timeout_sec=0.01)
     collector = Collector(pool, db, config)
 
-    count = await asyncio.wait_for(
-        collector._collect_channel(stored, force=True),
-        timeout=_HANG_GUARD_SEC,
-    )
+    with pytest.raises(CollectionStreamIdleError):
+        await asyncio.wait_for(
+            collector._collect_channel(stored, force=True),
+            timeout=_HANG_GUARD_SEC,
+        )
 
-    assert count == 0
     pool.release_client.assert_awaited_with("+7003")
 
 
@@ -1796,13 +1807,13 @@ async def test_collect_channel_abandoned_stream_read_retires_client(db, monkeypa
     config = SchedulerConfig(delay_between_requests_sec=0, collection_stream_timeout_sec=0.01)
     collector = Collector(pool, db, config)
 
-    count = await asyncio.wait_for(
-        collector._collect_channel(stored, force=True),
-        timeout=_HANG_GUARD_SEC,
-    )
+    with pytest.raises(CollectionStreamIdleError):
+        await asyncio.wait_for(
+            collector._collect_channel(stored, force=True),
+            timeout=_HANG_GUARD_SEC,
+        )
     await asyncio.sleep(0.06)
 
-    assert count == 0
     pool.remove_client.assert_awaited_with("+7005")
     pool.release_client.assert_not_awaited()
 
@@ -1840,14 +1851,14 @@ async def test_collect_channel_dirty_client_remove_timeout_releases_lease(db, mo
     config = SchedulerConfig(delay_between_requests_sec=0, collection_stream_timeout_sec=0.01)
     collector = Collector(pool, db, config)
 
-    count = await asyncio.wait_for(
-        collector._collect_channel(stored, force=True),
-        # The cleanup paths are bounded by the patched 10ms/50ms limits.
-        timeout=_HANG_GUARD_SEC,
-    )
+    with pytest.raises(CollectionStreamIdleError):
+        await asyncio.wait_for(
+            collector._collect_channel(stored, force=True),
+            # The cleanup paths are bounded by the patched 10ms/50ms limits.
+            timeout=_HANG_GUARD_SEC,
+        )
     await asyncio.sleep(0.06)
 
-    assert count == 0
     pool.remove_client.assert_awaited_with("+7006")
     pool.release_client.assert_awaited_with("+7006")
 
@@ -2286,9 +2297,12 @@ async def test_incremental_collection_sends_notifications_before_idle_timeout_re
         SchedulerConfig(delay_between_requests_sec=0, collection_stream_timeout_sec=0.01),
         notifier,
     )
-    count = await asyncio.wait_for(collector._collect_channel(ch), timeout=_HANG_GUARD_SEC)
+    with pytest.raises(CollectionStreamIdleError) as cut:
+        await asyncio.wait_for(collector._collect_channel(ch), timeout=_HANG_GUARD_SEC)
 
-    assert count == 1
+    # The pass is cut short, but the one message it read was persisted and its
+    # queries were checked before the cut was reported.
+    assert cut.value.collected == 1
     notifier.notify.assert_awaited_once()
 
 

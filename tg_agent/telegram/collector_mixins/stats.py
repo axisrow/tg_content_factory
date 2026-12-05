@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 from telethon.errors import UsernameInvalidError, UsernameNotOccupiedError
 from telethon_floodgate import (
     HandledFloodWaitError,
+    TelegramRateLimitedError,
     UsernameResolveFloodWaitDeferredError,
     UsernameResolveRateLimitedError,
     run_with_flood_wait,
@@ -79,7 +80,7 @@ class StatsMixin:
         counter = getattr(self._pool, "available_stats_client_count", None)
         if callable(counter):
             try:
-                count = counter()
+                count: Any = counter()
                 if asyncio.iscoroutine(count):
                     count = await count
                 available = int(count)
@@ -141,7 +142,8 @@ class StatsMixin:
         Returns the resolved entity, or ``None`` when the caller should stop
         and return ``None`` itself. Uncertain lookup failures quarantine the
         channel for review rather than changing its active state.
-        Re-raises :class:`HandledFloodWaitError` so flood handling propagates.
+        Re-raises :class:`HandledFloodWaitError` and a local budget's
+        refusal so the caller defers the channel instead.
         """
         try:
             entity = await self._pool.resolve_entity_with_warm(
@@ -154,6 +156,11 @@ class StatsMixin:
                 await self._db.repos.channels.clear_channel_review(channel.id)
             return entity
         except HandledFloodWaitError:
+            raise
+        except TelegramRateLimitedError:
+            # A refusal of a local budget (the gate, an open breaker on the
+            # warm-up, a family flood) is not a failed lookup: it names a
+            # window, and the caller defers the channel until it (#2062).
             raise
         except (ValueError, TypeError):
             logger.warning(

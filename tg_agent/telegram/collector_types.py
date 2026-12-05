@@ -112,6 +112,38 @@ class NoActiveStatsClientsError(RuntimeError):
     """Raised when there are no active connected clients for stats collection."""
 
 
+class CollectionStreamIdleError(Exception):
+    """A collection pass the stream idle timeout cut short (#2015).
+
+    Raised after the pass flushed what it read: those messages are stored and
+    the channel's ``last_collected_id`` sits past them, so nothing read is lost
+    — what remains is the tail the silent stream never delivered. A task that
+    owns such a pass is not complete; it continues from the saved cursor.
+
+    ``collected`` is how many messages this pass saved, ``timeout_sec`` the
+    idle cap that fired, ``blocked`` the guard that held the read (#2004) or
+    ``None``, and ``retry_at`` the moment that guard's window opens — ``None``
+    for a stream that went silent on its own.
+    """
+
+    def __init__(
+        self,
+        *,
+        collected: int,
+        timeout_sec: float,
+        blocked: str | None = None,
+        retry_at: datetime | None = None,
+    ) -> None:
+        reason = f"Stream idle timeout: no new message for {timeout_sec:g} s"
+        if blocked is not None:
+            reason += f"; the read was blocked: {blocked}"
+        super().__init__(f"{reason}; {collected} message(s) saved by this pass, the tail was not read")
+        self.collected = collected
+        self.timeout_sec = timeout_sec
+        self.blocked = blocked
+        self.retry_at = retry_at
+
+
 class NoActiveCollectionClientsError(RuntimeError):
     """Raised when there are no active connected clients for message collection."""
 

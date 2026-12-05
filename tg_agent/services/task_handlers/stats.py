@@ -4,7 +4,11 @@ import asyncio
 import logging
 from collections import deque
 from datetime import datetime, timedelta, timezone
+from typing import Any
 
+from telethon_floodgate import TelegramRateLimitedError
+
+from tg_agent.collection_queue import GATE_RATE_LIMIT_RETRY_BUFFER_SEC
 from tg_agent.database import DatabaseBusyError
 from tg_agent.models import (
     CollectionTask,
@@ -201,6 +205,18 @@ class StatsTaskHandler:
                 except AllStatsClientsFloodedError as exc:
                     await _defer_remaining(channel_id, exc.next_available_at)
                     return
+                except TelegramRateLimitedError as exc:
+                    # A refusal of the project's own budget — the username
+                    # limiter, the gate, the breaker — is a "not until" for the
+                    # whole run, not a verdict about the channel (#2062). The
+                    # channel stays in the remaining list, counted neither as
+                    # refreshed nor as failed, and the task wakes at the window.
+                    await _defer_remaining(
+                        channel_id,
+                        datetime.now(timezone.utc)
+                        + timedelta(seconds=exc.retry_after_sec + GATE_RATE_LIMIT_RETRY_BUFFER_SEC),
+                    )
+                    return
                 except NoActiveStatsClientsError:
                     await _defer_remaining(
                         channel_id,
@@ -327,7 +343,7 @@ class StatsTaskHandler:
         type_counter = getattr(type(ctx.collector), "available_stats_all_worker_count", None)
         if callable(collector_counter) and callable(type_counter):
             try:
-                counter_result = collector_counter()
+                counter_result: Any = collector_counter()
                 if asyncio.iscoroutine(counter_result):
                     counter_result = await counter_result
                 configured = int(counter_result)

@@ -126,11 +126,26 @@ filter analyze | apply | reset | precheck | suspects | toggle | flag | purge | p
   instead of the misleading "not found" (#1701). Without a daemon, a terminal verdict
   (vacant or reoccupied username, unknown id) — here and in `collect --channel-id` —
   is one stderr line with exit 1, and the row gets the queue's terminal stamp (#1783).
+  A read the stream idle timeout cuts short is not a completed collect (#2015) —
+  what it read is saved, the tail is not. Without a daemon, `channel collect` and
+  `collect --channel-id` exit 1 with the reason on stderr and the line says how to
+  continue: a rerun continues from the saved place, except a `--full` one, which
+  reads from the top — so a `--full` run that saved something is continued without
+  the flag. On the daemon's queue the task stays `pending` with `run_after` and a
+  note naming the timeout, the saved count and the retry; the same task continues from
+  the saved place, up to three passes, and then ends `failed` with the reason. A
+  `full` task that saved something continues from the saved cursor; one that saved
+  nothing stays `full` and reads from the top.
 - `channel stats` — queue stats collection: one channel by identifier; `--all` refreshes
   channels whose stats are missing **or older than** `stats_all_skip_fresh_hours` (24h),
   oldest first, capped per run at `stats_all_max_channels_per_run` (10; `--max-channels N`
   overrides). The worker collects asynchronously; numbers land in DB — read them via
-  `channel list` / `analytics channel`.
+  `channel list` / `analytics channel`. A refusal of the project's own budget mid-run
+  (the username limiter, the gate — on the username route and on the numeric-id one
+  alike) is not a processed channel (#2062): the task stays `pending` until the
+  refusal's window with those channels still to do, and continues there without
+  repeating what it refreshed; until it ends, `--all` answers that a stats task is
+  already active.
 - `channel candidates [--json] [--limit N] [--query TEXT]` — read-only list of channels discovered by
   premium search (`search --mode telegram`): pending-approval rows whose cached messages carry the
   search-query tag. `--query` filters by case-insensitive substring on title/username

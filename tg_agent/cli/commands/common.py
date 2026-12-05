@@ -217,6 +217,22 @@ def cli_error(message: str, *, code: int = 1) -> NoReturn:
     raise typer.Exit(code)
 
 
+def interrupted_collect_advice(*, full: bool, collected: int) -> str:
+    """What to do after a read the stream idle timeout cut short (#2015).
+
+    What the pass read is saved and the cursor sits past it, so a rerun
+    continues from there — unless it is a ``full`` one: ``full`` reads from
+    the top. A ``full`` run that saved something is therefore continued
+    without the flag; one that saved nothing moved no cursor and is rerun as
+    it was.
+    """
+    if not full:
+        return "rerun the command to continue from the saved place"
+    if collected:
+        return "rerun it without --full to continue from the saved place (a --full rerun reads from the top)"
+    return "rerun the command (a --full run reads from the top)"
+
+
 def split_ids(values) -> list[str]:
     """Comma-separated id arguments as bare tokens."""
     return [part.strip() for item in values for part in item.split(",") if part.strip()]

@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from tg_agent.database.repositories.accounts import AccountsRepository
 from tg_agent.database.repositories.channel_ratings import ChannelRatingsRepository
@@ -478,6 +478,7 @@ class ChannelBundle(_ChannelOps, _CollectionTaskCreateOps, _CollectionTaskReadOp
         run_after: datetime,
         note: str | None = None,
         messages_collected: int = 0,
+        payload: dict[str, Any] | None = None,
     ) -> None:
         """Перенести задачу сбора на `run_after` (например после FLOOD_WAIT)."""
         await self.tasks.reschedule_collection_task(
@@ -485,6 +486,7 @@ class ChannelBundle(_ChannelOps, _CollectionTaskCreateOps, _CollectionTaskReadOp
             run_after=run_after,
             note=note,
             messages_collected=messages_collected,
+            payload=payload,
         )
 
     async def reset_collection_task_to_pending(
