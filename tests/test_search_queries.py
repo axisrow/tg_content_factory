@@ -363,6 +363,67 @@ async def test_unknown_chat_filter_matches_nothing(bundle, db):
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    "chat_filter",
+    [
+        "1234567890",
+        # The form docs/features/search.md documents: the same channel, marked.
+        "-1001234567890",
+        "@somechannel",
+        "https://t.me/c/1234567890/1",
+    ],
+)
+async def test_each_form_of_the_chat_id_filters_to_that_channel(svc, bundle, db, chat_filter):
+    """One channel spelled four ways: the search, the stats, the validation and the
+    notification matcher all take it as that channel (#2029).
+
+    The marked ``-100…`` form was kept as typed: it matched no stored id, so the
+    query found nothing while ``add`` only warned "не найдены"."""
+    await _insert_messages(db, ["target here"], channel_id=1234567890, username="somechannel")
+    await _insert_messages(db, ["target elsewhere"], channel_id=1234567891, username="otherchannel")
+
+    sq_id = await svc.add("target", 60, chat_filter=chat_filter)
+    sq = await bundle.get_by_id(sq_id)
+
+    # Which channel was found, not only how much: the other channel's message
+    # carries the word too.
+    found, total = await db.repos.messages.search_messages_for_query(sq, limit=10)
+    assert [m.channel_id for m in found] == [1234567890]
+    assert total == 1
+    assert await svc.run_once(sq_id) == 1
+    item = (await svc.get_with_stats())[0]
+    assert (item["total_30d"], item["chat_filter_channel_id"], item["chat_filter_warnings"]) == (
+        1,
+        1234567890,
+        "",
+    )
+
+    validation = await svc.validate_chat_filter(chat_filter)
+    assert validation.unknown_tokens == ()
+    assert validation.invalid_tokens == ()
+    assert validation.matched_channel_ids == (1234567890,)
+
+    channels = await db.get_channels()
+    now = datetime.now(timezone.utc)
+    own = Message(channel_id=1234567890, message_id=1, text="target here", date=now)
+    foreign = Message(channel_id=1234567891, message_id=1, text="target here", date=now)
+    assert message_matches_query(sq, own, channels)
+    assert not message_matches_query(sq, foreign, channels)
+
+
+@pytest.mark.anyio
+async def test_a_marked_id_the_store_does_not_know_is_still_unknown(svc, db):
+    """The form is accepted, not every id: next to a known marked id an unknown one
+    is still reported "не найдены" — a mistyped ``-100…`` must not pass in silence (#2029)."""
+    await db.repos.channels.add_channel(Channel(channel_id=1234567890, title="Known"))
+
+    validation = await svc.validate_chat_filter("-1001234567890, -1001234567892")
+
+    assert validation.matched_channel_ids == (1234567890,)
+    assert validation.unknown_tokens == ("-1001234567892",)
+
+
+@pytest.mark.anyio
 async def test_fts_collector_matching():
     """Test the _fts_query_matches function."""
     from tg_agent.services.notification_matcher import _fts_query_matches

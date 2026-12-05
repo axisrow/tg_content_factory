@@ -6,6 +6,7 @@ from typing import Literal
 from urllib.parse import parse_qs, urlsplit
 
 from tg_agent.models import Channel, Message
+from tg_agent.parsers import bare_channel_id
 
 ChatFilterTokenKind = Literal["numeric", "username", "invalid"]
 
@@ -164,7 +165,9 @@ def _parse_token(token: str) -> ChatFilterToken:
     if not normalized:
         return ChatFilterToken(raw=token, kind="invalid")
     try:
-        return ChatFilterToken(raw=token, kind="numeric", value=int(normalized))
+        # Stored channel ids are bare-positive: a typed ``-100<bare>`` id is the
+        # same channel in its marked form (#2029), as a t.me/c link already is.
+        return ChatFilterToken(raw=token, kind="numeric", value=bare_channel_id(int(normalized)))
     except ValueError:
         pass
     if _USERNAME_RE.match(normalized):

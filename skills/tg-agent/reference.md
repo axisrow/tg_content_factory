@@ -289,6 +289,10 @@ search-query list | get | add | edit | delete | toggle | run | stats
   `search-query run`, the daily stats and the notifications (#2047) —
   `build_prod` does not exclude `build-prod`, and a trailing `*` is part of
   the pattern (the search used to drop it).
+- `search-query add|edit --chats`: a chat is named by its id in either form
+  (bare or marked `-100…`, #2029), by `@username` or by a `t.me` link; several
+  are separated by commas or spaces, and each narrows `run`, the daily stats
+  and the notifications to the same channels.
 - **Exit-code contract (#1486):** a failed command prints its error to **stderr**
   and exits 1 (parser usage errors exit 2); **stdout stays for results**.
   Empty-but-valid results ("No messages found.") are not failures — they print
