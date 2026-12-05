@@ -1,8 +1,13 @@
+import os
+import subprocess
+import sys
 from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from tg_agent.database.repositories import photo_loader
 from tg_agent.models import PhotoAutoUploadJob, PhotoBatch, PhotoBatchItem, PhotoBatchStatus
+from tg_agent.utils.process_identity import process_start_identity
 
 
 @pytest.mark.anyio
@@ -415,11 +420,85 @@ async def test_auto_file_is_taken_before_it_is_sent(db):
     await repo.mark_auto_file_sent(job_id, "/tmp/d.jpg")
     assert [await stamped(path) for path in ("/tmp/c.jpg", "/tmp/d.jpg")] == [True, True]
 
-    # A claim outliving its process is freed at the worker's start; the sent are not.
-    assert await repo.release_abandoned_auto_files() == 0
+    # A claim of a live process stays through the worker's start (#2114); one of a
+    # process that is gone is freed; the sent are not.
     await repo.claim_auto_files(job_id, ["/tmp/e.jpg"])
+    assert await repo.release_abandoned_auto_files() == 0
+    await _held_by(db, "/tmp/e.jpg", os.getpid(), "Fri Nov 20 21:58:19 2026", job_id)
     assert await repo.release_abandoned_auto_files() == 1
     rows = await db.execute_fetchall(
         "SELECT file_path FROM photo_auto_upload_files WHERE job_id = ? ORDER BY file_path", (job_id,)
     )
     assert [row["file_path"] for row in rows] == ["/tmp/a.jpg", "/tmp/c.jpg", "/tmp/d.jpg"]
+
+
+async def _held_by(db, file_path: str, pid: int | None, started: str | None, job_id: int) -> None:
+    """The claim of ``file_path`` was made by the process ``pid`` started at ``started``."""
+    await db.execute_write(
+        "UPDATE photo_auto_upload_files SET claim_pid = ?, claim_start_identity = ? "
+        "WHERE job_id = ? AND file_path = ?",
+        (pid, started, job_id, file_path),
+    )
+
+
+async def _ledger_files(db, job_id: int) -> list[str]:
+    rows = await db.execute_fetchall(
+        "SELECT file_path FROM photo_auto_upload_files WHERE job_id = ? ORDER BY file_path", (job_id,)
+    )
+    return [row["file_path"] for row in rows]
+
+
+@pytest.mark.anyio
+async def test_the_worker_start_frees_only_the_claims_of_a_gone_process(db):
+    """#2046, #2114: the worker's start frees what a process that is gone claimed
+    and leaves the claim of a live one — a manual `run-due` under the daemon's
+    restart. A claim nobody vouches for (a row from before the holder was
+    recorded) and a pid taken by a process started at another time are gone too;
+    what went out stays sent, whoever sent it."""
+    repo = db.repos.photo_loader
+    job_id = await repo.create_auto_job(
+        PhotoAutoUploadJob(phone="+1", target_dialog_id=100, folder_path="/tmp/p", interval_minutes=60)
+    )
+    mine, other = "/tmp/mine.jpg", "/tmp/other.jpg"
+    reused, legacy = "/tmp/reused.jpg", "/tmp/legacy.jpg"
+    old_sent, sent_by_other = "/tmp/old-sent.jpg", "/tmp/sent-by-other.jpg"
+    await repo.claim_auto_files(job_id, [mine, other, reused, legacy, sent_by_other])
+    await repo.mark_auto_file_sent(job_id, old_sent)  # sent before the holder was recorded
+
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        started = process_start_identity(child.pid)
+        assert started is not None  # a live process has one to show
+        await _held_by(db, other, child.pid, started, job_id)
+        await _held_by(db, sent_by_other, child.pid, started, job_id)
+        await _held_by(db, reused, os.getpid(), "Fri Nov 20 21:58:19 2026", job_id)
+        await _held_by(db, legacy, None, None, job_id)
+        await repo.mark_auto_file_sent(job_id, sent_by_other)
+
+        assert await repo.release_abandoned_auto_files() == 2  # the reused pid and the vouchless row
+        assert await _ledger_files(db, job_id) == [mine, old_sent, other, sent_by_other]
+    finally:
+        child.kill()
+        child.wait(timeout=10)
+
+    assert await repo.release_abandoned_auto_files() == 1
+    assert await _ledger_files(db, job_id) == [mine, old_sent, sent_by_other]
+
+
+@pytest.mark.anyio
+async def test_a_claim_is_still_taken_where_nothing_can_name_the_process(db, monkeypatch):
+    """A platform without `ps` is no crash: the claim names no holder, and the
+    worker's start frees it like a row from before the holder was recorded."""
+
+    def _no_ps(pid: int) -> str | None:
+        raise FileNotFoundError("ps")
+
+    monkeypatch.setattr(photo_loader, "process_start_identity", _no_ps)
+    repo = db.repos.photo_loader
+    job_id = await repo.create_auto_job(
+        PhotoAutoUploadJob(phone="+1", target_dialog_id=100, folder_path="/tmp/p", interval_minutes=60)
+    )
+
+    assert await repo.claim_auto_files(job_id, ["/tmp/a.jpg"]) == ["/tmp/a.jpg"]
+    assert await repo.has_sent_auto_file(job_id, "/tmp/a.jpg") is True
+    assert await repo.release_abandoned_auto_files() == 1

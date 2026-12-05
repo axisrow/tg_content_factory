@@ -167,6 +167,47 @@ async def test_run_migrations_adds_the_unconfirmed_nudge_marker_to_legacy_ping_m
 
 
 @pytest.mark.anyio
+async def test_run_migrations_adds_the_claim_holder_to_a_legacy_auto_upload_ledger(fresh_db):
+    """#2114: a ledger from before a claim kept its holder gains the columns; the
+    claim an old version left reads as held by nobody."""
+    await fresh_db.executescript("""
+        CREATE TABLE photo_auto_upload_jobs (
+            id INTEGER PRIMARY KEY,
+            phone TEXT NOT NULL,
+            target_dialog_id INTEGER NOT NULL,
+            target_title TEXT,
+            target_type TEXT,
+            folder_path TEXT NOT NULL,
+            send_mode TEXT NOT NULL DEFAULT 'album',
+            caption TEXT,
+            interval_minutes INTEGER NOT NULL DEFAULT 60,
+            is_active INTEGER NOT NULL DEFAULT 1,
+            error TEXT,
+            last_run_at TEXT,
+            last_seen_marker TEXT,
+            created_at TEXT DEFAULT (datetime('now'))
+        );
+        INSERT INTO photo_auto_upload_jobs (id, phone, target_dialog_id, folder_path) VALUES (1, '+100', 777, '/tmp/p');
+        CREATE TABLE photo_auto_upload_files (
+            id INTEGER PRIMARY KEY,
+            job_id INTEGER NOT NULL,
+            file_path TEXT NOT NULL,
+            sent_at TEXT DEFAULT (datetime('now')),
+            UNIQUE(job_id, file_path),
+            FOREIGN KEY (job_id) REFERENCES photo_auto_upload_jobs(id)
+        );
+        INSERT INTO photo_auto_upload_files (job_id, file_path, sent_at) VALUES (1, '/tmp/p/a.jpg', NULL);
+    """)
+
+    await run_migrations(fresh_db)
+
+    assert {"claim_pid", "claim_start_identity"} <= await _columns(fresh_db, "photo_auto_upload_files")
+    cur = await fresh_db.execute("SELECT file_path, claim_pid, claim_start_identity FROM photo_auto_upload_files")
+    assert tuple(await cur.fetchone()) == ("/tmp/p/a.jpg", None, None)
+    await run_migrations(fresh_db)
+
+
+@pytest.mark.anyio
 async def test_run_migrations_creates_schema_owned_tables(fresh_db):
     await run_migrations(fresh_db)
     cur = await fresh_db.execute("SELECT name FROM sqlite_master WHERE type='table'")
