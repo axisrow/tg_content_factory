@@ -436,6 +436,26 @@ class TestCLIChannelPool:
             run(_ns(channel_action="import", source=""))
         assert "No identifiers found" in capsys.readouterr().err
 
+    def test_import_source_over_filename_limit_parses_as_a_list(self):
+        """#2137: a list longer than the filesystem name limit is parsed, not a
+        traceback — os.stat inside is_file() must not leak ENAMETOOLONG."""
+        from tg_agent.cli.commands.channel import _parse_channel_import_source
+
+        source = ",".join(f"-1000000000{i}" for i in range(24))
+        assert len(source) > 255
+        assert _parse_channel_import_source(source) == source.split(",")
+
+    def test_import_source_from_a_file_still_parses_the_file(self, tmp_path):
+        from tg_agent.cli.commands.channel import _parse_channel_import_source
+
+        source = tmp_path / "ids.txt"
+        source.write_text("@durov, @telegram\n@somechannel", encoding="utf-8")
+        assert _parse_channel_import_source(str(source)) == [
+            "@durov",
+            "@telegram",
+            "@somechannel",
+        ]
+
 
 class TestCLIChannelRefusals:
     """#1965: a refusal or a miss in ``channel`` is a reason on stderr with exit 1."""

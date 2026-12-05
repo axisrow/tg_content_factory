@@ -76,7 +76,13 @@ async def _persist_new_channel(db, pool, info, existing_ids, stats_channel_ids, 
 
 def _parse_channel_import_source(source: str) -> list[str]:
     source_path = Path(source)
-    if source_path.is_file():
+    try:
+        is_file = source_path.is_file()
+    except OSError:
+        # #2137: an identifier list longer than the fs name limit (255 bytes on
+        # macOS) makes os.stat raise ENAMETOOLONG — it is a list, not a file.
+        is_file = False
+    if is_file:
         return parse_file(source_path.read_bytes(), source_path.name)
     return parse_identifiers(source)
 
