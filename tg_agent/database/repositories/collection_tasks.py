@@ -853,13 +853,18 @@ class CollectionTasksRepository:
 
         Called on startup to recover from ungraceful shutdowns where RUNNING
         tasks were not properly completed or failed.
+
+        The count starts over (#2017): a worker that died inside a pass left the
+        messages it flushed stored, but the channel's cursor moves only when a
+        pass ends, so the next pass reads them again — what the dead pass
+        counted is no base for it.
         """
         assert self._database is not None, (
             "CollectionTasksRepository.reset_orphaned_running_tasks requires a Database reference"
         )
         cur = await self._database.execute_write(
             "UPDATE collection_tasks "
-            "SET status = ?, started_at = NULL, completed_at = NULL, error = NULL "
+            "SET status = ?, started_at = NULL, completed_at = NULL, error = NULL, messages_collected = 0 "
             "WHERE task_type = ? AND status = ?",
             (
                 CollectionTaskStatus.PENDING.value,

@@ -637,6 +637,44 @@ async def test_a_deferral_keeps_the_count_it_is_not_given(db, entry):
     assert task.messages_collected == 100
 
 
+@pytest.mark.anyio
+async def test_a_pass_the_worker_died_inside_is_counted_once(tmp_path):
+    """What a dead worker left behind is no base for the next pass.
+
+    The worker died after one flush of a first pass: 500 messages are stored,
+    but the channel's cursor moves only when a pass ends, so the next pass
+    reads them again. The task says 527 — not 500 on top of its own 527."""
+    db = Database(str(tmp_path / "queue.db"))
+    await db.initialize()
+    queue: CollectionQueue | None = None
+    try:
+        await _seed_channel(db, -100213)
+        task_id = await db.create_collection_task(-100213, "Interrupted")
+        await db.update_collection_task(task_id, CollectionTaskStatus.RUNNING)
+        await db.update_collection_task_progress(task_id, 500)  # what the dead pass flushed
+
+        # The worker starts: the orphaned task goes back to the queue.
+        assert await db.repos.tasks.reset_orphaned_running_tasks() == 1
+        orphan = await db.get_collection_task(task_id)
+        assert orphan is not None
+        assert orphan.status == CollectionTaskStatus.PENDING
+
+        collector, _pool, requests = _stalling_collector(db, lambda min_id: AsyncIterMessages(_posts(1, 527)))
+        queue = CollectionQueue(collector, db)
+        await queue.requeue_startup_tasks()
+
+        task = await _wait_task(db, task_id, settled=False)
+
+        assert requests == [0]  # from where the dead pass started: it reads the same 500 again
+        assert task.status == CollectionTaskStatus.COMPLETED
+        assert task.messages_collected == 527
+        assert await _stored_message_ids(db, -100213) == list(range(1, 528))
+    finally:
+        if queue is not None:
+            await queue.shutdown()
+        await db.close()
+
+
 # === channel collection in-process: the same truth without a daemon ===
 
 

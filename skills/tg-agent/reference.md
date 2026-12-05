@@ -144,7 +144,8 @@ filter analyze | apply | reset | precheck | suspects | toggle | flag | purge | p
   adds to it, and `--wait` prints that sum. Once the task ends, its `run_after`
   and the deferral note are cleared — a finished task continues nowhere (#2017).
   A `--full` task a flood wait or the gate cuts short still reads from the top
-  (#2055), so its last pass counts for the whole task.
+  (#2055), so its last pass counts for the whole task. A task whose worker died
+  inside a pass starts its count over at the next start.
 - `channel stats` — queue stats collection: one channel by identifier; `--all` refreshes
   channels whose stats are missing **or older than** `stats_all_skip_fresh_hours` (24h),
   oldest first, capped per run at `stats_all_max_channels_per_run` (10; `--max-channels N`
