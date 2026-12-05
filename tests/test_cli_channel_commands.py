@@ -61,7 +61,14 @@ async def test_channel_add_lets_a_local_refusal_reach_the_receipt(capsys):
             await add_impl("unused.yaml", identifier="@somechannel")
 
     assert excinfo.value is deferred
-    assert "No connected accounts" not in capsys.readouterr().out + capsys.readouterr().err
+    # One capture: a second readouterr() returns an empty capture, so half of
+    # a chained assertion checks nothing. The old swallowed path printed
+    # "Could not resolve channel: ..." to stderr — exclude that signature,
+    # not just the hint (cli_error prints to stderr).
+    captured = capsys.readouterr()
+    assert "Could not resolve channel" not in captured.out + captured.err
+    assert "No connected accounts" not in captured.out + captured.err
+
 
 # ---------------------------------------------------------------------------
 # _handle_tag (pure logic + db mock)

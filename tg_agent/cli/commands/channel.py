@@ -533,10 +533,18 @@ async def import_impl(config_path: str, *, source: str) -> None:
 
         added = skipped = failed = 0
         no_account = False
+        lookup_refusal: HandledFloodWaitError | TelegramRateLimitedError | None = None
         stats_channel_ids: list[int] = []
         for ident in identifiers:
             try:
                 info = await pool.resolve_channel(ident.strip())
+            except (HandledFloodWaitError, TelegramRateLimitedError) as exc:
+                # A paused lookup will not free up mid-import (#2059): stop
+                # like the no-account case — one pick, not one per identifier
+                # — and the closing line names the refusal and its deadline.
+                lookup_refusal = exc
+                failed += len(identifiers) - added - skipped - failed
+                break
             except RuntimeError as exc:
                 if str(exc) == "no_client":
                     # Nothing further can be resolved: the rest counts as failed.
@@ -579,6 +587,11 @@ async def import_impl(config_path: str, *, source: str) -> None:
         )
         if failed:
             # The table stays on stdout; what was not imported fails the command (#1965).
+            if lookup_refusal is not None:
+                cli_error(
+                    f"{failed} of {len(identifiers)} channel(s) could not be imported: "
+                    f"{error_text(lookup_refusal)}"
+                )
             reason = " — no connected account" if no_account else ""
             cli_error(f"{failed} of {len(identifiers)} channel(s) could not be imported{reason}.")
     finally:
