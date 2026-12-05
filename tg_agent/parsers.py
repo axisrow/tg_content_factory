@@ -153,14 +153,19 @@ def parse_file(content: bytes, filename: str = "") -> list[str]:
         text = content.decode("latin-1")
 
     identifiers: list[str] = []
-    is_csv = filename.lower().endswith(".csv")
-    for index, line in enumerate(text.splitlines()):
+    header_pending = filename.lower().endswith(".csv")
+    for line in text.splitlines():
         if line.strip().startswith("#"):
             continue
         values = parse_identifiers(line)
-        if len(values) == 1 and len(values[0].split()) == 1:
-            if index == 0 and is_csv and _is_header_row(values[0]):
+        is_list_row = len(values) == 1 and len(values[0].split()) == 1
+        # The first row of a csv is the first line holding a value: a `#` line
+        # or a blank one above the header is not a row.
+        if header_pending and values:
+            header_pending = False
+            if is_list_row and _is_header_row(values[0]):
                 continue
+        if is_list_row:
             identifiers.append(values[0])
         else:
             identifiers.extend(extract_identifiers(line))
