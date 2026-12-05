@@ -1278,8 +1278,9 @@ async def _dialogs_sent_list(args, db, pool) -> None:
         )
         if chat_id is None:
             cli_error(
-                f"--chat {args.chat}: not in the local store (channels, dialog cache). "
-                "Pass the numeric chat id."
+                f"--chat {args.chat}: no channel or group of that name in the local store "
+                "(channels, dialog cache) — pass the numeric chat id. A DM send has no chat id: "
+                "filter by --phone or --source and read recipient."
             )
     rows = await repo.list(
         phone=args.phone,
@@ -1609,7 +1610,10 @@ def dialogs_cache_status(ctx: typer.Context) -> None:
 def dialogs_sent_list(
     ctx: typer.Context,
     chat: str | None = typer.Option(
-        None, "--chat", help="Chat id, bare (e.g. 1525693788) or marked (-100…), or @username"
+        None,
+        "--chat",
+        help="Channel or group id, bare (e.g. 1525693788) or marked (-100…), or @username; "
+        "a DM send has no chat id",
     ),
     phone: str | None = typer.Option(None, "--phone", help="Filter by sending account"),
     source: str | None = typer.Option(

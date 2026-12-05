@@ -1,9 +1,7 @@
 """`dialogs sent-list`: the sent-messages registry with message links, end to end (#2122).
 
 Fake/harness only: no live Telegram, a tmp-dir DB through ``cli_env``, the
-production Typer ``app`` over ``CliRunner``. ``init_pool`` stays unpatched on
-purpose: the report is a local-store read, so the command never builds a pool —
-a regression there fails here instead of reaching Telegram.
+production Typer ``app`` over ``CliRunner``.
 """
 
 from __future__ import annotations
@@ -295,8 +293,54 @@ def test_an_unknown_username_is_refused_with_the_reason(cli_env):
     result = _run(cli_env, "--chat", "@nobody")
 
     assert result.exit_code == 1
-    assert "@nobody" in result.stderr
+    assert "@nobody" in result.stderr and "DM send has no chat id" in result.stderr
     assert result.stdout == ""
+
+
+def test_the_username_of_a_person_is_refused_not_answered_empty(cli_env):
+    """A DM row carries no chat id: one built from the person's cached row would match nothing."""
+    asyncio.run(
+        cli_env.repos.dialog_cache.replace_dialogs(
+            OTHER,
+            [{"channel_id": 987654321, "title": "Friend", "username": "friend", "channel_type": "dm"}],
+        )
+    )
+    _send(cli_env, None, 8, chat_type="dm", recipient="@friend")
+
+    result = _run(cli_env, "--chat", "@friend")
+
+    assert result.exit_code == 1
+    assert "@friend" in result.stderr and "DM send has no chat id" in result.stderr
+    assert result.stdout == ""
+
+
+def test_a_comment_whose_channel_is_not_on_record_gets_no_link(cli_env):
+    """The discussion group's own address is not a comment link: the row keeps its ids and no url."""
+    asyncio.run(
+        cli_env.repos.dialog_cache.replace_dialogs(
+            OTHER,
+            [{"channel_id": GROUP, "title": "News chat", "username": "newschat", "channel_type": "supergroup"}],
+        )
+    )
+    _send(cli_env, GROUP, 910, chat_type="comment", recipient="@somenews", ref="77")
+
+    item = _by_id(_items(cli_env), 910)
+
+    assert (item["url"], item["username"], item["recipient"]) == (None, None, "@somenews")
+    line = next(row for row in _run(cli_env).stdout.splitlines() if "910" in row)
+    assert "t.me" not in line
+
+
+def test_the_report_opens_no_pool(cli_env):
+    """A local-store read: no client pool is built, with or without a daemon."""
+    _seed(cli_env)
+    init_pool = AsyncMock()
+
+    with patch("tg_agent.cli.commands.dialogs.runtime.init_pool", init_pool):
+        result = _run(cli_env)
+
+    assert result.exit_code == 0, result.output
+    init_pool.assert_not_called()
 
 
 def test_phone_source_and_limit_narrow_the_rows(cli_env):

@@ -146,8 +146,9 @@ class SentMessagesRepository:
         * ``username``/``title`` — the tracked channel (``channels``), else any
           account's ``dialog_cache`` row, by the bare chat id. A comment row
           lands in the channel's discussion group but is addressed through the
-          channel: the tracked channel whose ``linked_chat_id`` is that group
-          names it (#1946).
+          channel: only the tracked channel whose ``linked_chat_id`` is that
+          group names it (#1946) — without one on record the comment has no
+          link, and the row's ``recipient`` is what names the channel.
         * ``topic_id`` — the forum topic of the collected copy of the message
           (``messages.topic_id``). The row outlives the copy: until the chat is
           collected, and wherever it is no tracked channel, it is ``None`` and
@@ -203,19 +204,30 @@ class SentMessagesRepository:
             if row["chat_id"] is None:
                 continue
             bare = bare_channel_id(row["chat_id"])
-            # A comment is addressed through the channel that owns its group.
-            info = owners.get(bare) if row["chat_type"] == "comment" else channels.get(bare)
-            info = info or dialogs.get(bare)
+            if row["chat_type"] == "comment":
+                # A comment is addressed through the channel that owns its discussion
+                # group — never through the group's own catalog row: that address is
+                # not a comment link.
+                info = owners.get(bare)
+            else:
+                info = channels.get(bare) or dialogs.get(bare)
             if info:
                 row.update(info)
             row["topic_id"] = topics.get((bare, row["message_id"]))
 
     async def chat_id_by_username(self, username: str) -> int | None:
-        """The marked chat id a ``@username`` names in the local catalogs, or ``None``."""
+        """The marked chat id a ``@username`` names in the local catalogs, or ``None``.
+
+        Only a channel or a supergroup answers. The registry gives a private
+        chat, a bot and a basic group no chat id — their rows carry ``NULL`` —
+        so an id built from such a row would match nothing, and the empty
+        report would read as "nothing was sent".
+        """
         handle = username.lstrip("@")
         for sql in (
             "SELECT channel_id AS chat_id FROM channels WHERE username = ? COLLATE NOCASE LIMIT 1",
-            "SELECT dialog_id AS chat_id FROM dialog_cache WHERE username = ? COLLATE NOCASE LIMIT 1",
+            "SELECT dialog_id AS chat_id FROM dialog_cache WHERE username = ? COLLATE NOCASE"
+            " AND channel_type NOT IN ('dm', 'bot', 'saved', 'group') LIMIT 1",
         ):
             cur = await self._db.execute(sql, (handle,))
             row = await cur.fetchone()

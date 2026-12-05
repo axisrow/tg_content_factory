@@ -586,7 +586,10 @@ for a forum message and `t.me/<username>/<post>/<comment_id>` for a comment; it 
 for a chat without a public username and for DM rows — their ids are the address (the
 table prints the bare chat id in its place). The username is read from the local channel
 catalog, else from any account's dialog cache: a chat in neither gets no link, and
-`--chat @username` for it exits 1 (use the numeric id). The topic comes from the collected
+`--chat @username` for it exits 1 (use the numeric id). A comment is linked only through
+the channel recorded as the owner of its discussion group. `--chat` names channels and
+groups alone — a DM send has no chat id: find it with `--phone`/`--source` and read
+`recipient`. The topic comes from the collected
 copy of the message — a fresh forum reply carries its topic once the chat's next collection
 has stored it, until then its link names the chat and the message alone.
 `dialogs read` supports history reads with limits. A page that filled `--limit` is reported as
