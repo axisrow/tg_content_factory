@@ -13,13 +13,16 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from telethon import errors
+from telethon import errors, types
 from telethon_floodgate import FloodWaitInfo, HandledFloodWaitError, TelegramRateLimitedError
 
+from tests.helpers import FakeCliTelethonClient
 from tg_agent.database.repositories import telegram_commands as commands_repo
 from tg_agent.models import TelegramCommand, TelegramCommandStatus
 from tg_agent.services.dispatcher import dialogs_mixin
 from tg_agent.services.telegram_command_dispatcher import TelegramCommandDispatcher
+from tg_agent.telegram.backends import TelegramTransportSession
+from tg_agent.telegram.rpc_guard import OwnedRpcGuard
 
 _SEND = ("dialogs.send", {"phone": "+7000", "recipient": -100, "text": "hello"})
 
@@ -90,10 +93,10 @@ def _ended(row: TelegramCommand) -> bool:
     return row.finished_at is not None
 
 
-async def _run_to_rest(db, command_id: int, done=_ended):
+async def _run_to_rest(db, command_id: int, done=_ended, pool: MagicMock | None = None):
     """A worker over the queue until the command's row satisfies ``done``; stopped then."""
     repo = db.repos.telegram_commands
-    worker = TelegramCommandDispatcher(db, _pool())
+    worker = TelegramCommandDispatcher(db, pool or _pool())
     await worker.start()
     try:
         async with asyncio.timeout(10):
@@ -190,6 +193,52 @@ async def test_a_command_whose_answer_was_lost_is_unknown_not_a_failure_to_retry
 
 
 @pytest.mark.anyio
+async def test_a_stop_inside_the_guard_s_wait_left_nothing(db):
+    """The marker is written before the request, and the dispatch guard may
+    still wait locally before it sends. A worker stopped inside that wait sent
+    nothing: the guard writes its verdict on the exception (`delivery_state:
+    not_sent`, #1828), and the command runs again instead of ending as "may
+    already be out". The stamp is the transport's own — its real session over
+    a client that is blocked before the wire."""
+    waiting, release = asyncio.Event(), asyncio.Event()
+    taken: list[str] = []
+
+    async def _send_message(entity, message, **_options):
+        waiting.set()
+        await release.wait()  # the guard is still waiting for its slot: nothing was dispatched
+        taken.append(message)
+        return SimpleNamespace(id=5100)
+
+    client = FakeCliTelethonClient(
+        input_entity_resolver=lambda peer: types.PeerChannel(channel_id=1001),
+        send_message_side_effect=_send_message,
+    )
+    # An owned client: the dispatch guard is bound. The transport only asks whether it is there.
+    client._tg_owned_rpc_guard = object.__new__(OwnedRpcGuard)  # pyright: ignore[reportAttributeAccessIssue]
+    session = TelegramTransportSession(client)
+    pool = _pool()
+    pool.get_native_client_by_phone = AsyncMock(return_value=(session, "+7000"))
+
+    repo = db.repos.telegram_commands
+    command_id = await repo.create_command(TelegramCommand(command_type=_SEND[0], payload=_SEND[1]))
+    first = TelegramCommandDispatcher(db, pool)
+    await first.start()
+    async with asyncio.timeout(10):
+        await waiting.wait()  # the marker is on the row; the request has not left
+    assert (await repo.task_journal(command_id)).unsettled() == ["send"]
+    await first.stop()  # the worker goes down inside the guard's wait
+
+    stored = await repo.get_command(command_id)
+    assert stored is not None and stored.status is TelegramCommandStatus.PENDING  # nothing left: it runs again
+    assert (await repo.task_journal(command_id)).steps == {}  # and its journal says so
+
+    release.set()
+    stored = await _run_to_rest(db, command_id, pool=pool)
+    assert taken == ["hello"]  # sent exactly once
+    assert stored.status is TelegramCommandStatus.SUCCEEDED
+
+
+@pytest.mark.anyio
 async def test_a_send_that_failed_before_it_left_is_an_ordinary_failure(db, transport):
     """A failure before the request left is not an unknown delivery: the row
     keeps the bare reason, and nothing says "uncertain"."""
@@ -267,6 +316,14 @@ async def test_a_cancelled_or_cooling_command_is_not_resumed_by_a_restart(db):
     assert cooling.run_after is not None
 
 
+def _stopped_in_the_guard(delivery_state: str) -> asyncio.CancelledError:
+    """A stop the dispatch guard reports on: its verdict travels on the
+    exception (#1828) — ``not_sent`` when it had dispatched nothing."""
+    stopped = asyncio.CancelledError()
+    stopped.rpc_diagnostics = {"delivery_state": delivery_state}  # pyright: ignore[reportAttributeAccessIssue]
+    return stopped
+
+
 @pytest.mark.parametrize(
     "exc,expected",
     [
@@ -277,11 +334,14 @@ async def test_a_cancelled_or_cooling_command_is_not_resumed_by_a_restart(db):
         (ConnectionError("connection reset"), "unknown"),
         (asyncio.CancelledError(), "unknown"),
         (RuntimeError("no answer"), "unknown"),
+        (_stopped_in_the_guard("not_sent"), "not_sent"),
+        (_stopped_in_the_guard("uncertain"), "unknown"),
     ],
 )
 def test_what_a_failure_says_about_a_step_that_left(exc, expected):
-    """An answer that refused the request leaves nothing out; a failure that
-    says nothing about what Telegram did is an unknown delivery."""
+    """An answer that refused the request leaves nothing out, and so does a
+    stop the dispatch guard saw end before it dispatched anything; a failure
+    that says nothing about what Telegram did is an unknown delivery."""
     from tg_agent.telegram.delivery import delivery_of
 
     assert delivery_of(exc).value == expected
