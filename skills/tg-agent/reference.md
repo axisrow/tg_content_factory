@@ -141,8 +141,9 @@ filter analyze | apply | reset | precheck | suspects | toggle | flag | purge | p
   one that saved nothing stays `full` and reads from the top.
   A task's `messages_collected` is what all its passes saved together, through
   every deferral alike (the idle timeout, a flood wait, the gate): the next pass
-  adds to it, and `--wait` prints that sum. Once the task ends, its `run_after`
-  and the deferral note are cleared — a finished task continues nowhere (#2017).
+  adds to it, and `--wait` prints that sum. When the task ends `completed` or
+  `failed`, its `run_after` and the deferral note are cleared — a finished task
+  continues nowhere; a cancelled task keeps them (#2017).
   A `--full` task a flood wait or the gate cuts short still reads from the top
   (#2055), so its last pass counts for the whole task. A task whose worker died
   inside a pass starts its count over at the next start.
