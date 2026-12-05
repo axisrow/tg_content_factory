@@ -499,10 +499,12 @@ async def test_edit_message_answers_an_already_applied_text_as_a_success(arrives
     client = AsyncMock()
     client.get_entity = AsyncMock(return_value="entity")
     client.get_input_entity = AsyncMock(return_value="entity")
+    # The answer of the stand of the issue, caused by EditMessageRequest; Telethon 1.46 words it
+    # "Content of the message was not modified". The guard is the class: the wording belongs to
+    # Telethon and is not asserted here, so its upgrade does not fail this test for nothing.
     refused: BaseException = MessageNotModifiedError(
         EditMessageRequest(peer=InputPeerChannel(channel_id=100, access_hash=1), id=9, message="same")
     )
-    assert str(refused) == "Content of the message was not modified (caused by EditMessageRequest)"
     if arrives_through_the_relay:
         refused = rebuild_error(error_payload(refused))
     client.edit_message = AsyncMock(side_effect=refused)
