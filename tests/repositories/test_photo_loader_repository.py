@@ -326,6 +326,96 @@ async def test_requeue_running_items_on_startup(db):
 
 
 @pytest.mark.anyio
+async def test_the_claim_of_an_item_names_its_holder(db):
+    """#2125: taking a due item records the pid and the start identity of the
+    process that takes it — what the worker's start reads to tell a live manual
+    `run-due` from a dead one."""
+    repo = db.repos.photo_loader
+    bid = await repo.create_batch(PhotoBatch(phone="+1", target_dialog_id=1))
+    iid = await repo.create_item(PhotoBatchItem(
+        batch_id=bid, phone="+1", target_dialog_id=1, file_paths=["/a"],
+        status=PhotoBatchStatus.PENDING,
+    ))
+
+    await repo.claim_next_due_item(datetime.now(timezone.utc))
+
+    cur = await db.execute(
+        "SELECT claim_pid, claim_start_identity FROM photo_batch_items WHERE id = ?", (iid,)
+    )
+    row = await cur.fetchone()
+    assert row["claim_pid"] == os.getpid()
+    assert row["claim_start_identity"] == process_start_identity(os.getpid())
+
+
+@pytest.mark.anyio
+async def test_the_worker_start_requeues_only_the_items_of_a_gone_process(db):
+    """#2125: the worker's start returns a RUNNING item to PENDING only when the
+    process sending it is gone. A live manual `run-due` keeps its item; a pid
+    reused by a process started later, and a RUNNING row nobody vouches for (one
+    from before the holder was recorded), are due again."""
+    repo = db.repos.photo_loader
+    bid = await repo.create_batch(PhotoBatch(phone="+1", target_dialog_id=1))
+
+    async def _pending_item(path: str) -> int:
+        return await repo.create_item(PhotoBatchItem(
+            batch_id=bid, phone="+1", target_dialog_id=1, file_paths=[path],
+            status=PhotoBatchStatus.PENDING,
+        ))
+
+    async def _holder(item_id: int, pid: int | None, started: str | None) -> None:
+        await db.execute_write(
+            "UPDATE photo_batch_items SET claim_pid = ?, claim_start_identity = ? WHERE id = ?",
+            (pid, started, item_id),
+        )
+
+    live, reused, other = await _pending_item("/live.jpg"), await _pending_item("/reused.jpg"), await _pending_item("/other.jpg")
+    legacy = await _pending_item("/legacy.jpg")
+    now = datetime.now(timezone.utc)
+    await repo.claim_next_due_item(now, item_id=live)  # this process is sending it
+    await repo.claim_next_due_item(now, item_id=reused)
+    await repo.update_item(other, status=PhotoBatchStatus.RUNNING)  # running, holder unknown
+
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        started = process_start_identity(child.pid)
+        assert started is not None  # a live process has one to show
+        await repo.claim_next_due_item(now, item_id=legacy)
+        await _holder(legacy, child.pid, started)  # held by a live process of another run
+        await _holder(reused, os.getpid(), "Fri Nov 20 21:58:19 2026")  # the pid was reused
+        assert await repo.requeue_running_items_on_startup(now) == 1  # only the holderless row
+        assert (await repo.get_item(live)).status is PhotoBatchStatus.RUNNING
+        assert (await repo.get_item(other)).status is PhotoBatchStatus.PENDING
+        assert (await repo.get_item(reused)).status is PhotoBatchStatus.PENDING
+        assert (await repo.get_item(legacy)).status is PhotoBatchStatus.RUNNING
+    finally:
+        child.kill()
+        child.wait(timeout=10)
+
+    assert await repo.requeue_running_items_on_startup(now) == 1  # the gone process's item is due again
+    assert (await repo.get_item(legacy)).status is PhotoBatchStatus.PENDING
+
+
+@pytest.mark.anyio
+async def test_an_item_claim_is_due_again_where_nothing_can_name_the_process(db, monkeypatch):
+    """A platform without `ps` is no crash: the claim names no holder, and the
+    worker's start requeues it like a row from before the holder was recorded."""
+
+    def _no_ps(pid: int) -> str | None:
+        raise FileNotFoundError("ps")
+
+    monkeypatch.setattr(photo_loader, "process_start_identity", _no_ps)
+    repo = db.repos.photo_loader
+    bid = await repo.create_batch(PhotoBatch(phone="+1", target_dialog_id=1))
+    iid = await repo.create_item(PhotoBatchItem(
+        batch_id=bid, phone="+1", target_dialog_id=1, file_paths=["/a"],
+        status=PhotoBatchStatus.PENDING,
+    ))
+
+    assert await repo.claim_next_due_item(datetime.now(timezone.utc)) is not None
+    assert await repo.requeue_running_items_on_startup(datetime.now(timezone.utc)) == 1
+
+
+@pytest.mark.anyio
 async def test_create_and_get_auto_job(db):
     repo = db.repos.photo_loader
     job = PhotoAutoUploadJob(phone="+1", target_dialog_id=100, folder_path="/tmp/photos", interval_minutes=30)
