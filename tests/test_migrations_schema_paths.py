@@ -228,6 +228,8 @@ async def test_run_migrations_adds_the_claim_holder_to_legacy_photo_batch_items(
             target_dialog_id INTEGER NOT NULL,
             file_paths TEXT NOT NULL,
             send_mode TEXT NOT NULL DEFAULT 'album',
+            caption TEXT,
+            schedule_at TEXT,
             status TEXT NOT NULL DEFAULT 'pending',
             error TEXT,
             telegram_message_ids TEXT,

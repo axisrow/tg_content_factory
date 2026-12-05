@@ -278,18 +278,29 @@ class PhotoLoaderRepository:
         )
 
     async def create_item(self, item: PhotoBatchItem) -> int:
-        """Создать элемент батча (одна отправка с файлами и опциональным расписанием); вернуть id."""
+        """Создать элемент батча (одна отправка с файлами и опциональным расписанием); вернуть id.
+
+        Элемент, созданный сразу RUNNING (ад-хок отправка), сразу же отправляется
+        этим процессом — как и захват, строка хранит его pid и время старта,
+        чтобы старт воркера не вернул элемент в PENDING под живой отправкой
+        (#2125). Элементы в отложенных статусах ничьих не считаются."""
         assert self._database is not None, (
             "PhotoLoaderRepository.create_item requires a Database reference"
+        )
+        holder = (
+            (os.getpid(), _start_identity(os.getpid()))
+            if item.status == PhotoBatchStatus.RUNNING
+            else (None, None)
         )
         cur = await self._database.execute_write(
             """
             INSERT INTO photo_batch_items (
                 batch_id, phone, target_dialog_id, target_title, target_type,
-                file_paths, send_mode, caption, schedule_at, status, error, telegram_message_ids
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                file_paths, send_mode, caption, schedule_at, status, error, telegram_message_ids,
+                claim_pid, claim_start_identity
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (item.batch_id, *self._item_insert_params(item)),
+            (item.batch_id, *self._item_insert_params(item), *holder),
         )
         return cur.lastrowid or 0
 
@@ -465,13 +476,16 @@ class PhotoLoaderRepository:
         """Atomically claim a PENDING due item, transitioning it to RUNNING.
 
         Without ``item_id`` the earliest due item is picked; with ``item_id`` only
-        that specific item is claimed (and only if it is itself due). Returns the
+        that specific item is claimed (and only if it is itself due). The claim
+        names its holder — the pid and the start identity of this process — so the
+        worker's start can tell a live run from a dead one (#2125). Returns the
         claimed row, or ``None`` if nothing matched.
         """
         assert self._database is not None, (
             "PhotoLoaderRepository.claim_next_due_item requires a Database reference"
         )
         now_iso = now.astimezone(timezone.utc).isoformat()
+        pid, started = os.getpid(), _start_identity(os.getpid())
         async with self._database.transaction() as conn:
             if item_id is None:
                 # Pick which row to claim; the targeted variant already knows its id.
@@ -493,13 +507,16 @@ class PhotoLoaderRepository:
             cur = await conn.execute(
                 """
                 UPDATE photo_batch_items
-                SET status = ?, started_at = ?, completed_at = NULL, error = NULL
+                SET status = ?, started_at = ?, completed_at = NULL, error = NULL,
+                    claim_pid = ?, claim_start_identity = ?
                 WHERE id = ? AND status = ? AND (schedule_at IS NULL OR schedule_at <= ?)
                 RETURNING *
                 """,
                 (
                     PhotoBatchStatus.RUNNING.value,
                     now_iso,
+                    pid,
+                    started,
                     target_id,
                     PhotoBatchStatus.PENDING.value,
                     now_iso,
@@ -525,21 +542,41 @@ class PhotoLoaderRepository:
         return int(row["item_count"]) if row else 0
 
     async def requeue_running_items_on_startup(self, now: datetime) -> int:
-        """На старте вернуть зависшие RUNNING-элементы в PENDING (авто-восстановление после сбоя); вернуть число."""
+        """На старте вернуть зависшие RUNNING-элементы в PENDING (авто-восстановление после сбоя); вернуть число.
+
+        Элемент, который в этот момент отправляет живой процесс — ручной
+        `run-due` под рестартом демона — остаётся RUNNING: старт вернул бы его в
+        PENDING, тик воркера отправил бы его второй раз (#2125). Элемент
+        процесса, которого уже нет, и строка без владельца (старая версия) —
+        due снова, как раньше."""
         assert self._database is not None, (
             "PhotoLoaderRepository.requeue_running_items_on_startup requires a Database reference"
         )
-        cur = await self._database.execute_write(
+        cur = await self._db.execute(
+            "SELECT DISTINCT claim_pid, claim_start_identity FROM photo_batch_items WHERE status = ?",
+            (PhotoBatchStatus.RUNNING.value,),
+        )
+        gone = [
+            (pid, started) for pid, started in await cur.fetchall() if not _holder_alive(pid, started)
+        ]
+        if not gone:
+            return 0
+        cur = await self._database.executemany_write(
             """
             UPDATE photo_batch_items
             SET status = ?, started_at = NULL, completed_at = NULL, error = ?
-            WHERE status = ?
+            WHERE status = ? AND claim_pid IS ? AND claim_start_identity IS ?
             """,
-            (
-                PhotoBatchStatus.PENDING.value,
-                f"Recovered on startup at {now.astimezone(timezone.utc).isoformat()}",
-                PhotoBatchStatus.RUNNING.value,
-            ),
+            [
+                (
+                    PhotoBatchStatus.PENDING.value,
+                    f"Recovered on startup at {now.astimezone(timezone.utc).isoformat()}",
+                    PhotoBatchStatus.RUNNING.value,
+                    pid,
+                    started,
+                )
+                for pid, started in gone
+            ],
         )
         return cur.rowcount or 0
 
