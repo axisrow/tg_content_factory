@@ -342,7 +342,7 @@ def drafts_reject(
     ctx: typer.Context,
     draft_id: int = typer.Argument(..., metavar="id"),
 ) -> None:
-    """Reject a draft — it can never be claimed for sending."""
+    """Reject a draft — it can never be claimed for sending; its queued send is cancelled."""
     apply_startup(ctx)
     run_async(decide_impl(ctx.obj.config, draft_id=draft_id, decision="rejected"))
 

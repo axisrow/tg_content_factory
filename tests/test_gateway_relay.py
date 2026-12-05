@@ -840,6 +840,46 @@ async def test_a_waiting_recovery_confirms_the_boundary_it_started_from(gateway,
     assert consumer.status()["resync_required"] is False
 
 
+async def test_dm_recovery_keeps_each_accounts_own_boundary(gateway, db, monkeypatch):
+    """#2102: "seen until" is each account's own. One date for the whole project — the
+    newest archived message of any account — let PHONE's fresh archive stand in for
+    OTHER's: a conversation OTHER missed ended before that date, and the recovery passed
+    the dialog by as nothing new. A dialog older than OTHER's own boundary is still not
+    read."""
+    await gateway.store.grant(PROJECT_A, gateway.other)
+    await _expire_the_event_cursor(gateway)
+    own = datetime.now(timezone.utc) - timedelta(days=12)  # how far OTHER had seen
+    await db.repos.dm_messages.record(DmMessage(phone=OTHER, chat_id=9, message_id=1, out=False, text="known",
+                                                message_date=own))
+    await db.repos.dm_messages.record(DmMessage(phone=PHONE, chat_id=5, message_id=1, out=False, text="fresh",
+                                                message_date=datetime.now(timezone.utc) - timedelta(days=1)))
+    missed_at = datetime.now(timezone.utc) - timedelta(days=9)
+    reads = []
+
+    async def history(raw_client, *, api_id, api_hash, peer, min_id, limit, offset_date=None):
+        reads.append((raw_client, peer, min_id, offset_date))
+        return [_history_message(4, date=missed_at)] if (raw_client, peer, min_id) == (OTHER, 8, 0) else []
+
+    monkeypatch.setattr(event_consumer, "read_dialog_history_since", history)
+    pool = _WaitingPool(
+        {PHONE: PHONE, OTHER: OTHER},
+        {PHONE: [{"channel_type": "dm", "dialog_id": 5, "channel_id": 5}],
+         OTHER: [{"channel_type": "dm", "dialog_id": 8, "channel_id": 8, "last_message_date": missed_at},
+                 {"channel_type": "dm", "dialog_id": 10, "channel_id": 10,
+                  "last_message_date": own - timedelta(days=30)}]})
+    pool.serving.update((PHONE, OTHER))
+    consumer = GatewayEventConsumer(pool, db, TelegramGatewayClient(await gateway.connect(TOKEN_A)))
+
+    await consumer.consume()
+
+    assert reads == [(PHONE, 5, 1, None), (OTHER, 8, 0, own), (OTHER, 8, 4, None)]
+    assert await _rows(
+        db, "SELECT phone,chat_id,message_id FROM dm_messages ORDER BY phone,chat_id"
+    ) == [(PHONE, 5, 1), (OTHER, 8, 4), (OTHER, 9, 1)]
+    assert await db.get_setting("gateway_event_cursor") == "1"
+    assert consumer.status()["resync_required"] is False
+
+
 class _Login:
     """A Telegram login that hands out secrets the gateway must never relay."""
 

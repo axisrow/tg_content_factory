@@ -9,10 +9,12 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
 from telethon.errors import TypeNotFoundError
 from telethon_floodgate import (
     FloodWaitInfo,
@@ -21,6 +23,7 @@ from telethon_floodgate import (
     TelegramRateLimitGate,
 )
 
+from tg_agent.models import DmMessage
 from tg_agent.telegram import dm_archive
 from tg_agent.telegram.dm_archive import backfill_account
 
@@ -161,7 +164,7 @@ async def test_backfill_archives_dm_bot_saved_and_skips_channels(tmp_path, monke
 
 
 async def test_backfill_resumes_from_archive_watermark(tmp_path, monkeypatch):
-    """Повторный прогон дочитывает только выше MAX(message_id) архива."""
+    """Повторный прогон дочитывает только выше верха бэкфилла — одно чтение."""
     db = await _make_db(tmp_path)
     try:
         client = _FakeRawClient()
@@ -180,6 +183,115 @@ async def test_backfill_resumes_from_archive_watermark(tmp_path, monkeypatch):
         calls_42 = [call for call in client.history_calls if call["chat_id"] == 42]
         assert calls_42[-1]["min_id"] == 12
         assert await db.repos.dm_messages.count("+111") == 3
+    finally:
+        await db.close()
+
+
+async def test_backfill_continues_from_its_own_top_after_reading_a_dialog_to_its_end(tmp_path, monkeypatch):
+    """The cursor belongs to the backfill alone, for a dialog it read to the end too. That
+    run used to start from the archive's newest message — which the listener moves again:
+    a message nobody archived in between (an ignored dialog, Saved Messages — the catch-up
+    does not read them) was skipped for good, and the command still answered success."""
+    db = await _make_db(tmp_path)
+    try:
+        client = _FakeRawClient()
+        history = {42: [_FakeMessage(10), _FakeMessage(11), _FakeMessage(12)]}
+        monkeypatch.setattr(dm_archive, "read_dialog_history_since", _stub_history_since(history))
+        pool = _FakePool(client, _FakeSnapshot([_dialog(42, "saved")]))
+        await backfill_account(pool, db, "+111", progress=False)
+
+        # While the backfill was away: 13 arrived and was never archived, then the
+        # listener archived 14 alone.
+        history[42].extend([_FakeMessage(13), _FakeMessage(14, out=True)])
+        await db.repos.dm_messages.record(
+            DmMessage(phone="+111", chat_id=42, message_id=14, out=True, text="живое событие")
+        )
+        readings_before = len(client.history_calls)
+
+        stats = await backfill_account(pool, db, "+111", progress=False)
+
+        assert [call["min_id"] for call in client.history_calls[readings_before:]] == [12]
+        assert stats["archived"] == 1
+        assert await db.repos.dm_messages.count("+111") == 5
+    finally:
+        await db.close()
+
+
+async def test_backfill_reads_the_old_history_under_a_listeners_record(tmp_path, monkeypatch):
+    """#2044: the listener archived the newest message alone — a live event, not a full
+    dump. The resume cursor was MAX(message_id) of the archive, which any writer moves,
+    so the "full" run asked for what is newer than that one record and answered
+    archived_now=0 with the rest of the history missing."""
+    db = await _make_db(tmp_path)
+    try:
+        client = _FakeRawClient()
+        monkeypatch.setattr(
+            dm_archive,
+            "read_dialog_history_since",
+            _stub_history_since({42: [_FakeMessage(10), _FakeMessage(11), _FakeMessage(12, out=True)]}),
+        )
+        pool = _FakePool(client, _FakeSnapshot([_dialog(42)]))
+        await db.repos.dm_messages.record(
+            DmMessage(phone="+111", chat_id=42, message_id=12, out=True, text="живое событие")
+        )
+
+        stats = await backfill_account(pool, db, "+111", progress=False)
+
+        assert stats == {"dialogs": 1, "archived": 2, "errors": 0}
+        archived = await db.repos.dm_messages.list(phone="+111", chat_id=42)
+        assert sorted(message.message_id for message in archived) == [10, 11, 12]
+        assert [call["min_id"] for call in client.history_calls] == [0]  # from the oldest, not from 12
+    finally:
+        await db.close()
+
+
+async def test_backfill_resumes_from_its_own_cursor_not_from_the_archive_maximum(tmp_path, monkeypatch):
+    """A run stopped mid-dialog continues from the page it stored. The catch-up lesson of
+    #1428: a listener record written meanwhile moves MAX(message_id), which used to cut
+    the rest of the history off in the request itself."""
+    db = await _make_db(tmp_path)
+    try:
+        monkeypatch.setattr(dm_archive, "BACKFILL_PAGE_LIMIT", 2)
+        client = _FakeRawClient()
+        # 9 is the listener's message: archived by it alone while the backfill was down.
+        page = _stub_history_since({42: [_FakeMessage(n) for n in (1, 2, 3, 4, 5, 9)]})
+        readings = 0
+
+        async def stopped_after_a_page(client, **kwargs):
+            nonlocal readings
+            readings += 1
+            if readings == 2:
+                raise asyncio.CancelledError()
+            return await page(client, **kwargs)
+
+        monkeypatch.setattr(dm_archive, "read_dialog_history_since", stopped_after_a_page)
+        pool = _FakePool(client, _FakeSnapshot([_dialog(42)]))
+        with pytest.raises(asyncio.CancelledError):
+            await backfill_account(pool, db, "+111", progress=False)
+        await db.repos.dm_messages.record(
+            DmMessage(phone="+111", chat_id=42, message_id=9, text="слушатель")
+        )
+        readings_before = len(client.history_calls)
+
+        stats = await backfill_account(pool, db, "+111", progress=False)
+
+        assert [call["min_id"] for call in client.history_calls[readings_before:]] == [2, 4, 9]
+        assert stats["archived"] == 3
+        assert await db.repos.dm_messages.count("+111") == 6
+        # Read to its end: a further run continues from the backfill's own top, 9 — one read
+        # above it, with the listener's next message in.
+        monkeypatch.setattr(
+            dm_archive,
+            "read_dialog_history_since",
+            _stub_history_since({42: [_FakeMessage(n) for n in (1, 2, 3, 4, 5, 9, 20)]}),
+        )
+        await db.repos.dm_messages.record(
+            DmMessage(phone="+111", chat_id=42, message_id=20, text="слушатель")
+        )
+        readings_before = len(client.history_calls)
+        again = await backfill_account(pool, db, "+111", progress=False)
+        assert again["archived"] == 0
+        assert [call["min_id"] for call in client.history_calls[readings_before:]] == [9]
     finally:
         await db.close()
 

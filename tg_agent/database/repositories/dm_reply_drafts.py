@@ -15,6 +15,8 @@
 раз (паттерн ``claim_for_publish`` из #1036). Решения владельца
 (approve/reject) не трогают терминальные ``sending``/``sent``/``unconfirmed``
 — апрув после отправки — no-op, отклонённый черновик никогда не клеймится.
+Отклонение снимает и поставленную в очередь отправку (#2036): повторное
+одобрение само по себе её не возвращает — только новая команда ``send``.
 ``unconfirmed`` (#1981): Telegram ответил на отправку без id сообщения — ответ
 мог дойти, поэтому черновик терминален, как ``sent``, но статус называет
 неподтверждённую доставку.
@@ -27,11 +29,13 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, cast
 
 import aiosqlite
 
 from tg_agent.database.pool import ReadConnection
+from tg_agent.database.repositories.messages import _TransactionWrites
+from tg_agent.database.repositories.telegram_commands import TelegramCommandsRepository
 from tg_agent.models import DmReplyDraft
 from tg_agent.utils.datetime import parse_datetime
 
@@ -155,16 +159,28 @@ class DmReplyDraftsRepository:
         записью), поэтому апрув после отправки не возвращает черновик в очередь
         и не может вызвать повторную отправку, а переход ``rejected →
         approved`` (владелец передумал) остаётся возможен. True — статус изменился.
+
+        Отклонение аннулирует и поставленную отправку — ту же транзакцией:
+        команда ``dm.send_reply`` черновика ждала бы в очереди своего часа, и
+        после повторного одобрения воркер доставил бы уже отклонённый текст без
+        новой команды ``send`` (#2036). Отправка ставится только явным ``send``.
         """
         assert self._database is not None, (
             "DmReplyDraftsRepository.decide requires a Database reference"
         )
-        cur = await self._database.execute_write(
-            "UPDATE dm_reply_drafts SET status = ?, updated_at = datetime('now') "
-            "WHERE id = ? AND status NOT IN ('sending', 'sent', 'unconfirmed') AND status != ?",
-            (decision, draft_id, decision),
-        )
-        return bool(cur.rowcount)
+        async with self._database.transaction() as conn:
+            cur = await conn.execute(
+                "UPDATE dm_reply_drafts SET status = ?, updated_at = datetime('now') "
+                "WHERE id = ? AND status NOT IN ('sending', 'sent', 'unconfirmed') AND status != ?",
+                (decision, draft_id, decision),
+            )
+            if cur.rowcount and decision == "rejected":
+                # Та же транзакция: аннулированная отправка не переживает отклонение.
+                writer = cast("Database", _TransactionWrites(conn))
+                await TelegramCommandsRepository(
+                    cast("ReadConnection", conn), database=writer
+                ).cancel_pending_commands(command_type="dm.send_reply", payload={"draft_id": draft_id})
+            return bool(cur.rowcount)
 
     async def claim_for_send(self, draft_id: int) -> bool:
         """Атомарно клеймить ``approved`` → ``sending``; True — клейм наш.

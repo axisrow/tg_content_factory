@@ -44,9 +44,16 @@ class _Recovery:
     """A history recovery in progress; its inputs are taken once, before anything is read."""
 
     floor: int
-    seen_until: datetime | None
+    # How far each account's own archive had seen. One date for the whole project let
+    # one account's newer messages hide a conversation another account missed (#2102).
+    seen_until: dict[str, datetime]
+    # An account with nothing archived has no date of its own: the project's newest stands in.
+    newest: datetime | None
     done: set[str] = field(default_factory=set)
     waiting: dict[str, str] = field(default_factory=dict)
+
+    def boundary(self, phone: str) -> datetime | None:
+        return self.seen_until.get(phone, self.newest)
 
 
 class GatewayEventConsumer:
@@ -188,10 +195,13 @@ class GatewayEventConsumer:
         if self._recovery is None:
             # Both taken BEFORE anything is read. The retained floor first: events
             # arriving during recovery are replayed and deduplicated by local keys.
-            # "Seen until" is how far the project had seen before it fell behind —
-            # not how far this recovery has archived by a later pass.
-            self._recovery = _Recovery(floor=await self.client.event_floor(),
-                                       seen_until=await self.db.repos.dm_messages.latest_message_date())
+            # "Seen until" is how far each account had seen before it fell behind —
+            # not how far this recovery has archived by a later pass, and not how
+            # far another account had seen.
+            floor = await self.client.event_floor()
+            seen_until = await self.db.repos.dm_messages.latest_message_dates()
+            self._recovery = _Recovery(floor=floor, seen_until=seen_until,
+                                       newest=max(seen_until.values(), default=None))
         recovery = self._recovery
         settings = await load_dm_catchup_settings(self.db)
         accounts = await self.client.accounts()
@@ -204,7 +214,7 @@ class GatewayEventConsumer:
             if account["flood_until"] > now:  # not asked before the wait ends
                 until = datetime.fromtimestamp(account["flood_until"], timezone.utc)
                 waiting[phone] = f"flood wait until {until:%Y-%m-%d %H:%M:%S} UTC"
-            elif reason := await self._recover_account(phone, settings, recovery.seen_until):
+            elif reason := await self._recover_account(phone, settings, recovery.boundary(phone)):
                 waiting[phone] = reason
             else:
                 recovery.done.add(phone)

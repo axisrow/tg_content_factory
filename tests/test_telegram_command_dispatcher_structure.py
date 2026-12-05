@@ -88,6 +88,13 @@ def test_every_expected_command_type_resolves_to_a_handler():
         assert callable(handler), f"missing handler for {command_type!r}: {handler_name}"
 
 
+def test_once_only_commands_are_routed_commands():
+    """A once-only name no handler answers would settle nothing on an interruption (#2067)."""
+    from tg_agent.database.repositories.telegram_commands import ONCE_ONLY_COMMAND_TYPES
+
+    assert ONCE_ONLY_COMMAND_TYPES <= set(EXPECTED_COMMAND_TYPES)
+
+
 def test_patch_sensitive_symbols_stay_on_facade_module():
     """150 existing tests patch these via the facade module namespace; they must
     remain bound there after the split or the patches silently no-op."""
