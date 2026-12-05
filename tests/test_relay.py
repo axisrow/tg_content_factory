@@ -424,6 +424,45 @@ async def test_an_owner_username_refusal_rotates_the_relayed_collector():
     assert 40 <= pool.get_resolve_username_backoff_remaining_sec(PHONE) <= 42
 
 
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        TelegramRpcDeferredError("gateway-store-id", "rpc_send", 3127.0, "SendMessageRequest",
+                                 category="send", budget="gate"),
+        TelegramRateLimitedError("gateway-store-id", "flood_wait", 3127.0),
+    ],
+    ids=["gate-refusal", "flood-pre-check"],
+)
+async def test_an_owner_refusal_names_the_account_as_the_client_does(monkeypatch, refusal):
+    """#2117: the gateway knows an account under its store id. The request named this
+    client's phone and the refusal is about that account, so the error the client
+    raises carries that phone — its field and its text — for a request and for an
+    owner operation alike."""
+    from tg_shared import botfather
+
+    async def refuse_bot(*_args):
+        raise refusal
+
+    monkeypatch.setattr(botfather, "create_bot", refuse_bot)
+
+    def refuse(request):
+        raise refusal
+
+    async with running({PHONE: FakeOwnerClient(refuse)}) as (_, connection):
+        client = await _client(connection)
+        for refused in (
+            lambda: client(functions.messages.SendMessageRequest(
+                peer=types.InputPeerUser(42, 42), message="hi", random_id=1,
+            )),
+            lambda: client.owner_create_bot("Name", "name_bot"),
+        ):
+            with pytest.raises(TelegramRateLimitedError) as raised:
+                await refused()
+            assert raised.value.phone == PHONE
+            assert "gateway-store-id" not in str(raised.value)
+            assert raised.value.retry_after_sec == pytest.approx(3127.0)
+
+
 async def test_a_nested_resolve_flood_keeps_its_rpc_attribution_across_the_relay():
     """#1828: the owner's rpc gate names the constructor a server flood refused;
     the rebuilt client-side FloodWaitError carries the same curated facts, and
@@ -431,8 +470,8 @@ async def test_a_nested_resolve_flood_keeps_its_rpc_attribution_across_the_relay
     def flood_on_send(request):
         if isinstance(request, functions.messages.SendMessageRequest):
             flood = errors.FloodWaitError(request=request, capture=3600)
-            flood.rpc = "SendMessageRequest"
-            flood.source = "telegram"
+            cast(Any, flood).rpc = "SendMessageRequest"
+            cast(Any, flood).source = "telegram"
             raise flood
         return _state()
 
@@ -447,8 +486,8 @@ async def test_a_nested_resolve_flood_keeps_its_rpc_attribution_across_the_relay
     assert getattr(raised.value, "source", None) == "telegram"
 
     resolve_flood = errors.FloodWaitError(None, capture=60)
-    resolve_flood.rpc = "ResolveUsernameRequest"
-    resolve_flood.source = "telegram"
+    cast(Any, resolve_flood).rpc = "ResolveUsernameRequest"
+    cast(Any, resolve_flood).source = "telegram"
     rebuilt = relay.rebuild_error(
         relay.error_payload(resolve_flood),
         functions.contacts.ResolveUsernameRequest(username="somechan"),
@@ -459,8 +498,8 @@ async def test_a_nested_resolve_flood_keeps_its_rpc_attribution_across_the_relay
         errors.FloodWaitError(None, capture=5))), "rpc", None) is None
     # the wider flood family (slow mode) carries the facts the same way
     slow_mode = errors.SlowModeWaitError(request=None, capture=30)
-    slow_mode.rpc = "SendMessageRequest"
-    slow_mode.source = "telegram"
+    cast(Any, slow_mode).rpc = "SendMessageRequest"
+    cast(Any, slow_mode).source = "telegram"
     assert getattr(relay.rebuild_error(relay.error_payload(slow_mode), None),
                    "rpc", None) == "SendMessageRequest"
 

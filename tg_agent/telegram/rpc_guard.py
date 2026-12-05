@@ -119,7 +119,12 @@ def diagnostic_fields(exc: BaseException, *, current: RpcOperation | None = None
         # this operation dispatched, so "delivery uncertain" stays attributable.
         if current.dispatched_rpcs and "rpc" not in result:
             result["rpc"] = current.dispatched_rpcs[-1]
-        result.update(outer_operation=current.operation, delivery_state=current.delivery_state)
+        # A dispatch refusal that ends an operation no guard of this process
+        # accounts for is its whole verdict: the guard that issued it sent
+        # nothing, and no counter here says otherwise (#2117).
+        refused = isinstance(exc, TelegramRpcDeferredError) and not current.tracked
+        result.update(outer_operation=current.operation,
+                      delivery_state="not_sent" if refused else current.delivery_state)
     return result
 
 
@@ -367,8 +372,15 @@ class OwnedRpcGuard:
             else:
                 breaker.release_probe(f"rpc:{member.rpc}", self.phone)
         current = _operation.get()
-        if exception is None and current is not None and current.active and not member.read_only:
-            current.confirmed += 1
+        if current is not None and current.active and not member.read_only:
+            if exception is None:
+                current.confirmed += 1
+            elif isinstance(exception, TelegramRateLimitedError):
+                # Only a dispatched member reaches this hook, and a refusal is
+                # raised before any dispatch of this process's: the session
+                # owner's guard refused this relayed request, and the write
+                # counted for it never left (#2117).
+                current.writes -= 1
         if not isinstance(exception, FLOOD_ERRORS):
             return
         flood = cast(Any, exception)

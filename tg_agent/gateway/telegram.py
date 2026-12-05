@@ -190,11 +190,16 @@ class LiveTelegramAccess:
                 if flood_until > now:
                     raise TelegramRateLimitedError(account, "flood_wait", (flood_until - now).total_seconds())
                 await self._pool._connect_account(record)
-                # Gateway accounts connect lazily, so this is the gateway-side
-                # pool startup: re-verify the cached premium flag live (#1749)
-                # and persist it into the gateway catalog for the project mirror.
-                refresh = asyncio.create_task(self._pool._refresh_premium_flags(),
-                                              name=f"gateway-premium-refresh:{account}")
+                # Gateway accounts connect lazily, so this connect is the
+                # gateway-side pool startup of THIS account: re-verify its cached
+                # premium flag live (#1749) and persist it into the gateway
+                # catalog for the project mirror. The accounts already connected
+                # were verified by their own connect; re-checking every one of
+                # them for each newcomer cost n(n+1)/2 fetch_me calls (#2052).
+                refresh = asyncio.create_task(
+                    self._pool._refresh_premium_flag(account, record.is_premium),
+                    name=f"gateway-premium-refresh:{account}",
+                )
                 self._startup.add(refresh)
                 refresh.add_done_callback(self._startup.discard)
                 raw = self.sessions[account].raw_client
