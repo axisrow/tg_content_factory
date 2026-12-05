@@ -473,7 +473,9 @@ async def test_get_message_velocity_by_channel(service, mock_db):
     assert result[0].count == 5
     assert result[1].date == "2024-01-02"
     assert result[1].count == 10
-    assert mock_db.execute_fetchall.await_args.args[1] == ("-30 days", 123)
+    call = mock_db.execute_fetchall.await_args
+    assert call is not None
+    assert call.args[1] == ("-30 days", 123)
 
 
 @pytest.mark.anyio
@@ -483,9 +485,11 @@ async def test_get_message_velocity_all_channels_when_channel_id_omitted(service
 
     result = await service.get_message_velocity(days=7)
 
-    sql = mock_db.execute_fetchall.await_args.args[0]
+    call = mock_db.execute_fetchall.await_args
+    assert call is not None
+    sql = call.args[0]
     assert "m.channel_id = ?" not in sql
-    assert mock_db.execute_fetchall.await_args.args[1] == ("-7 days",)
+    assert call.args[1] == ("-7 days",)
     assert result[0].count == 15
 
 
@@ -519,7 +523,9 @@ async def test_get_peak_hours_distribution(service, mock_db):
     assert result[0].count == 5
     assert result[1].hour == 18
     assert result[1].count == 10
-    assert mock_db.execute_fetchall.await_args.args[1] == ("-30 days", 123)
+    call = mock_db.execute_fetchall.await_args
+    assert call is not None
+    assert call.args[1] == ("-30 days", 123)
 
 
 @pytest.mark.anyio
@@ -529,9 +535,11 @@ async def test_get_peak_hours_all_channels_when_channel_id_omitted(service, mock
 
     result = await service.get_peak_hours(days=7)
 
-    sql = mock_db.execute_fetchall.await_args.args[0]
+    call = mock_db.execute_fetchall.await_args
+    assert call is not None
+    sql = call.args[0]
     assert "m.channel_id = ?" not in sql
-    assert mock_db.execute_fetchall.await_args.args[1] == ("-7 days",)
+    assert call.args[1] == ("-7 days",)
     assert result[0].hour == 9
     assert result[0].count == 7
 
@@ -737,7 +745,9 @@ async def test_get_trending_topics_default_args(service, mock_db, monkeypatch):
     await service.get_trending_topics()
 
     assert captured["limit"] == 20
-    assert mock_db.execute_fetchall.await_args.args[1][0] == "-7 days"
+    call = mock_db.execute_fetchall.await_args
+    assert call is not None
+    assert call.args[1][0] == "-7 days"
 
 
 @pytest.mark.anyio
@@ -771,7 +781,9 @@ async def test_get_trending_channels_default_args(service, mock_db):
 
     await service.get_trending_channels()
 
-    assert mock_db.execute_fetchall.await_args.args[1] == ("-7 days", 10)
+    call = mock_db.execute_fetchall.await_args
+    assert call is not None
+    assert call.args[1] == ("-7 days", 10)
 
 
 @pytest.mark.anyio
@@ -781,9 +793,11 @@ async def test_get_message_velocity_includes_channel_filter_in_sql(service, mock
 
     await service.get_message_velocity(channel_id=123, days=30)
 
-    sql = mock_db.execute_fetchall.await_args.args[0]
+    call = mock_db.execute_fetchall.await_args
+    assert call is not None
+    sql = call.args[0]
     assert "AND m.channel_id = ?" in sql
-    assert mock_db.execute_fetchall.await_args.args[1] == ("-30 days", 123)
+    assert call.args[1] == ("-30 days", 123)
 
 
 @pytest.mark.anyio
@@ -793,6 +807,8 @@ async def test_get_peak_hours_includes_channel_filter_in_sql(service, mock_db):
 
     await service.get_peak_hours(channel_id=123, days=30)
 
-    sql = mock_db.execute_fetchall.await_args.args[0]
+    call = mock_db.execute_fetchall.await_args
+    assert call is not None
+    sql = call.args[0]
     assert "AND m.channel_id = ?" in sql
-    assert mock_db.execute_fetchall.await_args.args[1] == ("-30 days", 123)
+    assert call.args[1] == ("-30 days", 123)

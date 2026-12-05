@@ -258,8 +258,11 @@ class TrendService:
             return []
 
         vectorizer = TfidfVectorizer(
-            analyzer=self._identity_analyzer,
-            token_pattern=None,
+            # sklearn's __init__ is unannotated, so pyright types both parameters
+            # by their defaults (a str). A callable analyzer without a token
+            # pattern is the documented combination.
+            analyzer=self._identity_analyzer,  # pyright: ignore[reportArgumentType]
+            token_pattern=None,  # pyright: ignore[reportArgumentType]
             max_df=0.85,
             min_df=2,
         )
@@ -276,7 +279,9 @@ class TrendService:
             return []
 
         feature_names = vectorizer.get_feature_names_out()
-        scores = tfidf_matrix.sum(axis=0).A1
+        # sklearn's stubs give the fitted matrix a union of tuple types; at runtime
+        # the column sums are a numpy matrix, and A1 is their flat array.
+        scores = tfidf_matrix.sum(axis=0).A1  # pyright: ignore[reportAttributeAccessIssue]
         mention_counts: Counter[str] = Counter()
 
         for tokens in tokenized_texts:
@@ -285,7 +290,7 @@ class TrendService:
         top_indices = scores.argsort()[::-1]
         topics: list[TrendingTopic] = []
         for index in top_indices:
-            keyword = feature_names[index]
+            keyword = str(feature_names[index])
             topics.append(TrendingTopic(keyword=keyword, count=mention_counts[keyword]))
             if len(topics) >= limit:
                 break
