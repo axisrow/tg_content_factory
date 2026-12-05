@@ -7,6 +7,7 @@ import io
 import json
 import time
 from collections.abc import Awaitable, Callable
+from enum import Enum
 
 import typer
 from telethon_floodgate import HandledFloodWaitError, TelegramRateLimitedError, is_blocking_flood_wait_until
@@ -20,11 +21,12 @@ from tg_agent.cli.commands.common import (
     parse_bool,
     positive_id,
     requested_ids,
+    resolve_date_bounds,
     run_async,
     sync_prompt,
 )
 from tg_agent.models import DialogMessage, TelegramCommandStatus
-from tg_agent.parsers import parse_identifiers
+from tg_agent.parsers import bare_channel_id, marked_channel_id, parse_identifiers
 from tg_agent.services.account_service import resolve_default_phone
 from tg_agent.services.channel_service import ChannelService
 from tg_agent.services.chat_history_export import export_chat_history
@@ -1171,6 +1173,126 @@ async def _dialogs_cache_status(args, db, pool) -> None:
         print(fmt.format(phone, str(db_count), cached_at_str, str(mem_entries)))
 
 
+class SentListFormat(str, Enum):
+    """``dialogs sent-list --format`` choices (#2122)."""
+
+    table = "table"
+    json = "json"
+
+
+#: How much of a send's text the report carries (#2122: "the first ~100 characters").
+_SENT_TEXT_PREVIEW = 100
+
+
+def sent_message_url(row: dict) -> str | None:
+    """The t.me link of a sent-messages registry row; ``None`` without a public address.
+
+    ``t.me/<username>/<message_id>`` is a channel post. A forum message and a
+    comment name their thread between the two — ``t.me/<username>/<topic>/
+    <message_id>`` and ``t.me/<username>/<post>/<comment_id>`` are the same
+    shape. The General topic (1) is linked like a plain message. A chat without
+    a username, and a DM row (no chat id), have no link: the ids are its address.
+    """
+    username = row.get("username")
+    if not username:
+        return None
+    if row["chat_type"] == "comment":
+        # A comment lives in the discussion group: the post it answers is its thread (#1946).
+        ref = str(row.get("ref") or "")
+        thread = int(ref) if ref.isdigit() else None
+    else:
+        topic = row.get("topic_id")
+        thread = topic if topic and topic != 1 else None
+    middle = f"{thread}/" if thread else ""
+    return f"https://t.me/{username}/{middle}{row['message_id']}"
+
+
+def _sent_list_item(row: dict) -> dict:
+    """One registry row in the stable JSON shape of ``dialogs sent-list`` (#2122)."""
+    return {
+        "message_id": row["message_id"],
+        "chat_id": row["chat_id"],
+        "chat_type": row["chat_type"],
+        "username": row["username"],
+        "title": row["title"],
+        "topic_id": row["topic_id"],
+        "url": sent_message_url(row),
+        "phone": row["phone"],
+        "source": row["source"],
+        "ref": row["ref"],
+        "recipient": row["recipient"],
+        "sent_at": row["sent_at"],
+        "deleted_at": row["deleted_at"],
+        "text": (row.get("text") or "")[:_SENT_TEXT_PREVIEW],
+    }
+
+
+def _print_sent_list(rows: list[dict], fmt: str) -> None:
+    """Render the sent-messages registry with message links (#2122) in table/json."""
+    items = [_sent_list_item(row) for row in rows]
+    if fmt == "json":
+        print(json.dumps(items, ensure_ascii=False, indent=2))
+        return
+    if not items:
+        print("No sent messages.")
+        return
+    print(f"Sent messages: {len(items)}\n")
+    columns = "{:<20} {:<28} {:>9} {:>8} {:<14} {:<18}"
+    print(columns.format("Date", "Chat", "Message", "Topic", "Phone", "Source") + "URL   Text")
+    for row, item in zip(rows, items, strict=True):
+        if item["username"]:
+            chat = "@" + item["username"]
+        elif item["chat_id"] is None:
+            chat = item["recipient"] or "—"
+        else:
+            chat = (item["title"] or str(bare_channel_id(item["chat_id"])))[:28]
+        # No public address: the bare chat id stands in for the link.
+        url = item["url"] or (
+            str(bare_channel_id(item["chat_id"])) if item["chat_id"] is not None else "—"
+        )
+        text = " ".join(item["text"].split())
+        if len(row.get("text") or "") > _SENT_TEXT_PREVIEW:
+            text += "…"
+        print(
+            columns.format(
+                item["sent_at"][:16].replace("T", " ") + " UTC",
+                chat,
+                item["message_id"],
+                item["topic_id"] or "-",
+                item["phone"],
+                item["source"],
+            )
+            + f"{url}   {text}"
+        )
+
+
+async def _dialogs_sent_list(args, db, pool) -> None:
+    repo = db.repos.sent_messages
+    chat_id: int | None = None
+    if args.chat is not None:
+        # Both id forms are accepted (#1926); a username is read from the local catalogs.
+        chat_id = (
+            marked_channel_id(int(args.chat))
+            if args.chat.lstrip("-").isdigit()
+            else await repo.chat_id_by_username(args.chat)
+        )
+        if chat_id is None:
+            cli_error(
+                f"--chat {args.chat}: not in the local store (channels, dialog cache). "
+                "Pass the numeric chat id."
+            )
+    rows = await repo.list(
+        phone=args.phone,
+        chat_id=chat_id,
+        source=args.source,
+        date_from=args.date_from,
+        date_to=args.date_to,
+        limit=args.limit,
+    )
+    await repo.describe(rows)
+    _print_sent_list(rows, args.output_format)
+
+
 async def _dialogs_queue(args, db, pool) -> None:
     service = TelegramCommandService(db)
     if args.queue_action == "status":
@@ -1241,7 +1363,7 @@ async def _dialogs_queue(args, db, pool) -> None:
 # so a malformed value fails before any connection is made.
 _PERMISSION_BOOL_FIELDS = frozenset({"send_messages", "send_media"})
 # DB-only views: never worth a Telegram connection.
-_POOL_FREE_ACTIONS = frozenset({"queue", "cache-status"})
+_POOL_FREE_ACTIONS = frozenset({"queue", "cache-status", "sent-list"})
 
 
 # action -> (handler, needs_channel_service_cls). Depth-2 `queue` dispatches on
@@ -1281,6 +1403,7 @@ _DIALOGS_HANDLERS: dict[str, tuple[Callable[..., Awaitable[None]], bool]] = {
     "create-channel": (_dialogs_create_channel, False),
     "create-group": (_dialogs_create_channel, False),
     "cache-status": (_dialogs_cache_status, False),
+    "sent-list": (_dialogs_sent_list, False),
     "queue": (_dialogs_queue, False),
 }
 
@@ -1357,7 +1480,7 @@ def run(args: argparse.Namespace) -> None:
 
 # --------------------------------------------------------------------------- #
 # dialogs → list / refresh / resolve / leave / join / topics / cache-clear /
-#   cache-status / send / forward / edit-message / delete-message /
+#   cache-status / sent-list / send / forward / edit-message / delete-message /
 #   create-channel / create-group / pin-message / react / unpin-message /
 #   download-media / participants / edit-admin / edit-permissions / kick /
 #   broadcast-stats / archive / unarchive / mark-read /
@@ -1480,6 +1603,38 @@ def dialogs_cache_clear(
 def dialogs_cache_status(ctx: typer.Context) -> None:
     """Show dialog cache status (entries, age)."""
     _run_dialogs(ctx, "cache-status")
+
+
+@dialogs_app.command("sent-list")
+def dialogs_sent_list(
+    ctx: typer.Context,
+    chat: str | None = typer.Option(
+        None, "--chat", help="Chat id, bare (e.g. 1525693788) or marked (-100…), or @username"
+    ),
+    phone: str | None = typer.Option(None, "--phone", help="Filter by sending account"),
+    source: str | None = typer.Option(
+        None, "--source", help="Sending feature, e.g. dialogs_send, pipeline_publish, photo_publish"
+    ),
+    date_from: str | None = typer.Option(None, "--date-from", help="Start date YYYY-MM-DD"),
+    date_to: str | None = typer.Option(None, "--date-to", help="End date YYYY-MM-DD"),
+    limit: int = typer.Option(200, "--limit", min=1, help="Max rows (newest first)"),
+    output_format: SentListFormat = typer.Option(
+        SentListFormat.table, "--format", help="Output format (default: table)"
+    ),
+) -> None:
+    """List our sends with their t.me links — local store only, no Telegram requests."""
+    date_from, date_to = resolve_date_bounds(date_from, date_to)
+    _run_dialogs(
+        ctx,
+        "sent-list",
+        chat=chat,
+        phone=phone,
+        source=source,
+        date_from=date_from,
+        date_to=date_to,
+        limit=limit,
+        output_format=output_format.value,
+    )
 
 
 @dialogs_app.command("send", context_settings=_NEG_ID_POSITIONAL)

@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 
 from tg_agent.database.pool import ReadConnection
 from tg_agent.database.repositories.message_analytics import MessageAnalyticsMixin
+from tg_agent.parsers import bare_channel_id, marked_channel_id
 from tg_agent.utils.datetime import utc_isoformat
 
 if TYPE_CHECKING:
@@ -134,3 +135,90 @@ class SentMessagesRepository:
         cur = await self._db.execute(sql, tuple(params))
         rows = await cur.fetchall()
         return [dict(row) for row in rows]
+
+    async def describe(self, rows: list[dict]) -> None:
+        """Name the chats of :meth:`list` rows in place: ``title``, ``username``, ``topic_id``.
+
+        The registry keeps a send's ids, not the chat's address (#1893), so a
+        report reads the rest from the local catalogs — no Telegram request
+        (#2122):
+
+        * ``username``/``title`` — the tracked channel (``channels``), else any
+          account's ``dialog_cache`` row, by the bare chat id. A comment row
+          lands in the channel's discussion group but is addressed through the
+          channel: the tracked channel whose ``linked_chat_id`` is that group
+          names it (#1946).
+        * ``topic_id`` — the forum topic of the collected copy of the message
+          (``messages.topic_id``). The row outlives the copy: until the chat is
+          collected, and wherever it is no tracked channel, it is ``None`` and
+          the link names the chat and the message alone.
+        """
+        for row in rows:
+            row.update(title=None, username=None, topic_id=None)
+        pairs = sorted(
+            {(bare_channel_id(row["chat_id"]), row["message_id"]) for row in rows if row["chat_id"] is not None}
+        )
+        if not pairs:
+            return
+        ids = sorted({bare for bare, _ in pairs})
+        marks = ", ".join("?" for _ in ids)
+        cur = await self._db.execute(
+            f"SELECT channel_id, username, title, linked_chat_id FROM channels"
+            f" WHERE channel_id IN ({marks}) OR linked_chat_id IN ({marks})",
+            (*ids, *ids),
+        )
+        channels: dict[int, dict] = {}
+        owners: dict[int, dict] = {}
+        for row in await cur.fetchall():
+            info = {"username": row["username"] or None, "title": row["title"]}
+            channels[row["channel_id"]] = info
+            if row["linked_chat_id"]:
+                owners[row["linked_chat_id"]] = info
+        cur = await self._db.execute(
+            f"SELECT dialog_id, username, title FROM dialog_cache WHERE dialog_id IN ({marks})",
+            tuple(ids),
+        )
+        dialogs: dict[int, dict] = {}
+        for row in await cur.fetchall():
+            # Any account's row names the chat — a public username is not the
+            # sender's alone; the first row that carries one settles it.
+            info = dialogs.setdefault(row["dialog_id"], {"username": None, "title": row["title"]})
+            if row["username"] and not info["username"]:
+                info["username"] = row["username"]
+        topics: dict[tuple[int, int], int | None] = {}
+        # Two parameters per pair: a page of 400 stays below SQLite's portable
+        # variable limit, as in message search.
+        for start in range(0, len(pairs), 400):
+            chunk = pairs[start : start + 400]
+            values = ", ".join("(?, ?)" for _ in chunk)
+            cur = await self._db.execute(
+                f"SELECT channel_id, message_id, topic_id FROM messages"
+                f" WHERE (channel_id, message_id) IN (VALUES {values})",
+                tuple(value for pair in chunk for value in pair),
+            )
+            topics.update(
+                {(row["channel_id"], row["message_id"]): row["topic_id"] for row in await cur.fetchall()}
+            )
+        for row in rows:
+            if row["chat_id"] is None:
+                continue
+            bare = bare_channel_id(row["chat_id"])
+            # A comment is addressed through the channel that owns its group.
+            info = owners.get(bare) if row["chat_type"] == "comment" else channels.get(bare)
+            info = info or dialogs.get(bare)
+            if info:
+                row.update(info)
+            row["topic_id"] = topics.get((bare, row["message_id"]))
+
+    async def chat_id_by_username(self, username: str) -> int | None:
+        """The marked chat id a ``@username`` names in the local catalogs, or ``None``."""
+        handle = username.lstrip("@")
+        for sql in (
+            "SELECT channel_id AS chat_id FROM channels WHERE username = ? COLLATE NOCASE LIMIT 1",
+            "SELECT dialog_id AS chat_id FROM dialog_cache WHERE username = ? COLLATE NOCASE LIMIT 1",
+        ):
+            cur = await self._db.execute(sql, (handle,))
+            row = await cur.fetchone()
+            if row:
+                return marked_channel_id(int(row["chat_id"]))
+        return None

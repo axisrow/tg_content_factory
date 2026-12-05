@@ -63,6 +63,7 @@ Task → group (details in [reference.md](reference.md)):
 | Check whether a sent message was deleted (bot cleaners) | `messages wait --message-id N [--phone P] [--chat ID] [--timeout S]` — local store, no Telegram calls; exit 0 = deleted, 1 = alive |
 | Wait for a peer's reply (event-driven, no polling loop) | `messages wait --chat ID|@USER|PHONE|any [--settle-ms 6000] [--timeout 60] [--json]` — one blocking call; rapid messages arrive as ONE settled burst (`message_count`, `texts`); exit 0 = burst JSON, 1 = `{"event": false, "reason": "timeout"}` |
 | Client reports: everything we sent (what/when/account/feature + deletion status) | `messages sent [--phone P] [--chat ID] [--source SRC] [--date-from D --date-to D] [--format csv]` — local store, no Telegram calls |
+| Client reports with links: every send with its t.me link (channel post, forum topic, comment) | `dialogs sent-list [--chat ID|@user] [--phone P] [--source SRC] [--date-from D --date-to D] [--limit N] [--format table|json]` — local store, no Telegram calls; a forum reply gets its topic once the chat is collected |
 | Search collected history | `search "query" ["query2" ...] [--limit N --mode local|semantic|hybrid|telegram|my_chats|channel]` — 2+ queries = batch JSON; `--date-from D --date-to D` window works on DB modes and `telegram` (client-side filter there — see [reference.md](reference.md) #1750 note) |
 | Search-discovered channel candidates (premium search cache) | `channel candidates [--json]`, full queue `channel pending-list`; decide per candidate: `channel toggle` (approve) / `channel reject` |
 | Channels: list, add, collect, stats, import | `channel`, `filter` |
@@ -82,7 +83,7 @@ Task → group (details in [reference.md](reference.md)):
 `dialogs *` commands perform **real actions** from the user's account to real chats.
 Sending a wrong message or kicking a wrong member is not reversible by you.
 
-- **Read-only** (`dialogs list/read/topics/participants`, `dialogs draft-list`, `channel *`,
+- **Read-only** (`dialogs list/read/topics/participants`, `dialogs draft-list`, `dialogs sent-list`, `channel *`,
   `search`, `messages read`, `messages wait`, `messages sent`, `analytics`): run freely. Exception: `analytics channel-rate` runs
   an LLM judge — provider spend + DB write, calibration tool for `analytics usefulness`
   (content rating «полезное vs вода», deterministic and free); don't batch channel-rate

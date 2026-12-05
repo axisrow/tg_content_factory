@@ -214,6 +214,11 @@ CLI_REAL_TG_MANUAL_OR_EXCLUDED_COMMANDS: dict[tuple[str, ...], str] = {
         "reads live Telegram for the whole account and requires the worker "
         "stopped — covered by unit/integration tests, not a gated live case"
     ),
+    ("dialogs", "sent-list"): (
+        "sent-messages registry report with message links over the local store "
+        "(send rows + the local channel catalogs) — DB-only read, no Telegram "
+        "requests (#2122)"
+    ),
     ("export", "telegram"): (
         "offline DB→file export (writes a data/exports tree, needs --channel-id); "
         "no live Telegram, covered by unit/integration tests"
