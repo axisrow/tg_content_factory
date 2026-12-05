@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -9,7 +10,8 @@ import pytest
 import typer
 
 from tests.helpers import cli_ns, fake_asyncio_run, make_cli_config, make_cli_db
-from tg_agent.cli.commands.analytics import run
+from tg_agent.cli.commands.analytics import run, trending_emojis_impl
+from tg_agent.models import Channel, Message
 
 
 def _args(**overrides):
@@ -332,6 +334,41 @@ def test_trending_emojis_with_reaction_emojis(capsys):
     out = capsys.readouterr().out
     assert "🎉" in out
     assert "2" in out
+
+
+@pytest.mark.anyio
+async def test_trending_emojis_report_follows_the_channel_filter(cli_db, capsys):
+    """Issue #2035, through the CLI on a real store (a file: the command closes
+    the store between the two reports): a channel excluded from analytics is not
+    in the report; the same rows count again once un-excluded."""
+    now = datetime.now(timezone.utc)
+    loud_pk = await cli_db.repos.channels.add_channel(Channel(channel_id=-1002035, title="loud"))
+    await cli_db.repos.channels.add_channel(Channel(channel_id=-1002036, title="calm"))
+    for channel_id, emoji, count in [(-1002035, "🔥", 300), (-1002036, "👍", 10)]:
+        await cli_db.repos.messages.insert_message(
+            Message(
+                channel_id=channel_id,
+                message_id=1,
+                text="post",
+                date=now,
+                reactions_json=json.dumps([{"emoji": emoji, "count": count}]),
+            )
+        )
+    await cli_db.repos.channels.set_channel_filtered(loud_pk, True, origin="human")
+    init_db = patch(
+        "tg_agent.cli.commands.analytics.runtime.init_db",
+        AsyncMock(return_value=(make_cli_config(), cli_db)),
+    )
+    header = "Top 10 emoji reactions (last 1 days):\n\n"
+
+    with init_db:
+        await trending_emojis_impl("config.yaml", days=1, limit=10)
+        assert capsys.readouterr().out == f"{header}  👍  10\n"
+
+        await cli_db.initialize()  # the command closed the store
+        await cli_db.repos.channels.set_channel_filtered(loud_pk, False, origin="human")
+        await trending_emojis_impl("config.yaml", days=1, limit=10)
+        assert capsys.readouterr().out == f"{header}  🔥  300\n  👍  10\n"
 
 
 # ---------------------------------------------------------------------------

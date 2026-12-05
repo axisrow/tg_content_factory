@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock
@@ -75,6 +76,44 @@ async def test_trending_windows_exclude_boundary_date(db):
 
     emojis = await svc.get_trending_emojis(days=1)
     assert [(e.emoji, e.count) for e in emojis] == [("👍", 1)]
+
+
+@pytest.mark.anyio
+async def test_trending_emojis_leave_out_filtered_channels(db):
+    """Issue #2035: the top respects the channel exclusion flag like the other
+    analytics reports — the flag alone decides, over the same rows."""
+    now = datetime.now(timezone.utc)
+    loud_pk = await db.repos.channels.add_channel(Channel(channel_id=-1002035, title="loud"))
+    await db.repos.channels.add_channel(Channel(channel_id=-1002036, title="calm"))
+    await db.repos.channels.add_channel(Channel(channel_id=-1002037, title="quiet"))
+    for channel_id, emoji, count in [
+        (-1002035, "🔥", 300),
+        (-1002036, "👍", 10),
+        (-1002037, "❤️", 5),
+        # No channels row: nothing excludes it, as in the other analytics reports.
+        (-1002038, "🎉", 2),
+    ]:
+        await db.repos.messages.insert_message(
+            Message(
+                channel_id=channel_id,
+                message_id=1,
+                text="post",
+                date=now,
+                reactions_json=json.dumps([{"emoji": emoji, "count": count}]),
+            )
+        )
+
+    svc = TrendService(db)
+    kept = [TrendingEmoji("👍", 10), TrendingEmoji("❤️", 5), TrendingEmoji("🎉", 2)]
+
+    await db.repos.channels.set_channel_filtered(loud_pk, True, origin="human")
+    assert await svc.get_trending_emojis(days=1) == kept
+
+    await db.repos.channels.set_channel_filtered(loud_pk, False, origin="human")
+    assert await svc.get_trending_emojis(days=1) == [TrendingEmoji("🔥", 300), *kept]
+
+    await db.repos.channels.set_channel_filtered(loud_pk, True, origin="human")
+    assert await svc.get_trending_emojis(days=1) == kept
 
 
 # === get_trending_topics tests ===
