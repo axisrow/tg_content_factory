@@ -19,6 +19,7 @@ from tg_agent.cli.commands.common import (
     _NEG_ID_POSITIONAL,
     apply_startup,
     cli_error,
+    interrupted_collect_advice,
     requested_ids,
     resolve_channel,
     run_async,
@@ -1654,7 +1655,7 @@ async def collect_impl(
             )
             cli_error(
                 f"Channel {ch.channel_id} was not read to the end: {error_text(exc)}; "
-                "rerun the command to continue from the saved place"
+                f"{interrupted_collect_advice(full=bool(full), collected=exc.collected)}"
             )
         except Exception as exc:
             await db.update_collection_task(

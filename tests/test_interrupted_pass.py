@@ -25,8 +25,16 @@ from telethon_floodgate import (
     UsernameResolveRateLimitedError,
 )
 
-from tests.helpers import AsyncIterMessages, drain_loop, make_mock_message, make_mock_pool
-from tests.helpers import cli_ns as ns
+from tests.helpers import (
+    AsyncIterMessages,
+    drain_loop,
+    make_mock_message,
+    make_mock_pool,
+    make_stats_availability,
+)
+from tests.helpers import (
+    cli_ns as ns,
+)
 from tg_agent.collection_queue import GATE_RATE_LIMIT_RETRY_BUFFER_SEC, CollectionQueue
 from tg_agent.config import SchedulerConfig
 from tg_agent.database import Database
@@ -82,7 +90,10 @@ def _stalling_collector(
     """
     requests: list[int] = []
 
-    def _iter_messages(_entity, *, min_id, **_kwargs):
+    def _iter_messages(_entity, *, min_id=None, **_kwargs):
+        if min_id is None:
+            # A first run samples its recent posts before the stream (#633).
+            return AsyncIterMessages([])
         requests.append(min_id)
         return answer(min_id)
 
@@ -243,6 +254,42 @@ async def test_full_task_continues_from_the_saved_place(tmp_path, monkeypatch):
 
 
 @pytest.mark.anyio
+async def test_full_task_that_saved_nothing_stays_full(tmp_path, monkeypatch):
+    """A ``full`` task cut short before it saved anything keeps reading from
+    the top: the cursor never moved, so an incremental retry would skip the
+    very history ``full`` was asked to read."""
+    monkeypatch.setattr(CollectionQueue, "RETRY_PASS_DELAY_SEC", 0.0)
+    db = Database(str(tmp_path / "queue.db"))
+    await db.initialize()
+    queue: CollectionQueue | None = None
+    try:
+        stored = await _seed_channel(db, -100206)
+        await db.update_channel_last_id(-100206, 10)
+
+        def _answer(min_id: int) -> AsyncIterator:
+            if len(requests) == 1:
+                return _SilentAfterStream([])  # the full read stalls before its first post
+            # From the top: the whole history. From the cursor: the tail alone.
+            return AsyncIterMessages(_posts(1, 13) if min_id == 0 else _posts(11, 13))
+
+        collector, _pool, requests = _stalling_collector(db, _answer)
+        queue = CollectionQueue(collector, db)
+        task_id = await queue.enqueue(stored, force=True, full=True)
+        assert task_id is not None
+
+        task = await _wait_task(db, task_id, settled=False)
+
+        assert task.status == CollectionTaskStatus.COMPLETED
+        assert requests == [0, 0]  # the retry is a full one again
+        assert cast("dict[str, Any]", task.payload or {}).get("full") is True
+        assert await _stored_message_ids(db, -100206) == list(range(1, 14))
+    finally:
+        if queue is not None:
+            await queue.shutdown()
+        await db.close()
+
+
+@pytest.mark.anyio
 async def test_stream_idle_gives_up_after_the_retry_budget(tmp_path, monkeypatch):
     """Three idle passes end the task failed with the reason — never completed,
     and no fourth pass is scheduled."""
@@ -339,7 +386,20 @@ def _ensure_db_open(db) -> None:
         asyncio.run(db.initialize())
 
 
-def test_channel_collect_in_process_fails_on_an_interrupted_read(channel_cli, capsys):
+def _assert_rerun_advice(stderr: str, *, full: bool) -> None:
+    """The advice after a cut read is true for the flag it was run with.
+
+    ``full`` reads from the top, so only a rerun without it continues from the
+    saved place; an incremental rerun does."""
+    if full:
+        assert "without --full" in stderr
+        assert "rerun the command to continue from the saved place" not in stderr
+    else:
+        assert "rerun the command to continue from the saved place" in stderr
+
+
+@pytest.mark.parametrize("full", [False, True], ids=["incremental", "full"])
+def test_channel_collect_in_process_fails_on_an_interrupted_read(channel_cli, capsys, full):
     """`channel collect` without a daemon: a read the idle timeout cut short is
     a failed task and exit 1, not «Collected N messages» and a completed task."""
     db = channel_cli
@@ -351,13 +411,14 @@ def test_channel_collect_in_process_fails_on_an_interrupted_read(channel_cli, ca
         from tg_agent.cli.commands.channel import run
 
         with pytest.raises(typer.Exit) as excinfo:
-            run(ns(config="config.yaml", channel_action="collect", identifier=str(pk), full=False, wait=False))
+            run(ns(config="config.yaml", channel_action="collect", identifier=str(pk), full=full, wait=False))
         assert excinfo.value.exit_code == 1
 
     assert requests == [0]
     captured = capsys.readouterr()
     assert "Collected" not in captured.out
     assert "5" in captured.err  # what the cut pass saved
+    _assert_rerun_advice(captured.err, full=full)
     _ensure_db_open(db)
     tasks = asyncio.run(db.get_collection_tasks(limit=1))
     assert tasks[0].status == CollectionTaskStatus.FAILED
@@ -365,11 +426,12 @@ def test_channel_collect_in_process_fails_on_an_interrupted_read(channel_cli, ca
     pool.disconnect_all.assert_awaited_once()
 
 
-def test_collect_channel_id_in_process_fails_on_an_interrupted_read(collect_cli, capsys):
+@pytest.mark.parametrize("full", [False, True], ids=["incremental", "full"])
+def test_collect_channel_id_in_process_fails_on_an_interrupted_read(collect_cli, capsys, full):
     """`collect --channel-id` without a daemon exits 1 naming what was saved.
 
-    The channel is not on its first run, so the pass goes straight to the
-    incremental stream."""
+    The channel already has a cursor: an incremental pass reads from it, a
+    `--full` one from the top (after its first-run sample)."""
     db = collect_cli
     asyncio.run(db.add_channel(Channel(channel_id=5012, title="Cut Short Too")))
     asyncio.run(db.update_channel_last_id(5012, 10))
@@ -380,13 +442,38 @@ def test_collect_channel_id_in_process_fails_on_an_interrupted_read(collect_cli,
         from tg_agent.cli.commands.collect import collect_impl
 
         with pytest.raises(typer.Exit) as excinfo:
-            asyncio.run(collect_impl("config.yaml", channel_id=5012, full=False))
+            asyncio.run(collect_impl("config.yaml", channel_id=5012, full=full))
         assert excinfo.value.exit_code == 1
 
-    assert requests == [10]
+    assert requests == [0 if full else 10]
     captured = capsys.readouterr()
     assert "5" in captured.err
     assert "Collected 5 messages from channel 5012" not in captured.out
+    _assert_rerun_advice(captured.err, full=full)
+
+
+def test_channel_collect_full_that_read_nothing_is_rerun_as_it_was(channel_cli, capsys):
+    """A `--full` run cut before its first post moved no cursor: the advice is
+    a plain rerun, not "without --full" — that would skip the very history
+    `--full` was asked to read."""
+    db = channel_cli
+    pk = asyncio.run(db.add_channel(Channel(channel_id=5013, title="Stalled At Once")))
+    asyncio.run(db.update_channel_last_id(5013, 10))
+    collector, pool, requests = _stalling_collector(db, lambda min_id: _SilentAfterStream([]))
+    patch_pool, patch_collector = _no_daemon_patches("tg_agent.cli.commands.channel", collector, pool)
+
+    with patch_pool, patch_collector:
+        from tg_agent.cli.commands.channel import run
+
+        with pytest.raises(typer.Exit) as excinfo:
+            run(ns(config="config.yaml", channel_action="collect", identifier=str(pk), full=True, wait=False))
+        assert excinfo.value.exit_code == 1
+
+    assert requests == [0]
+    err = capsys.readouterr().err
+    assert "0 message(s) saved by this pass" in err
+    assert "rerun the command (a --full run reads from the top)" in err
+    assert "without --full" not in err
 
 
 # === stats over all channels: a refusal of the project's own budget (#2062) ===
@@ -541,5 +628,45 @@ async def test_stats_failure_still_counts_as_a_processed_channel(tmp_path):
         assert not payload.remaining_channel_ids
         assert task.run_after is None
         assert collector.calls == _STATS_IDS
+    finally:
+        await db.close()
+
+
+@pytest.mark.anyio
+async def test_stats_refusal_on_the_numeric_route_defers_too(tmp_path):
+    """A channel without a username is resolved by id; a refusal there is the
+    same "not until" (#2062). Through the real collector, not a stand-in: the
+    resolver must hand the refusal to the handler instead of reading it as a
+    failed lookup."""
+    db = Database(str(tmp_path / "stats.db"))
+    await db.initialize()
+    try:
+        ids = [-100306, -100307]
+        for channel_id in ids:
+            await db.add_channel(Channel(channel_id=channel_id, title=f"numeric {channel_id}"))
+        task_id = await db.create_stats_task(StatsAllTaskPayload(channel_ids=ids))
+
+        client = AsyncMock()
+        pool = make_mock_pool(get_available_client=AsyncMock(return_value=(client, _ACCOUNT)))
+        pool.clients = {_ACCOUNT: client}
+        pool.get_stats_availability = AsyncMock(return_value=make_stats_availability("available"))
+        pool.resolve_entity_with_warm = AsyncMock(
+            side_effect=TelegramRateLimitedError(_ACCOUNT, "resolve", 17.0)
+        )
+        collector = Collector(pool, db, SchedulerConfig(delay_between_requests_sec=0))
+        before = datetime.now(timezone.utc)
+
+        task = await _run_stats(db, _stats_handler(db, collector), task_id)
+
+        assert pool.resolve_entity_with_warm.await_count == 1  # the refusal stopped the run
+        assert pool.release_client.await_count == 1
+        assert task.status == CollectionTaskStatus.PENDING
+        assert task.run_after is not None
+        window = timedelta(seconds=17 + GATE_RATE_LIMIT_RETRY_BUFFER_SEC)
+        assert before + window - timedelta(seconds=1) <= task.run_after
+        payload = _stats_payload(task)
+        assert payload.channels_ok == 0
+        assert payload.channels_err == 0
+        assert payload.remaining_channel_ids == ids
     finally:
         await db.close()

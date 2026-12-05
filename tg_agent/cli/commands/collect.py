@@ -12,6 +12,7 @@ from tg_agent.cli.commands.common import (
     _NEG_ID_POSITIONAL,
     apply_startup,
     cli_error,
+    interrupted_collect_advice,
     run_async,
 )
 from tg_agent.database.bundles import ChannelBundle
@@ -144,7 +145,7 @@ async def collect_impl(
                 # Not a completed read: what it read is saved, the tail is not (#2015).
                 cli_error(
                     f"Channel {channel_id} was not read to the end: {error_text(exc)}; "
-                    "rerun the command to continue from the saved place"
+                    f"{interrupted_collect_advice(full=bool(full), collected=exc.collected)}"
                 )
             print(f"Collected {count} messages from channel {channel_id}")
         else:
