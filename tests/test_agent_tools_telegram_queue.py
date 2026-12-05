@@ -213,12 +213,16 @@ async def test_cancel_telegram_command_gates_on_target_command_phone(tmp_path):
         # Agent allowed on +1 tries to cancel +2's command → denied, +2 untouched.
         denied = await handlers["cancel_telegram_command"]({"command_id": cmd2, "confirm": True})
         assert "не разрешён" in _text(denied)
-        assert (await db.repos.telegram_commands.get_command(cmd2)).status == TelegramCommandStatus.PENDING
+        kept = await db.repos.telegram_commands.get_command(cmd2)
+        assert kept is not None
+        assert kept.status == TelegramCommandStatus.PENDING
 
         # Its own command goes through.
         allowed = await handlers["cancel_telegram_command"]({"command_id": cmd1, "confirm": True})
         assert "отменено" in _text(allowed)
-        assert (await db.repos.telegram_commands.get_command(cmd1)).status == TelegramCommandStatus.CANCELLED
+        cancelled = await db.repos.telegram_commands.get_command(cmd1)
+        assert cancelled is not None
+        assert cancelled.status == TelegramCommandStatus.CANCELLED
 
         # Unknown id is reported as not-found, not a crash.
         missing = await handlers["cancel_telegram_command"]({"command_id": 999999, "confirm": True})
@@ -255,6 +259,7 @@ async def test_clear_pending_requires_phone_when_acl_is_phone_scoped(tmp_path):
         # Both commands are still PENDING — nothing was cancelled.
         for command_id in (1, 2):
             cmd = await db.repos.telegram_commands.get_command(command_id)
+            assert cmd is not None
             assert cmd.status == TelegramCommandStatus.PENDING
 
         # Denied phone is rejected outright.
@@ -264,8 +269,12 @@ async def test_clear_pending_requires_phone_when_acl_is_phone_scoped(tmp_path):
         # Allowed phone goes through and cancels only that account's commands.
         allowed = await handlers["clear_pending_telegram_commands"]({"phone": "+1", "confirm": True})
         assert "отмен" in _text(allowed).lower()
-        assert (await db.repos.telegram_commands.get_command(1)).status == TelegramCommandStatus.CANCELLED
-        assert (await db.repos.telegram_commands.get_command(2)).status == TelegramCommandStatus.PENDING
+        cancelled = await db.repos.telegram_commands.get_command(1)
+        kept = await db.repos.telegram_commands.get_command(2)
+        assert cancelled is not None
+        assert kept is not None
+        assert cancelled.status == TelegramCommandStatus.CANCELLED
+        assert kept.status == TelegramCommandStatus.PENDING
     finally:
         await db.close()
 

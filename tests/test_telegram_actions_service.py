@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -789,7 +790,7 @@ async def test_send_message_registry_failure_never_breaks_the_send():
 
     pool = _pool_with_client(client)
 
-    result = await TelegramActionService(pool, db=_BrokenDb()).send_message(
+    result = await TelegramActionService(pool, db=cast(Any, _BrokenDb())).send_message(
         phone="+1", recipient="@chat", text="hi", source="dialogs_send"
     )
 
@@ -960,8 +961,8 @@ async def test_delete_messages_journal_failure_never_breaks_the_delete():
             observed_deletions=SimpleNamespace(record_many=AsyncMock(side_effect=RuntimeError("db down")))
         )
 
-    result = await TelegramActionService(_pool_with_client(client), db=_BrokenDb()).delete_messages(
-        phone="+1", chat_id="me", message_ids=[9]
-    )
+    result = await TelegramActionService(
+        _pool_with_client(client), db=cast(Any, _BrokenDb())
+    ).delete_messages(phone="+1", chat_id="me", message_ids=[9])
 
     assert result.count == 1
