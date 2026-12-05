@@ -84,7 +84,9 @@ class PhotoTaskService:
         self.last_run_deferred = 0
 
     def validate_files(self, file_paths: list[str]) -> list[str]:
-        cleaned = [str(Path(path)) for path in file_paths if str(path).strip()]
+        # Absolute: a relative path reads from the cwd of the process that
+        # stores it, and a due item is sent from the worker's (#2090).
+        cleaned = [str(Path(path).resolve()) for path in file_paths if str(path).strip()]
         if not cleaned:
             raise ValueError("No files provided")
         for path_str in cleaned:
@@ -473,16 +475,22 @@ class PhotoTaskService:
 
     async def _run_claimed_item(self, item: PhotoBatchItem) -> None:
         now = datetime.now(timezone.utc)
-        # NB: this due-execution path records the ids of what went out only to tell
-        # a refusal before the first file from one after it (#2054). A FAILED due item
-        # is terminal — claim_next_due_item only claims status='pending' and no verb
-        # resets FAILED→PENDING — so it is never re-run and cannot double-publish.
-        # If a retry/requeue-failed verb is ever added, add skip-already-sent logic to
-        # it, or partial sends will duplicate.
+        # What goes out is on the row before the next group is tried (#2080), so
+        # a refusal after part of the item leaves with the ids of that part. A
+        # FAILED due item is terminal — claim_next_due_item only claims
+        # status='pending' and no verb resets FAILED→PENDING — so it is never
+        # re-run and cannot double-publish. If a retry/requeue-failed verb is
+        # ever added, add skip-already-sent logic to it, or partial sends will
+        # duplicate.
         sent: list[int] = []
 
         async def _record_sent(_path: str, ids: list[int]) -> None:
-            sent.extend(ids)
+            # ALBUM reports one group once per file, with all of its ids
+            merged = list(dict.fromkeys([*sent, *ids]))
+            if merged == sent:
+                return
+            sent[:] = merged
+            await self._bundle.update_item(item.id or 0, telegram_message_ids=sent)
 
         try:
             message_ids = await self._send_item(item.id,
@@ -512,6 +520,14 @@ class PhotoTaskService:
                 await self._defer_item(item, exc)
                 return
             reason = error_text(exc)
+            if sent:
+                # Part of the item is live: the reason names it and its ids, or
+                # a rerun of the "unsent" item publishes that part a second time.
+                reason = (
+                    f"{len(sent)} of {len(item.file_paths)} file(s) published, message ids {sent}; "
+                    f"the rest were not sent: {reason}. "
+                    "The published files are live — rerun only the failed ones."
+                )
             self.last_run_errors.append(f"item #{item.id}: {reason}")
             self.last_run_failed += 1
             await self._bundle.update_item(
@@ -632,6 +648,14 @@ class PhotoTaskService:
         return CancelItemResult(False, reason)
 
     async def recover_running(self) -> int:
+        """Worker start: interrupted items are due again, and the files a dead
+        auto-upload run claimed and never sent are free for the job's next run
+        (#2046) — a claim outlives the process that made it, and nothing else
+        frees it. A run of another process alive at that moment loses its
+        claims, as a RUNNING item does its status."""
+        released = await self._bundle.photo_loader.release_abandoned_auto_files()
+        if released:
+            logger.warning("Released %d photo files an interrupted auto-upload run claimed", released)
         return await self._bundle.requeue_running_items_on_startup(datetime.now(timezone.utc))
 
     async def _sync_batch_status(

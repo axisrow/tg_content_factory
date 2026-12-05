@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from collections.abc import Callable
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -722,6 +723,15 @@ def test_auto_list_action(tmp_path, cli_init_patch, capsys):
                         folder_path="/tmp/photos",
                         interval_minutes=60,
                         is_active=True,
+                        error=None,
+                    ),
+                    MagicMock(
+                        id=2,
+                        target_dialog_id=-100,
+                        folder_path="/tmp/gone",
+                        interval_minutes=60,
+                        is_active=True,
+                        error="Folder not found: /tmp/gone\nfound nowhere else",
                     ),
                 ]
             )
@@ -739,8 +749,10 @@ def test_auto_list_action(tmp_path, cli_init_patch, capsys):
         run(_ns(photo_loader_action="auto-list"))
 
     out = capsys.readouterr().out
-    assert "#1" in out
-    assert "/tmp/photos" in out
+    assert "#1 target=-100 folder=/tmp/photos interval=60 active=True\n" in out  # a healthy job reads as before
+    # A job that could not run says why — the first line of its stored reason (#2048).
+    assert "#2 target=-100 folder=/tmp/gone interval=60 active=True error=Folder not found: /tmp/gone" in out
+    assert "found nowhere else" not in out
 
 
 def test_auto_toggle_action(tmp_path, cli_init_patch, capsys):
@@ -912,6 +924,46 @@ def test_run_due_action_names_the_items_a_flood_left_waiting(tmp_path, cli_init_
     assert "item #9: deferred until 2026-12-04T12:10:00+00:00" in captured.err
 
 
+def test_run_due_action_names_the_auto_jobs_that_failed(tmp_path, cli_init_patch, capsys):
+    """#2048: an auto job that could not run does not stop the jobs behind it.
+    The ones that ran are reported; then the command fails naming the other."""
+    db_path = str(tmp_path / "photo_run_due_auto_failed.db")
+    db = Database(db_path)
+    asyncio.run(db.initialize())
+    _setup_photo_db(db)
+
+    async def fake_init_pool(_config, _db):
+        pool = MagicMock()
+        pool.disconnect_all = AsyncMock()
+        return MagicMock(), pool
+
+    async def _run_auto(*, on_progress: Callable[[int, int], None] | None = None, dry_run=False):
+        assert dry_run is False and on_progress is not None
+        on_progress(1, 2)  # the healthy job went out; the one with the folder gone did not
+        raise ValueError("1 of 2 due auto job(s) failed: job #2: Folder not found: /gone")
+
+    fake_task, fake_auto = _create_fake_services(
+        task_methods={"run_due": AsyncMock(return_value=0)},
+        auto_methods={"run_due": AsyncMock(side_effect=_run_auto)},
+    )
+
+    with (
+        cli_init_patch(db, _PHOTO_LOADER_INIT_DB_TARGET),
+        patch("tg_agent.cli.commands.photo_loader.runtime.init_pool", side_effect=fake_init_pool),
+        patch("tg_agent.cli.commands.photo_loader.PhotoTaskService", fake_task),
+        patch("tg_agent.cli.commands.photo_loader.PhotoAutoUploadService", fake_auto),
+        pytest.raises(SystemExit) as excinfo,
+    ):
+        from tg_agent.cli.commands.photo_loader import run
+
+        run(_ns(photo_loader_action="run-due"))
+
+    assert excinfo.value.code == 1
+    captured = capsys.readouterr()
+    assert "[1/2] auto job processed" in captured.out
+    assert captured.err.strip() == "Error: 1 of 2 due auto job(s) failed: job #2: Folder not found: /gone"
+
+
 def test_run_due_action_prints_progress(tmp_path, cli_init_patch, capsys):
     """run-due prints plain [N/M] progress lines when services report progress."""
     db_path = str(tmp_path / "photo_run_due_progress.db")
@@ -924,14 +976,14 @@ def test_run_due_action_prints_progress(tmp_path, cli_init_patch, capsys):
         pool.disconnect_all = AsyncMock()
         return MagicMock(), pool
 
-    async def _run_items(*, item_id=None, on_progress=None):
+    async def _run_items(*, item_id=None, on_progress: Callable[[int, int], None] | None = None):
         assert item_id is None
         assert on_progress is not None
         on_progress(1, 2)
         on_progress(2, 2)
         return 2
 
-    async def _run_auto(*, on_progress=None, dry_run=False):
+    async def _run_auto(*, on_progress: Callable[[int, int], None] | None = None, dry_run=False):
         assert dry_run is False
         assert on_progress is not None
         on_progress(1, 1)

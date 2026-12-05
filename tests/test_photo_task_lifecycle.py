@@ -8,7 +8,9 @@ Telegram's answer to the cancel says).
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import errno
+import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,7 +18,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import typer
-from telethon import types
+from telethon import errors, types
 from telethon.extensions import BinaryReader
 from telethon.tl.functions.messages import DeleteScheduledMessagesRequest
 
@@ -905,4 +907,354 @@ async def test_run_due_item_refused_after_part_went_out_is_not_run_again():
 
     assert svc.last_run_failed == 1
     assert svc.last_run_deferred == 0
-    assert bundle.update_item.await_args.kwargs["status"] is PhotoBatchStatus.FAILED
+    failed = bundle.update_item.await_args.kwargs
+    assert failed["status"] is PhotoBatchStatus.FAILED
+    # What is out went on the row as it went out, before the refusal (#2080)
+    persisted = [
+        call.kwargs["telegram_message_ids"]
+        for call in bundle.update_item.await_args_list
+        if "telegram_message_ids" in call.kwargs
+    ]
+    assert persisted == [[301]]
+    assert svc.last_run_errors[0].startswith(
+        "item #3: 1 of 1 file(s) published, message ids [301]; the rest were not sent: "
+    )
+    assert svc.last_run_errors[0].endswith("The published files are live — rerun only the failed ones.")
+
+
+# ── #2080: a refusal after the first album group ─────────────────────────────
+
+
+async def _run_due_from_cli(tasks: PhotoTaskService, auto=None, *, item_id: int | None = None) -> int:
+    """Exit code of the real ``photo-loader run-due`` body run over ``tasks``
+    (and ``auto``)."""
+    async def _run(_config_path, body):
+        await body(SimpleNamespace(tasks=tasks, auto=auto))
+
+    with patch.object(photo_loader, "_run_with_services", _run):
+        try:
+            await photo_loader.run_due_impl("config.yaml", item_id=item_id)
+        except typer.Exit as exc:
+            return exc.exit_code
+    return 0
+
+
+@pytest.mark.anyio
+async def test_due_album_refused_after_the_first_group_keeps_what_went_out(
+    db, tmp_path, real_pool_harness_factory, capsys
+):
+    """#2080: twelve files in one due item, FloodWait on the second group. The
+    first group is live in the chat; the item ended FAILED with no id, and
+    `run-due` said only that the item was not sent."""
+    files = _album_files(tmp_path, 12)
+    groups: list[list[str]] = []
+    claimed_item: dict = {}
+    row_when_the_second_was_tried: dict = {}
+
+    async def _send_file(entity, group, **kwargs):
+        groups.append(list(group))  # one Telegram album per request
+        if len(groups) > 1:
+            row = await db.repos.photo_loader.get_item(claimed_item["id"])
+            row_when_the_second_was_tried.update(status=row.status, ids=row.telegram_message_ids)
+            raise errors.FloodWaitError(request=None, capture=67)
+        return [SimpleNamespace(id=1010 + offset) for offset in range(len(group))]
+
+    service, _auto = await _services_over_client(
+        real_pool_harness_factory,
+        db,
+        FakeCliTelethonClient(
+            input_entity_resolver=lambda peer: types.PeerChannel(channel_id=1001),
+            send_file_side_effect=_send_file,
+        ),
+    )
+    batch_id = await service.create_batch(
+        phone="+7000",
+        target=PhotoTarget(dialog_id=-1001),
+        entries=[
+            {
+                "files": [str(path) for path in files],
+                "at": (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat(),
+            }
+        ],
+    )
+    assert await service.publish_batch(batch_id) == 1
+    claimed_item["id"] = (await service._bundle.list_items_for_batch(batch_id))[0].id
+    assert claimed_item["id"] is not None
+
+    assert await _run_due_from_cli(service, item_id=claimed_item["id"]) == 1
+
+    # The first group's ids were on the row before the second one was tried.
+    assert row_when_the_second_was_tried == {
+        "status": PhotoBatchStatus.RUNNING,
+        "ids": list(range(1010, 1020)),
+    }
+    row, batch = await _stored(db, claimed_item["id"])
+    # A due item is never run again: nothing repeats the first group.
+    assert row.status is PhotoBatchStatus.FAILED
+    assert row.telegram_message_ids == list(range(1010, 1020))
+    assert row.error is not None
+    assert row.error.startswith(
+        "10 of 12 file(s) published, message ids "
+        "[1010, 1011, 1012, 1013, 1014, 1015, 1016, 1017, 1018, 1019]; the rest were not sent: "
+    )
+    assert row.error.endswith(". The published files are live — rerun only the failed ones.")
+    assert batch.status is PhotoBatchStatus.FAILED
+    assert [len(group) for group in groups] == [10, 2]
+    registry = await db.execute_fetchall("SELECT message_id FROM sent_messages ORDER BY message_id")
+    assert [entry["message_id"] for entry in registry] == list(range(1010, 1020))
+    captured = capsys.readouterr()
+    assert "Processed due photo items=1 auto_jobs=0 failed=1 deferred=0" in captured.out
+    assert (
+        "1 of 1 due photo item(s) were not sent: item #1: 10 of 12 file(s) published, "
+        "message ids [1010, 1011, 1012, 1013, 1014, 1015, 1016, 1017, 1018, 1019]"
+    ) in captured.err
+    assert "rerun only the failed ones" in captured.err
+
+
+# ── #2090: a relative path across the CLI → worker boundary ──────────────────
+
+
+@pytest.mark.anyio
+async def test_batch_create_pins_a_relative_manifest_path_to_the_cli_directory(
+    db, tmp_path, real_pool_harness_factory
+):
+    """#2090: `batch-create` ran in one directory, the worker in another. A
+    relative path reached the worker as written: the file was not found there —
+    or the one with the same name was published instead."""
+    cli_dir, worker_dir = tmp_path / "cli", tmp_path / "worker"
+    photo, namesake = cli_dir / "photos" / "a.png", worker_dir / "photos" / "a.png"
+    for path in (photo, namesake):
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"\x89PNG\r\n\x1a\n")
+    (cli_dir / "manifest.json").write_text(
+        json.dumps([{"files": ["photos/a.png"], "at": "2026-12-01T10:00:00+00:00"}])
+    )
+    asked: list[str] = []
+
+    service, _auto = await _services_over_client(
+        real_pool_harness_factory,
+        db,
+        FakeCliTelethonClient(
+            input_entity_resolver=lambda peer: types.PeerChannel(channel_id=1001),
+            send_file_side_effect=lambda entity, file, **kwargs: asked.append(str(file)) or SimpleNamespace(id=5),
+        ),
+    )
+
+    async def _cli(_config_path, body):
+        await body(SimpleNamespace(tasks=service, pool=None))
+
+    with contextlib.chdir(cli_dir), patch.object(photo_loader, "_run_with_services", _cli):
+        await photo_loader.batch_create_impl(
+            "config.yaml", phone="+7000", target="-1001", manifest="manifest.json"
+        )
+
+    # The worker's cwd is neither the CLI's nor the manifest's.
+    with contextlib.chdir(worker_dir):
+        item = (await service.list_items())[0]
+        assert item.batch_id is not None
+        await service.publish_batch(item.batch_id)
+        assert await service.run_due() == 1
+
+    assert asked == [str(photo.resolve())]  # the CLI's file, not the worker's namesake
+    assert item.file_paths == [str(photo.resolve())]  # pinned before the path left the CLI
+    stored = await service._bundle.get_item(item.id or 0)
+    assert stored is not None and stored.status is PhotoBatchStatus.COMPLETED
+
+
+# ── #2046: the worker's tick and a manual run-due over one job ───────────────
+
+
+async def _auto_service(harness_factory, db, send_file) -> PhotoAutoUploadService:
+    """The auto-upload service over ``+7000``, its transport answering ``send_file``."""
+    _tasks, auto = await _services_over_client(
+        harness_factory,
+        db,
+        FakeCliTelethonClient(
+            input_entity_resolver=lambda peer: types.PeerChannel(channel_id=1001),
+            send_file_side_effect=send_file,
+        ),
+    )
+    return auto
+
+
+async def _job(auto: PhotoAutoUploadService, folder: Path) -> int:
+    """A due SEPARATE job over ``folder``."""
+    return await auto.create_job(
+        PhotoAutoUploadJob(
+            phone="+7000",
+            target_dialog_id=-1001,
+            target_type="channel",
+            folder_path=str(folder),
+            send_mode=PhotoSendMode.SEPARATE,
+            interval_minutes=60,
+        )
+    )
+
+
+def _photos(folder: Path, *names: str) -> None:
+    folder.mkdir(parents=True, exist_ok=True)
+    for name in names:
+        (folder / name).write_bytes(b"\xff\xd8\xff")
+
+
+async def _ledger(db, job_id: int) -> list[tuple[str, bool]]:
+    """``(file_path, sent)``: a claimed file that did not go out has no stamp."""
+    rows = await db.execute_fetchall(
+        "SELECT file_path, sent_at FROM photo_auto_upload_files WHERE job_id = ? ORDER BY file_path",
+        (job_id,),
+    )
+    return [(row["file_path"], row["sent_at"] is not None) for row in rows]
+
+
+async def _reached(task: asyncio.Task, event: asyncio.Event) -> None:
+    """Wait until ``task`` set ``event``; a task that ended first says why."""
+    waiter = asyncio.create_task(event.wait())
+    done, _pending = await asyncio.wait({task, waiter}, timeout=10, return_when=asyncio.FIRST_COMPLETED)
+    waiter.cancel()
+    if task in done:
+        task.result()
+    assert waiter in done, "the run never reached the transport"
+
+
+@pytest.mark.anyio
+async def test_a_second_run_of_a_job_leaves_the_files_the_first_run_is_sending(
+    db, tmp_path, real_pool_harness_factory
+):
+    """#2046: the worker's tick is still sending a file when a manual `run-due`
+    looks at the same job. The file was marked only once it was out, so the
+    manual run found it unsent and sent it a second time."""
+    photo = tmp_path / "folder" / "one.jpg"
+    _photos(photo.parent, "one.jpg")
+    sending, release = asyncio.Event(), asyncio.Event()
+    asked: list[str] = []
+
+    async def _send_file(entity, file, **kwargs):
+        asked.append(str(file))
+        if len(asked) == 1:
+            sending.set()
+            await release.wait()
+        return SimpleNamespace(id=500 + len(asked))
+
+    auto = await _auto_service(real_pool_harness_factory, db, _send_file)
+    job_id = await _job(auto, photo.parent)
+    tick = asyncio.create_task(auto.run_job(job_id))
+    await _reached(tick, sending)
+    # In the field the other run is another process over the same store.
+    manual = asyncio.create_task(PhotoAutoUploadService(auto._bundle, auto._publish).run_job(job_id))
+    try:
+        assert await manual == 0
+        release.set()
+        assert await tick == 1
+    finally:
+        release.set()
+        await asyncio.gather(tick, manual, return_exceptions=True)
+
+    assert asked == [str(photo)]
+    assert await _ledger(db, job_id) == [(str(photo), True)]
+
+
+@pytest.mark.anyio
+async def test_a_cancelled_run_frees_the_files_it_did_not_send(db, tmp_path, real_pool_harness_factory):
+    """#2046: a run cancelled mid-send (the worker stopping) frees what it
+    claimed and did not send — as a failed run does — for the next run."""
+    folder = tmp_path / "folder"
+    _photos(folder, "a.jpg", "b.jpg")
+    blocked, never, hold = asyncio.Event(), asyncio.Event(), True
+    asked: list[str] = []
+
+    async def _send_file(entity, file, **kwargs):
+        asked.append(str(file))
+        if hold and len(asked) > 1:  # the first run stops on its second file
+            blocked.set()
+            await never.wait()
+        return SimpleNamespace(id=500 + len(asked))
+
+    auto = await _auto_service(real_pool_harness_factory, db, _send_file)
+    job_id = await _job(auto, folder)
+    tick = asyncio.create_task(auto.run_job(job_id))
+    await _reached(tick, blocked)
+    tick.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await tick
+    hold = False
+
+    assert await _ledger(db, job_id) == [(str(folder / "a.jpg"), True)]
+    assert await auto.run_job(job_id) == 1  # only the file the cancelled run never sent
+    assert asked == [str(folder / "a.jpg"), str(folder / "b.jpg"), str(folder / "b.jpg")]
+
+
+@pytest.mark.anyio
+async def test_worker_start_frees_the_files_a_dead_run_claimed(db, tmp_path):
+    """#2046: a run killed before its send ended keeps its claims. The worker's
+    start frees them for the job's next run; what did go out stays sent."""
+    repo = db.repos.photo_loader
+    folder = tmp_path / "folder"
+    _photos(folder, "sent.jpg", "claimed.jpg")
+    job_id = await _job(
+        PhotoAutoUploadService(PhotoLoaderBundle.from_database(db), MagicMock()), folder
+    )
+    sent, claimed = str(folder / "sent.jpg"), str(folder / "claimed.jpg")
+    await repo.mark_auto_file_sent(job_id, sent)
+
+    assert await repo.claim_auto_files(job_id, [sent, claimed]) == [claimed]  # a sent file is nobody's to claim
+    assert await repo.claim_auto_files(job_id, [claimed]) == []  # taken: the second run gets nothing
+    assert await repo.has_sent_auto_file(job_id, claimed) is True  # …and does not send it
+
+    assert await PhotoTaskService(PhotoLoaderBundle.from_database(db), MagicMock()).recover_running() == 0
+
+    assert [path for path, _sent in await _ledger(db, job_id)] == [sent]
+
+
+# ── #2048: one job's missing folder ──────────────────────────────────────────
+
+
+def _one_photo_sent(asked: list[str]):
+    async def _send_file(entity, file, **kwargs):
+        asked.append(str(file))
+        return SimpleNamespace(id=5)
+
+    return _send_file
+
+
+@pytest.mark.anyio
+async def test_a_job_without_its_folder_does_not_stop_the_jobs_behind_it(
+    db, tmp_path, real_pool_harness_factory
+):
+    """#2048: two due jobs, the broken one first in the list. `run-due` stopped
+    at it: the healthy job was not sent, and neither row said why."""
+    whole, gone = tmp_path / "whole", tmp_path / "gone"
+    _photos(whole, "one.jpg")
+    _photos(gone, "one.jpg")
+    asked: list[str] = []
+    auto = await _auto_service(real_pool_harness_factory, db, _one_photo_sent(asked))
+    healthy = await _job(auto, whole)
+    broken = await _job(auto, gone)  # newer: first in the list
+    gone.rename(tmp_path / "moved-away")
+
+    with pytest.raises(ValueError) as caught:
+        await auto.run_due()
+
+    assert asked == [str(whole / "one.jpg")]  # the healthy job went out
+    rows = {job.id: job for job in await auto.list_jobs()}
+    assert (rows[broken].error, rows[broken].last_run_at is not None) == (f"Folder not found: {gone}", True)
+    assert (rows[healthy].error, rows[healthy].last_run_at is not None) == ("", True)
+    assert str(caught.value) == f"1 of 2 due auto job(s) failed: job #{broken}: Folder not found: {gone}"
+
+
+@pytest.mark.anyio
+async def test_a_dry_run_over_a_job_without_its_folder_leaves_its_row_alone(
+    db, tmp_path, real_pool_harness_factory
+):
+    """A preview writes nothing: not the reason of a job it could not read either."""
+    gone = tmp_path / "gone"
+    _photos(gone, "one.jpg")
+    auto = await _auto_service(real_pool_harness_factory, db, None)
+    job_id = await _job(auto, gone)
+    gone.rename(tmp_path / "moved-away")
+
+    with pytest.raises(ValueError, match="Folder not found"):
+        await auto.run_due(dry_run=True)
+
+    row = await auto.get_job(job_id)
+    assert row is not None
+    assert (row.error, row.last_run_at) == (None, None)

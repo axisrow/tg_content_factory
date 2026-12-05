@@ -343,13 +343,25 @@ search-query list | get | add | edit | delete | toggle | run | stats
   `deferred=N` on the same line and the reason on stderr, and exits 0; the
   `run_photo_due` tool appends `отложено=N`. Only an item nothing went out for
   is deferred — one that already published part of an album stays `failed`,
-  since a rerun would publish that part twice.
+  since a rerun would publish that part twice. Its row keeps the ids of what
+  went out — written as each group of ten goes out, before the next is tried
+  (#2080) — and the reason, on the row and on stderr, says `N of M file(s)
+  published, message ids …`: only the rest is to be sent, as a new item.
   A photo send that went out only in part fails as well (#1981):
   `photo-loader send` and `schedule-send` exit 1, and the line on stderr says
   how many files went out, their message ids and the reason — what went out is
   live (scheduled: queued on Telegram) and is not to be sent again. An album
   longer than ten files goes out in groups of ten, each recorded before the
   next one is tried.
+  An auto-upload job that could not run does not stop the jobs behind it
+  (#2048): `photo-loader run-due` sends every due job that can, keeps the
+  reason on the failed job's row (`auto-list` prints it as `error=…`) and then
+  exits 1 with `N of M due auto job(s) failed: job #id: reason` on stderr.
+  A file an auto job is already sending is not sent again by a second run
+  (#2046): the worker's tick and a manual `run-due` over one job each send only
+  the files they took. A relative file path in a `batch-create` manifest is
+  read from the directory the command runs in and stored absolute (#2090) —
+  the item is sent from the worker's directory.
   A photo schedule needs lead (#2077): Telegram publishes a time less than ten
   seconds ahead at once, so `photo-loader schedule-send` and the
   `schedule_photos` tool refuse a time closer than 15 seconds — also when the

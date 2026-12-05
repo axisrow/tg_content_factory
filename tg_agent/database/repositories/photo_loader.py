@@ -647,22 +647,74 @@ class PhotoLoaderRepository:
             await conn.execute("DELETE FROM photo_auto_upload_jobs WHERE id = ?", (job_id,))
 
     async def has_sent_auto_file(self, job_id: int, file_path: str) -> bool:
-        """Был ли файл уже отправлен этим заданием (проверка леджера перед отправкой)."""
+        """Взят или отправлен ли файл этим заданием (проверка леджера перед отправкой):
+        взятый другим запуском файл не шлётся повторно (#2046)."""
         cur = await self._db.execute(
             "SELECT 1 FROM photo_auto_upload_files WHERE job_id = ? AND file_path = ?",
             (job_id, file_path),
         )
         return bool(await cur.fetchone())
 
+    async def claim_auto_files(self, job_id: int, file_paths: list[str]) -> list[str]:
+        """Захватить файлы задания до отправки; вернуть вставленные этим вызовом.
+
+        Строка без ``sent_at`` — файл взят запуском, но ещё не отправлен: другой
+        запуск того же задания (фоновый тик под ручным run-due) не получает его и
+        не шлёт повторно (#2046)."""
+        if not file_paths:
+            return []
+        assert self._database is not None, (
+            "PhotoLoaderRepository.claim_auto_files requires a Database reference"
+        )
+        claimed: list[str] = []
+        async with self._database.transaction() as conn:
+            for file_path in file_paths:
+                cur = await conn.execute(
+                    "INSERT OR IGNORE INTO photo_auto_upload_files (job_id, file_path, sent_at) VALUES (?, ?, NULL)",
+                    (job_id, file_path),
+                )
+                if cur.rowcount:
+                    claimed.append(file_path)
+        return claimed
+
+    async def release_auto_files(self, job_id: int, file_paths: list[str]) -> None:
+        """Освободить файлы, взятые запуском и не отправленные: следующий запуск
+        задания может взять их снова (#2046)."""
+        if not file_paths:
+            return
+        assert self._database is not None, (
+            "PhotoLoaderRepository.release_auto_files requires a Database reference"
+        )
+        placeholders = ", ".join("?" for _ in file_paths)
+        await self._database.execute_write(
+            "DELETE FROM photo_auto_upload_files "
+            f"WHERE job_id = ? AND sent_at IS NULL AND file_path IN ({placeholders})",
+            (job_id, *file_paths),
+        )
+
+    async def release_abandoned_auto_files(self) -> int:
+        """На старте воркера освободить файлы, взятые процессом, который не
+        дожил до конца отправки; вернуть число.
+
+        Захват переживает процесс, сделавший его, и больше никто его не
+        освобождает: без этого такие файлы никогда не были бы отправлены."""
+        assert self._database is not None, (
+            "PhotoLoaderRepository.release_abandoned_auto_files requires a Database reference"
+        )
+        cur = await self._database.execute_write(
+            "DELETE FROM photo_auto_upload_files WHERE sent_at IS NULL"
+        )
+        return cur.rowcount or 0
+
     async def mark_auto_file_sent(self, job_id: int, file_path: str) -> None:
-        """Отметить файл отправленным в леджере задания (идемпотентно, INSERT OR IGNORE)."""
+        """Отметить файл отправленным в леджере задания (идемпотентно): взятая строка получает время отправки."""
         assert self._database is not None, (
             "PhotoLoaderRepository.mark_auto_file_sent requires a Database reference"
         )
         await self._database.execute_write(
             """
-            INSERT OR IGNORE INTO photo_auto_upload_files (job_id, file_path, sent_at)
-            VALUES (?, ?, ?)
+            INSERT INTO photo_auto_upload_files (job_id, file_path, sent_at) VALUES (?, ?, ?)
+            ON CONFLICT(job_id, file_path) DO UPDATE SET sent_at = excluded.sent_at
             """,
             (job_id, file_path, datetime.now(timezone.utc).isoformat()),
         )

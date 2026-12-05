@@ -377,3 +377,49 @@ async def test_auto_file_sent_tracking(db):
     assert await repo.has_sent_auto_file(job_id, "/tmp/img.jpg") is False
     await repo.mark_auto_file_sent(job_id, "/tmp/img.jpg")
     assert await repo.has_sent_auto_file(job_id, "/tmp/img.jpg") is True
+
+
+@pytest.mark.anyio
+async def test_auto_file_is_taken_before_it_is_sent(db):
+    """#2046: a claim is a ledger row without a stamp. It keeps a second run
+    from sending the file, and a run gives back only what it did not send."""
+    repo = db.repos.photo_loader
+    job_id = await repo.create_auto_job(
+        PhotoAutoUploadJob(phone="+1", target_dialog_id=100, folder_path="/tmp/p", interval_minutes=60)
+    )
+
+    async def stamped(file_path: str) -> bool:
+        rows = await db.execute_fetchall(
+            "SELECT sent_at FROM photo_auto_upload_files WHERE job_id = ? AND file_path = ?",
+            (job_id, file_path),
+        )
+        return bool(rows) and rows[0]["sent_at"] is not None
+
+    # Taken by the first run; the second run gets only what is free.
+    assert await repo.claim_auto_files(job_id, ["/tmp/a.jpg", "/tmp/b.jpg"]) == ["/tmp/a.jpg", "/tmp/b.jpg"]
+    assert await repo.claim_auto_files(job_id, ["/tmp/a.jpg", "/tmp/c.jpg"]) == ["/tmp/c.jpg"]
+    assert await repo.claim_auto_files(job_id, []) == []
+    assert [await stamped(path) for path in ("/tmp/a.jpg", "/tmp/b.jpg", "/tmp/c.jpg")] == [False, False, False]
+
+    # What a run did not send is free again; what it did is kept — a release
+    # naming a sent file takes nothing.
+    await repo.mark_auto_file_sent(job_id, "/tmp/a.jpg")
+    assert await stamped("/tmp/a.jpg") is True
+    await repo.release_auto_files(job_id, ["/tmp/a.jpg", "/tmp/b.jpg"])
+    assert await repo.has_sent_auto_file(job_id, "/tmp/a.jpg") is True
+    assert await repo.has_sent_auto_file(job_id, "/tmp/b.jpg") is False
+    assert await repo.release_auto_files(job_id, []) is None
+
+    # A stamp marks a taken file as out, and makes a row for a file without one.
+    await repo.mark_auto_file_sent(job_id, "/tmp/c.jpg")
+    await repo.mark_auto_file_sent(job_id, "/tmp/d.jpg")
+    assert [await stamped(path) for path in ("/tmp/c.jpg", "/tmp/d.jpg")] == [True, True]
+
+    # A claim outliving its process is freed at the worker's start; the sent are not.
+    assert await repo.release_abandoned_auto_files() == 0
+    await repo.claim_auto_files(job_id, ["/tmp/e.jpg"])
+    assert await repo.release_abandoned_auto_files() == 1
+    rows = await db.execute_fetchall(
+        "SELECT file_path FROM photo_auto_upload_files WHERE job_id = ? ORDER BY file_path", (job_id,)
+    )
+    assert [row["file_path"] for row in rows] == ["/tmp/a.jpg", "/tmp/c.jpg", "/tmp/d.jpg"]
