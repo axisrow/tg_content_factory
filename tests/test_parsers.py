@@ -357,6 +357,19 @@ class TestParseFile:
         content = f"{first}\n@chan_two".encode()
         assert parse_file(content, "channels.csv") == [first, "@chan_two"]
 
+    # Review of #2106: a `#` line or a blank one above the header is not a row.
+    def test_csv_header_after_a_comment_line_is_skipped(self):
+        content = b"# my list\nusername\n@chan_one"
+        assert parse_file(content, "channels.csv") == ["@chan_one"]
+
+    def test_csv_header_after_a_blank_line_is_skipped(self):
+        content = b"\nusername\n@chan_one"
+        assert parse_file(content, "channels.csv") == ["@chan_one"]
+
+    def test_headerless_csv_keeps_the_identifiers_of_a_first_row_with_a_title(self):
+        content = b"Test,https://t.me/ch1\nOther,@chan2"
+        assert parse_file(content, "data.csv") == ["https://t.me/ch1", "@chan2"]
+
 
 class TestDeduplicateIdentifiers:
     def test_case_insensitive(self):
