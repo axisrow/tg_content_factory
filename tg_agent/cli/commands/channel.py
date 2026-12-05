@@ -293,6 +293,13 @@ async def add_impl(config_path: str, *, identifier: str) -> None:
             cli_error(runtime.NO_ACCOUNTS_HINT)
         try:
             info = await pool.resolve_channel(identifier.strip())
+        except (HandledFloodWaitError, TelegramRateLimitedError):
+            # A local-limit refusal (a paused lookup family, an exhausted
+            # flood rotation) is a reason with a deadline (#2059): both are
+            # RuntimeError subclasses, so the arms below would swallow it
+            # into "could not resolve" — let it reach main()'s `Refused:`
+            # receipt instead. The no-accounts hint stays for its own case.
+            raise
         except RuntimeError as exc:
             if str(exc) == "no_client":
                 cli_error(runtime.NO_ACCOUNTS_HINT)

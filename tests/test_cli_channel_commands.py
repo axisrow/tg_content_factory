@@ -27,6 +27,7 @@ async def test_channel_add_lets_a_local_refusal_reach_the_receipt(capsys):
     from types import SimpleNamespace
 
     from telethon_floodgate import TelegramRateLimitedError
+
     from tg_agent.cli import runtime
     from tg_agent.cli.commands.channel import add_impl
     from tg_agent.config import AppConfig

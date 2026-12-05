@@ -59,6 +59,7 @@ from tg_agent.telegram.backends import (
 )
 from tg_agent.telegram.collector_types import AllCollectionClientsFloodedError
 from tg_agent.telegram.dialog_snapshots import DialogSnapshotWriter
+from tg_agent.telegram.flood_scope import LOOKUP_FAMILIES
 from tg_agent.telegram.utils import normalize_utc
 from tg_agent.utils.errors import error_text
 
@@ -1185,10 +1186,16 @@ class DialogsMixin:
                     return review
                 used_owner = True
             else:
-                result = await self.get_available_client()
+                # The lookup ruler (#1889) on the first pick too (#2059):
+                # only the account-wide flood and the lookup's own families
+                # block — a pause on an unrelated read family (history) does
+                # not refuse a username resolve.
+                result = await self.get_available_client(block_families=LOOKUP_FAMILIES)
             if not result:
+                # The report judges by the pick's own ruler (#1879/#1889): what
+                # blocks the lookup is what the refusal names.
+                availability = await self.get_stats_availability(block_families=LOOKUP_FAMILIES)
                 if propagate_throttle:
-                    availability = await self.get_stats_availability()
                     if availability.state == "all_flooded":
                         raise AllCollectionClientsFloodedError(
                             cast(int, availability.retry_after_sec),
@@ -1197,6 +1204,30 @@ class DialogsMixin:
                         )
                 if last_flood_error is not None:
                     raise last_flood_error
+                if availability.state == "all_flooded" and availability.next_available_at_utc is not None:
+                    # Accounts exist but every one of them is paused for this
+                    # lookup: a reason with a deadline (#2059), not "no
+                    # accounts" — the account-wide flood and the lookup's own
+                    # families are all that can hold it back.
+                    phone, _, sources = availability.accounts[0]
+                    retry_after = cast(int, availability.retry_after_sec)
+                    logger.warning(
+                        "resolve_channel: username lookup deferred for '%s': %s (%s) until %s",
+                        identifier,
+                        phone,
+                        sources,
+                        availability.next_available_at_utc.isoformat(),
+                    )
+                    raise TelegramRateLimitedError(
+                        phone,
+                        "resolve",
+                        retry_after,
+                        message=(
+                            f"username resolve deferred: every connected account is paused by the "
+                            f"local flood guard ({sources}) until "
+                            f"{availability.next_available_at_utc.isoformat()}; retry in {retry_after}s"
+                        ),
+                    )
                 logger.warning("resolve_channel: no available client for '%s'", identifier)
                 raise RuntimeError("no_client")
             session, phone = result
