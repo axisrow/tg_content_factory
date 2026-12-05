@@ -22,7 +22,7 @@ from telethon_floodgate import (
 
 from tg_agent.telegram.backends import TelegramTransportSession
 from tg_agent.telegram.outgoing_ceiling import OutgoingRateCeiling
-from tg_agent.telegram.rpc_guard import describe_rpc_failure, diagnostic_fields
+from tg_agent.telegram.rpc_guard import describe_rpc_failure, diagnostic_fields, rpc_operation
 
 PHONE = "11111111-1111-1111-1111-111111111111"
 PEER = types.InputPeerUser(42, 42)
@@ -285,6 +285,30 @@ async def test_timeout_after_a_dispatched_send_stays_delivery_uncertain():
     assert fields["rpc"] == "SendMessageRequest"
     assert fields["delivery_state"] == "uncertain"
     assert fields["outer_operation"] == "telegram_send_message"
+    # #2117: an outcome nobody knows keeps that verdict in the line too.
+    assert describe_rpc_failure(caught.value) == (
+        "TimeoutError, rpc=SendMessageRequest, operation=telegram_send_message, delivery uncertain"
+    )
+
+
+@pytest.mark.parametrize(
+    ("tracked", "in_flight", "verdict"),
+    [(False, 0, "not dispatched"), (True, 0, "not dispatched"), (True, 1, "delivery uncertain")],
+    ids=["untracked", "tracked", "a-write-still-in-flight"],
+)
+def test_a_local_refusal_is_not_dispatched_unless_a_write_is_still_in_flight(tracked, in_flight, verdict):
+    """#2117: a local refusal sends nothing, whichever guard issued it — the one of
+    this process or the session owner's. An operation no guard here accounts for
+    has no verdict of its own, so the refusal is the verdict; a write this
+    process's guard still has in flight keeps the operation uncertain."""
+    with pytest.raises(TelegramRpcDeferredError) as caught:
+        with rpc_operation("telegram_send_message") as current:
+            current.tracked, current.writes = tracked, in_flight
+            raise TelegramRpcDeferredError(PHONE, "rpc_send", 3127.0, "SendMessageRequest")
+    assert describe_rpc_failure(caught.value) == (
+        f"local throttling by gate, rpc=SendMessageRequest, operation=telegram_send_message, "
+        f"{verdict}; retry in 3127s"
+    )
 
 
 @pytest.mark.asyncio

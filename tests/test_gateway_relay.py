@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
@@ -22,6 +23,7 @@ import pytest
 from telethon import functions, types
 
 from tests.test_relay import FakeOwnerClient
+from tests.test_rpc_guard_integration import make_pool, make_session
 from tg_agent.gateway import event_consumer
 from tg_agent.gateway.catalog import GatewayAdministrator
 from tg_agent.gateway.client import GatewayRequestError, TelegramGatewayClient
@@ -29,7 +31,8 @@ from tg_agent.gateway.event_consumer import GatewayEventConsumer
 from tg_agent.gateway.server import GatewayHub
 from tg_agent.gateway.store import GatewayStore, private_key
 from tg_agent.gateway.telegram import LiveTelegramAccess
-from tg_agent.models import Account, DmMessage
+from tg_agent.models import Account, DmMessage, TelegramCommand, TelegramCommandStatus
+from tg_agent.services.telegram_command_dispatcher import TelegramCommandDispatcher
 from tg_agent.telegram import backends
 from tg_agent.telegram.client_pool import ClientPool
 from tg_agent.telegram.pool_dialogs import DialogFetchResult
@@ -334,6 +337,48 @@ async def test_a_project_pool_on_the_gateway_relay_runs_on_the_shared_connection
         assert isinstance(raw, RelayTelegramClient)
         me = await raw.get_me()
         assert isinstance(me, types.User) and me.id == 4242
+    finally:
+        await pool.disconnect_all()
+
+
+async def test_a_refusal_the_gateway_issues_is_not_dispatched_and_names_the_account(gateway, db, monkeypatch):
+    """#2117, the live chain offline: the gateway's own send budget refuses a relayed
+    send. The queue rows used to read "delivery uncertain" — the project's guard
+    counted the request as a write when it left for the owner — and to name the
+    account by the gateway's store id, the key the owner refused it under."""
+    async def no_lock(*_args, **_kwargs):
+        raise AssertionError("a gateway project never takes the session lock")
+
+    monkeypatch.setattr(backends, "acquire_session_lock", no_lock)
+    budget = make_pool(send_cap=1)
+    assert budget._rate_limit_gate.try_acquire(gateway.account, "send") == 0  # the window's last slot, spent
+    owner, sent = make_session(budget, phone=gateway.account)
+    gateway.access.clients[gateway.account] = owner.raw_client
+    await db.add_account(Account(phone=PHONE, session_string="", is_active=True))
+    pool = ClientPool(TelegramAuth(1, "hash"), db, relay=await gateway.connect(TOKEN_A))
+    try:
+        await pool.initialize()
+        repo = db.repos.telegram_commands
+        command_ids = [
+            await repo.create_command(TelegramCommand(
+                command_type="dialogs.send", payload={"phone": PHONE, "recipient": 42, "text": f"hello {n}"},
+            ))
+            for n in range(3)
+        ]
+        dispatcher = TelegramCommandDispatcher(db, pool)
+        for _ in command_ids:
+            await dispatcher._run_iteration()
+
+        rows = [await repo.get_command(command_id) for command_id in command_ids]
+        assert all(row.status == TelegramCommandStatus.PENDING and row.run_after for row in rows)
+        assert [row.result_payload["state"] for row in rows] == ["waiting_flood_wait"] * 3
+        assert [row.result_payload["phone"] for row in rows] == [PHONE] * 3
+        assert [row.result_payload["delivery_state"] for row in rows] == ["not_sent"] * 3
+        assert {re.sub(r"retry in \d+s", "retry in Ns", row.error) for row in rows} == {
+            "local throttling by gate, rpc=SendMessageRequest, operation=telegram_send_message, "
+            "not dispatched; retry in Ns"
+        }
+        assert sent == []  # nothing reached the transport
     finally:
         await pool.disconnect_all()
 

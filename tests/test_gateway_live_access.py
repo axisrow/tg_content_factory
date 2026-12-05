@@ -32,15 +32,19 @@ PROJECTS = ("11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222
 
 
 class LocalClient:
-    def __init__(self):
+    def __init__(self, *, premium=True):
         self.disconnected = False
         self.handlers = []
+        self.premium = premium
+        self.me_checks = 0  # fetch_me calls: the live verification of the premium flag
 
     def add_event_handler(self, callback, builder):
         self.handlers.append(callback)
 
     async def get_me(self):
-        return SimpleNamespace(id=10, first_name="Shared", last_name="Account", username="shared", premium=True)
+        self.me_checks += 1
+        return SimpleNamespace(id=10, first_name="Shared", last_name="Account", username="shared",
+                               premium=self.premium)
 
     def is_connected(self):
         return not self.disconnected
@@ -54,7 +58,7 @@ class LocalAuth:
         self.connections = []
 
     async def create_client_from_session(self, session, **kwargs):
-        client = LocalClient()
+        client = LocalClient(premium="premium" in session)
         self.connections.append(client)
         return client
 
@@ -368,6 +372,58 @@ async def test_cold_account_connection_respects_a_pending_flood_write(tmp_path, 
 
         assert 590 < caught.value.retry_after_sec <= 600
         assert len(auth.connections) == 1
+    finally:
+        await access.close()
+        await store.close()
+        release_all_session_locks()
+
+
+async def _settled(access: LiveTelegramAccess) -> None:
+    """Wait for the connect tasks and the premium checks they spawn."""
+    while access._startup:
+        await asyncio.gather(*tuple(access._startup))
+
+
+@pytest.mark.parametrize("lane", ["on demand", "startup warm"])
+async def test_an_account_has_its_premium_flag_verified_once_per_connection(tmp_path, monkeypatch, lane):
+    """#2052: a connecting account has its cached premium flag verified live (#1749) —
+    its own flag, once. Every newcomer used to re-verify all connected accounts:
+    n(n+1)/2 fetch_me calls for n accounts, 10 instead of 4 on the live gateway."""
+    monkeypatch.setenv("TGCF_SESSION_LOCK_DIR", str(tmp_path / "locks"))
+    monkeypatch.setattr("tg_agent.gateway.telegram.GATEWAY_CONNECT_STAGGER_SEC", 0)
+    store = GatewayStore(tmp_path / "gateway")
+    await store.open()
+    auth = LocalAuth()
+    access = LiveTelegramAccess(store, cast(TelegramAuth, auth))
+    project = PROJECTS[0]
+    try:
+        await store.register_project(project, tmp_path / project, "a" * 40)
+        accounts = []
+        for n in range(4):
+            account = await store.import_account(f"+100{n}", f"{'premium' if n % 2 else 'plain'}-session-{n}")
+            await store.grant(project, account)
+            accounts.append(account)
+        if lane == "startup warm":
+            await access.start()
+        else:
+            for account in accounts:
+                await access.connection(project, account)
+        await _settled(access)
+
+        def checks():
+            return {account: access.sessions[account].raw_client.me_checks for account in accounts}
+
+        assert checks() == dict.fromkeys(accounts, 1)
+        # Each verdict reached the gateway catalog the granted projects mirror.
+        flags = {row["phone"]: row["is_premium"] for row in await store.accounts(project)}
+        assert flags == {f"+100{n}": n % 2 for n in range(4)}
+
+        # Asking again for an open connection verifies nothing a second time.
+        for account in accounts:
+            await access.connection(project, account)
+        await _settled(access)
+        assert checks() == dict.fromkeys(accounts, 1)
+        assert len(auth.connections) == 4
     finally:
         await access.close()
         await store.close()
