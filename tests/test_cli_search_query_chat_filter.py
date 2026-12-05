@@ -22,7 +22,8 @@ from tg_agent.models import Channel, Message
 
 pytestmark = pytest.mark.aiosqlite_serial
 
-MARKED = 1234567890
+#: Bare ids as the store keeps them; ``-100<bare>`` is each one's marked form.
+CHANNEL = 1234567890
 NEIGHBOUR = 1234567891
 
 
@@ -30,7 +31,7 @@ def _seed(db) -> None:
     """Two channels carrying the word; the counts differ, so a run's count says which one was filtered to."""
     now = datetime.now(timezone.utc)
     for channel_id, username, texts in (
-        (MARKED, "somechannel", ["target here", "target again"]),
+        (CHANNEL, "somechannel", ["target here", "target again"]),
         (NEIGHBOUR, "otherchannel", ["target elsewhere"]),
     ):
         asyncio.run(db.add_channel(Channel(channel_id=channel_id, title=username, username=username)))
@@ -44,7 +45,7 @@ def test_marked_chat_id_filters_to_its_channel_from_add_and_edit(cli_env):
 
     # Every command body closes the DB in its ``finally``; one flow, one open DB.
     with patch.object(cli_env, "close", new=AsyncMock()):
-        added = runner.invoke(app, ["search-query", "add", "target", "--chats", "-1001234567890"])
+        added = runner.invoke(app, ["search-query", "add", "target", "--chats", f"-100{CHANNEL}"])
         assert added.exit_code == 0, added.output
         assert "Added search query id=1: target" in added.output
         assert "Warning" not in added.output, added.output
@@ -55,7 +56,7 @@ def test_marked_chat_id_filters_to_its_channel_from_add_and_edit(cli_env):
 
         # ``edit`` keeps Click's strict option checking (no _NEG_ID_POSITIONAL):
         # the marked id must still arrive as the value of ``--chats``.
-        edited = runner.invoke(app, ["search-query", "edit", "1", "--chats", "-1001234567891"])
+        edited = runner.invoke(app, ["search-query", "edit", "1", "--chats", f"-100{NEIGHBOUR}"])
         assert edited.exit_code == 0, edited.output
         assert "Updated search query id=1" in edited.output
         assert "Warning" not in edited.output, edited.output
@@ -66,5 +67,5 @@ def test_marked_chat_id_filters_to_its_channel_from_add_and_edit(cli_env):
 
         got = runner.invoke(app, ["search-query", "get", "1"])
         assert got.exit_code == 0, got.output
-        assert "Chats: -1001234567891" in got.output
+        assert f"Chats: -100{NEIGHBOUR}" in got.output
         assert "Warning" not in got.output, got.output
