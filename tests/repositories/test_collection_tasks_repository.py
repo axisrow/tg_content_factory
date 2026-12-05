@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timedelta, timezone
 
+import pytest
+
 from tg_agent.database import Database
 from tg_agent.database.repositories.collection_tasks import CollectionTasksRepository
 from tg_agent.models import (
@@ -75,6 +77,7 @@ def test_serialize_payload_stats_all():
     """Test serializing StatsAllTaskPayload."""
     payload = StatsAllTaskPayload(channel_ids=[1, 2, 3], next_index=5)
     result = CollectionTasksRepository._serialize_payload(payload)
+    assert result is not None
     assert "channel_ids" in result
     assert "next_index" in result
 
@@ -959,8 +962,8 @@ async def test_expired_lease_is_reclaimed(collection_tasks_repo):
 
 
 async def test_expired_lease_reclaim_keeps_id_ordering(collection_tasks_repo):
-    """Ordering stays COALESCE(run_after,''), id: the older stranded task is
-    re-claimed before newer pending work, both within one recovery flow."""
+    """Ready rows go oldest first: the older stranded task is re-claimed
+    before newer pending work, both within one recovery flow."""
     first_id = await _create_interop_task(collection_tasks_repo)
     second_id = await _create_interop_task(collection_tasks_repo)
     t0 = datetime.now(tz=timezone.utc)
@@ -977,6 +980,31 @@ async def test_expired_lease_reclaim_keeps_id_ordering(collection_tasks_repo):
     # Only the stranded task was handed out; the pending one is next in line.
     still_pending = await collection_tasks_repo.get_collection_task(second_id)
     assert still_pending is not None and still_pending.status == CollectionTaskStatus.PENDING
+
+
+@pytest.mark.parametrize("lease", [None, 300], ids=["dispatcher-claim", "lease-claim"])
+async def test_claim_takes_the_ready_rows_oldest_first(collection_tasks_repo, lease):
+    """#2104: among the rows that are ready the oldest goes first — a due retry
+    behind what arrived before it and ahead of everything that arrived after.
+    ``COALESCE(run_after, '')`` led the sort with the rows without a date, so a
+    stream of new tasks kept a due retry waiting without bound."""
+    now = datetime.now(tz=timezone.utc)
+    older = await _create_interop_task(collection_tasks_repo)
+    retry = await collection_tasks_repo.create_generic_task(
+        "dm_reply", payload={"text": "hi"}, run_after=now - timedelta(seconds=1)
+    )
+    newer = await _create_interop_task(collection_tasks_repo)
+
+    async def claim():
+        if lease is None:
+            return await collection_tasks_repo.claim_next_due_generic_task(now, ["dm_reply"])
+        return await collection_tasks_repo.claim_next_due_generic_task(
+            now, ["dm_reply"], claimed_by="worker-a", lease_seconds=lease
+        )
+
+    claimed = [await claim() for _ in range(3)]
+
+    assert [task.id if task else None for task in claimed] == [older, retry, newer]
 
 
 async def test_expired_lease_invisible_to_no_lease_claim(collection_tasks_repo):
