@@ -1202,6 +1202,7 @@ class Database:
         run_after: datetime,
         note: str | None = None,
         messages_collected: int = 0,
+        payload: dict[str, Any] | None = None,
     ) -> None:
         self._require()
         assert self._tasks is not None, (
@@ -1212,6 +1213,7 @@ class Database:
             run_after=run_after,
             note=note,
             messages_collected=messages_collected,
+            payload=payload,
         )
 
     async def reset_collection_task_to_pending(

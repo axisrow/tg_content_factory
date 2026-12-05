@@ -46,6 +46,7 @@ from tg_agent.telegram.backends import adapt_transport_session
 from tg_agent.telegram.collector import (
     RESOLVE_USERNAME_BACKOFF_BUFFER_SEC,
     AllCollectionClientsFloodedError,
+    CollectionStreamIdleError,
     Collector,
     UsernameResolveFloodWaitDeferredError,
     UsernameResolveRateLimitedError,
@@ -1641,6 +1642,20 @@ async def collect_impl(
             await db.update_collection_task(task_id, CollectionTaskStatus.FAILED, error=error_text(exc))
             await stamp_terminal_verdict(db, ch, exc)
             cli_error(f"Channel {ch.channel_id} cannot be collected: {error_text(exc)}")
+        except CollectionStreamIdleError as exc:
+            # A read the idle timeout cut short is not a completed collect: what
+            # it read is saved, the tail is not (#2015). Nothing retries it in
+            # this process, so the task and the command say so.
+            await db.update_collection_task(
+                task_id,
+                CollectionTaskStatus.FAILED,
+                messages_collected=exc.collected,
+                error=error_text(exc),
+            )
+            cli_error(
+                f"Channel {ch.channel_id} was not read to the end: {error_text(exc)}; "
+                "rerun the command to continue from the saved place"
+            )
         except Exception as exc:
             await db.update_collection_task(
                 task_id,

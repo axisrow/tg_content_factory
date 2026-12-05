@@ -17,13 +17,15 @@ Two scopes, so the surfaced guarantor never lies (#2004 review):
   daily sweep pause or a suspended GetParticipants cannot be blamed for a
   stream idle.
 
-Three helpers, one contract:
+Four helpers, one contract:
 
 * :func:`read_block_state` — per-phone blocked state, peek-only: a status poll
   spends no gate slot and claims no breaker probe, so reporting can never
   consume the budget it reports.
 * :func:`blocked_read_note` — the one-line reason for one phone, for the
   collector's idle handler and task notes.
+* :func:`blocked_read_until` — when that block ends, for the retry of a pass
+  the idle timeout cut short.
 * :func:`log_block_transitions` — one line per blocked -> unblocked
   transition, edge-triggered on the heartbeat cadence; a call with an
   unchanged state logs nothing.
@@ -171,6 +173,15 @@ def read_block_state(pool: Any) -> dict[str, dict[str, Any]]:
     return _blocked_state(pool, categories=_BLOCKED_READ_CATEGORIES, breaker_scopes=None)
 
 
+def _history_block(pool: Any, phone: Any) -> dict[str, Any] | None:
+    """The phone's blocked history reads, history scope only; ``None`` when free."""
+    if not isinstance(phone, str) or not phone:
+        return None
+    return _blocked_state(
+        pool, categories=("history",), breaker_scopes=frozenset({"history"})
+    ).get(phone)
+
+
 def blocked_read_note(pool: Any, phone: Any) -> str | None:
     """One-line reason the phone's *history* reads are blocked right now.
 
@@ -180,16 +191,23 @@ def blocked_read_note(pool: Any, phone: Any) -> str | None:
     ``blocked by gate: <reason>, phone <short-id>, window opens ~<time>`` —
     never an empty reason; a guard that cannot estimate says "unknown".
     """
-    if not isinstance(phone, str) or not phone:
-        return None
-    entry = _blocked_state(
-        pool, categories=("history",), breaker_scopes=frozenset({"history"})
-    ).get(phone)
+    entry = _history_block(pool, phone)
     if entry is None:
         return None
     until = entry.get("until")
     window = f"window opens ~{until}" if until else "window opens ~unknown"
     return f"blocked by gate: {entry.get('reason')}, phone {mask_phone(phone)}, {window}"
+
+
+def blocked_read_until(pool: Any, phone: Any) -> datetime | None:
+    """When the phone's history reads open again, or ``None``.
+
+    ``None`` when nothing blocks them (the note's own scope) or when the guard
+    cannot estimate its window. Times the retry of a pass the idle timeout cut
+    short: inside the window the same read waits at the same guard again (#2015).
+    """
+    until = (_history_block(pool, phone) or {}).get("until")
+    return datetime.fromisoformat(until) if until else None
 
 
 def log_block_transitions(pool: Any, current: dict[str, dict[str, Any]]) -> None:

@@ -458,9 +458,11 @@ class CollectionTasksRepository:
         run_after: datetime,
         note: str | None = None,
         messages_collected: int = 0,
+        payload: dict[str, Any] | None = None,
     ) -> None:
         """Вернуть задачу в PENDING с новым ``run_after`` (отложить и сбросить отметки выполнения).
 
+        ``payload`` заменяет нагрузку задачи, когда продолжение должно идти иначе, чем первый запуск.
         Терминальный CANCELLED не трогается (#633).
         """
         assert self._database is not None, (
@@ -483,6 +485,9 @@ class CollectionTasksRepository:
         if note is not None:
             sets.append("note = ?")
             params.append(note)
+        if payload is not None:
+            sets.append("payload = ?")
+            params.append(self._serialize_payload(payload))
         params.append(task_id)
         await self._database.execute_write(
             f"UPDATE collection_tasks SET {', '.join(sets)} WHERE id = ? AND status != ?",

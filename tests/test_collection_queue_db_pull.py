@@ -24,11 +24,12 @@ from telethon.errors import (
 from telethon_floodgate import TelegramRateLimitedError, TelegramRpcDeferredError
 
 from tests.helpers import wait_until
-from tg_agent.collection_queue import CollectionQueue
+from tg_agent.collection_queue import GATE_RATE_LIMIT_RETRY_BUFFER_SEC, CollectionQueue
 from tg_agent.database import Database
 from tg_agent.models import Channel, CollectionTaskStatus
 from tg_agent.telegram import relay
 from tg_agent.telegram.collector import (
+    CollectionStreamIdleError,
     UsernameResolveFloodWaitDeferredError,
     UsernameResolveRateLimitedError,
 )
@@ -140,22 +141,25 @@ class _RelayedUsernameBudgetCollector(_FakeCollector):
 class _BlockedIdleCollector(_FakeCollector):
     """The stream idled out while the account's reads were blocked (#2004).
 
-    Collect completes with 0 messages and hands the block reason back through
-    ``result_note`` — the task note must carry it instead of a bare idle."""
+    The collector reports the cut pass with the block reason and the moment
+    the guard's window opens (#2015)."""
 
     BLOCK_NOTE = (
         "blocked by gate: breaker open: rpc:GetHistoryRequest, "
         "phone +7...0001, window opens ~2026-11-30T12:00:00+00:00"
     )
 
+    def __init__(self, window: datetime):
+        super().__init__()
+        self.window = window
+
     async def collect_single_channel(
-        self, channel, *, full=False, progress_callback=None, force=False, cancel_event=None,
-        result_note=None,
+        self, channel, *, full=False, progress_callback=None, force=False, cancel_event=None
     ):
         self.calls.append(channel.channel_id)
-        if result_note is not None:
-            result_note["blocked"] = self.BLOCK_NOTE
-        return 0
+        raise CollectionStreamIdleError(
+            collected=0, timeout_sec=120.0, blocked=self.BLOCK_NOTE, retry_at=self.window
+        )
 
 
 class _BlockingCollector:
@@ -500,16 +504,19 @@ async def test_username_resolve_rate_limit_keeps_task_pending(tmp_path):
 
 
 @pytest.mark.anyio
-async def test_blocked_idle_completion_writes_the_block_note(tmp_path):
-    """#2004: a stream that idled while blocked completes WITH the reason in
-    the task note — "stream idle, 0 messages" is never the only symptom."""
+async def test_blocked_idle_is_deferred_to_the_block_window(tmp_path):
+    """#2004 on the task surface: a stream that idled while blocked is deferred
+    until the guard's window opens, and the note names the guard — "stream
+    idle, 0 messages" is never the only symptom, and the pass is not a
+    completed one (#2015)."""
     db = Database(str(tmp_path / "queue.db"))
     await db.initialize()
     queue: CollectionQueue | None = None
     try:
         await _seed_channel(db)
 
-        collector = _BlockedIdleCollector()
+        window = datetime.now(timezone.utc) + timedelta(minutes=5)
+        collector = _BlockedIdleCollector(window)
         queue = _make_queue(collector, db)
         channel = (await db.get_channels(active_only=True))[0]
         task_id = await queue.enqueue(channel)
@@ -518,15 +525,21 @@ async def test_blocked_idle_completion_writes_the_block_note(tmp_path):
         deadline = asyncio.get_event_loop().time() + 2.0
         while asyncio.get_event_loop().time() < deadline:
             task = await _get_task(db, task_id)
-            if task.status == "completed":
+            if task.status == "pending" and task.run_after is not None:
                 break
             await asyncio.sleep(0.05)
 
         task = await _get_task(db, task_id)
-        assert task.status == "completed"
         assert collector.calls == [-1001]
+        assert task.status == "pending"
+        assert task.error is None
+        # The guard's window, plus the gate's slack: not the plain retry delay.
+        assert task.run_after is not None
+        assert task.run_after >= window + timedelta(seconds=GATE_RATE_LIMIT_RETRY_BUFFER_SEC)
+        assert task.run_after < window + timedelta(seconds=60)
         note = task.note or ""
-        assert "Заблокировано" in note
+        assert "таймаут" in note
+        assert "заблокировано" in note.lower()
         assert "rpc:GetHistoryRequest" in note
         assert "window opens ~" in note
     finally:

@@ -19,6 +19,7 @@ from tg_agent.services.collection_service import CollectionService
 from tg_agent.services.task_enqueuer import TaskEnqueuer
 from tg_agent.telegram.collector import (
     AllCollectionClientsFloodedError,
+    CollectionStreamIdleError,
     Collector,
     UsernameResolveFloodWaitDeferredError,
     UsernameResolveRateLimitedError,
@@ -139,6 +140,12 @@ async def collect_impl(
             except ChannelCollectionTerminalError as exc:
                 await stamp_terminal_verdict(db, channel, exc)
                 cli_error(f"Channel {channel_id} cannot be collected: {error_text(exc)}")
+            except CollectionStreamIdleError as exc:
+                # Not a completed read: what it read is saved, the tail is not (#2015).
+                cli_error(
+                    f"Channel {channel_id} was not read to the end: {error_text(exc)}; "
+                    "rerun the command to continue from the saved place"
+                )
             print(f"Collected {count} messages from channel {channel_id}")
         else:
             channel_bundle = ChannelBundle.from_database(db)

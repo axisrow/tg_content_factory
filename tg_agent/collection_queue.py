@@ -24,6 +24,7 @@ from tg_agent.runtime import wake
 from tg_agent.telegram.collector import (
     RESOLVE_USERNAME_BACKOFF_BUFFER_SEC,
     AllCollectionClientsFloodedError,
+    CollectionStreamIdleError,
     Collector,
     NoActiveCollectionClientsError,
     UsernameResolveFloodWaitDeferredError,
@@ -153,6 +154,10 @@ class CollectionQueue:
     FORCE_CANCEL_TIMEOUT_SEC = 10.0
     SHUTDOWN_REQUEUE_NOTE = "Остановка сервиса во время сбора; задача будет продолжена после запуска."
     NO_CLIENTS_REQUEUE_NOTE = "Отложено: нет подключённых активных аккаунтов для сбора."
+    STREAM_IDLE_GAVE_UP_NOTE = (
+        "Чтение обрывалось таймаутом простоя и при повторах; "
+        "сохранённые сообщения на месте, хвост не дочитан"
+    )
     _CANCEL_SWEEP_INTERVAL_SEC = 1.0
     _CANCEL_SWEEP_READ_TIMEOUT_SEC = 1.0
 
@@ -590,17 +595,14 @@ class CollectionQueue:
             self._active_task_ids[task_id] = cancel_event
             failure = CollectionFailureOutcome()
             should_stop_workers = False
-            result_note: dict[str, str] = {}
             try:
                 await self._channels.update_collection_task(task_id, CollectionTaskStatus.RUNNING)
                 collect_kwargs = self._build_collect_kwargs(
                     task_id, full=full, force=force, cancel_event=cancel_event,
-                    result_note=result_note,
                 )
                 count = await self._collector.collect_single_channel(channel, **collect_kwargs)
                 await self._handle_collection_completion(
                     task_id, channel, count, cancel_event=cancel_event, force=force,
-                    result_note=result_note,
                 )
                 self._retried_tasks.discard(task_id)
                 self._retry_pass.pop(task_id, None)
@@ -632,12 +634,10 @@ class CollectionQueue:
 
     def _build_collect_kwargs(
         self, task_id: int, *, full: bool, force: bool, cancel_event: asyncio.Event,
-        result_note: dict[str, str] | None = None,
     ) -> dict:
         """Build the kwargs for ``collect_single_channel``, including a progress
         callback bound to ``task_id`` and a ``cancel_event`` only when the
         collector's signature accepts one. Split out of ``_run_single_worker`` (#922).
-        ``result_note`` rides along under the same signature guard (#2004).
         """
         async def _progress(count: int) -> None:
             await self._channels.update_collection_task_progress(task_id, count)
@@ -655,16 +655,10 @@ class CollectionQueue:
                 for parameter in parameters.values()
             )
             accepts_cancel_event = "cancel_event" in parameters or has_var_keyword
-            accepts_result_note = result_note is not None and (
-                "result_note" in parameters or has_var_keyword
-            )
         except (TypeError, ValueError):
             accepts_cancel_event = True
-            accepts_result_note = result_note is not None
         if accepts_cancel_event:
             collect_kwargs["cancel_event"] = cancel_event
-        if accepts_result_note:
-            collect_kwargs["result_note"] = result_note
         return collect_kwargs
 
     async def _validate_task_pre_dispatch(
@@ -748,15 +742,14 @@ class CollectionQueue:
 
     async def _handle_collection_completion(
         self, task_id: int, channel: Channel, count: int, *, cancel_event: asyncio.Event, force: bool,
-        result_note: dict[str, str] | None = None,
     ) -> None:
         """Persist the terminal status of a finished collection.
 
         Requeues (on shutdown) or cancels when the run was cancelled, else marks
         it COMPLETED with an optional "skipped" note when the channel became
-        filtered mid-run. Split out of ``_run_single_worker`` (#922).
-        A blocked read (#2004) surfaces in the note too: "stream idle,
-        0 messages" never stands alone.
+        filtered mid-run. Split out of ``_run_single_worker`` (#922). A pass the
+        stream idle timeout cut short never gets here: it is raised to
+        ``_handle_stream_idle``.
         """
         # The collect run already succeeded here — messages are saved and
         # last_collected_id is advanced. A transient DatabaseBusyError on these
@@ -814,11 +807,6 @@ class CollectionQueue:
                 new_flags = after_flags - before_flags
                 reason = next(iter(new_flags), "low_subscriber_ratio")
                 note = f"Пропущен: {reason}"
-        blocked = str((result_note or {}).get("blocked") or "")
-        if blocked:
-            # #2004: the pass ended under a blocked read — the task note names
-            # the guard, the phone and the window instead of a bare idle.
-            note = f"Заблокировано: {blocked}" if note is None else f"{note}; Заблокировано: {blocked}"
         await self._channels.update_collection_task(
             task_id,
             CollectionTaskStatus.COMPLETED,
@@ -844,14 +832,20 @@ class CollectionQueue:
         run_after: datetime,
         note: str,
         requeue: bool = True,
+        messages_collected: int = 0,
+        payload: dict[str, Any] | None = None,
     ) -> None:
         """Persist a deferral before scheduling its in-memory wakeup.
 
         With no connected clients, leave ownership in the database so the pull
         loop can pick the task up when collection becomes available again.
+        ``payload`` replaces the task's stored one, for a continuation that
+        must not run like the first attempt.
         """
         self._retried_tasks.discard(task_id)
-        await self._channels.reschedule_collection_task(task_id, run_after=run_after, note=note)
+        await self._channels.reschedule_collection_task(
+            task_id, run_after=run_after, note=note, messages_collected=messages_collected, payload=payload,
+        )
         if requeue:
             self._schedule_requeue_after_delay(
                 task_id=task_id, channel=channel, force=force, full=full, run_after=run_after
@@ -871,6 +865,10 @@ class CollectionQueue:
         # channel must earn its own streak, not ride a busy network's.
         if not isinstance(exc, ChannelPrivateError) and channel.id is not None:
             self._channel_private_error_counts.pop(channel.id, None)
+        if isinstance(exc, CollectionStreamIdleError):
+            # Neither a failed pass nor a finished one: the stream went silent
+            # before the end of the history, and the task says so (#2015).
+            return await self._handle_stream_idle(task_id, channel, exc, force=force)
         if isinstance(exc, AllCollectionClientsFloodedError):
             run_after = exc.next_available_at + timedelta(seconds=5)
             note = (
@@ -1045,6 +1043,72 @@ class CollectionQueue:
             "Retry pass: task %d re-enqueued for channel %d (attempt %d/%d)",
             task_id,
             channel.channel_id,
+            attempts + 1,
+            self.RETRY_PASS_MAX_ATTEMPTS,
+        )
+        return CollectionFailureOutcome(keep_known_task_id=True)
+
+    async def _handle_stream_idle(
+        self, task_id: int, channel: Channel, exc: CollectionStreamIdleError, *, force: bool,
+    ) -> CollectionFailureOutcome:
+        """Continue a pass the stream idle timeout cut short (#2015).
+
+        What the pass read is saved and the cursor sits past it, so the retry
+        starts there, never from the top: a ``full`` task goes back to the
+        queue incremental. Bounded like the retry pass — after
+        ``RETRY_PASS_MAX_ATTEMPTS`` idle passes the task ends FAILED with the
+        reason. Under a blocked read the retry waits for the guard's window —
+        the later of it and the plain retry delay (#2004).
+        """
+        attempts = self._retry_pass.get(task_id, 0) + 1
+        if attempts >= self.RETRY_PASS_MAX_ATTEMPTS:
+            self._retry_pass.pop(task_id, None)
+            await self._update_task_status_shutdown_safe(
+                task_id,
+                CollectionTaskStatus.FAILED,
+                messages_collected=exc.collected,
+                error=error_text(exc),
+                note=self.STREAM_IDLE_GAVE_UP_NOTE,
+            )
+            logger.warning(
+                "Task %d for channel %d gave up after %d idle passes: %s",
+                task_id,
+                channel.channel_id,
+                attempts,
+                error_text(exc),
+            )
+            return CollectionFailureOutcome()
+        self._retry_pass[task_id] = attempts
+        # Never sooner than the plain retry delay; under a blocked read, not
+        # before the guard's window opens (plus the gate's slack) — inside it
+        # the same read waits at the same guard again.
+        run_after = datetime.now(timezone.utc) + timedelta(seconds=self.RETRY_PASS_DELAY_SEC)
+        if exc.retry_at is not None:
+            run_after = max(
+                run_after,
+                exc.retry_at + timedelta(seconds=GATE_RATE_LIMIT_RETRY_BUFFER_SEC),
+            )
+        note = (
+            "Отложено: чтение прервано таймаутом простоя, сохранено "
+            f"{exc.collected} сообщ.; продолжение с места остановки в "
+            f"{run_after.astimezone(timezone.utc).isoformat()} "
+            f"(попытка {attempts + 1} из {self.RETRY_PASS_MAX_ATTEMPTS})"
+        )
+        if exc.blocked:
+            note = f"{note}; чтение было заблокировано: {exc.blocked}"
+        task = await self._channels.get_collection_task(task_id)
+        payload = {**cast("dict[str, Any]", (task.payload if task else None) or {}), "full": False}
+        await self._defer_collection_task(
+            task_id, channel, force=force, full=False, run_after=run_after, note=note,
+            messages_collected=exc.collected, payload=payload,
+        )
+        logger.info(
+            "Rescheduled collection task %d for channel %d until %s: the stream went "
+            "silent after %d message(s) (attempt %d of %d)",
+            task_id,
+            channel.channel_id,
+            run_after.isoformat(),
+            exc.collected,
             attempts + 1,
             self.RETRY_PASS_MAX_ATTEMPTS,
         )
