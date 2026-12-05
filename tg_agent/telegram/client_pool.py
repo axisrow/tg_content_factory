@@ -61,6 +61,7 @@ from telethon.tl.types import ChannelForbidden  # noqa: F401
 from telethon_floodgate import (
     FloodCircuitBreaker,
     RateLimitSpec,
+    TelegramRateLimitedError,
     TelegramRateLimitGate,
 )
 
@@ -226,6 +227,11 @@ class ClientPool(
         self._in_use: set[str] = set()
         self._lease_pool = AccountLeasePool(db, self._in_use, suspended_phones=self._breaker_suspended_phones)
         self._session_overrides: dict[str, str] = {}
+        # phone → the local-limit refusal (a TelegramRateLimitedError, incl.
+        # TelegramRpcDeferredError) that stopped this round's connect before
+        # anything was sent (#2138): the CLI whose whole pool comes back empty
+        # raises it instead of advising `account add` for a gated account.
+        self._connect_deferrals: dict[str, TelegramRateLimitedError] = {}
         self._active_leases: dict[str, list[BackendClientLease]] = defaultdict(list)
         self._materializer = SessionMaterializer(self._runtime_config.session_cache_dir)
         # MTProto security watchdog (#556): per-phone Telethon loggers let it

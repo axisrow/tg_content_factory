@@ -109,6 +109,7 @@ class ClientLifecycleMixin:
     _lease_pool: AccountLeasePool
     _backend_router: BackendRouter
     _session_overrides: dict[str, str]
+    _connect_deferrals: dict[str, TelegramRateLimitedError]
     _active_leases: dict[str, list[BackendClientLease]]
     _dialogs_fetched: set[str]
     clients: dict[str, object]
@@ -298,12 +299,25 @@ class ClientLifecycleMixin:
             allowed_phones = {str(phone) for phone in phones if str(phone)}
             accounts = [acc for acc in accounts if acc.phone in allowed_phones]
         new_accounts = [acc for acc in accounts if acc.phone not in self.clients]
+        self._connect_deferrals.clear()
 
         async def _connect_one(acc: Account) -> BackendClientLease | None:
             try:
                 lease = await self._connect_account(acc)
                 logger.info("Connected account: %s (primary=%s)", acc.phone, acc.is_primary)
                 return lease
+            except TelegramRateLimitedError as e:
+                # A local-limit refusal before anything was sent — the gate
+                # deferring the connect's first RPC, a guard's family pause
+                # (#2138). A reason with a deadline, not a broken account:
+                # keep it for the caller (a CLI whose whole pool comes back
+                # empty names it instead of advising `account add`), log one
+                # quiet line — no traceback chronicle for a transient state.
+                self._connect_deferrals[acc.phone] = e
+                logger.warning(
+                    "Connect of %s deferred by the local flood guard: %s", mask_phone(acc.phone), e
+                )
+                return None
             except Exception as e:
                 logger.error("Failed to connect %s: %s", acc.phone, e, exc_info=True)
                 return None
