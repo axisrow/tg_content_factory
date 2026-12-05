@@ -703,6 +703,19 @@ def _pipeline_cli_run(db_path: str, cli_init_patch, ns):
         _close_db(db)
 
 
+def _edit_ns(**overrides):
+    """The namespace `pipeline edit` hands over: every option is unset unless named."""
+    defaults = {
+        "name": None,
+        "interval": None,
+        "publish_mode": None,
+        "generation_backend": None,
+        "prompt_template": None,
+    }
+    defaults.update(overrides)
+    return _pipeline_ns("edit", **defaults)
+
+
 class TestPipelineAddRW:
     def test_add_minimal_dag(self, tmp_path, cli_init_patch, capsys):
         """Use DAG mode (--node) so the CLI takes the import_json branch and
@@ -740,6 +753,47 @@ class TestPipelineEditRW:
 
         row = _read_pipeline_row(db_path, pid)
         assert row is not None and row["name"] == "NewName"
+        assert "Updated pipeline" in capsys.readouterr().out
+
+    def test_edit_keeps_the_account_and_the_publish_times(self, tmp_path, cli_init_patch, capsys):
+        """#2109: `pipeline edit` has no option for the account or for the publish
+        times, so a rename and an explicit change of another field both leave them
+        as the import wrote them."""
+        db_path = _empty_db_path(tmp_path, "pipeline_edit_keeps_fields.db")
+        source_path = tmp_path / "source.json"
+        source_path.write_text(
+            json.dumps(
+                {
+                    "name": "Probe",
+                    "prompt_template": "from file",
+                    "source_ids": [],
+                    "target_refs": [],
+                    "pipeline_json": {},
+                    "account_phone": "+70000000001",
+                    "publish_times": '["09:00"]',
+                    "generate_interval_minutes": 17,
+                }
+            ),
+            encoding="utf-8",
+        )
+        _pipeline_cli_run(db_path, cli_init_patch, _pipeline_ns("import", file=str(source_path), name=None))
+
+        def stored() -> tuple:
+            row = _read_pipeline_row(db_path, 1)
+            return (
+                row["name"],
+                row["account_phone"],
+                row["publish_times"],
+                row["generate_interval_minutes"],
+            )
+
+        _pipeline_cli_run(db_path, cli_init_patch, _edit_ns(id=1, name="Renamed"))
+        assert stored() == ("Renamed", "+70000000001", '["09:00"]', 17)
+        assert "Updated pipeline" in capsys.readouterr().out
+
+        # An explicit change of one field writes that field and nothing else.
+        _pipeline_cli_run(db_path, cli_init_patch, _edit_ns(id=1, interval=42))
+        assert stored() == ("Renamed", "+70000000001", '["09:00"]', 42)
         assert "Updated pipeline" in capsys.readouterr().out
 
 

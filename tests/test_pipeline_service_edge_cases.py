@@ -165,6 +165,135 @@ async def test_update_pipeline(svc, pipeline_id):
     assert p.name == "Updated"
 
 
+async def _stored_pipeline(db, pipeline_id: int) -> ContentPipeline:
+    """The stored row, read back through the repository."""
+    pipeline = await db.repos.content_pipelines.get_by_id(pipeline_id)
+    assert pipeline is not None
+    return pipeline
+
+
+async def _import_pipeline_with_account(svc, **extra) -> int:
+    """A pipeline carrying an account and publish times — only the import can set them."""
+    return await svc.import_json(
+        {
+            "name": "Probe",
+            "prompt_template": "Summarize {source_messages}",
+            "source_ids": [1001],
+            "target_refs": ["+100|77"],
+            "account_phone": "+100",
+            "publish_times": '["09:00"]',
+            "generate_interval_minutes": 17,
+            **extra,
+        }
+    )
+
+
+def _rename(**extra) -> dict:
+    """The arguments of a rename: nothing about the account or the publish times."""
+    return {
+        "name": "Renamed",
+        "prompt_template": "Summarize {source_messages}",
+        "source_channel_ids": [1001],
+        "target_refs": [PipelineTargetRef(phone="+100", dialog_id=77)],
+        **extra,
+    }
+
+
+@pytest.mark.anyio
+async def test_update_keeps_the_account_and_the_publish_times_it_is_not_given(svc, db):
+    """#2109: an edit is a patch. It has no option for the account or the publish
+    times, and the update wrote its defaults over both of them."""
+    pid = await _import_pipeline_with_account(svc)
+
+    assert await svc.update(pid, **_rename()) is True
+
+    stored = await _stored_pipeline(db, pid)
+    assert (stored.name, stored.account_phone, stored.publish_times) == ("Renamed", "+100", '["09:00"]')
+
+
+@pytest.mark.anyio
+async def test_update_writes_the_account_and_the_publish_times_it_is_given(svc, db):
+    """Passed — a value or an explicit None — each of the two fields is written (#2109)."""
+    pid = await svc.add(
+        name="Probe",
+        prompt_template="Summarize {source_messages}",
+        source_channel_ids=[1001],
+        target_refs=[PipelineTargetRef(phone="+100", dialog_id=77)],
+    )
+    assert (await _stored_pipeline(db, pid)).account_phone is None
+
+    assert await svc.update(pid, **_rename(account_phone="+100", publish_times='["10:00", "18:00"]'))
+    stored = await _stored_pipeline(db, pid)
+    assert (stored.account_phone, stored.publish_times) == ("+100", '["10:00", "18:00"]')
+
+    assert await svc.update(pid, **_rename(account_phone=None, publish_times=None))
+    stored = await _stored_pipeline(db, pid)
+    assert (stored.account_phone, stored.publish_times) == (None, None)
+
+
+def _kept_fields(pipeline: ContentPipeline) -> tuple:
+    """Every field an edit can leave alone, in the order the assertions name them."""
+    return (
+        pipeline.is_active,
+        pipeline.generation_backend.value,
+        pipeline.llm_model,
+        pipeline.image_model,
+        pipeline.publish_mode.value,
+        pipeline.generate_interval_minutes,
+        pipeline.ab_num_variants,
+        pipeline.ab_auto_select,
+        pipeline.account_phone,
+        pipeline.publish_times,
+    )
+
+
+_KEPT = (False, "agent", "m", "prov:model", "auto", 17, 2, True, "+100", '["09:00"]')
+
+
+@pytest.mark.anyio
+async def test_update_keeps_the_fields_an_edit_does_not_name(svc, db):
+    """A bare rename changes the name alone. The agent tool `edit_pipeline` leaves
+    these fields out as well, and each went back to its default on every edit: the
+    interval to 60, a paused pipeline back on (#2109)."""
+    pid = await _import_pipeline_with_account(
+        svc,
+        is_active=False,
+        generation_backend="agent",
+        image_model="prov:model",
+        llm_model="m",
+        publish_mode="auto",
+        ab_num_variants=2,
+        ab_auto_select=True,
+    )
+
+    assert await svc.update(pid, **_rename()) is True
+
+    stored = await _stored_pipeline(db, pid)
+    assert (stored.name, _kept_fields(stored)) == ("Renamed", _KEPT)
+
+    # What an edit does name is written — an explicit None clears.
+    assert await svc.update(
+        pid,
+        **_rename(
+            is_active=True,
+            generation_backend="chain",
+            image_model=None,
+            llm_model=None,
+            publish_mode="moderated",
+            generate_interval_minutes=5,
+            ab_num_variants=3,
+            ab_auto_select=False,
+        ),
+    )
+    stored = await _stored_pipeline(db, pid)
+    assert _kept_fields(stored) == (True, "chain", None, None, "moderated", 5, 3, False, "+100", '["09:00"]')
+
+
+@pytest.mark.anyio
+async def test_update_of_a_missing_pipeline_is_refused(svc):
+    assert await svc.update(99999, **_rename()) is False
+
+
 # ---------------------------------------------------------------------------
 # get_sources / get_targets / get_detail / get_with_relations
 # ---------------------------------------------------------------------------

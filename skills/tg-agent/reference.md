@@ -825,7 +825,11 @@ Choose a run's A/B variant before it goes out. Once the run is `publishing` or
 from the CLI) and the run keeps showing the text that was sent (#2023).
 
 `pipeline export` carries the account chosen for the pipeline (`account_phone`) and
-`pipeline import` restores it (#2032). `pipeline add --run-after` queues one
+`pipeline import` restores it (#2032). `pipeline edit` changes only the options it is
+given: the account, the publish times (`publish_times`) and every other field it has no
+option for keep their stored value (#2109), and so does the `edit_pipeline` tool for the
+arguments it is not given. Neither `edit` nor `add` takes an option for the account or
+the publish times — a JSON import sets them. `pipeline add --run-after` queues one
 `pipeline_run` task right after the row is written; when the run could not be
 queued, the command exits 1 and names the pipeline that was added. A run already
 queued for that pipeline is said on stdout and is not an error (#2034).

@@ -367,6 +367,45 @@ class TestEditPipeline:
         assert "Не удалось обновить" in _text(result)
 
     @pytest.mark.anyio
+    async def test_a_rename_keeps_what_the_tool_did_not_name(self, db):
+        """#2109: the tool names eight fields. The engine, the interval, the image
+        model, the active flag, the account and the publish times are not among them,
+        and each went back to its default on every edit — a paused pipeline came
+        back on."""
+        from tg_agent.services.pipeline_service import PipelineService
+
+        pid = await PipelineService(db).import_json(
+            {
+                "name": "Probe",
+                "prompt_template": "from file",
+                "source_ids": [],
+                "target_refs": [],
+                "pipeline_json": {},
+                "is_active": False,
+                "generation_backend": "agent",
+                "image_model": "prov:model",
+                "account_phone": "+70000000001",
+                "publish_times": '["09:00"]',
+                "generate_interval_minutes": 17,
+            }
+        )
+
+        handlers = _get_tool_handlers(db)
+        result = await handlers["edit_pipeline"]({"pipeline_id": pid, "name": "Renamed", "confirm": True})
+
+        assert "обновлён" in _text(result)
+        stored = await db.repos.content_pipelines.get_by_id(pid)
+        assert (
+            stored.name,
+            stored.is_active,
+            stored.generation_backend.value,
+            stored.image_model,
+            stored.generate_interval_minutes,
+            stored.account_phone,
+            stored.publish_times,
+        ) == ("Renamed", False, "agent", "prov:model", 17, "+70000000001", '["09:00"]')
+
+    @pytest.mark.anyio
     async def test_edit_exception(self, mock_db):
         with patch("tg_agent.services.pipeline_service.PipelineService") as mock_svc:
             mock_svc.return_value.get_detail = AsyncMock(side_effect=Exception("boom"))
