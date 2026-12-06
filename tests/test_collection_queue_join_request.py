@@ -11,7 +11,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from telethon import errors, types
@@ -102,7 +102,8 @@ def _make_queue(collector: _Collector, db: Database, *, bundled: bool = False) -
 
 async def _rows(db) -> list[dict]:
     cur = await db.repos.join_log._db.execute(
-        "SELECT event, chat_id, bot_username FROM join_log WHERE phone = ? ORDER BY id", (PHONE,)
+        "SELECT id, event, chat_id, bot_username, approves_request FROM join_log WHERE phone = ? ORDER BY id",
+        (PHONE,),
     )
     return [dict(row) for row in await cur.fetchall()]
 
@@ -227,15 +228,43 @@ async def test_an_approved_request_is_journaled_as_joined_and_the_requester_is_r
         assert collector.calls == [CLUB]
         # One standing request answers both the approval and what the journal says of it.
         assert transport.status_requests == [CLUB]
-        assert [(row["event"], row["chat_id"]) for row in await _rows(queue_db)] == [
+        rows = await _rows(queue_db)
+        assert [(row["event"], row["chat_id"]) for row in rows] == [
             ("requested", _mark(CLUB)), ("joined", _mark(CLUB)),
         ]
+        # The approval names the request it completes: the limit leaves that row out.
+        assert rows[1]["approves_request"] == rows[0]["id"]
         # The requester is remembered as an account that can read the chat.
         collector._pool.remember_channel_phone.assert_awaited_once_with(CLUB, PHONE)
         # The approval is not a second join: the limit still sees the request alone.
         since = datetime.now(timezone.utc) - timedelta(hours=24)
         limit = await queue_db.repos.join_log.joins_since(PHONE, since=since)
         assert [row["event"] for row in limit] == ["requested"]
+    finally:
+        if queue is not None:
+            await queue.shutdown()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("waiting", [True, False], ids=["waiting", "check-failed"])
+async def test_no_deferral_is_logged_when_its_write_failed(queue_db, waiting, caplog):
+    """The log line follows the deferral it tells of: a database that refused the write
+    leaves no line promising a deferral that did not happen."""
+    queue: CollectionQueue | None = None
+    try:
+        channel = await _requested(queue_db)
+        transport = (
+            _Transport(errors.UserNotParticipantError(None)) if waiting else _Transport(RuntimeError("rpc refused"))
+        )
+        queue = _make_queue(_Collector(transport), queue_db)
+
+        with caplog.at_level(logging.INFO, logger="tg_agent.collection_queue"), patch.object(
+            queue, "_defer_collection_task", AsyncMock(side_effect=RuntimeError("disk full"))
+        ):
+            with pytest.raises(RuntimeError, match="disk full"):
+                await queue._await_join_request(7, channel, force=False, full=False)
+
+        assert not [record for record in _queue_log(caplog) if "Rescheduled" in record.getMessage()]
     finally:
         if queue is not None:
             await queue.shutdown()

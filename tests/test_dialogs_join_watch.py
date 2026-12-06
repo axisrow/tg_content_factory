@@ -40,6 +40,7 @@ NEWS = 2000000002  # a channel
 CLOSED = 2000000003  # a private supergroup
 WAITS = 2000000004  # a supergroup whose join request still waits for an admin
 FORUM, OLDER, LIFTED, PENDING = 2000000005, 2000000006, 2000000007, 2000000008  # four more joined chats
+NEWS2 = 2000000009  # a supergroup whose request was approved where the queue never looked
 #: A basic group: its id carries no ``-100`` marker — `channels.getParticipant` does not serve it.
 BASIC_GROUP = -987654321
 PHONE, OTHER = "+7001", "+7999"
@@ -567,23 +568,38 @@ async def test_the_queue_finds_the_newest_waiting_request_of_a_chat(db):
     assert await db.repos.join_log.latest_request(_mark(NEWS)) is None
 
 
+async def _request_then(
+    db, event: str, at: datetime, *, approved: bool = True, requested_at: datetime | None = None
+) -> None:
+    """The account asked to join CLUB, then a ``joined`` row follows: the queue's row for
+    an approved request when ``approved`` (it names the request), else the account's
+    own join — a declined request, then it joined by itself. The request is an hour
+    before unless ``requested_at`` says otherwise."""
+    request_id = await db.repos.join_log.record(
+        phone=PHONE, chat_id=_mark(CLUB), event="requested", target="@club",
+        at=requested_at or at - timedelta(hours=1),
+    )
+    await db.repos.join_log.record(
+        phone=PHONE, chat_id=_mark(CLUB), event=event, target="@club", at=at,
+        approves_request=request_id if approved else None,
+    )
+
+
 @pytest.mark.anyio
 async def test_an_approval_is_not_a_second_join_for_the_limit(db):
     """A request, then the admin's approval journaled by the queue: one join for the limit.
     Counted as two, one request ate both of an account's joins in 24 h."""
-    await _seed(db, CLUB, "requested", _ago(hours=3))
-    await _seed(db, CLUB, "joined", _ago(hours=2))
+    await _request_then(db, "joined", _ago(hours=2), approved=True)
 
     rows = await db.repos.join_log.joins_since(PHONE, since=_ago(hours=24))
 
-    assert [(row["event"], row["chat_id"]) for row in rows] == [("requested", _mark(CLUB))]
+    assert [row["event"] for row in rows] == ["requested"]
 
 
 @pytest.mark.anyio
 async def test_a_late_approval_does_not_extend_the_limit(db):
     """The request is what the account did; its approval a day later spends nothing."""
-    await _seed(db, CLUB, "requested", _ago(hours=25))
-    await _seed(db, CLUB, "joined", _ago(minutes=5))
+    await _request_then(db, "joined", _ago(minutes=5), approved=True, requested_at=_ago(hours=25))
 
     assert await db.repos.join_log.joins_since(PHONE, since=_ago(hours=24)) == []
 
@@ -591,9 +607,19 @@ async def test_a_late_approval_does_not_extend_the_limit(db):
 @pytest.mark.anyio
 async def test_a_rejoin_after_an_approved_request_is_a_join(db):
     """Only the row that completes a request is free: joining the chat again is a join."""
-    await _seed(db, CLUB, "requested", _ago(hours=20))
-    await _seed(db, CLUB, "joined", _ago(hours=19))
+    await _request_then(db, "joined", _ago(hours=19), approved=True)
     await _seed(db, CLUB, "joined", _ago(hours=1))
+
+    rows = await db.repos.join_log.joins_since(PHONE, since=_ago(hours=24))
+
+    assert [row["event"] for row in rows] == ["requested", "joined"]
+
+
+@pytest.mark.anyio
+async def test_a_join_after_a_declined_request_is_a_join(db):
+    """The limit reads the approval off the row, not off the journal's shape: a request
+    nobody approved, then the account's own join of the same chat, is a join."""
+    await _request_then(db, "joined", _ago(hours=2), approved=False)
 
     rows = await db.repos.join_log.joins_since(PHONE, since=_ago(hours=24))
 
@@ -982,8 +1008,9 @@ def test_the_window_is_kept_when_only_the_dialog_cache_could_not_be_cleared(cli_
 def test_refresh_re_checks_each_joined_chat_once_and_journals_what_changed(cli_env):
     """An admin may lift a restriction, an anti-bot may mute later: the journal follows.
     A pair whose standing did not change gets no row — a pending human check is not
-    ours to confirm."""
+    ours to confirm, a request still waiting is left to the queue."""
     transport = _Transport(answers={
+        WAITS: errors.UserNotParticipantError(None),  # still waiting
         NEWS: _banned(), CLOSED: errors.UserNotParticipantError(None), FORUM: _banned(), OLDER: _banned(),
     })
 
@@ -993,6 +1020,7 @@ def test_refresh_re_checks_each_joined_chat_once_and_journals_what_changed(cli_e
     _seeded(
         cli_env,
         (WAITS, "requested", _stamp(6)),
+        (NEWS2, "requested", _stamp(14)),  # approved since, where the queue never looked
         (CLUB, "joined", _stamp(7)),  # never checked: a member
         (NEWS, "clean", _stamp(8)),  # muted since
         (CLOSED, "restricted", _stamp(9)),  # out since
@@ -1007,10 +1035,11 @@ def test_refresh_re_checks_each_joined_chat_once_and_journals_what_changed(cli_e
     assert result.exit_code == 0, result.output
     init_pool.assert_called_once()
     assert sorted(chat for chat, _ in transport.status_requests) == [
-        CLUB, NEWS, CLOSED, FORUM, OLDER, LIFTED, PENDING,
+        CLUB, NEWS, CLOSED, FORUM, OLDER, LIFTED, PENDING, WAITS, NEWS2,
     ]
     assert {item["chat_id"]: item["event"] for item in json.loads(result.stdout)} == {
-        _mark(WAITS): "requested", _mark(CLUB): "clean", _mark(NEWS): "restricted",
+        _mark(WAITS): "requested", _mark(NEWS2): "joined",
+        _mark(CLUB): "clean", _mark(NEWS): "restricted",
         _mark(CLOSED): "kicked", _mark(FORUM): "restricted", _mark(OLDER): "restricted",
         _mark(LIFTED): "clean", _mark(PENDING): "challenge",
     }
@@ -1019,7 +1048,8 @@ def test_refresh_re_checks_each_joined_chat_once_and_journals_what_changed(cli_e
     for row in rows:
         journal.setdefault(row["chat_id"], []).append(row["event"])
     assert journal == {
-        _mark(WAITS): ["requested"], _mark(CLUB): ["joined", "clean"],
+        _mark(WAITS): ["requested"], _mark(NEWS2): ["requested", "joined"],
+        _mark(CLUB): ["joined", "clean"],
         _mark(NEWS): ["clean", "restricted"], _mark(CLOSED): ["restricted", "kicked"],
         # stayed as it was — nothing written:
         _mark(OLDER): ["restricted"], _mark(PENDING): ["challenge"],
