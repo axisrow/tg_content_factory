@@ -161,7 +161,7 @@ class TestCollectionQueueExtraCoverage:
         task = CollectionTask(
             id=1,
             channel_id=100,
-            title="ch",
+            channel_title="ch",
             status=CollectionTaskStatus.CANCELLED,
         )
         channels.get_collection_task = AsyncMock(return_value=task)
@@ -191,7 +191,7 @@ class TestCollectionQueueExtraCoverage:
         task = CollectionTask(
             id=1,
             channel_id=100,
-            title="ch",
+            channel_title="ch",
             status=CollectionTaskStatus.PENDING,
         )
         channels.get_collection_task = AsyncMock(return_value=task)
@@ -221,7 +221,7 @@ class TestCollectionQueueExtraCoverage:
         task = CollectionTask(
             id=1,
             channel_id=100,
-            title="ch",
+            channel_title="ch",
             status=CollectionTaskStatus.PENDING,
         )
         channels.get_collection_task = AsyncMock(return_value=task)
@@ -254,7 +254,7 @@ class TestCollectionQueueExtraCoverage:
         task = CollectionTask(
             id=1,
             channel_id=100,
-            title="ch",
+            channel_title="ch",
             status=CollectionTaskStatus.PENDING,
         )
         channels.get_collection_task = AsyncMock(return_value=task)
@@ -289,7 +289,7 @@ class TestCollectionQueueExtraCoverage:
         task = CollectionTask(
             id=1,
             channel_id=100,
-            title="ch",
+            channel_title="ch",
             status=CollectionTaskStatus.PENDING,
         )
         channels.get_collection_task = AsyncMock(return_value=task)
@@ -329,13 +329,13 @@ class TestCollectionQueueExtraCoverage:
         running_task = CollectionTask(
             id=1,
             channel_id=100,
-            title="ch",
+            channel_title="ch",
             status=CollectionTaskStatus.RUNNING,
         )
         cancelled_task = CollectionTask(
             id=1,
             channel_id=100,
-            title="ch",
+            channel_title="ch",
             status=CollectionTaskStatus.CANCELLED,
         )
         # Startup check sees a live task; the post-collection re-read sees the
@@ -383,13 +383,13 @@ class TestCollectionQueueExtraCoverage:
         running_task = CollectionTask(
             id=1,
             channel_id=100,
-            title="ch",
+            channel_title="ch",
             status=CollectionTaskStatus.RUNNING,
         )
         cancelled_task = CollectionTask(
             id=1,
             channel_id=100,
-            title="ch",
+            channel_title="ch",
             status=CollectionTaskStatus.CANCELLED,
         )
         channels.get_collection_task = AsyncMock(side_effect=[running_task, cancelled_task])
@@ -436,7 +436,7 @@ class TestCollectionQueueExtraCoverage:
         task = CollectionTask(
             id=1,
             channel_id=100,
-            title="ch",
+            channel_title="ch",
             status=CollectionTaskStatus.PENDING,
         )
         channels.get_collection_task = AsyncMock(return_value=task)
@@ -462,13 +462,12 @@ class TestCollectionQueueExtraCoverage:
         except asyncio.CancelledError:
             pass
         await queue._cancel_delayed_requeues()
-        # Should have marked task as FAILED
+        # A retryable failure is deferred and never written FAILED (#2134): the
+        # task goes back to PENDING, the reason on the deferral's note.
         calls = channels.update_collection_task.call_args_list
-        assert any(
-            c.args[1] == CollectionTaskStatus.FAILED
-            for c in calls
-            if len(c.args) > 1
-        )
+        assert [c.args[1] for c in calls if len(c.args) > 1 and c.args[1] == CollectionTaskStatus.FAILED] == []
+        channels.reschedule_collection_task.assert_awaited_once()
+        assert channels.reschedule_collection_task.call_args.kwargs["note"] == "Retry pass 2/3: boom"
 
     async def test_requeue_startup_tasks_skips_none_channel_id(self):
         """Lines 225-227: skip task with channel_id=None."""
@@ -480,7 +479,7 @@ class TestCollectionQueueExtraCoverage:
         task = CollectionTask(
             id=1,
             channel_id=None,
-            title="ch",
+            channel_title="ch",
             status=CollectionTaskStatus.PENDING,
         )
         channels.get_pending_channel_tasks = AsyncMock(return_value=[task])
@@ -1120,7 +1119,7 @@ class TestPublishServiceCoverage:
             publish_mode=PipelinePublishMode.MODERATED,
         )
         results = await svc.publish_run(run, pipeline)
-        assert "not approved" in results[0].error
+        assert results[0].error is not None and "not approved" in results[0].error
 
     async def test_publish_to_target_no_client(self):
         """Lines 84-89: no client for phone."""
@@ -1255,9 +1254,10 @@ class TestChannelServiceCoverage:
         await bundle.add_channel(ch)
         channels = await bundle.list_channels()
         pk = channels[0].id
+        assert pk is not None
         await svc.toggle(pk)
         refreshed = await bundle.get_by_pk(pk)
-        assert refreshed.is_active is False
+        assert refreshed is not None and refreshed.is_active is False
 
     async def test_delete_with_active_tasks(self, db):
         """Lines 117-126: delete channel with active tasks."""
@@ -1276,6 +1276,7 @@ class TestChannelServiceCoverage:
         await bundle.add_channel(ch)
         channels = await bundle.list_channels()
         pk = channels[0].id
+        assert pk is not None
         await svc.delete(pk)
         result = await bundle.get_by_pk(pk)
         assert result is None
@@ -1308,6 +1309,7 @@ class TestChannelServiceCoverage:
         await bundle.add_channel(ch)
         channels = await bundle.list_channels()
         pk = channels[0].id
+        assert pk is not None
         result = await svc.refresh_channel_meta(pk)
         assert result is False
 
@@ -1388,6 +1390,7 @@ class TestCollectionServiceCoverage:
         await bundle.add_channel(ch)
         channels = await bundle.list_channels(include_filtered=True)
         pk = channels[0].id
+        assert pk is not None
         # Channel was inserted as is_filtered=True, but DB default might be False.
         # Mark it explicitly via DB
         await db.execute(

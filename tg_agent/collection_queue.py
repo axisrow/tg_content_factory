@@ -1076,9 +1076,7 @@ class CollectionQueue:
             return CollectionFailureOutcome()
         self._retried_tasks.discard(task_id)
         tl_note = unknown_tl_type_note(exc)
-        await self._update_task_status_shutdown_safe(
-            task_id, CollectionTaskStatus.FAILED, error=tl_note or error_text(exc)
-        )
+        reason = tl_note or error_text(exc)
         if tl_note:
             # Retry pass still applies: Telegram serves new types unevenly across its servers.
             logger.warning(
@@ -1086,9 +1084,15 @@ class CollectionQueue:
             )
         else:
             logger.exception("Collection failed for channel %d", channel.channel_id)
+        # FAILED is the final outcome only (#2134). A task with retry budget
+        # left goes back to PENDING in one write. Written first, the terminal
+        # status stood on the row until the deferral landed moments later: a
+        # reader in between saw a finished task for a retry already due, and a
+        # stop in that gap lost the retry.
         if _is_permanent_collection_error(exc):
             # Deleted/renamed channel: no point re-attempting this run.
             self._retry_pass.pop(task_id, None)
+            await self._update_task_status_shutdown_safe(task_id, CollectionTaskStatus.FAILED, error=reason)
             return CollectionFailureOutcome()
         attempts = self._retry_pass.get(task_id, 0) + 1
         if attempts >= self.RETRY_PASS_MAX_ATTEMPTS:
@@ -1104,6 +1108,7 @@ class CollectionQueue:
                         channel.id,
                         failed_passes,
                     )
+            await self._update_task_status_shutdown_safe(task_id, CollectionTaskStatus.FAILED, error=reason)
             return CollectionFailureOutcome()
         self._retry_pass[task_id] = attempts
         # Same delayed-requeue path as the flood/gate branches: the delay keeps the
@@ -1112,7 +1117,7 @@ class CollectionQueue:
         run_after = datetime.now(timezone.utc) + timedelta(seconds=self.RETRY_PASS_DELAY_SEC)
         await self._defer_collection_task(
             task_id, channel, force=force, full=full, run_after=run_after,
-            note=f"Retry pass {attempts + 1}/{self.RETRY_PASS_MAX_ATTEMPTS}",
+            note=f"Retry pass {attempts + 1}/{self.RETRY_PASS_MAX_ATTEMPTS}: {reason}",
         )
         logger.warning(
             "Retry pass: task %d re-enqueued for channel %d (attempt %d/%d)",

@@ -1272,7 +1272,7 @@ async def test_unknown_tl_type_is_skipped_with_warning_not_traceback(tmp_path, c
         )
         assert not [r for r in records if r.levelno >= logging.ERROR or r.exc_info]
         task = await _get_task(db, task_id)
-        assert task.status == "pending"  # FAILED → rescheduled for the retry pass
+        assert task.status == "pending"  # deferred for the retry pass, never written FAILED
         assert "Retry pass 2/3" in (task.note or "")
     finally:
         if queue is not None:
@@ -1429,11 +1429,11 @@ async def _wait_for_failed_pass_streak(
 ):
     """Wait until the in-memory failed-pass streak reaches ``expected`` (#1895).
 
-    Waiting on the DB status races the bookkeeping: the status flips to FAILED
-    on every retry pass while the streak is recorded only when a pass exhausts
-    RETRY_PASS_MAX_ATTEMPTS, and the clear-on-success pop trails the COMPLETED
-    status write by an await — the status-visible-then-assert order flaked with
-    a KeyError on CI. The streak itself is the observable under test.
+    Waiting on the DB status races the bookkeeping: the streak is recorded
+    only when a pass exhausts RETRY_PASS_MAX_ATTEMPTS — the one written FAILED
+    (#2134) — and the clear-on-success pop trails the COMPLETED status write by
+    an await; the status-visible-then-assert order flaked with a KeyError on
+    CI. The streak itself is the observable under test.
     """
     deadline = asyncio.get_event_loop().time() + timeout
     streak = queue._channel_failed_pass_counts.get(channel_pk, 0)
@@ -1447,7 +1447,7 @@ async def _wait_for_failed_pass_streak(
 
 @pytest.mark.anyio
 async def test_retry_pass_flaky_then_success_completes(tmp_path, monkeypatch):
-    """TypeNotFoundError once → FAILED → retry pass requeues → completed."""
+    """TypeNotFoundError once → deferred → retry pass requeues → completed."""
     monkeypatch.setattr(CollectionQueue, "RETRY_PASS_DELAY_SEC", 0)
     db = Database(str(tmp_path / "queue.db"))
     await db.initialize()
@@ -1459,9 +1459,9 @@ async def test_retry_pass_flaky_then_success_completes(tmp_path, monkeypatch):
         channel = (await db.get_channels(active_only=True))[0]
         task_id = await queue.enqueue(channel)
 
-        # The failed→requeued window is shorter than one poll tick at delay=0,
-        # so don't sample intermediate states: the completed status plus the
-        # attempt count prove the second pass ran.
+        # The PENDING window between the two passes is shorter than one poll
+        # tick at delay=0: the completed status plus the attempt count prove
+        # the second pass ran.
         await _wait_for_status(db, task_id, "completed")
 
         assert collector.calls.count(channel.channel_id) == 2
@@ -1471,6 +1471,96 @@ async def test_retry_pass_flaky_then_success_completes(tmp_path, monkeypatch):
     finally:
         if queue is not None:
             await queue.shutdown()
+        await db.close()
+
+
+def _record_written_statuses(monkeypatch, db: Database) -> list[str]:
+    """Every status written to ``collection_tasks``, in order.
+
+    Each status write is a commit of its own, so the statuses written are what
+    a reader of the row could have seen between them.
+    """
+    written: list[str] = []
+    repo = db.repos.tasks
+    real_update = repo.update_collection_task
+    real_reschedule = repo.reschedule_collection_task
+
+    async def _update(task_id, status, *args, **kwargs):
+        written.append(status.value if isinstance(status, CollectionTaskStatus) else str(status))
+        return await real_update(task_id, status, *args, **kwargs)
+
+    async def _reschedule(task_id, **kwargs):
+        written.append("pending")
+        return await real_reschedule(task_id, **kwargs)
+
+    monkeypatch.setattr(repo, "update_collection_task", _update)
+    monkeypatch.setattr(repo, "reschedule_collection_task", _reschedule)
+    return written
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("fail_times", "expected"),
+    [
+        (1, ["running", "pending", "running", "completed"]),
+        (None, ["running", "pending", "running", "pending", "running", "failed"]),
+    ],
+    ids=["recovers-on-the-retry", "exhausts-the-budget"],
+)
+async def test_retry_pass_writes_failed_only_as_the_final_outcome(tmp_path, monkeypatch, fail_times, expected):
+    """A retryable failure never puts a terminal status on the row (#2134).
+
+    FAILED was written first and the deferral a moment later: between the two
+    writes the row read as a finished task, with a completed_at, for a retry
+    that was already due. FAILED is the final outcome only — the budget spent.
+    """
+    monkeypatch.setattr(CollectionQueue, "RETRY_PASS_DELAY_SEC", 0)
+    db = Database(str(tmp_path / "queue.db"))
+    await db.initialize()
+    queue: CollectionQueue | None = None
+    try:
+        await _seed_channel(db)
+        collector = _RaisingCollector(RuntimeError("boom"), fail_times=fail_times)
+        queue = _make_queue(collector, db)
+        written = _record_written_statuses(monkeypatch, db)
+        channel = (await db.get_channels(active_only=True))[0]
+        task_id = await queue.enqueue(channel)
+
+        await _wait_for_status(db, task_id, expected[-1])
+
+        assert written == expected
+    finally:
+        if queue is not None:
+            await queue.shutdown()
+        await db.close()
+
+
+@pytest.mark.anyio
+async def test_retry_pass_deferral_names_the_reason(tmp_path):
+    """The deferred row says why the pass failed and that a retry is due (#2134).
+
+    The deferral is the only write now: the reason rides on its note, where
+    every other deferral carries it.
+    """
+    db = Database(str(tmp_path / "queue.db"))
+    await db.initialize()
+    queue: CollectionQueue | None = None
+    try:
+        await _seed_channel(db)
+        channel = (await db.get_channels())[0]
+        queue = _make_queue(_FakeCollector(), db)
+        task_id = await _create_pending_task(db)
+        await db.repos.tasks.update_collection_task(task_id, "running")
+
+        await _raise_collection_error(queue, task_id, channel, RuntimeError("boom"))
+
+        task = await _get_task(db, task_id)
+        assert task.status == "pending"
+        assert task.note == "Retry pass 2/3: boom"
+    finally:
+        if queue is not None:
+            # The deferral scheduled a RETRY_PASS_DELAY_SEC delayed requeue timer.
+            await queue._cancel_delayed_requeues()
         await db.close()
 
 
@@ -1522,9 +1612,9 @@ async def test_failed_passes_gate_blocks_enqueue_after_threshold(tmp_path, monke
         assert channel.id is not None
         for passes in range(1, CollectionQueue.FAILED_PASS_SKIP_THRESHOLD + 1):
             task_id = await queue.enqueue(channel)
-            # FAILED is written on every retry pass and the task goes back to PENDING
-            # between them: the pass is over — and the next task can be created —
-            # only once the channel's failed-pass streak has grown.
+            # The task stays PENDING between the passes of a retry and is written
+            # FAILED only at the end: the pass is over — and the next task can be
+            # created — only once the channel's failed-pass streak has grown.
             await _wait_for_failed_pass_streak(queue, channel.id, passes)
             assert (await _get_task(db, task_id)).status == "failed"
 
