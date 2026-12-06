@@ -1004,12 +1004,41 @@ async def test_the_queue_completes_a_regular_pass_whose_check_failed(tmp_path, m
         assert [error for error in errors if error] == []
         lines = _check_failures(caplog)
         assert len(lines) == 1
-        assert "read to the end of the history" in lines[0]
+        assert "it reports no failure" in lines[0]
         assert _UNREADABLE in lines[0]
     finally:
         if queue is not None:
             await queue.shutdown()
         await db.close()
+
+
+@pytest.mark.anyio
+async def test_a_pass_that_reads_on_is_not_logged_as_one_that_read_to_the_end(db, monkeypatch, caplog):
+    """The check runs after every round of a pass, and most rounds end with no
+    verdict at all. This one is cut by a flush the database refused, stores
+    the batch when the stream ends and reads the tail (#2160).
+
+    The line about its failed check claims no end of the history — the tail
+    was not requested yet — and no failure: there is none. The next round's
+    check runs as usual."""
+    await _seed_channel(db, -100473)
+    await db.update_channel_last_id(-100473, 130)
+    await _add_rule(db)
+    monkeypatch.setattr("tg_agent.telegram.collector_mixins.stream.MESSAGE_FLUSH_BATCH_SIZE", 2)
+    collector, _pool, bot, requests = _notifying_collector(db, _above(_posts(131, 136)))
+    _busy_database(monkeypatch, db, left=1, after=1)  # the second batch; its leftover flush stores it
+    _unreadable_rules(monkeypatch, db)
+
+    with caplog.at_level(logging.ERROR, logger="tg_agent.telegram.collector"):
+        count = await collector.collect_single_channel(await _stored(db, -100473), force=True)
+
+    assert count == 6
+    assert requests == [130, 134]  # the tail was requested from where the leftover flush moved the cursor
+    lines = _check_failures(caplog)
+    assert len(lines) == 1
+    assert "it reports no failure" in lines[0]
+    assert "read to the end" not in lines[0]
+    assert _sent(bot) == [_many_matches(-100473, 2, 135)]  # the tail's round checked as usual
 
 
 # === the archive is the channel's, whoever reads it (#2164) ===
