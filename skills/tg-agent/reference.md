@@ -148,7 +148,11 @@ filter analyze | apply | reset | precheck | suspects | toggle | flag | purge | p
   reads that part again. On the daemon's queue a busy database (locked past
   SQLite's own wait) is waited for instead: the task stays `pending` with
   `run_after` and a note naming the refused write, and is read again from the
-  cursor — up to three passes, then `failed` with the reason.
+  cursor — up to three passes, then `failed` with the reason. A batch the busy
+  database refused in the middle of a read gets one more attempt when the read
+  stops: stored, the pass reads the rest and the task ends `completed` with
+  the whole history; it is waited for as above only when that attempt is
+  refused too (#2160).
   A task's `messages_collected` is what all its passes saved together, through
   every deferral alike (the idle timeout, a flood wait, the gate): the next pass
   adds to it, and `--wait` prints that sum. When the task ends `completed` or

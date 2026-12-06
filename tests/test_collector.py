@@ -1600,6 +1600,49 @@ async def test_collect_channel_flushes_a_busy_batch_once_more_before_reporting_i
 
 
 @pytest.mark.anyio
+async def test_collect_channel_reads_on_once_the_busy_batch_is_stored(db):
+    """A history longer than the refused batch: the leftover flush stores that
+    batch, and the pass reads the rest from the cursor it moved (#2160). It
+    does not return the first batch as if the history ended there."""
+    ch = Channel(channel_id=-100236, title="Busy Mid-Stream", last_collected_id=5)
+    await db.add_channel(ch)
+    messages = [_make_mock_message(i, text=f"msg {i}") for i in range(6, 12)]
+    requests: list[int] = []
+
+    def _iter_messages(_entity, *, min_id=None, **_kwargs):
+        if min_id is None:
+            return _AsyncIterEmpty()
+        requests.append(min_id)
+        return _AsyncIterMessages([message for message in messages if message.id > min_id])
+
+    mock_client = AsyncMock()
+    mock_client.get_entity = AsyncMock(return_value=SimpleNamespace())
+    mock_client.iter_messages = MagicMock(side_effect=_iter_messages)
+    pool = make_mock_pool(get_available_client=AsyncMock(return_value=(mock_client, "+7000")))
+    collector = Collector(pool, db, SchedulerConfig(delay_between_requests_sec=0))
+    real_insert = db.insert_messages_batch
+    insert_calls = {"n": 0}
+
+    async def _busy_once(batch):
+        insert_calls["n"] += 1
+        if insert_calls["n"] == 1:
+            raise DatabaseBusyError("Database is busy. Retry the request in a few seconds.")
+        return await real_insert(batch)
+
+    db.insert_messages_batch = _busy_once
+
+    with patch("tg_agent.telegram.collector_mixins.stream.MESSAGE_FLUSH_BATCH_SIZE", 2):
+        count = await collector._collect_channel(ch)
+
+    assert count == 6
+    assert requests == [5, 7]  # the second read starts where the stored batch ended
+    assert insert_calls["n"] == 4  # A refused, A stored by the leftover flush, then B and C
+    updated = await db.get_channel_by_channel_id(ch.channel_id)
+    assert updated is not None
+    assert updated.last_collected_id == 11
+
+
+@pytest.mark.anyio
 async def test_collect_channel_counts_a_stored_batch_once_when_its_progress_write_fails(db):
     """A stored batch whose progress write failed is not flushed a second time
     when the pass ends: that flush would count the batch twice (#2149)."""
@@ -1626,6 +1669,48 @@ async def test_collect_channel_counts_a_stored_batch_once_when_its_progress_writ
     updated = await db.get_channel_by_channel_id(ch.channel_id)
     assert updated is not None
     assert updated.last_collected_id == 7  # the cursor sits past the stored batch
+
+
+@pytest.mark.anyio
+async def test_collect_channel_counts_a_stored_batch_once_when_the_run_stops_on_a_paused_runtime(db):
+    """A batch the run stored just before it stopped under a paused runtime is
+    not flushed a second time when the pass ends: that flush counted the batch
+    twice, on the pass and on the task's progress (#2161)."""
+    ch = Channel(channel_id=-100237, title="Stopped on a Pause", last_collected_id=5)
+    await db.add_channel(ch)
+    messages = [_make_mock_message(i, text=f"msg {i}") for i in (6, 7, 8, 9)]
+    mock_client = AsyncMock()
+    mock_client.get_entity = AsyncMock(return_value=SimpleNamespace())
+    mock_client.iter_messages = MagicMock(return_value=_AsyncIterMessages(messages))
+    pool = make_mock_pool(get_available_client=AsyncMock(return_value=(mock_client, "+7000")))
+    collector = Collector(pool, db, SchedulerConfig(delay_between_requests_sec=0))
+    progress = AsyncMock()
+    real_insert = db.insert_messages_batch
+    inserted: list[int] = []
+
+    async def _counting_insert(batch):
+        inserted.append(len(batch))
+        return await real_insert(batch)
+
+    db.insert_messages_batch = _counting_insert
+    # The first wait on the pause gate answers "the run is stopping": the
+    # stop event fired before the gate opened.
+    answers = iter([False])
+
+    async def _wait_if_paused(*, stop_event=None):
+        return next(answers, True)
+
+    with patch.object(collector, "_wait_if_live_runtime_paused", _wait_if_paused), patch(
+        "tg_agent.telegram.collector_mixins.stream.MESSAGE_FLUSH_BATCH_SIZE", 2
+    ):
+        count = await collector._collect_channel(ch, progress_callback=progress)
+
+    assert count == 2
+    assert [awaited.args[0] for awaited in progress.await_args_list] == [2]
+    assert inserted == [2]  # the stored batch was not inserted a second time
+    updated = await db.get_channel_by_channel_id(ch.channel_id)
+    assert updated is not None
+    assert updated.last_collected_id == 7
 
 
 @pytest.mark.anyio

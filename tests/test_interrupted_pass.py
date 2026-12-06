@@ -42,6 +42,7 @@ from tg_agent.collection_queue import GATE_RATE_LIMIT_RETRY_BUFFER_SEC, Collecti
 from tg_agent.config import SchedulerConfig
 from tg_agent.database import Database
 from tg_agent.database.bundles import ChannelBundle
+from tg_agent.live_runtime_pause import LiveRuntimePauseGate
 from tg_agent.models import (
     Channel,
     ChannelStats,
@@ -95,7 +96,13 @@ def _five_then_silence(min_id: int) -> _SilentAfterStream:
 
 
 def _stalling_collector(
-    db: Database, answer: Callable[[int], AsyncIterator], *, blocked: bool = False, account: str = _ACCOUNT
+    db: Database,
+    answer: Callable[[int], AsyncIterator],
+    *,
+    blocked: bool = False,
+    account: str = _ACCOUNT,
+    gate: LiveRuntimePauseGate | None = None,
+    idle_timeout_sec: float = 0.05,
 ) -> tuple[Collector, MagicMock, list[int]]:
     """A real Collector over a client whose stream answers by ``min_id``.
 
@@ -103,7 +110,9 @@ def _stalling_collector(
     its pool and the ``min_id`` of every stream request — the record of where
     each pass started. ``blocked`` opens the pool's history breaker for the
     account first (#2004), so an idle reads as a blocked read. ``account`` is
-    the phone the pool hands out.
+    the phone the pool hands out. ``gate`` is the runtime's pause gate the
+    collector waits on; ``idle_timeout_sec`` caps the stream's idle time (0:
+    no cap, for a stream the test itself holds back).
     """
     requests: list[int] = []
 
@@ -127,7 +136,10 @@ def _stalling_collector(
         pool._rate_limit_gate = TelegramRateLimitGate()
         pool._flood_breaker = breaker
     collector = Collector(
-        pool, db, SchedulerConfig(delay_between_requests_sec=0, collection_stream_timeout_sec=0.05)
+        pool,
+        db,
+        SchedulerConfig(delay_between_requests_sec=0, collection_stream_timeout_sec=idle_timeout_sec),
+        live_runtime_pause_gate=gate,
     )
     return collector, pool, requests
 
