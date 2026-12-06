@@ -694,10 +694,11 @@ deadline, none carries a traceback. Rerun the command after the deadline: it con
 from its own per-chat cursors (a single message the live listener archived is not a
 full dump: the old history under it is still read, #2044). A complete archive exits 0.
 `--chat-id ID` takes the user ID of a personal dialog of the account (a person, a bot, Saved
-Messages). A group or a channel the account is in, or an id absent from its dialog list (a typo,
-another account's dialog, a deleted dialog), is an invalid request (#2162): nothing is read, the
-reason is one line on stderr (`Invalid --chat-id: … — not a personal dialog of …`), exit 1 — no
-summary line, and rerunning changes nothing.
+Messages). A group or a channel the account is in — by its bare id or the marked `-100…` one — or
+an id absent from its dialog list (a typo, another account's dialog, a deleted dialog), is an
+invalid request (#2162): nothing is read, the reason is one line on stderr that says which of the
+two it is (`Invalid --chat-id: … — not a personal dialog of …`), exit 1 — no summary line, and
+rerunning changes nothing.
 On an archive filled by an older version the first run walks every listed dialog from
 its oldest message again — no earlier run recorded where it stopped — so start it
 knowingly, in a quiet window, on a non-primary account first. Local DB write, no

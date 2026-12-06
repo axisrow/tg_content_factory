@@ -41,6 +41,7 @@ from telethon_floodgate import (
 )
 
 from tg_agent.models import DmMessage
+from tg_agent.parsers import bare_channel_id
 from tg_agent.telegram.collector_types import unknown_tl_type_note
 from tg_agent.telegram.dm_history import read_dialog_history_since
 from tg_agent.telegram.rpc_guard import describe_rpc_failure
@@ -103,26 +104,42 @@ async def _acquire_history_slot(pool: Any, phone: str) -> float:
     return max(retry_after, 0.0)
 
 
-def _refuse_not_personal(snapshot: list[dict[str, Any]], phone: str, chat_ids: set[int] | None) -> None:
-    """`chat_ids` называет только личные диалоги аккаунта (#2162).
+def _requested_personal_ids(
+    snapshot: list[dict[str, Any]], phone: str, chat_ids: set[int] | None
+) -> set[int] | None:
+    """Голые id запрошенных личных диалогов; `None` — сужения нет (#2162).
 
-    Иначе сужение оставляло прогон пустым — «dialogs=0, errors=0», код 0 — и
-    запрошенный диалог не читался. Проверка идёт по свежему снимку, до первого
-    чтения: один неверный id делает неверным весь запрос.
+    Без проверки сужение оставляло прогон пустым — «dialogs=0, errors=0», код 0 —
+    и запрошенный диалог не читался. Чужой id (id, которого нет в свежем снимке,
+    либо группа или канал из него) — неверный запрос: `NotPersonalDialogError`
+    до первого чтения, один такой id делает неверным весь запрос.
+    Снимок хранит голые положительные id, а запрос приходит и в помеченном виде
+    (`-100<bare>` у канала, `-<id>` у группы) — нормализация та же, что у
+    остальных id-опций пула (`bare_channel_id`), и та же у сужения: что прошло
+    проверку, то и читается.
     """
-    if not chat_ids:
-        return
-    listed = {int(dialog["channel_id"]): dialog.get("channel_type") for dialog in snapshot}
-    for requested in sorted(chat_ids):
-        channel_type = listed.get(requested)
-        if channel_type in _BACKFILL_DM_TYPES:
+    if chat_ids is None:
+        return None
+    personal = {
+        int(dialog["channel_id"]) for dialog in snapshot if dialog.get("channel_type") in _BACKFILL_DM_TYPES
+    }
+    requested: set[int] = set()
+    for chat_id in sorted(chat_ids):
+        bare = bare_channel_id(chat_id)
+        if bare in personal:
+            requested.add(bare)
             continue
+        listed_as = next(
+            (dialog.get("channel_type") for dialog in snapshot if int(dialog["channel_id"]) == bare),
+            None,
+        )
         where = (
-            f"it is in the account's dialog list as a {channel_type}"
-            if channel_type
+            f"it is in the account's dialog list as a {listed_as}"
+            if listed_as
             else "the id is not in the account's dialog list (a typo, another account's dialog or a deleted dialog)"
         )
-        raise NotPersonalDialogError(f"{requested} — not a personal dialog of {phone}: {where}")
+        raise NotPersonalDialogError(f"{chat_id} — not a personal dialog of {phone}: {where}")
+    return requested
 
 
 async def backfill_account(
@@ -142,7 +159,8 @@ async def backfill_account(
     entity-кэш сессии. `chat_ids` сужает прогон до конкретных диалогов —
     только личных: id, которого нет в свежем снимке, либо группа или канал из
     него, — неверный запрос, и прогон падает `NotPersonalDialogError` до
-    первого чтения (#2162).
+    первого чтения (#2162). Id сравниваются в голом виде: помеченная форма
+    `-100<bare>` у канала называет его тип, а не «id нет в списке».
     Прогресс печатается по диалогам (CLI-путь синхронный и долгий).
 
     Возвращает счётчики прогона. Недочитанность (#2058) — не лог, а строки
@@ -185,12 +203,12 @@ async def backfill_account(
         _fail(f"dm_archive: {phone}: the fresh dialog snapshot is partial: no history was read")
         return stats
 
-    _refuse_not_personal(snapshot, phone, chat_ids)
+    requested = _requested_personal_ids(snapshot, phone, chat_ids)
     dialogs = [
         dialog
         for dialog in snapshot
         if dialog.get("channel_type") in _BACKFILL_DM_TYPES
-        and (chat_ids is None or int(dialog["channel_id"]) in chat_ids)
+        and (requested is None or int(dialog["channel_id"]) in requested)
     ]
     stats["dialogs"] = len(dialogs)
     for dialog in dialogs:
