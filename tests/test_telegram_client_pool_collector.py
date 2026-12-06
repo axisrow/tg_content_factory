@@ -7,6 +7,7 @@ import json
 import logging
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -1979,7 +1980,7 @@ async def test_get_media_type_document_no_attributes():
 @pytest.mark.anyio
 async def test_get_media_type_video_note():
     attr = DocumentAttributeVideo(duration=10, w=100, h=100, round_message=True)
-    doc = SimpleNamespace(attributes=[attr])
+    doc: Any = SimpleNamespace(attributes=[attr])
     media = MessageMediaDocument(document=doc)
     msg = SimpleNamespace(media=media)
     assert Collector._get_media_type(msg) == "video_note"
@@ -1988,7 +1989,7 @@ async def test_get_media_type_video_note():
 @pytest.mark.anyio
 async def test_get_media_type_audio():
     attr = DocumentAttributeAudio(duration=10, voice=False)
-    doc = SimpleNamespace(attributes=[attr])
+    doc: Any = SimpleNamespace(attributes=[attr])
     media = MessageMediaDocument(document=doc)
     msg = SimpleNamespace(media=media)
     assert Collector._get_media_type(msg) == "audio"
@@ -1997,7 +1998,7 @@ async def test_get_media_type_audio():
 @pytest.mark.anyio
 async def test_get_media_type_gif():
     attr = DocumentAttributeAnimated()
-    doc = SimpleNamespace(attributes=[attr])
+    doc: Any = SimpleNamespace(attributes=[attr])
     media = MessageMediaDocument(document=doc)
     msg = SimpleNamespace(media=media)
     assert Collector._get_media_type(msg) == "gif"
@@ -2005,19 +2006,22 @@ async def test_get_media_type_gif():
 
 @pytest.mark.anyio
 async def test_get_media_type_web_page():
-    msg = SimpleNamespace(media=MessageMediaWebPage(webpage=SimpleNamespace()))
+    webpage: Any = SimpleNamespace()
+    msg = SimpleNamespace(media=MessageMediaWebPage(webpage=webpage))
     assert Collector._get_media_type(msg) == "web_page"
 
 
 @pytest.mark.anyio
 async def test_get_media_type_location():
-    msg = SimpleNamespace(media=MessageMediaGeo(geo=SimpleNamespace()))
+    geo: Any = SimpleNamespace()
+    msg = SimpleNamespace(media=MessageMediaGeo(geo=geo))
     assert Collector._get_media_type(msg) == "location"
 
 
 @pytest.mark.anyio
 async def test_get_media_type_geo_live():
-    msg = SimpleNamespace(media=MessageMediaGeoLive(geo=SimpleNamespace(), period=60))
+    geo: Any = SimpleNamespace()
+    msg = SimpleNamespace(media=MessageMediaGeoLive(geo=geo, period=60))
     assert Collector._get_media_type(msg) == "geo_live"
 
 
@@ -2037,7 +2041,7 @@ async def test_get_media_type_dice():
 
 @pytest.mark.anyio
 async def test_get_media_type_game():
-    game = SimpleNamespace(id=0, access_hash=0, short_name="", title="", description="")
+    game: Any = SimpleNamespace(id=0, access_hash=0, short_name="", title="", description="")
     msg = SimpleNamespace(media=MessageMediaGame(game=game))
     assert Collector._get_media_type(msg) == "game"
 
@@ -2084,6 +2088,7 @@ async def test_extract_reactions_mixed_valid_and_invalid():
     ]
     msg = SimpleNamespace(reactions=SimpleNamespace(results=items))
     result = Collector._extract_reactions(msg)
+    assert result is not None
     parsed = json.loads(result)
     assert len(parsed) == 1
     assert parsed[0]["emoji"] == "👍"
@@ -2799,7 +2804,9 @@ async def test_discover_phone_for_channel_fetches_a_missing_peer_by_id():
 
     assert result == "+7002"
     session.fetch_peer_by_id.assert_awaited_once()
-    assert isinstance(session.fetch_peer_by_id.await_args.args[0], PeerChat)
+    fetch_call = session.fetch_peer_by_id.await_args
+    assert fetch_call is not None
+    assert isinstance(fetch_call.args[0], PeerChat)
     session.warm_dialog_cache.assert_not_awaited()
 
 
