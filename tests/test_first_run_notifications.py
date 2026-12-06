@@ -16,6 +16,10 @@ retries a failed send re-presents nothing posted before the mark either
 (#2159) — the first run stores its archive without ledger rows, and a rescan
 that looked past the mark sent a day of archive to the bot.
 
+A check that fails itself stands down for the pass (#2172): its own error —
+the rules could not be read — goes to the log with what ended the pass, and
+the queue reads the pass's own verdict.
+
 Real collection queue, collector, matcher and SQLite throughout; Telegram's
 answers and the bot are test doubles.
 """
@@ -23,6 +27,8 @@ answers and the bot are test doubles.
 from __future__ import annotations
 
 import asyncio
+import logging
+import sqlite3
 from collections.abc import AsyncIterator, Callable
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -52,7 +58,7 @@ from tg_agent.config import SchedulerConfig
 from tg_agent.database import Database
 from tg_agent.database.bundles import ChannelBundle
 from tg_agent.models import Channel, CollectionTaskStatus, SearchQuery
-from tg_agent.telegram.collector import Collector
+from tg_agent.telegram.collector import CollectionPersistenceError, CollectionStreamIdleError, Collector
 
 _RULE = "post"  # the notification rule; every post the fake history answers carries it
 _SETTLE_SEC = 10.0
@@ -727,6 +733,279 @@ async def test_a_pass_an_exception_cuts_short_still_notifies_for_what_it_saved(d
     assert await _cursor(db, -100422) == 135
     assert _sent(bot) == [_many_matches(-100422, 5, 131)]
     assert await _ledger(db, -100422) == list(range(131, 136))
+
+
+# === a check that fails itself does not stand in for the pass (#2172) ===
+
+_UNREADABLE = "no such table: search_queries"  # the owner's live fault: the rules table was renamed
+_CHECK_FAILED = "the notification check failed"
+# What the check fails with: the owner's live fault, and a failure of the check's own.
+_FAULTS = [sqlite3.OperationalError(_UNREADABLE), RuntimeError("matcher bug")]
+
+
+def _unreadable_rules(monkeypatch, db: Database, fault: Exception = _FAULTS[0]) -> None:
+    """The notification rules cannot be read — once: the check itself fails
+    with ``fault``, as it did in the owner's live run."""
+    read = db.get_notification_queries
+    refused: list[int] = [1]
+
+    async def _unreadable(active_only: bool = True) -> list[SearchQuery]:
+        if refused:
+            refused.pop()
+            raise fault
+        return await read(active_only)
+
+    monkeypatch.setattr(db, "get_notification_queries", _unreadable)
+
+
+def _check_failures(caplog) -> list[str]:
+    """What the collector logged about a notification check that failed."""
+    return [record.getMessage() for record in caplog.records if _CHECK_FAILED in record.getMessage()]
+
+
+def _errors_written(monkeypatch, db: Database) -> list[str | None]:
+    """Every error the queue writes to a task row, in order — a flash between
+    two writes is on the list like a reason that stays."""
+    real = db.repos.tasks.update_collection_task
+    written: list[str | None] = []
+
+    async def _recording(task_id, status, *args, **kwargs):
+        written.append(kwargs.get("error", args[1] if len(args) > 1 else None))
+        return await real(task_id, status, *args, **kwargs)
+
+    monkeypatch.setattr(db.repos.tasks, "update_collection_task", _recording)
+    return written
+
+
+async def _ordinary_pass_the_rules_cannot_check(
+    tmp_path, monkeypatch, answer: Callable[[int], AsyncIterator]
+) -> tuple[Database, Collector, MagicMock, AsyncMock, list[int]]:
+    """A channel collected up to 130, a rule every new post matches — and a
+    notification check that cannot read the rules once (#2172)."""
+    db = await _queue_db(tmp_path)
+    await _seed_channel(db, -100471)
+    await db.update_channel_last_id(-100471, 130)  # collected up to here: an ordinary pass
+    await _add_rule(db)
+    collector, pool, bot, requests = _notifying_collector(db, answer)
+    _unreadable_rules(monkeypatch, db)
+    return db, collector, pool, bot, requests
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("fault", _FAULTS, ids=["database", "bug"])
+@pytest.mark.parametrize("cut", ["connection", "idle", "cursor"])
+async def test_a_failed_check_does_not_stand_in_for_what_ended_the_pass(db, monkeypatch, caplog, cut, fault):
+    """The issue's table, pass by pass: a pass saves five posts under a rule,
+    ends before the end of the history — and its check fails, on the database
+    or on a fault of its own.
+
+    The caller still gets what ended the pass, never the check's error in its
+    place, and one log line names both. Nothing reaches the bot."""
+    await _seed_channel(db, -100471)
+    await db.update_channel_last_id(-100471, 130)
+    await _add_rule(db)
+    drops = ConnectionError("connection reset")
+    full_disk = OSError(28, "No space left on device")
+    ended = {
+        "connection": (
+            ConnectionError, lambda: _CutByLimit(_posts(131, 135), drops), False,
+            "ConnectionError: connection reset",
+        ),
+        "idle": (
+            CollectionStreamIdleError, lambda: _SilentAfterStream(_posts(131, 135)), False,
+            "the stream went silent",
+        ),
+        "cursor": (
+            CollectionPersistenceError, lambda: AsyncIterMessages(_posts(131, 135)), True,
+            "could not be moved to 135",
+        ),
+    }
+    expected, stream, cursor_refused, own_reason = ended[cut]
+    if cursor_refused:
+        monkeypatch.setattr(db, "update_channel_last_id", AsyncMock(side_effect=full_disk))
+    collector, _pool, bot, _requests = _notifying_collector(db, lambda _min_id: stream())
+    _unreadable_rules(monkeypatch, db, fault)
+
+    with caplog.at_level(logging.ERROR, logger="tg_agent.telegram.collector"):
+        with pytest.raises(expected):
+            await collector.collect_single_channel(await _stored(db, -100471), force=True)
+
+    assert await _stored_message_ids(db, -100471) == list(range(131, 136))
+    assert _sent(bot) == []
+    assert await _ledger(db, -100471) == []
+    lines = _check_failures(caplog)
+    assert len(lines) == 1
+    assert own_reason in lines[0]
+    assert str(fault) in lines[0]
+
+
+@pytest.mark.anyio
+async def test_the_queue_reconnects_after_a_dropped_connection_the_check_could_not_hide(
+    tmp_path, monkeypatch, caplog
+):
+    """The issue's first row, through the queue: the network dropped after
+    five posts, and the check could not read the rules.
+
+    The queue reads a dropped connection — its reconnect branch runs, and the
+    same task ends `completed` — not the check's database error, which took it
+    down the generic retry with no reconnect."""
+    monkeypatch.setattr(CollectionQueue, "RETRY_PASS_DELAY_SEC", 0.3)
+
+    def _answer(min_id: int) -> AsyncIterator:
+        # The first pass loses the connection after five posts; the second reads above them.
+        if min_id == 130:
+            return _CutByLimit(_posts(131, 135), ConnectionError("connection reset"))
+        return AsyncIterMessages([])
+
+    db, collector, pool, _bot, requests = await _ordinary_pass_the_rules_cannot_check(
+        tmp_path, monkeypatch, _answer
+    )
+    pool.reconnect_phone = AsyncMock(return_value=True)
+    errors = _errors_written(monkeypatch, db)
+    queue: CollectionQueue | None = None
+    try:
+        with caplog.at_level(logging.ERROR, logger="tg_agent.telegram.collector"):
+            queue = CollectionQueue(collector, db)
+            task_id = await queue.enqueue(await _stored(db, -100471), force=True)
+            assert task_id is not None
+            task = await _wait_task(db, task_id, settled=False)
+
+        assert pool.reconnect_phone.await_count == 1  # the branch for a dropped connection
+        assert requests == [130, 135]
+        assert task.status == CollectionTaskStatus.COMPLETED
+        assert task.messages_collected == 5
+        assert task.error is None
+        assert [error for error in errors if error] == []  # the row was never given the check's error
+        lines = _check_failures(caplog)
+        assert len(lines) == 1
+        assert "ConnectionError: connection reset" in lines[0]
+        assert _UNREADABLE in lines[0]
+    finally:
+        if queue is not None:
+            await queue.shutdown()
+        await db.close()
+
+
+@pytest.mark.anyio
+async def test_the_queue_continues_an_idle_pass_the_check_could_not_hide(tmp_path, monkeypatch, caplog):
+    """The second row: the stream went silent after five posts, and the check
+    could not read the rules. The task is deferred by the idle timeout — the
+    note says so — and the same task continues from the saved place."""
+    monkeypatch.setattr(CollectionQueue, "RETRY_PASS_DELAY_SEC", 0.3)
+
+    def _answer(min_id: int) -> AsyncIterator:
+        # The first pass goes silent after five posts; the second reads above them.
+        if min_id == 130:
+            return _SilentAfterStream(_posts(131, 135))
+        return AsyncIterMessages([])
+
+    db, collector, _pool, _bot, requests = await _ordinary_pass_the_rules_cannot_check(
+        tmp_path, monkeypatch, _answer
+    )
+    errors = _errors_written(monkeypatch, db)
+    queue: CollectionQueue | None = None
+    try:
+        with caplog.at_level(logging.ERROR, logger="tg_agent.telegram.collector"):
+            queue = CollectionQueue(collector, db)
+            task_id = await queue.enqueue(await _stored(db, -100471), force=True)
+            assert task_id is not None
+            waiting = await _wait_task(db, task_id, settled=True)
+            task = await _wait_task(db, task_id, settled=False)
+
+        assert waiting.status == CollectionTaskStatus.PENDING
+        assert "таймаутом простоя" in (waiting.note or "")  # the idle timeout, not a generic retry
+        assert "сохранено 5 сообщ." in (waiting.note or "")
+        assert waiting.messages_collected == 5
+        assert requests == [130, 135]
+        assert task.status == CollectionTaskStatus.COMPLETED
+        assert task.messages_collected == 5
+        assert task.error is None
+        assert [error for error in errors if error] == []
+        lines = _check_failures(caplog)
+        assert len(lines) == 1
+        assert "the stream went silent" in lines[0]
+        assert _UNREADABLE in lines[0]
+    finally:
+        if queue is not None:
+            await queue.shutdown()
+        await db.close()
+
+
+@pytest.mark.anyio
+async def test_the_queue_fails_a_pass_whose_cursor_did_not_move_for_its_own_reason(tmp_path, monkeypatch, caplog):
+    """The third row: the posts are stored, the cursor write is refused for
+    good, and the check could not read the rules. The task ends `failed` with
+    the write's reason at once — not read again for the check's error."""
+    monkeypatch.setattr(CollectionQueue, "RETRY_PASS_DELAY_SEC", 0.3)
+    db, collector, _pool, bot, requests = await _ordinary_pass_the_rules_cannot_check(
+        tmp_path, monkeypatch, _above(_posts(131, 135))
+    )
+    monkeypatch.setattr(db, "update_channel_last_id", AsyncMock(side_effect=OSError(28, "No space left on device")))
+    errors = _errors_written(monkeypatch, db)
+    queue: CollectionQueue | None = None
+    try:
+        with caplog.at_level(logging.ERROR, logger="tg_agent.telegram.collector"):
+            queue = CollectionQueue(collector, db)
+            task_id = await queue.enqueue(await _stored(db, -100471), force=True)
+            assert task_id is not None
+            task = await _wait_task(db, task_id, settled=False)
+
+        assert requests == [130]  # no retry pass over the check's error
+        assert task.status == CollectionTaskStatus.FAILED
+        assert task.run_after is None
+        assert task.error is not None and task.error.startswith("Write failed: ")
+        assert "could not be moved to 135" in task.error
+        # The write's reason is the only one the row was ever given.
+        assert [error for error in errors if error] == [task.error]
+        assert task.messages_collected == 5
+        assert _sent(bot) == []
+        lines = _check_failures(caplog)
+        assert len(lines) == 1
+        assert "could not be moved to 135" in lines[0]
+        assert _UNREADABLE in lines[0]
+    finally:
+        if queue is not None:
+            await queue.shutdown()
+        await db.close()
+
+
+@pytest.mark.anyio
+async def test_the_queue_completes_a_regular_pass_whose_check_failed(tmp_path, monkeypatch, caplog):
+    """The regular exit: the posts are stored and the cursor moved, and the
+    check could not read the rules.
+
+    The pass is over — the task ends `completed` with its count and the
+    failure is in the log. No retry pass reads the channel again: it starts
+    above the posts the check missed, so it could not check them either."""
+    monkeypatch.setattr(CollectionQueue, "RETRY_PASS_DELAY_SEC", 0.3)
+    db, collector, _pool, _bot, requests = await _ordinary_pass_the_rules_cannot_check(
+        tmp_path, monkeypatch, _above(_posts(131, 135))
+    )
+    errors = _errors_written(monkeypatch, db)
+    queue: CollectionQueue | None = None
+    try:
+        with caplog.at_level(logging.ERROR, logger="tg_agent.telegram.collector"):
+            queue = CollectionQueue(collector, db)
+            task_id = await queue.enqueue(await _stored(db, -100471), force=True)
+            assert task_id is not None
+            task = await _wait_task(db, task_id, settled=False)
+
+        assert task.status == CollectionTaskStatus.COMPLETED
+        assert task.messages_collected == 5
+        assert task.error is None
+        assert task.note is None
+        assert task.run_after is None
+        assert requests == [130]
+        assert await _cursor(db, -100471) == 135
+        assert [error for error in errors if error] == []
+        lines = _check_failures(caplog)
+        assert len(lines) == 1
+        assert "read to the end of the history" in lines[0]
+        assert _UNREADABLE in lines[0]
+    finally:
+        if queue is not None:
+            await queue.shutdown()
+        await db.close()
 
 
 # === the archive is the channel's, whoever reads it (#2164) ===
