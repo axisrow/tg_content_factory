@@ -1038,6 +1038,7 @@ async def test_a_pass_that_reads_on_is_not_logged_as_one_that_read_to_the_end(db
     assert len(lines) == 1
     assert "it reports no failure" in lines[0]
     assert "read to the end" not in lines[0]
+    assert _UNREADABLE in lines[0]  # both causes, as on every other exit
     assert _sent(bot) == [_many_matches(-100473, 2, 135)]  # the tail's round checked as usual
 
 
