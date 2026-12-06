@@ -10,10 +10,16 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import parse_qs, urlparse
 
-from telethon.errors import InviteRequestSentError, MessageNotModifiedError
+from telethon.errors import (
+    ChannelPrivateError,
+    InviteRequestSentError,
+    MessageNotModifiedError,
+    UserNotParticipantError,
+)
+from telethon.tl.types import ChannelParticipantBanned, ChannelParticipantLeft
 from telethon_floodgate import (
     HandledFloodWaitError,
     TelegramRpcDeferredError,
@@ -122,6 +128,28 @@ class JoinLimitExceededError(TelegramActionError):
         super().__init__("\n".join(lines))
         self.phone = phone
         self.joins = joins
+
+
+# An account's standing in a chat, as one ``channels.getParticipant`` answers it (#2154).
+MEMBER: Literal["member"] = "member"
+RESTRICTED: Literal["restricted"] = "restricted"
+LEFT: Literal["left"] = "left"
+Standing = Literal["member", "restricted", "left"]
+
+
+def membership_of(participant: Any) -> Standing:
+    """The standing a ``channels.getParticipant`` answer names, by the TL schema.
+
+    ``channelParticipantBanned`` is a member the chat restricts while ``left`` is
+    false, and one who is gone once it is true; ``channelParticipantLeft`` left. Every
+    other participant type — the ordinary member, the self, an admin, the creator —
+    is a member.
+    """
+    if isinstance(participant, ChannelParticipantLeft):
+        return LEFT
+    if isinstance(participant, ChannelParticipantBanned):
+        return LEFT if participant.left else RESTRICTED
+    return MEMBER
 
 
 def _marked_id(entity: Any) -> int | None:
@@ -1020,6 +1048,20 @@ class TelegramActionService:
             entity = await self._resolve_entity(client, phone=acquired_phone, identifier=chat_id)
             participants = await client.get_participants(entity, limit=int(limit), search=search)
             return ParticipantsResult(phone=acquired_phone, participants=list(participants))
+
+    async def chat_membership(self, *, phone: str, chat_id: Any) -> Standing:
+        """The account's standing in a chat by one ``channels.getParticipant`` for itself
+        (#2154): ``member``, ``restricted`` (a ban the chat put on this account) or ``left``."""
+        async with self._client(phone=phone, native=True) as (client, acquired_phone):
+            entity = await self._resolve_entity(client, phone=acquired_phone, identifier=chat_id)
+            get_participant = self._require_explicit_operation(client, "get_participant")
+            try:
+                answer = await get_participant(entity)
+            except (UserNotParticipantError, ChannelPrivateError):
+                # Not in the chat — or shut out of it so completely that Telegram will
+                # not even name its participant: either way the account is out of it.
+                return LEFT
+            return membership_of(answer.participant)
 
     async def read_history(
         self,

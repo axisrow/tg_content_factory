@@ -18,6 +18,7 @@ from telethon.tl.types import PeerChannel
 
 from tg_agent.collection_queue import CollectionQueue
 from tg_agent.database import Database
+from tg_agent.database.bundles import ChannelBundle
 from tg_agent.models import Channel
 from tg_agent.parsers import bare_channel_id
 
@@ -28,7 +29,7 @@ if TYPE_CHECKING:
 CLUB = 2000000001  # a private supergroup that admits by request
 PHONE, OTHER = "+7001", "+7999"
 ME = 9101  # the requester's own user id
-NOW = datetime(2026, 12, 7, 5, 0, tzinfo=timezone.utc)
+NOW = datetime(2026, 12, 5, 5, 0, tzinfo=timezone.utc)
 
 
 def _mark(bare: int) -> int:
@@ -90,9 +91,12 @@ class _Collector:
         return None
 
 
-def _make_queue(collector: _Collector, db: Database) -> CollectionQueue:
-    """A real queue around a fake collector (it implements only what the queue calls)."""
-    return CollectionQueue(cast("Collector", collector), db)
+def _make_queue(collector: _Collector, db: Database, *, bundled: bool = False) -> CollectionQueue:
+    """A real queue around a fake collector (it implements only what the queue calls),
+    given the store as a Database — or as the channel bundle the runtime assembles from
+    it (``runtime/bootstrap.py``): the gate must reach the journal through both."""
+    store: Any = ChannelBundle.from_database(db) if bundled else db
+    return CollectionQueue(cast("Collector", collector), store)
 
 
 async def _rows(db) -> list[dict]:
@@ -144,26 +148,29 @@ async def queue_db(tmp_path):
 
 
 @pytest.mark.anyio
-async def test_a_chat_with_a_request_waits_for_the_admin_before_it_is_read(queue_db):
+@pytest.mark.parametrize("bundled", [False, True], ids=["database", "channel-bundle"])
+async def test_a_chat_with_a_request_waits_for_the_admin_before_it_is_read(queue_db, bundled):
     queue: CollectionQueue | None = None
     try:
         channel = await _requested(queue_db)
         transport = _Transport(errors.UserNotParticipantError(None))
         collector = _Collector(transport)
-        queue = _make_queue(collector, queue_db)
+        queue = _make_queue(collector, queue_db, bundled=bundled)
         before = datetime.now(timezone.utc)
 
         task = await _pass(queue, channel, queue_db)
 
         assert (task.status, task.error) == ("pending", None)
         assert task.run_after is not None and task.run_after >= before + timedelta(minutes=5)
-        assert "request" in (task.note or "").lower()
+        assert "заявка на вступление" in (task.note or "")  # the queue's deferral notes are in Russian
         # Nothing was read, by any account: no ChannelPrivateError, no deactivation streak.
         assert collector.calls == []
         assert transport.status_requests == [CLUB]
         assert not queue._channel_private_error_counts
         assert (await queue_db.get_channel_by_channel_id(CLUB)).is_active
         assert [row["event"] for row in await _rows(queue_db)] == ["requested"]
+        # The delayed requeue owns the waiting task: one owner, no double pick-up.
+        assert task.id in queue._known_task_ids and len(queue._delayed_requeues) == 1
     finally:
         if queue is not None:
             await queue.shutdown()
@@ -206,6 +213,8 @@ async def test_an_approved_request_is_journaled_as_joined_and_the_chat_is_read_b
 
         assert task.status == "completed"
         assert collector.calls == [CLUB]
+        # One standing request answers both the approval and what the journal says of it.
+        assert transport.status_requests == [CLUB]
         assert [(row["event"], row["chat_id"]) for row in await _rows(queue_db)] == [
             ("requested", _mark(CLUB)), ("joined", _mark(CLUB)),
         ]
@@ -222,13 +231,14 @@ async def test_a_restricted_requester_is_joined_restricted_and_read(queue_db):
     queue: CollectionQueue | None = None
     try:
         channel = await _requested(queue_db)
-        collector = _Collector(_Transport(_banned()))
+        transport = _Transport(_banned())
+        collector = _Collector(transport)
         queue = _make_queue(collector, queue_db)
 
         task = await _pass(queue, channel, queue_db)
 
         assert task.status == "completed"
-        assert collector.calls == [CLUB]
+        assert (collector.calls, transport.status_requests) == ([CLUB], [CLUB])
         assert [row["event"] for row in await _rows(queue_db)] == ["requested", "joined", "restricted"]
     finally:
         if queue is not None:
@@ -236,22 +246,25 @@ async def test_a_restricted_requester_is_joined_restricted_and_read(queue_db):
 
 
 @pytest.mark.anyio
-async def test_a_check_that_could_not_run_defers_the_task_with_its_reason(queue_db):
-    """The requester's account is busy or flooded: the chat is neither read by another
-    account nor failed — the pass waits, and the task row says why."""
+@pytest.mark.parametrize("refusal", ["busy", "refused"], ids=["account-busy", "telegram-refused"])
+async def test_a_check_that_could_not_run_defers_the_task_with_its_reason(queue_db, refusal):
+    """The requester's account is busy, or Telegram refused the request: the chat is
+    neither read by another account nor failed — the pass waits, and the task row says why."""
     queue: CollectionQueue | None = None
     try:
         channel = await _requested(queue_db)
-        transport = _Transport()
+        transport = _Transport(RuntimeError("rpc refused")) if refusal == "refused" else _Transport()
         collector = _Collector(transport)
-        collector._pool.get_native_client_by_phone = AsyncMock(return_value=None)
+        if refusal == "busy":
+            collector._pool.get_native_client_by_phone = AsyncMock(return_value=None)
         queue = _make_queue(collector, queue_db)
 
         task = await _pass(queue, channel, queue_db)
 
         assert (task.status, task.error) == ("pending", None)
         assert task.run_after is not None
-        assert "client unavailable" in (task.note or "")
+        expected = "client unavailable" if refusal == "busy" else "rpc refused"
+        assert expected in (task.note or "")
         assert collector.calls == []
         assert [row["event"] for row in await _rows(queue_db)] == ["requested"]
     finally:

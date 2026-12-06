@@ -7,7 +7,6 @@ import io
 import json
 import sys
 import time
-from collections.abc import Callable
 
 import typer
 from telethon_floodgate import (
@@ -518,53 +517,14 @@ async def messages_wait_incoming_impl(
                 )
             target_chat_id = marked_peer_id(entity)
 
-        queue: asyncio.Queue = asyncio.Queue()
-        detach = None
-        cleanup: Callable[[], None] | None = None
-        if pool.relay is not None:
-            connection = pool.relay
-            active = True
-            settle_sec = max(settle_ms, 0) / 1000.0
-
-            def _on_push(message: dict) -> None:
-                if not active or message.get("push") != incoming_wait.PUSH_KIND:
-                    return
-                queue.put_nowait({k: v for k, v in message.items() if k != "push"})
-
-            connection.on_push(_on_push)
-
-            async def _subscribe() -> None:
-                try:
-                    await connection.call(
-                        "wait.messages",
-                        phone=phone,
-                        chat_id=target_chat_id,
-                        # An owner on the burst contract (#1981) follows the two
-                        # deadlines; timeout_sec is the one fixed window an
-                        # older owner still understands.
-                        first_wait_sec=timeout,
-                        settle_sec=settle_sec,
-                        timeout_sec=timeout + settle_sec + incoming_wait.RELAY_GRACE_SEC,
-                    )
-                except asyncio.CancelledError:
-                    raise
-                except BaseException as exc:  # noqa: BLE001 - delivered through the queue
-                    if active:
-                        queue.put_nowait(exc)
-
-            op_task = asyncio.create_task(_subscribe())
-
-            def _stop_subscription() -> None:
-                nonlocal active
-                active = False
-                op_task.cancel()
-
-            cleanup = _stop_subscription
-        else:
-            detach = incoming_wait.attach_local_listener(
-                getattr(client, "raw_client", client), phone, target_chat_id, queue
-            )
-        try:
+        # One subscription on whichever process owns the connection (#1871): through a
+        # live relay the owner pushes the matches, otherwise a handler on this pool's own.
+        settle_sec = max(settle_ms, 0) / 1000.0
+        async with incoming_wait.chat_events(
+            pool, phone=phone, chat_id=target_chat_id,
+            first_wait_sec=timeout, settle_sec=settle_sec,
+            client=getattr(client, "raw_client", client),
+        ) as queue:
             try:
                 burst = await incoming_wait.wait_burst(queue, timeout=timeout, settle_ms=settle_ms)
             except incoming_wait.WaitTimeoutError:
@@ -582,11 +542,6 @@ async def messages_wait_incoming_impl(
                 cli_error(f"messages wait failed: {error_text(exc)}")
             except (RelayError, ConnectionError, OSError) as exc:
                 cli_error(f"messages wait failed: the session owner went away: {error_text(exc)}")
-        finally:
-            if cleanup is not None:
-                cleanup()
-            if detach is not None:
-                detach()
         if json_output:
             print(json.dumps(burst.to_json(), ensure_ascii=False, indent=2))
         else:

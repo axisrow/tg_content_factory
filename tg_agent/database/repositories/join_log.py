@@ -21,6 +21,11 @@ if TYPE_CHECKING:
 #: The events that reached Telegram — what the join limit counts.
 JOIN_EVENTS = ("joined", "requested")
 
+#: The events of a pair whose account is in the chat, or was last seen in it — what
+#: ``dialogs join-status --refresh`` re-checks (#2154). A request that still waits and
+#: an account that is out are not members.
+MEMBER_EVENTS = ("joined", "clean", "challenge", "restricted")
+
 
 class JoinLogRepository:
     """Record join events; answer what an account joined and when."""
@@ -69,20 +74,44 @@ class JoinLogRepository:
         )
         return [dict(row) for row in await cur.fetchall()]
 
-    async def latest_per_chat(self, *, phone: str | None = None, limit: int = 200) -> list[dict]:
+    async def latest_per_chat(
+        self, *, phone: str | None = None, limit: int = 200, events: tuple[str, ...] | None = None
+    ) -> list[dict]:
         """The latest row of each (account, chat) pair, newest first: the pairs' statuses.
+        ``events`` keeps only the pairs whose status is one of them.
 
         A row that names no chat (a request by an invite link) is a pair of its own:
         its key is the row id behind a text prefix, which no chat id can equal.
         """
+        where = ""
+        args: tuple = (phone, phone)
+        if events:
+            where = f" AND j.event IN ({', '.join('?' for _ in events)})"
+            args += tuple(events)
         cur = await self._db.execute(
             "SELECT j.* FROM join_log j JOIN ("
             " SELECT phone, COALESCE(chat_id, 'row:' || id) AS chat, MAX(id) AS id FROM join_log"
             " WHERE (? IS NULL OR phone = ?) GROUP BY phone, chat"
-            ") last ON last.id = j.id ORDER BY j.at DESC, j.id DESC LIMIT ?",
-            (phone, phone, limit),
+            f") last ON last.id = j.id{where} ORDER BY j.at DESC, j.id DESC LIMIT ?",
+            (*args, limit),
         )
         return [dict(row) for row in await cur.fetchall()]
+
+    async def latest_request(self, chat_id: int) -> dict | None:
+        """The newest pair whose status is still a ``requested`` join of the chat (a marked
+        ``-100…`` id) — the request the collection queue waits for (#2154) — or ``None``.
+
+        ponytail: the newest waiting pair alone — one account asks for a chat at a time;
+        answer every waiting pair when two accounts request one chat.
+        """
+        cur = await self._db.execute(
+            "SELECT j.* FROM join_log j JOIN ("
+            " SELECT phone, MAX(id) AS id FROM join_log WHERE chat_id = ? GROUP BY phone"
+            ") last ON last.id = j.id WHERE j.event = 'requested' ORDER BY j.id DESC LIMIT 1",
+            (chat_id,),
+        )
+        row = await cur.fetchone()
+        return dict(row) if row is not None else None
 
     async def describe(self, rows: list[dict]) -> None:
         """Name the chats of :meth:`latest_per_chat` rows in place: ``username``, ``title``.

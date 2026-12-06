@@ -370,18 +370,21 @@ class ChannelBundle(_ChannelOps, _CollectionTaskCreateOps, _CollectionTaskReadOp
 
     Сводит вместе репозитории `channels`, `channel_stats` и `tasks`, чтобы
     операции над каналом (CRUD, метаданные, фильтрация) и связанный с ним сбор
-    (создание/обновление collection-задач) жили за одним интерфейсом.
+    (создание/обновление collection-задач) жили за одним интерфейсом. Журнал
+    вступлений `join_log` (#2154) — четвёртый: очередь сбора ждёт заявку на
+    вступление, пока её не одобрят, и читает его перед каждым проходом.
     """
 
     channels: ChannelsRepository
     channel_stats: ChannelStatsRepository
     tasks: CollectionTasksRepository
+    join_log: JoinLogRepository
 
     @classmethod
     def from_database(cls, db: "Database") -> "ChannelBundle":
         """Собрать бандл из репозиториев каналов/статистики/задач общего `Database`."""
         repos = db.repos
-        return cls(repos.channels, repos.channel_stats, repos.tasks)
+        return cls(repos.channels, repos.channel_stats, repos.tasks, repos.join_log)
 
     async def add_channel(self, channel: Channel) -> int:
         """Добавить канал; возвращает его pk (первичный ключ БД)."""

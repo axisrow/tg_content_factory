@@ -353,16 +353,40 @@ search-query list | get | add | edit | delete | toggle | run | stats
   `dialogs.join`, the `join_channel` tools — goes through one funnel. At most
   **2 joins in 24 h** per account: the third is refused before any Telegram
   request (exit **1**, stderr names `--force`); a gate-deferred call does not
-  count. `Join request sent …` (exit **0**) is not a join yet.
-  `dialogs join-status [--phone P] [--format table|json]` reads the journal —
-  the latest event of each account × chat pair; local store, no Telegram calls.
+  count. `Join request sent …` (exit **0**) is not a join yet; the collection
+  daemon follows the request — a pass over a chat whose request waits asks the
+  requester's standing first and waits (5 min) until an admin approves it.
+- **The check after a join (#2154):** `dialogs join` then watches the chat for
+  `--watch` seconds (default 50, `0` = off) and asks for the account's standing
+  there (one `channels.getParticipant`). The **last line is the verdict**, its
+  first word the journal event of the pair: `clean — no challenge in 50 s;
+  member` (no anti-bot message, a member), `challenge from @bot after N s —
+  needs a human check; member` (a bot's message addressed to this account — a
+  mention — or with inline buttons; other bots' chatter is not a challenge),
+  `restricted — …` (the chat limits the account: it reads, it cannot write),
+  `kicked — the account is already out of the chat`. Exit **1** with the
+  verdict still on stdout: the window could not run, the session owner is too
+  old to tell a bot's message (`tg-agent restart`), the standing was not
+  checked, or the account is already out. Tell the user about a `challenge` or
+  `restricted` line — the button is theirs to press; the tool never presses it.
+  The check runs on `dialogs join` alone: the queued `dialogs.join` and the
+  `join_channel` tools join without it, and `dialogs join-status --refresh`
+  re-checks those pairs later.
+  `dialogs join-status [--phone P] [--limit N] [--format table|json]` reads the
+  journal — the latest event of each account × chat pair (`requested`,
+  `joined`, `clean` = member, `challenge`, `restricted`, `kicked` = not a
+  member); local store, no Telegram calls. `--refresh` re-checks every chat an
+  account is in (one request per chat), journals what changed and prints the
+  table; a pair it could not check (its account is not connected) goes to
+  stderr and the exit code is **1**.
 - **An acknowledged join with a record the database refused (#2173):** when the
   journal row or the dialog cache clear is not saved, `dialogs join` keeps its
   own line on stdout (`Joined/subscribed …` / `Join request sent …` — the join
-  happened), names what was not kept on stderr and exits **1**. A journal row
-  that was not written is not counted by the join limit and is not in
-  `dialogs join-status`: never send a second join to recover the record. The
-  queued `dialogs.join` ends `succeeded` with the reason as `detail=`.
+  happened), names what was not kept on stderr and exits **1** before the
+  post-join check runs. A journal row that was not written is not counted by
+  the join limit and is not in `dialogs join-status`: never send a second join
+  to recover the record. The queued `dialogs.join` ends `succeeded` with the
+  reason as `detail=`.
 - `search-query add|edit --exclude-patterns` (one per line, `\n`): a pattern is
   a literal, case-insensitive substring, and it means the same for
   `search-query run`, the daily stats and the notifications (#2047) —
@@ -604,7 +628,7 @@ search-query list | get | add | edit | delete | toggle | run | stats
 ```
 dialogs list | refresh | resolve | topics
 dialogs sent-list
-dialogs join-status
+dialogs join-status [--refresh]
 dialogs read | export-history | send | forward | edit-message | edit-message-media | delete-message | react | pin-message | unpin-message
 dialogs draft-save | draft-list
 dialogs download-media | transcribe | mark-read | archive | unarchive
