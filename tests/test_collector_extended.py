@@ -284,6 +284,35 @@ async def test_seeded_ledger_replays_backlog_for_retry(collector, mock_db):
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("boundary", [None, datetime(2026, 12, 1, tzinfo=timezone.utc)])
+async def test_rescan_stops_at_the_channel_boundary(collector, mock_db, boundary):
+    """#2159: the rescan re-presents a channel's last 24 hours — but nothing
+    posted before the moment its initial collection began. That part is the
+    archive the first run read silently: no ledger row covers it, and a rescan
+    that looked past the boundary sent it to the bot. A channel without a
+    boundary keeps its whole window."""
+    notifier = AsyncMock()
+    collector._notifier = notifier
+    sq = cast("Any", SearchQuery)(id=1, query="hit", is_regex=False, is_fts=False)
+    mock_db.get_notification_queries.return_value = [sq]
+    mock_db.repos.notified_messages = _LedgerStore(seeded_channels={1})
+    mock_db.get_channels = AsyncMock(return_value=[Channel(channel_id=1, archive_until=boundary)])
+    at = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    backlog = [
+        Message(channel_id=1, message_id=3, text="old hit", date=at + timedelta(seconds=1)),
+        Message(channel_id=1, message_id=2, text="old hit", date=at),
+        Message(channel_id=1, message_id=1, text="old hit", date=at - timedelta(seconds=1)),
+    ]
+    mock_db.repos.messages.get_recent_for_channels = AsyncMock(return_value=backlog)
+    fresh = [Message(channel_id=1, message_id=50, text="fresh hit", date=at, channel_username="c")]
+
+    await collector._check_notification_queries(fresh)
+
+    assert notifier.notify.await_count == 1
+    assert f"matched {4 if boundary is None else 3} times" in notifier.notify.call_args[0][0]
+
+
+@pytest.mark.anyio
 async def test_fts_query_matches_logic():
     from tg_agent.services.notification_matcher import _fts_query_matches
 
