@@ -135,10 +135,18 @@ filter analyze | apply | reset | precheck | suspects | toggle | flag | purge | p
   continue: a rerun continues from the saved place, except a `--full` one, which
   reads from the top — so a `--full` run that saved something is continued without
   the flag. On the daemon's queue the task stays `pending` with `run_after` and a
-  note naming the timeout, the saved count and the retry; the same task continues from
-  the saved place, up to three passes, and then ends `failed` with the reason. A
-  `full` task that saved something continues from the saved cursor; one that saved
-  nothing stays `full` and reads from the top.
+  note naming the timeout, the count that pass saved and the retry; the same task
+  continues from the saved place, up to three passes, and then ends `failed` with
+  the reason. A `full` task that saved something continues from the saved cursor;
+  one that saved nothing stays `full` and reads from the top.
+  A task's `messages_collected` is what all its passes saved together, through
+  every deferral alike (the idle timeout, a flood wait, the gate): the next pass
+  adds to it, and `--wait` prints that sum. When the task ends `completed` or
+  `failed`, its `run_after` and the deferral note are cleared — a finished task
+  continues nowhere; a cancelled task keeps them (#2017).
+  A `--full` task a flood wait or the gate cuts short still reads from the top
+  (#2055), so its last pass counts for the whole task. A task whose worker died
+  inside a pass starts its count over at the next start.
 - `channel stats` — queue stats collection: one channel by identifier; `--all` refreshes
   channels whose stats are missing **or older than** `stats_all_skip_fresh_hours` (24h),
   oldest first, capped per run at `stats_all_max_channels_per_run` (10; `--max-channels N`

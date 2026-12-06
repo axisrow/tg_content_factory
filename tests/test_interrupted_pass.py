@@ -2,7 +2,9 @@
 
 Two task surfaces, one rule (#2015, #2062): what was read is saved, the task
 says why it stopped and when it continues, and it continues from the saved
-place. Real collection queue, collector, stats handler and SQLite throughout;
+place. The task's count is what all its passes saved together (#2017): a
+deferral keeps it, the next pass adds to it, and a finished task carries no
+deferral. Real collection queue, collector, stats handler and SQLite throughout;
 Telegram's answers are substituted, nothing here reaches the network.
 """
 
@@ -39,7 +41,15 @@ from tg_agent.collection_queue import GATE_RATE_LIMIT_RETRY_BUFFER_SEC, Collecti
 from tg_agent.config import SchedulerConfig
 from tg_agent.database import Database
 from tg_agent.database.bundles import ChannelBundle
-from tg_agent.models import Channel, ChannelStats, CollectionTask, CollectionTaskStatus, StatsAllTaskPayload
+from tg_agent.models import (
+    Channel,
+    ChannelStats,
+    CollectionTask,
+    CollectionTaskStatus,
+    JobSource,
+    StatsAllTaskPayload,
+)
+from tg_agent.services.jobs_read_model import JobsReadModel
 from tg_agent.services.task_handlers.base import TaskHandlerContext
 from tg_agent.services.task_handlers.stats import StatsTaskHandler
 from tg_agent.telegram.collector import Collector
@@ -307,8 +317,10 @@ async def test_stream_idle_gives_up_after_the_retry_budget(tmp_path, monkeypatch
 
         assert task.status == CollectionTaskStatus.FAILED
         assert requests == [0, 5, 10]  # every pass resumed where the last one saved
-        # The reason names the timeout; the count is the last pass's own (2017
-        # owns the sum across deferrals), everything the three saved is stored.
+        # The reason names the timeout and the last pass's own count; the count
+        # on the row is what all three passes saved (#2017), and it is stored.
+        assert task.messages_collected == 15
+        assert task.run_after is None
         assert task.error is not None
         assert "Stream idle timeout" in task.error
         assert "5 message(s) saved by this pass" in task.error
@@ -346,6 +358,317 @@ async def test_blocked_stream_idle_waits_for_the_window(tmp_path):
         assert task.run_after is not None
         assert task.run_after >= before + timedelta(seconds=290)
         assert "GetHistoryRequest" in (task.note or "")
+    finally:
+        if queue is not None:
+            await queue.shutdown()
+        await db.close()
+
+
+# === the task's count is what all its passes saved (#2017) ===
+
+
+class _CutByLimit:
+    """Yields ``messages``, then refuses the next page — a pass a limit cuts short."""
+
+    def __init__(self, messages: list, refusal: Exception) -> None:
+        self._messages = iter(messages)
+        self._refusal = refusal
+
+    def __aiter__(self) -> _CutByLimit:
+        return self
+
+    async def __anext__(self):
+        message = next(self._messages, None)
+        if message is None:
+            raise self._refusal
+        return message
+
+
+def _short_limit_waits(monkeypatch) -> None:
+    """A pass the gate refused is continued at once, like an idle one."""
+    monkeypatch.setattr(CollectionQueue, "RETRY_PASS_DELAY_SEC", 0.0)
+    monkeypatch.setattr("tg_agent.collection_queue.GATE_RATE_LIMIT_RETRY_BUFFER_SEC", 0.0)
+
+
+def _gate_refusal() -> TelegramRateLimitedError:
+    """The project's own gate refusing a history page — a limit, never Telegram's."""
+    return TelegramRateLimitedError(_ACCOUNT, "history", 0.3)
+
+
+def _cut_by_gate(messages: list) -> _CutByLimit:
+    """The gate refuses the page after ``messages``."""
+    return _CutByLimit(messages, _gate_refusal())
+
+
+@pytest.mark.anyio
+async def test_task_count_is_the_sum_of_its_passes(tmp_path, monkeypatch, capsys):
+    """What the task saved is what all its passes saved.
+
+    The owner's live run: a channel of 127 messages, the first pass saved 100
+    and the stream went silent, the retry read the other 27. While the task
+    waits, the row keeps the 100 and says why it waits. Once it ends, its count
+    is 127, the past deferral is closed, and every report reads that one row."""
+    monkeypatch.setattr(CollectionQueue, "RETRY_PASS_DELAY_SEC", 0.3)
+    db = Database(str(tmp_path / "queue.db"))
+    await db.initialize()
+    queue: CollectionQueue | None = None
+    try:
+        stored = await _seed_channel(db, -100207)
+
+        def _answer(min_id: int) -> AsyncIterator:
+            return _SilentAfterStream(_posts(1, 100)) if min_id == 0 else AsyncIterMessages(_posts(101, 127))
+
+        collector, _pool, requests = _stalling_collector(db, _answer)
+        queue = CollectionQueue(collector, db)
+        task_id = await queue.enqueue(stored, force=True)
+        assert task_id is not None
+
+        waiting = await _wait_task(db, task_id, settled=True)
+
+        assert requests == [0]
+        assert waiting.status == CollectionTaskStatus.PENDING
+        assert waiting.messages_collected == 100
+        assert "сохранено 100 сообщ." in (waiting.note or "")
+
+        task = await _wait_task(db, task_id, settled=False)
+
+        assert requests == [0, 100]
+        assert task.status == CollectionTaskStatus.COMPLETED
+        assert task.messages_collected == 127
+        assert task.run_after is None  # a finished task continues nowhere
+        assert task.note is None  # and its past deferral is not a live one
+        stored_ids = await _stored_message_ids(db, -100207)
+        assert stored_ids == list(range(1, 128))
+        assert task.messages_collected == len(stored_ids)  # the count is the store, not a pass
+        refreshed = await db.get_channel_by_channel_id(-100207)
+        assert refreshed is not None
+        assert refreshed.last_collected_id == 127
+
+        # `channel collect --wait` and the jobs read model say what the row says.
+        from tg_agent.cli.commands.channel import _wait_for_task
+
+        await _wait_for_task(db, task_id)
+        assert capsys.readouterr().out == "Собрано 127 сообщений.\n"
+        jobs = await JobsReadModel(db).list_jobs(sources=[JobSource.COLLECTION_TASK])
+        assert [(job.result_summary, job.run_after, job.note) for job in jobs] == [("127", None, None)]
+    finally:
+        if queue is not None:
+            await queue.shutdown()
+        await db.close()
+
+
+@pytest.mark.anyio
+async def test_limit_cut_pass_leaves_its_count_to_the_continuation(tmp_path, monkeypatch):
+    """The issue's own run: 500 saved, then the gate refuses the next page. The
+    same task reads the remaining 10 — and says 510, not the last 10."""
+    _short_limit_waits(monkeypatch)
+    db = Database(str(tmp_path / "queue.db"))
+    await db.initialize()
+    queue: CollectionQueue | None = None
+    try:
+        stored = await _seed_channel(db, -100208)
+
+        def _answer(min_id: int) -> AsyncIterator:
+            if min_id == 0:
+                return _cut_by_gate(_posts(1, 500))
+            return AsyncIterMessages(_posts(501, 510))
+
+        collector, _pool, requests = _stalling_collector(db, _answer)
+        queue = CollectionQueue(collector, db)
+        task_id = await queue.enqueue(stored, force=True)
+        assert task_id is not None
+
+        waiting = await _wait_task(db, task_id, settled=True)
+
+        assert waiting.status == CollectionTaskStatus.PENDING
+        assert waiting.messages_collected == 500  # the deferral keeps what the pass saved
+        assert "rate-limited" in (waiting.note or "")
+
+        task = await _wait_task(db, task_id, settled=False)
+
+        assert requests == [0, 500]
+        assert task.status == CollectionTaskStatus.COMPLETED
+        assert task.messages_collected == 510
+        assert task.run_after is None
+        assert task.note is None
+        assert await _stored_message_ids(db, -100208) == list(range(1, 511))
+    finally:
+        if queue is not None:
+            await queue.shutdown()
+        await db.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("second_cut", [_SilentAfterStream, _cut_by_gate], ids=["timeout", "limit"])
+async def test_count_carries_over_a_second_cut(tmp_path, monkeypatch, second_cut):
+    """Every deferral carries the count. Cut by the timeout after 100, then — by
+    the timeout again or by the gate — after 20 more; the third pass reads the
+    last 7, and the task says 127, not what the last pass alone saved."""
+    _short_limit_waits(monkeypatch)
+    db = Database(str(tmp_path / "queue.db"))
+    await db.initialize()
+    queue: CollectionQueue | None = None
+    try:
+        stored = await _seed_channel(db, -100209)
+
+        def _answer(min_id: int) -> AsyncIterator:
+            if min_id == 0:
+                return _SilentAfterStream(_posts(1, 100))
+            if min_id == 100:
+                return second_cut(_posts(101, 120))
+            return AsyncIterMessages(_posts(121, 127))
+
+        collector, _pool, requests = _stalling_collector(db, _answer)
+        queue = CollectionQueue(collector, db)
+        task_id = await queue.enqueue(stored, force=True)
+        assert task_id is not None
+
+        task = await _wait_task(db, task_id, settled=False)
+
+        assert requests == [0, 100, 120]
+        assert task.status == CollectionTaskStatus.COMPLETED
+        assert task.messages_collected == 127
+        assert task.run_after is None
+        assert task.note is None
+        assert await _stored_message_ids(db, -100209) == list(range(1, 128))
+    finally:
+        if queue is not None:
+            await queue.shutdown()
+        await db.close()
+
+
+@pytest.mark.anyio
+async def test_full_task_cut_by_a_limit_counts_once(tmp_path, monkeypatch):
+    """A ``full`` task a limit cuts short reads from the top again (#2055): the
+    second pass counts the first 100 a second time, so it stands for the whole
+    task — 127, not 100 on top of 127."""
+    _short_limit_waits(monkeypatch)
+    db = Database(str(tmp_path / "queue.db"))
+    await db.initialize()
+    queue: CollectionQueue | None = None
+    try:
+        stored = await _seed_channel(db, -100210)
+
+        def _answer(min_id: int) -> AsyncIterator:
+            if len(requests) == 1:
+                return _cut_by_gate(_posts(1, 100))
+            return AsyncIterMessages(_posts(1, 127))
+
+        collector, _pool, requests = _stalling_collector(db, _answer)
+        queue = CollectionQueue(collector, db)
+        task_id = await queue.enqueue(stored, force=True, full=True)
+        assert task_id is not None
+
+        task = await _wait_task(db, task_id, settled=False)
+
+        assert requests == [0, 0]
+        assert task.status == CollectionTaskStatus.COMPLETED
+        assert task.messages_collected == 127
+        assert await _stored_message_ids(db, -100210) == list(range(1, 128))
+    finally:
+        if queue is not None:
+            await queue.shutdown()
+        await db.close()
+
+
+@pytest.mark.anyio
+async def test_count_survives_a_restart_between_passes(tmp_path, monkeypatch):
+    """The count lives on the task row, not in the queue: a worker that starts
+    while the task waits adds its pass to what the one before it saved."""
+    monkeypatch.setattr(CollectionQueue, "RETRY_PASS_DELAY_SEC", 0.3)
+    db = Database(str(tmp_path / "queue.db"))
+    await db.initialize()
+    first: CollectionQueue | None = None
+    second: CollectionQueue | None = None
+    try:
+        stored = await _seed_channel(db, -100211)
+
+        def _answer(min_id: int) -> AsyncIterator:
+            return _SilentAfterStream(_posts(1, 100)) if min_id == 0 else AsyncIterMessages(_posts(101, 127))
+
+        collector, _pool, _requests = _stalling_collector(db, _answer)
+        first = CollectionQueue(collector, db)
+        task_id = await first.enqueue(stored, force=True)
+        assert task_id is not None
+        waiting = await _wait_task(db, task_id, settled=True)
+        assert waiting.messages_collected == 100
+        await first.shutdown()
+        first = None
+
+        collector, _pool, _requests = _stalling_collector(db, _answer)
+        second = CollectionQueue(collector, db)
+        await second.requeue_startup_tasks()
+
+        task = await _wait_task(db, task_id, settled=False)
+
+        assert task.status == CollectionTaskStatus.COMPLETED
+        assert task.messages_collected == 127
+        assert task.run_after is None
+        assert task.note is None
+        assert await _stored_message_ids(db, -100211) == list(range(1, 128))
+    finally:
+        for queue in (first, second):
+            if queue is not None:
+                await queue.shutdown()
+        await db.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("entry", ["repository", "bundle", "facade"])
+async def test_a_deferral_keeps_the_count_it_is_not_given(db, entry):
+    """Whichever layer defers a task, the count stays unless the caller gives one.
+
+    The queue goes through the bundle, the in-process CLI through the facade,
+    the draft-alert retry through the repository: none of them resets a task's
+    count by leaving the argument out."""
+    entries = {
+        "repository": db.repos.tasks,
+        "bundle": ChannelBundle.from_database(db),
+        "facade": db,
+    }
+    task_id = await db.repos.tasks.create_collection_task(-100212, "Deferred")
+    await db.repos.tasks.update_collection_task_progress(task_id, 100)
+
+    await entries[entry].reschedule_collection_task(task_id, run_after=datetime.now(timezone.utc))
+
+    task = await db.get_collection_task(task_id)
+    assert task is not None
+    assert task.status == CollectionTaskStatus.PENDING
+    assert task.messages_collected == 100
+
+
+@pytest.mark.anyio
+async def test_a_pass_the_worker_died_inside_is_counted_once(tmp_path):
+    """What a dead worker left behind is no base for the next pass.
+
+    The worker died after one flush of a first pass: 500 messages are stored,
+    but the channel's cursor moves only when a pass ends, so the next pass
+    reads them again. The task says 527 — not 500 on top of its own 527."""
+    db = Database(str(tmp_path / "queue.db"))
+    await db.initialize()
+    queue: CollectionQueue | None = None
+    try:
+        await _seed_channel(db, -100213)
+        task_id = await db.create_collection_task(-100213, "Interrupted")
+        await db.update_collection_task(task_id, CollectionTaskStatus.RUNNING)
+        await db.update_collection_task_progress(task_id, 500)  # what the dead pass flushed
+
+        # The worker starts: the orphaned task goes back to the queue.
+        assert await db.repos.tasks.reset_orphaned_running_tasks() == 1
+        orphan = await db.get_collection_task(task_id)
+        assert orphan is not None
+        assert orphan.status == CollectionTaskStatus.PENDING
+
+        collector, _pool, requests = _stalling_collector(db, lambda min_id: AsyncIterMessages(_posts(1, 527)))
+        queue = CollectionQueue(collector, db)
+        await queue.requeue_startup_tasks()
+
+        task = await _wait_task(db, task_id, settled=False)
+
+        assert requests == [0]  # from where the dead pass started: it reads the same 500 again
+        assert task.status == CollectionTaskStatus.COMPLETED
+        assert task.messages_collected == 527
+        assert await _stored_message_ids(db, -100213) == list(range(1, 528))
     finally:
         if queue is not None:
             await queue.shutdown()

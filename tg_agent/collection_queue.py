@@ -595,20 +595,24 @@ class CollectionQueue:
             self._active_task_ids[task_id] = cancel_event
             failure = CollectionFailureOutcome()
             should_stop_workers = False
+            # What the earlier passes of this task saved; every count this pass
+            # writes is theirs plus its own (#2017).
+            saved_before = 0
             try:
+                saved_before = await self._saved_before(task_id, full)
                 await self._channels.update_collection_task(task_id, CollectionTaskStatus.RUNNING)
                 collect_kwargs = self._build_collect_kwargs(
-                    task_id, full=full, force=force, cancel_event=cancel_event,
+                    task_id, full=full, force=force, cancel_event=cancel_event, saved_before=saved_before,
                 )
                 count = await self._collector.collect_single_channel(channel, **collect_kwargs)
                 await self._handle_collection_completion(
-                    task_id, channel, count, cancel_event=cancel_event, force=force,
+                    task_id, channel, count, cancel_event=cancel_event, force=force, saved_before=saved_before,
                 )
                 self._retried_tasks.discard(task_id)
                 self._retry_pass.pop(task_id, None)
             except Exception as exc:
                 failure = await self._handle_collection_exception(
-                    exc, task_id=task_id, channel=channel, force=force, full=full
+                    exc, task_id=task_id, channel=channel, force=force, full=full, saved_before=saved_before,
                 )
             finally:
                 self._active_task_ids.pop(task_id, None)
@@ -632,15 +636,28 @@ class CollectionQueue:
             return  # ponytail: прогресс-строка косметическая — не роняем воркер
         logger.info("Collection queue progress: %d task(s) left to collect", left)
 
+    async def _saved_before(self, task_id: int, full: bool) -> int:
+        """What the earlier passes of a task saved; the next pass adds to it (#2017).
+
+        A deferral leaves the count on the row, so the row is where it is read
+        back — the same after a restart. A ``full`` pass reads from the top and
+        counts that part again: it stands for the whole task and adds to nothing.
+        """
+        if full:
+            return 0
+        task = await self._channels.get_collection_task(task_id)
+        return int(task.messages_collected or 0) if task is not None else 0
+
     def _build_collect_kwargs(
-        self, task_id: int, *, full: bool, force: bool, cancel_event: asyncio.Event,
+        self, task_id: int, *, full: bool, force: bool, cancel_event: asyncio.Event, saved_before: int = 0,
     ) -> dict:
         """Build the kwargs for ``collect_single_channel``, including a progress
         callback bound to ``task_id`` and a ``cancel_event`` only when the
         collector's signature accepts one. Split out of ``_run_single_worker`` (#922).
+        The callback writes the task's count: ``saved_before`` plus this pass's.
         """
         async def _progress(count: int) -> None:
-            await self._channels.update_collection_task_progress(task_id, count)
+            await self._channels.update_collection_task_progress(task_id, saved_before + count)
 
         collect_kwargs = {
             "full": full,
@@ -742,14 +759,16 @@ class CollectionQueue:
 
     async def _handle_collection_completion(
         self, task_id: int, channel: Channel, count: int, *, cancel_event: asyncio.Event, force: bool,
+        saved_before: int = 0,
     ) -> None:
         """Persist the terminal status of a finished collection.
 
-        Requeues (on shutdown) or cancels when the run was cancelled, else marks
-        it COMPLETED with an optional "skipped" note when the channel became
-        filtered mid-run. Split out of ``_run_single_worker`` (#922). A pass the
-        stream idle timeout cut short never gets here: it is raised to
-        ``_handle_stream_idle``.
+        The task's count is what all its passes saved; a finished task carries
+        no deferral. Requeues (on shutdown) or cancels when the run was
+        cancelled, else marks it COMPLETED with an optional "skipped" note when
+        the channel became filtered mid-run. Split out of ``_run_single_worker``
+        (#922). A pass the stream idle timeout cut short never gets here: it is
+        raised to ``_handle_stream_idle``.
         """
         # The collect run already succeeded here — messages are saved and
         # last_collected_id is advanced. A transient DatabaseBusyError on these
@@ -807,11 +826,13 @@ class CollectionQueue:
                 new_flags = after_flags - before_flags
                 reason = next(iter(new_flags), "low_subscriber_ratio")
                 note = f"Пропущен: {reason}"
+        saved = saved_before + count
         await self._channels.update_collection_task(
             task_id,
             CollectionTaskStatus.COMPLETED,
-            messages_collected=count,
+            messages_collected=saved,
             note=note,
+            close_deferral=True,
         )
         if channel.terminal_code and channel.id is not None:
             # The channel collected fine — the terminal stamp is stale (#1783),
@@ -820,7 +841,7 @@ class CollectionQueue:
         if channel.id is not None:
             self._channel_private_error_counts.pop(channel.id, None)
             self._channel_failed_pass_counts.pop(channel.id, None)  # #1895
-        logger.info("Collected %d messages from channel %d", count, channel.channel_id)
+        logger.info("Collected %d messages from channel %d", saved, channel.channel_id)
 
     async def _defer_collection_task(
         self,
@@ -832,15 +853,16 @@ class CollectionQueue:
         run_after: datetime,
         note: str,
         requeue: bool = True,
-        messages_collected: int = 0,
+        messages_collected: int | None = None,
         payload: dict[str, Any] | None = None,
     ) -> None:
         """Persist a deferral before scheduling its in-memory wakeup.
 
         With no connected clients, leave ownership in the database so the pull
         loop can pick the task up when collection becomes available again.
-        ``payload`` replaces the task's stored one, for a continuation that
-        must not run like the first attempt.
+        The task keeps the count it has: ``messages_collected`` replaces it only
+        when given (#2017). ``payload`` replaces the task's stored one, for a
+        continuation that must not run like the first attempt.
         """
         self._retried_tasks.discard(task_id)
         await self._channels.reschedule_collection_task(
@@ -852,7 +874,7 @@ class CollectionQueue:
             )
 
     async def _handle_collection_exception(
-        self, exc: Exception, *, task_id: int, channel: Channel, force: bool, full: bool
+        self, exc: Exception, *, task_id: int, channel: Channel, force: bool, full: bool, saved_before: int = 0,
     ) -> CollectionFailureOutcome:
         """Handle a failure raised while collecting a single channel.
 
@@ -868,7 +890,7 @@ class CollectionQueue:
         if isinstance(exc, CollectionStreamIdleError):
             # Neither a failed pass nor a finished one: the stream went silent
             # before the end of the history, and the task says so (#2015).
-            return await self._handle_stream_idle(task_id, channel, exc, force=force)
+            return await self._handle_stream_idle(task_id, channel, exc, force=force, saved_before=saved_before)
         if isinstance(exc, AllCollectionClientsFloodedError):
             run_after = exc.next_available_at + timedelta(seconds=5)
             note = (
@@ -1050,6 +1072,7 @@ class CollectionQueue:
 
     async def _handle_stream_idle(
         self, task_id: int, channel: Channel, exc: CollectionStreamIdleError, *, force: bool,
+        saved_before: int = 0,
     ) -> CollectionFailureOutcome:
         """Continue a pass the stream idle timeout cut short (#2015).
 
@@ -1061,13 +1084,16 @@ class CollectionQueue:
         reason. Under a blocked read the retry waits for the guard's window —
         the later of it and the plain retry delay (#2004).
         """
+        # The task's count, in the row now and if the task ends here: what the
+        # earlier passes saved plus this pass (#2017).
+        saved = saved_before + exc.collected
         attempts = self._retry_pass.get(task_id, 0) + 1
         if attempts >= self.RETRY_PASS_MAX_ATTEMPTS:
             self._retry_pass.pop(task_id, None)
             await self._update_task_status_shutdown_safe(
                 task_id,
                 CollectionTaskStatus.FAILED,
-                messages_collected=exc.collected,
+                messages_collected=saved,
                 error=error_text(exc),
                 note=self.STREAM_IDLE_GAVE_UP_NOTE,
             )
@@ -1091,7 +1117,7 @@ class CollectionQueue:
             )
         note = (
             "Отложено: чтение прервано таймаутом простоя, сохранено "
-            f"{exc.collected} сообщ.; продолжение с места остановки в "
+            f"{exc.collected} сообщ. за этот проход; продолжение с места остановки в "
             f"{run_after.astimezone(timezone.utc).isoformat()} "
             f"(попытка {attempts + 1} из {self.RETRY_PASS_MAX_ATTEMPTS})"
         )
@@ -1107,7 +1133,7 @@ class CollectionQueue:
             payload["full"] = False
         await self._defer_collection_task(
             task_id, channel, force=force, full=bool(payload.get("full", False)), run_after=run_after, note=note,
-            messages_collected=exc.collected, payload=payload,
+            messages_collected=saved, payload=payload,
         )
         logger.info(
             "Rescheduled collection task %d for channel %d until %s: the stream went "
@@ -1212,9 +1238,13 @@ class CollectionQueue:
     async def _update_task_status_shutdown_safe(
         self, task_id: int, status: CollectionTaskStatus, **kwargs
     ) -> None:
-        """Update collection task status, suppressing DB errors during shutdown."""
+        """Update collection task status, suppressing DB errors during shutdown.
+
+        The queue ends a task here: the write closes its last deferral too —
+        the retry time and the note are not left on a task that runs no more (#2017).
+        """
         try:
-            await self._channels.update_collection_task(task_id, status, **kwargs)
+            await self._channels.update_collection_task(task_id, status, close_deferral=True, **kwargs)
         except (ValueError, RuntimeError):
             if not self._shutdown_requested:
                 raise
