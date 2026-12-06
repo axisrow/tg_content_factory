@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from datetime import datetime, timedelta, timezone
 from itertools import islice
 from pathlib import Path
@@ -12,13 +13,19 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import typer
+from telethon import TelegramClient, errors, functions, types
 from telethon.errors import FloodWaitError, MessageNotModifiedError
+from telethon.sessions import MemorySession
 from telethon.tl.types import PeerChannel
 from telethon.utils import get_peer_id
 from telethon_floodgate import FloodWaitInfo, HandledFloodWaitError, TelegramRpcDeferredError
 
 from tests.helpers import cli_ns
-from tg_agent.config import AppConfig
+from tg_agent.config import AppConfig, TelegramRuntimeConfig
+from tg_agent.models import Account
+from tg_agent.telegram.backends import TelegramTransportSession
+from tg_agent.telegram.client_pool import ClientPool
+from tg_shared.auth import TelegramAuth
 
 # ---------------------------------------------------------------------------
 # Shared helpers
@@ -102,6 +109,38 @@ def _run_cli(action, pool, db, extra_ns=None):
     ):
         from tg_agent.cli.commands.dialogs import run
         run(ns)
+
+
+def _guarded_pool(db, dispatched, tmp_path):
+    """A real ClientPool on ``db`` with one connected account: a real Telethon
+    client over a fake sender, so the RPC guard binds as in production (#2150).
+
+    The sender answers ``users.getUsers`` with the account itself and reports
+    every username as unoccupied; each request that reaches it is appended to
+    ``dispatched``.
+    """
+    client = TelegramClient(MemorySession(), 1, "offline", flood_sleep_threshold=0)
+
+    def send(request, ordered=False):
+        dispatched.append(request)
+        future = asyncio.get_running_loop().create_future()
+        if isinstance(request, functions.users.GetUsersRequest):
+            future.set_result([types.User(id=999, access_hash=999, first_name="Self", is_self=True)])
+        else:
+            future.set_exception(errors.UsernameNotOccupiedError(request))
+        return future
+
+    client._sender.send = send
+    # Never connected in a test: the pool would otherwise try to reconnect it.
+    client.is_connected = MagicMock(return_value=True)
+    pool = ClientPool(
+        TelegramAuth(0, ""),
+        db,
+        runtime_config=TelegramRuntimeConfig(session_cache_dir=str(tmp_path / "sessions")),
+    )
+    pool.clients[_PHONE] = TelegramTransportSession(client, phone=_PHONE, pool=pool)
+    pool.disconnect_all = AsyncMock()
+    return pool
 
 
 # =========================================================================
@@ -258,6 +297,70 @@ class TestCliCacheStatus:
         out = capsys.readouterr().out
         assert _PHONE in out
         assert "DB entries" in out
+
+
+class TestCliResolve:
+    """`dialogs resolve` on a real pool: the RPC guard is bound as in production."""
+
+    def test_refused_by_a_paused_family_names_the_reason(self, cli_db, tmp_path, capsys):
+        """#2150: `account_family_floods` holds the account's ``default`` family,
+        as it did on the live stand, and `dialogs resolve me` is refused by the
+        local guard. The command says so — the reason, the family, the deadline
+        — and exits 1. It used to answer "Entity 'me' not found."."""
+        asyncio.run(cli_db.add_account(Account(phone=_PHONE, session_string="s", is_primary=True)))
+        asyncio.run(
+            cli_db.repos.accounts.set_family_flood(
+                _PHONE, "default", datetime.now(timezone.utc) + timedelta(minutes=10)
+            )
+        )
+        dispatched = []
+        pool = _guarded_pool(cli_db, dispatched, tmp_path)
+
+        with pytest.raises(typer.Exit) as excinfo:
+            _run_cli("resolve", pool, cli_db, {"identifier": "me"})
+
+        assert excinfo.value.exit_code == 1
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert captured.err.startswith("Resolve refused (family default): ")
+        assert "local throttling by flood_backoff" in captured.err
+        assert "rpc=GetUsersRequest" in captured.err
+        assert "not dispatched" in captured.err
+        assert re.search(r"retry in (59\d|600)s", captured.err)
+        assert "not found" not in captured.err
+        # The curated line names no account.
+        assert _PHONE not in captured.err
+        # The guard held the request: nothing reached the sender.
+        assert dispatched == []
+
+    def test_a_true_miss_stays_not_found(self, cli_db, tmp_path, capsys):
+        """Nothing paused, a name nobody holds: the miss reads as before."""
+        asyncio.run(cli_db.add_account(Account(phone=_PHONE, session_string="s", is_primary=True)))
+        dispatched = []
+        pool = _guarded_pool(cli_db, dispatched, tmp_path)
+
+        with pytest.raises(typer.Exit) as excinfo:
+            _run_cli("resolve", pool, cli_db, {"identifier": "@nobody"})
+
+        assert excinfo.value.exit_code == 1
+        captured = capsys.readouterr()
+        assert "Entity '@nobody' not found." in captured.err
+        assert "refused" not in captured.err
+        assert [type(request).__name__ for request in dispatched] == ["ResolveUsernameRequest"]
+
+    def test_resolves_when_nothing_is_paused(self, cli_db, tmp_path, capsys):
+        """The same pool with no paused family answers: the harness is live, and
+        the fix refuses nothing on its own."""
+        asyncio.run(cli_db.add_account(Account(phone=_PHONE, session_string="s", is_primary=True)))
+        dispatched = []
+        pool = _guarded_pool(cli_db, dispatched, tmp_path)
+
+        _run_cli("resolve", pool, cli_db, {"identifier": "me"})
+
+        out = capsys.readouterr().out
+        assert "Title: Self" in out
+        assert "ID: 999" in out
+        assert [type(request).__name__ for request in dispatched] == ["GetUsersRequest"]
 
 
 class TestCliSend:
