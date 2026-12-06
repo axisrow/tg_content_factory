@@ -5,7 +5,8 @@ that did not move, a count that was not written — the task row says so, and
 `channel collect --wait` exits 1 with the reason (#2149). A busy database is
 waited for instead: the task is deferred and read again from the cursor. A
 flush the database refused mid-stream does not end the reading: once the
-refused batch is stored, the pass reads the tail (#2160). Real collection
+refused batch is stored, the pass reads the tail (#2160). A retry over a
+cursor that did not move counts the posts once (#2170). Real collection
 queue, collector and SQLite throughout; the write failures are SQLite
 triggers, as in the owner's live run; nothing reaches Telegram.
 """
@@ -227,21 +228,40 @@ async def test_a_pass_that_idled_and_could_not_write_reports_the_write(db, monke
 # === a busy database is waited for, not failed ===
 
 
-def _busy_database(monkeypatch, db: Database, *, left: int | None) -> None:
+def _busy_database(monkeypatch, db: Database, *, left: int | None, after: int = 0) -> None:
     """Make the message insert answer ``DatabaseBusyError``: ``left`` times, or
-    always when ``None``. The lock is injected where the repository reports
-    it — a real one is held for SQLite's whole 10 s wait first."""
+    always when ``None`` — once the first ``after`` calls went through. The
+    lock is injected where the repository reports it — a real one is held for
+    SQLite's whole 10 s wait first."""
     real_insert = db.insert_messages_batch
-    state = {"left": left}
+    state = {"left": left, "through": after}
 
     async def _locked_insert(batch):
-        if state["left"] is None or state["left"] > 0:
+        if state["through"] > 0:
+            state["through"] -= 1
+        elif state["left"] is None or state["left"] > 0:
             if state["left"] is not None:
                 state["left"] -= 1
             raise DatabaseBusyError("Database is busy. Retry the request in a few seconds.")
         return await real_insert(batch)
 
     monkeypatch.setattr(db, "insert_messages_batch", _locked_insert)
+
+
+def _busy_cursor(monkeypatch, db: Database, *, moving_to: int) -> None:
+    """Make the cursor write answer ``DatabaseBusyError`` once — the write that
+    moves the cursor to ``moving_to``. Injected where the collector calls the
+    facade, like the message insert's lock."""
+    write = db.update_channel_last_id
+    refused = [moving_to]
+
+    async def _locked_cursor(channel_id: int, last_id: int) -> None:
+        if last_id in refused:
+            refused.remove(last_id)
+            raise DatabaseBusyError("Database is busy. Retry the request in a few seconds.")
+        await write(channel_id, last_id)
+
+    monkeypatch.setattr(db, "update_channel_last_id", _locked_cursor)
 
 
 @pytest.mark.anyio
@@ -370,6 +390,154 @@ async def test_the_row_keeps_what_the_earlier_passes_saved(db, monkeypatch, busy
             assert task.run_after is None
     finally:
         await queue.shutdown()
+
+
+# === a retry over an unmoved cursor counts the posts once (#2170) ===
+
+
+@pytest.mark.anyio
+async def test_a_retry_over_an_unmoved_cursor_counts_the_posts_once(tmp_path, monkeypatch, capsys):
+    """The issue's run, on the queue: the batch is stored and counted, and the
+    cursor write finds the database busy.
+
+    The task is deferred, not failed — and the pass's count is no base for the
+    retry: the cursor stayed where it was, so the same posts are read again.
+    The task ends `completed` with the number it stored, 67 — not 134."""
+    monkeypatch.setattr(CollectionQueue, "RETRY_PASS_DELAY_SEC", 0.3)
+    db = Database(str(tmp_path / "queue.db"))
+    await db.initialize()
+    queue: CollectionQueue | None = None
+    try:
+        stored = await _seed_channel(db, -100468)
+        collector, _pool, requests = _stalling_collector(
+            db, lambda min_id: AsyncIterMessages(_posts(min_id + 1, _POSTS))
+        )
+        _busy_cursor(monkeypatch, db, moving_to=_POSTS)
+        queue = CollectionQueue(collector, db)
+        task_id = await queue.enqueue(stored, force=True)
+        assert task_id is not None
+
+        waiting = await _wait_task(db, task_id, settled=True)
+
+        assert waiting.status == CollectionTaskStatus.PENDING
+        assert waiting.error is None
+        assert waiting.run_after is not None
+        assert "Отложено" in (waiting.note or "")
+        assert f"could not be moved to {_POSTS}" in (waiting.note or "")
+        # The posts are stored and the cursor is not past them: the row keeps
+        # only what the cursor sits past — nothing of this pass.
+        assert waiting.messages_collected == 0
+        assert await _stored_message_ids(db, -100468) == list(range(1, _POSTS + 1))
+        refreshed = await db.get_channel_by_channel_id(-100468)
+        assert refreshed is not None and refreshed.last_collected_id == 0
+
+        task = await _wait_task(db, task_id, settled=False)
+
+        assert task.status == CollectionTaskStatus.COMPLETED
+        assert task.error is None
+        assert task.note is None
+        assert task.run_after is None
+        assert requests == [0, 0]  # the retry started where the deferred pass did
+        assert task.messages_collected == _POSTS
+        assert await _stored_message_ids(db, -100468) == list(range(1, _POSTS + 1))
+
+        # `channel collect --wait` prints the store, not the two reads of it.
+        from tg_agent.cli.commands.channel import _wait_for_task
+
+        await _wait_for_task(db, task_id)
+        assert capsys.readouterr().out == f"Собрано {_POSTS} сообщений.\n"
+    finally:
+        if queue is not None:
+            await queue.shutdown()
+        await db.close()
+
+
+@pytest.mark.anyio
+async def test_a_retry_over_unstored_posts_adds_what_it_stores(tmp_path, monkeypatch):
+    """Only the cursor's own failed write drops a count. A pass whose message
+    write the database refused is counted as before (#2149, #2017): what it
+    did store is past the cursor, so the retry stores the rest and adds it —
+    2 + 4, not 4."""
+    monkeypatch.setattr(CollectionQueue, "RETRY_PASS_DELAY_SEC", 0.3)
+    monkeypatch.setattr("tg_agent.telegram.collector_mixins.stream.MESSAGE_FLUSH_BATCH_SIZE", 2)
+    db = Database(str(tmp_path / "queue.db"))
+    await db.initialize()
+    queue: CollectionQueue | None = None
+    try:
+        stored = await _seed_channel(db, -100469)
+        collector, _pool, requests = _stalling_collector(
+            db, lambda min_id: AsyncIterMessages(_posts(min_id + 1, 6))
+        )
+        _busy_database(monkeypatch, db, left=2, after=1)  # the second batch, then its leftover flush
+        queue = CollectionQueue(collector, db)
+        task_id = await queue.enqueue(stored, force=True)
+        assert task_id is not None
+
+        waiting = await _wait_task(db, task_id, settled=True)
+
+        assert waiting.status == CollectionTaskStatus.PENDING
+        assert waiting.messages_collected == 2  # the stored batch stays the base
+        assert "2 message(s) read by this pass were not stored" in (waiting.note or "")
+        assert requests == [0]
+        assert await _stored_message_ids(db, -100469) == [1, 2]
+
+        task = await _wait_task(db, task_id, settled=False)
+
+        assert task.status == CollectionTaskStatus.COMPLETED
+        assert task.messages_collected == 6
+        assert requests == [0, 2]  # the retry started past what is stored
+        assert await _stored_message_ids(db, -100469) == list(range(1, 7))
+    finally:
+        if queue is not None:
+            await queue.shutdown()
+        await db.close()
+
+
+@pytest.mark.anyio
+async def test_a_cursor_that_did_not_move_drops_only_what_sits_above_it(tmp_path, monkeypatch):
+    """Two rounds in one pass: the database refuses a batch mid-stream and
+    stores it when the stream ends (#2160), the pass reads the tail — and the
+    cursor write of that second round finds it busy.
+
+    The retry reads from where the cursor sits, past the first round's four
+    posts: the row keeps those four and drops the two the tail stored. The task
+    ends with its six — not the tail's two, not two more on top of six."""
+    monkeypatch.setattr(CollectionQueue, "RETRY_PASS_DELAY_SEC", 0.3)
+    monkeypatch.setattr("tg_agent.telegram.collector_mixins.stream.MESSAGE_FLUSH_BATCH_SIZE", 2)
+    db = Database(str(tmp_path / "queue.db"))
+    await db.initialize()
+    queue: CollectionQueue | None = None
+    try:
+        stored = await _seed_channel(db, -100470)
+        collector, _pool, requests = _stalling_collector(
+            db, lambda min_id: AsyncIterMessages(_posts(min_id + 1, 6))
+        )
+        _busy_database(monkeypatch, db, left=1, after=1)
+        _busy_cursor(monkeypatch, db, moving_to=6)
+        queue = CollectionQueue(collector, db)
+        task_id = await queue.enqueue(stored, force=True)
+        assert task_id is not None
+
+        waiting = await _wait_task(db, task_id, settled=True)
+
+        assert waiting.status == CollectionTaskStatus.PENDING
+        assert requests == [0, 4]  # the first round read the tail from where its cursor moved
+        assert "could not be moved to 6" in (waiting.note or "")
+        assert waiting.messages_collected == 4
+        assert await _stored_message_ids(db, -100470) == list(range(1, 7))
+        refreshed = await db.get_channel_by_channel_id(-100470)
+        assert refreshed is not None and refreshed.last_collected_id == 4
+
+        task = await _wait_task(db, task_id, settled=False)
+
+        assert task.status == CollectionTaskStatus.COMPLETED
+        assert task.messages_collected == 6
+        assert requests == [0, 4, 4]  # the retry started where the cursor sits
+        assert await _stored_message_ids(db, -100470) == list(range(1, 7))
+    finally:
+        if queue is not None:
+            await queue.shutdown()
+        await db.close()
 
 
 # === a flush the database refused mid-stream does not end the reading (#2160) ===
