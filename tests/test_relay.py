@@ -599,9 +599,10 @@ async def test_concurrent_requests_are_matched_to_their_callers():
 
     async with running({PHONE: FakeOwnerClient(resolve)}) as (_, connection):
         client = await _client(connection)
-        results = await asyncio.gather(*(
+        # Telethon's stub types a raw call as a list: a single request answers one object.
+        results = cast(list[Any], await asyncio.gather(*(
             client(functions.contacts.ResolveUsernameRequest(username=f"u{index}")) for index in range(1, 21)
-        ))
+        )))
     assert [result.peer.user_id for result in results] == list(range(1, 21))
 
 
@@ -634,7 +635,7 @@ async def test_pool_relay_publishes_a_private_endpoint_and_retracts_it(tmp_path)
         connection = await RelayConnection.open(endpoint)
         try:
             client = await _client(connection)
-            assert (await client(functions.updates.GetStateRequest())).pts == 5
+            assert cast(Any, await client(functions.updates.GetStateRequest())).pts == 5
         finally:
             await connection.close()
     finally:
@@ -743,6 +744,13 @@ async def test_wait_messages_sends_the_watch_fields_only_to_who_asks():
     CLI on an older build reads exactly the first seven keys of the record."""
     owner_client = ListeningOwnerClient()
     pushes: list[dict] = []
+
+    async def _wait_for_pushes(count: int) -> None:
+        # The owner wrote the push; the client's read loop still has to deliver it.
+        async with asyncio.timeout(2):
+            while len(pushes) < count:
+                await asyncio.sleep(0.01)
+
     async with running({PHONE: owner_client}) as (_server, connection):
         connection.on_push(pushes.append)
         for asked, message_id in ((False, 7), (True, 8)):
@@ -752,6 +760,7 @@ async def test_wait_messages_sends_the_watch_fields_only_to_who_asks():
             ))
             handler = await _attached_handler(owner_client, index)
             await handler(_bot_event(-100123, message_id))
+            await _wait_for_pushes(message_id - 6)
             op.cancel()
             await asyncio.gather(op, return_exceptions=True)
 
