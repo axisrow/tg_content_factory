@@ -1215,7 +1215,7 @@ class JoinStatusFormat(str, Enum):
 
 #: The keys of one ``dialogs join-status`` JSON item, in order.
 _JOIN_STATUS_FIELDS = (
-    "at", "phone", "chat_id", "username", "title", "event",
+    "at", "phone", "chat_id", "target", "username", "title", "event",
     "bot_username", "delay_sec", "watched_sec", "message_id", "text",
 )
 
@@ -1356,11 +1356,14 @@ def _print_join_status(rows: list[dict], fmt: str) -> None:
     columns = "{:<20} {:<13} {:<12} {:<10} "
     print(columns.format("Date", "Phone", "Chat", "Status") + "Detail")
     for item in items:
-        # A tracked chat is named by its @username, any other chat by its bare id.
+        # A tracked or cached chat is named by its @username; an untracked one by what the join
+        # was asked by — else its bare id. A request by an invite link has no chat id at all.
         if item["username"]:
             chat = "@" + item["username"]
+        elif item["target"]:
+            chat = item["target"]
         else:
-            chat = str(bare_channel_id(item["chat_id"])) if item["chat_id"] else "?"
+            chat = str(bare_channel_id(item["chat_id"])) if item["chat_id"] else "invite link"
         print(
             columns.format(item["at"][:16].replace("T", " ") + " UTC", item["phone"], chat, item["event"])
             + _join_event_detail(item)

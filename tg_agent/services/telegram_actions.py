@@ -114,8 +114,11 @@ class JoinLimitExceededError(TelegramActionError):
         hours = JOIN_LIMIT_WINDOW.total_seconds() / 3600
         lines = [f"Join limit: account {phone} already made {len(joins)} joins in the last {hours:g} h:"]
         for row in joins:
-            chat = bare_channel_id(row["chat_id"]) if row["chat_id"] is not None else "?"
-            lines.append(f"  {row['at'][:16].replace('T', ' ')} UTC  {row['event']:<9}  chat {chat}")
+            # No chat id: a request by an invite link — what it was asked by is its only name.
+            chat = f"chat {bare_channel_id(row['chat_id'])}" if row["chat_id"] is not None else (
+                row.get("target") or "by invite link"
+            )
+            lines.append(f"  {row['at'][:16].replace('T', ' ')} UTC  {row['event']:<9}  {chat}")
         super().__init__("\n".join(lines))
         self.phone = phone
         self.joins = joins
@@ -1402,11 +1405,9 @@ class TelegramActionService:
     ) -> JoinDialogResult:
         """Join a chat — the one funnel of the CLI, the queue and the agent tool (#2154).
 
-        The limit runs first: an account with two joins in the last 24 h is
-        refused before the pool is asked for a client. A join is journaled
-        when Telegram answers it, so a call a local gate deferred (nothing
-        left this process) spends nothing. ``force`` skips the limit, never
-        the journal.
+        The limit runs first: two joins in the last 24 h refuse the third before the
+        pool is asked for a client. A join is journaled when Telegram answers it, so a
+        gate-deferred call spends nothing. ``force`` skips the limit, never the journal.
         """
         await self._refuse_over_the_limit(phone, force)
         invite_hash = self._extract_invite_hash(target)
@@ -1426,11 +1427,13 @@ class TelegramActionService:
                     join_channel = self._require_explicit_operation(client, "join_channel")
                     await join_channel(entity)
             except InviteRequestSentError:
-                # Telegram took the request; the membership waits for an admin.
+                # Telegram took the request; the membership waits for an admin. By an
+                # invite link the answer names no chat: the row keeps no id until then.
                 status = "requested"
-            await self._invalidate_dialog_cache(acquired_phone)
             result = JoinDialogResult(acquired_phone, str(target), bool(invite_hash), status, chat_id)
+            # The journal first: the cache is a convenience, the row is the limit's memory.
             await self._journal_join(result)
+            await self._invalidate_dialog_cache(acquired_phone)
             return result
 
     async def _refuse_over_the_limit(self, phone: str, force: bool) -> None:
@@ -1449,7 +1452,7 @@ class TelegramActionService:
             return
         try:
             await self._db.repos.join_log.record(
-                phone=result.phone, chat_id=result.chat_id, event=result.status
+                phone=result.phone, chat_id=result.chat_id, target=result.target, event=result.status
             )
         except Exception:
             logger.warning("join_log write failed for the %s join of %s", result.status, result.phone, exc_info=True)
