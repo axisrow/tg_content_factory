@@ -169,7 +169,7 @@ async def test_backfill_archives_dm_bot_saved_and_skips_channels(tmp_path, monke
         assert stats == {"dialogs": 3, "archived": 5, "errors": 0}
         incoming, outgoing = await db.repos.dm_messages.count_by_direction("+111")
         assert (incoming, outgoing) == (2, 3)
-        cur = await db.db.execute("SELECT DISTINCT chat_id FROM dm_messages ORDER BY chat_id")
+        cur = await db.execute("SELECT DISTINCT chat_id FROM dm_messages ORDER BY chat_id")
         assert [row["chat_id"] for row in await cur.fetchall()] == [42, 43, 44]
     finally:
         await db.close()

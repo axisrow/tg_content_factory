@@ -485,6 +485,7 @@ def test_cli_dialogs_archive_history_runs_backfill(cli_db, capsys):
     assert "errors=0" in out
     assert "incomplete" not in out
     assert "incoming=0" in out  # пустой cli_db — счётчики из архива
+    assert fake_backfill.await_args is not None
     assert fake_backfill.await_args.args[2] == "+1234567890"
     assert fake_backfill.await_args.kwargs["chat_ids"] is None
 
@@ -501,6 +502,7 @@ def test_cli_dialogs_archive_history_single_chat(cli_db, capsys):
     ):
         _run(_ns(dialogs_action="archive-history", phone="+1234567890", chat_id="4242"), pool, cli_db)
 
+    assert fake_backfill.await_args is not None
     assert fake_backfill.await_args.kwargs["chat_ids"] == {4242}
 
 
@@ -554,6 +556,7 @@ def test_cli_dialogs_export_history_runs_export(tmp_path, cli_db, capsys):
 
     out = capsys.readouterr().out
     assert "Exported 2 chat(s), skipped 1" in out
+    assert fake_export.await_args is not None
     assert fake_export.await_args.kwargs["chat_identifiers"] == ["100111", "@other"]
     assert fake_export.await_args.kwargs["phone"] == "+1234567890"
     assert fake_export.await_args.kwargs["resume"] is True
