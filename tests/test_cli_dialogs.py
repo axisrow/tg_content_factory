@@ -664,8 +664,9 @@ def _archive_history_behind_the_cli(monkeypatch, *, paused: bool, chat_id: str |
         return await page(cl, api_id=api_id, api_hash=api_hash, peer=peer, min_id=min_id, limit=limit)
 
     monkeypatch.setattr(dm_archive, "read_dialog_history_since", _read)
+    # The snapshot rows carry bare ids, the way the dialog sweep writes them.
     pool = _FakePool(
-        _FakeRawClient(), _FakeSnapshot([_dialog(42), _dialog(-1005, "channel", "КАНАЛ")])
+        _FakeRawClient(), _FakeSnapshot([_dialog(42), _dialog(1234567890, "channel", "КАНАЛ")])
     )
     args = _ns(dialogs_action="archive-history", phone="+111", chat_id=chat_id)
     return args, pool, reads
@@ -732,21 +733,27 @@ def test_cli_dialogs_archive_history_a_requested_personal_dialog_exits_zero(cli_
             "dialog list (a typo, another account's dialog or a deleted dialog); the option takes a user ID.\n",
         ),
         (
-            -1005,
-            "Invalid --chat-id: -1005 — not a personal dialog of +111: it is in the account's dialog "
-            "list as a channel; the option takes a user ID.\n",
+            1234567890,
+            "Invalid --chat-id: 1234567890 — not a personal dialog of +111: it is in the account's "
+            "dialog list as a channel; the option takes a user ID.\n",
+        ),
+        (
+            -1001234567890,
+            "Invalid --chat-id: -1001234567890 — not a personal dialog of +111: it is in the account's "
+            "dialog list as a channel; the option takes a user ID.\n",
         ),
     ],
-    ids=["absent-from-the-dialog-list", "a-channel-of-the-account"],
+    ids=["absent-from-the-dialog-list", "a-channel-of-the-account", "a-channel-asked-for-marked"],
 )
 def test_cli_dialogs_archive_history_a_requested_dialog_that_is_not_personal_fails_the_command(
     cli_db, capsys, caplog, monkeypatch, requested, line
 ):
-    """#2162: `--chat-id` naming a channel the account is in, or an id its dialog
-    list does not hold, read nothing and answered `dialogs=0 … errors=0`, exit 0.
-    Exit 1 — the reason is one line on stderr, no traceback — and no summary:
-    nothing was read, so there is no run to report, and `incomplete` with its
-    rerun advice stays with a run that stopped and continues from its cursors."""
+    """#2162: `--chat-id` naming a channel the account is in — by its bare id or
+    by the marked `-100…` one — or an id its dialog list does not hold, read
+    nothing and answered `dialogs=0 … errors=0`, exit 0. Exit 1 — the reason is
+    one line on stderr, no traceback — and no summary: nothing was read, so
+    there is no run to report, and `incomplete` with its rerun advice stays
+    with a run that stopped and continues from its cursors."""
     args, pool, reads = _archive_history_behind_the_cli(monkeypatch, paused=False, chat_id=str(requested))
 
     with pytest.raises(typer.Exit) as excinfo:
