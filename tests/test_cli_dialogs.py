@@ -631,10 +631,11 @@ def test_cli_dialogs_archive_history_a_stopped_run_fails_the_command(cli_db, cap
     assert _ARCHIVE_RERUN_ADVICE in captured.out
 
 
-def _archive_history_behind_the_cli(monkeypatch, *, paused: bool):
+def _archive_history_behind_the_cli(monkeypatch, *, paused: bool, chat_id: str | None = None):
     """The real backfill behind the CLI (#2058): one dialog of five messages,
-    read in pages of two. ``paused`` refuses the second page the way a `history`
-    pause does — at the dispatch guard, nothing sent, with a retry deadline.
+    read in pages of two, next to a channel the account is in (#2162). ``paused``
+    refuses the second page the way a `history` pause does — at the dispatch
+    guard, nothing sent, with a retry deadline.
 
     Returns the CLI ``args``, the pool and the list of ``min_id`` of every read.
     """
@@ -663,8 +664,10 @@ def _archive_history_behind_the_cli(monkeypatch, *, paused: bool):
         return await page(cl, api_id=api_id, api_hash=api_hash, peer=peer, min_id=min_id, limit=limit)
 
     monkeypatch.setattr(dm_archive, "read_dialog_history_since", _read)
-    pool = _FakePool(_FakeRawClient(), _FakeSnapshot([_dialog(42)]))
-    args = _ns(dialogs_action="archive-history", phone="+111", chat_id=None)
+    pool = _FakePool(
+        _FakeRawClient(), _FakeSnapshot([_dialog(42), _dialog(-1005, "channel", "КАНАЛ")])
+    )
+    args = _ns(dialogs_action="archive-history", phone="+111", chat_id=chat_id)
     return args, pool, reads
 
 
@@ -703,6 +706,59 @@ def test_cli_dialogs_archive_history_a_complete_run_exits_zero(cli_db, capsys, m
     assert "incomplete" not in captured.out
     assert "НЕ ЗАВЕРШЁН" not in captured.out
     assert reads == [0, 2, 4]
+
+
+def test_cli_dialogs_archive_history_a_requested_personal_dialog_exits_zero(cli_db, capsys, monkeypatch):
+    """#2162: `--chat-id` naming a personal dialog the run reads to its end is the
+    complete run of the test above — exit 0, nothing on stderr."""
+    args, pool, reads = _archive_history_behind_the_cli(monkeypatch, paused=False, chat_id="42")
+
+    _run(args, pool, cli_db)
+
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert "dialogs=1 archived_now=5 errors=0 | total incoming=5 outgoing=0" in captured.out
+    assert "incomplete" not in captured.out
+    assert "НЕ ЗАВЕРШЁН" not in captured.out
+    assert reads == [0, 2, 4]
+
+
+@pytest.mark.parametrize(
+    ("requested", "line"),
+    [
+        (
+            777,
+            "Invalid --chat-id: 777 — not a personal dialog of +111: the id is not in the account's "
+            "dialog list (a typo, another account's dialog or a deleted dialog); the option takes a user ID.\n",
+        ),
+        (
+            -1005,
+            "Invalid --chat-id: -1005 — not a personal dialog of +111: it is in the account's dialog "
+            "list as a channel; the option takes a user ID.\n",
+        ),
+    ],
+    ids=["absent-from-the-dialog-list", "a-channel-of-the-account"],
+)
+def test_cli_dialogs_archive_history_a_requested_dialog_that_is_not_personal_fails_the_command(
+    cli_db, capsys, caplog, monkeypatch, requested, line
+):
+    """#2162: `--chat-id` naming a channel the account is in, or an id its dialog
+    list does not hold, read nothing and answered `dialogs=0 … errors=0`, exit 0.
+    Exit 1 — the reason is one line on stderr, no traceback — and no summary:
+    nothing was read, so there is no run to report, and `incomplete` with its
+    rerun advice stays with a run that stopped and continues from its cursors."""
+    args, pool, reads = _archive_history_behind_the_cli(monkeypatch, paused=False, chat_id=str(requested))
+
+    with pytest.raises(typer.Exit) as excinfo:
+        _run(args, pool, cli_db)
+
+    assert excinfo.value.exit_code == 1
+    captured = capsys.readouterr()
+    assert captured.err == line
+    assert "Archive for" not in captured.out
+    assert "НЕ ЗАВЕРШЁН" not in captured.out
+    assert "Traceback" not in captured.err + caplog.text
+    assert reads == []
 
 
 # ---------------------------------------------------------------------------

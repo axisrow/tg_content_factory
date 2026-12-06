@@ -563,6 +563,92 @@ async def test_backfill_chat_ids_filter(tmp_path, monkeypatch):
         await db.close()
 
 
+# A requested id that is not a personal dialog (#2162): one line per kind — an
+# id the account's dialog list does not hold, and one it holds as something else.
+_NOT_PERSONAL_LINES = (
+    (
+        777,
+        "777 — not a personal dialog of +111: the id is not in the account's dialog list "
+        "(a typo, another account's dialog or a deleted dialog)",
+    ),
+    (-1005, "-1005 — not a personal dialog of +111: it is in the account's dialog list as a channel"),
+    (88, "88 — not a personal dialog of +111: it is in the account's dialog list as a group"),
+)
+
+
+async def test_backfill_refuses_a_requested_id_that_is_not_a_personal_dialog(tmp_path, monkeypatch):
+    """#2162: `chat_ids` naming an id that is not a personal dialog of the account —
+    a channel or a group it is in, an id its dialog list does not hold — narrowed
+    the run to nothing and answered `dialogs=0`, a complete run. It is an invalid
+    request: refused on the fresh snapshot, before any history is read, and the
+    line says which of the two it is."""
+    db = await _make_db(tmp_path)
+    try:
+        client = _FakeRawClient()
+        stub = _stub_history_since({42: [_FakeMessage(10)]})
+        monkeypatch.setattr(dm_archive, "read_dialog_history_since", stub)
+        pool = _FakePool(
+            client,
+            _FakeSnapshot([
+                _dialog(42),
+                _dialog(-1005, "channel", "КАНАЛ"),
+                _dialog(88, "group", "ГРУППА"),
+            ]),
+        )
+
+        for requested, line in _NOT_PERSONAL_LINES:
+            with pytest.raises(dm_archive.NotPersonalDialogError) as excinfo:
+                await backfill_account(pool, db, "+111", chat_ids={requested}, progress=False)
+
+            assert str(excinfo.value) == line
+
+        assert client.history_calls == []
+        assert await db.repos.dm_messages.count("+111") == 0
+        assert await db.repos.dm_messages.backfill_cursor("+111", 777) == 0
+    finally:
+        await db.close()
+
+
+async def test_backfill_refuses_a_requested_set_before_reading_any_of_it(tmp_path, monkeypatch):
+    """#2162: a foreign id among valid ones refuses the whole request before any
+    history is read — the valid one is not read either. The request is what was
+    wrong; the caller sends it again without the foreign id."""
+    db = await _make_db(tmp_path)
+    try:
+        client = _FakeRawClient()
+        stub = _stub_history_since({42: [_FakeMessage(10)]})
+        monkeypatch.setattr(dm_archive, "read_dialog_history_since", stub)
+        pool = _FakePool(client, _FakeSnapshot([_dialog(42)]))
+
+        with pytest.raises(dm_archive.NotPersonalDialogError) as excinfo:
+            await backfill_account(pool, db, "+111", chat_ids={42, 777}, progress=False)
+
+        assert str(excinfo.value) == _NOT_PERSONAL_LINES[0][1]  # the foreign id, not the valid one
+        assert client.history_calls == []
+        assert await db.repos.dm_messages.count("+111") == 0
+    finally:
+        await db.close()
+
+
+@pytest.mark.parametrize("channel_type", ["dm", "bot", "saved"])
+async def test_backfill_reads_a_requested_dialog_of_every_personal_type(tmp_path, monkeypatch, channel_type):
+    """#2162: the refusal draws the line at the personal types — a person, a bot
+    and Saved Messages asked for by id are all read."""
+    db = await _make_db(tmp_path)
+    try:
+        client = _FakeRawClient()
+        stub = _stub_history_since({42: [_FakeMessage(10)]})
+        monkeypatch.setattr(dm_archive, "read_dialog_history_since", stub)
+        pool = _FakePool(client, _FakeSnapshot([_dialog(42, channel_type)]))
+
+        stats = await backfill_account(pool, db, "+111", chat_ids={42}, progress=False)
+
+        assert stats == {"dialogs": 1, "archived": 1, "errors": 0}
+        assert [call["chat_id"] for call in client.history_calls] == [42]
+    finally:
+        await db.close()
+
+
 async def test_backfill_snapshot_failure_stops_before_reading(tmp_path, monkeypatch):
     """Нетранзиентный флуд/лимит на свежем снимке — стоп с incomplete,
     ни одного чтения истории («следующий чат» снова триггерил бы листинг,
