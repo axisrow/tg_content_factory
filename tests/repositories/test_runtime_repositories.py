@@ -7,6 +7,7 @@ from unittest.mock import patch
 import pytest
 
 from tg_agent.database import Database
+from tg_agent.database.repositories.task_journal import LEAVING, Journal, Step
 from tg_agent.models import RuntimeSnapshot, TelegramCommand, TelegramCommandStatus
 from tg_agent.services.telegram_command_service import TelegramCommandService
 
@@ -647,7 +648,10 @@ async def test_reset_running_on_startup_fails_a_once_only_command_that_may_have_
     """#2067: a worker stopped between a send and its result leaves the command RUNNING.
     Requeued, the next worker sent the same text a second time — or created the channel a
     second time. A once-only command is failed here instead and says why; any other
-    command is requeued as before."""
+    command is requeued as before.
+
+    On the step journal (#2141) the row says which it is: these runs marked the step
+    where their request left, and the worker died before the answer."""
     db = Database(str(tmp_path / "test.db"))
     await db.initialize()
 
@@ -661,8 +665,17 @@ async def test_reset_running_on_startup_fails_a_once_only_command_that_may_have_
             )
             claimed = await repo.claim_next_command()
             assert claimed is not None and claimed.id == running[command_type]
+            if command_type in once_only:
+                await repo.write_journal(running[command_type], Journal({"send": Step(LEAVING)}))
 
-        assert await repo.reset_running_on_startup() == 4
+        # A run of the same type that stopped before its request left: an empty
+        # journal — there is nothing to fail, it runs again and happens once.
+        nothing_left = await repo.create_command(
+            TelegramCommand(command_type="dialogs.send", payload={"phone": "+2"}, requested_by="t")
+        )
+        assert (await repo.claim_next_command()) is not None
+
+        assert await repo.reset_running_on_startup() == 5
 
         for command_type in once_only:
             settled = await repo.get_command(running[command_type])
@@ -670,11 +683,16 @@ async def test_reset_running_on_startup_fails_a_once_only_command_that_may_have_
             assert settled.error is not None and "not run again" in settled.error
             assert settled.result_payload is not None
             assert settled.result_payload["state"] == "interrupted"
+            assert await repo.task_journal(running[command_type]) is not None  # the record of what left
         requeued = await repo.get_command(running["dialogs.react"])
         assert requeued is not None and requeued.status == TelegramCommandStatus.PENDING
-        # Nothing is left for the next worker to send: the queue hands out the reaction alone.
+        owed = await repo.get_command(nothing_left)
+        assert owed is not None and owed.status == TelegramCommandStatus.PENDING
+        # Nothing is left for the next worker to send but the reaction and the owed send.
         reclaimed = await repo.claim_next_command()
         assert reclaimed is not None and reclaimed.id == running["dialogs.react"]
+        reclaimed = await repo.claim_next_command()
+        assert reclaimed is not None and reclaimed.id == nothing_left
         assert await repo.claim_next_command() is None
     finally:
         await db.close()

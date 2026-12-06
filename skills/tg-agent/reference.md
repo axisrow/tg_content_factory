@@ -588,10 +588,13 @@ group, so the echo names it (`Message sent to chat <group id> (comment on post
 `messages wait --message-id` (the registry row knows the chat; the channel's
 id would point it at the wrong one), #1946; `dialogs queue` (with the
 `status`, `cancel`, `clear-pending` subcommands) manages the send queue. A queued
-`dialogs.send`, `dialogs.forward_messages` or `dialogs.create_channel` interrupted by a
-worker stop ends `failed` with `state: interrupted` and is not retried — the message may
-already be out or the channel already created; check (`messages sent`, `messages read`,
-`dialogs list`) and enqueue again only if it did not happen (#2067).
+`dialogs.send`, `dialogs.forward_messages` or `dialogs.create_channel` keeps a step
+journal (#2141): one stopped by a worker stop **before** its request left runs again
+after the restart and happens once; one interrupted **after** the request left ends
+`failed` — its `error` ends `delivery uncertain — it may already be out` — and is not
+retried: the message may be out or the channel created; check (`messages sent`,
+`messages read`, `dialogs list`) and enqueue again only if it did not happen (#2067).
+A flood-refused send waits out its window and then goes out once.
 `dialogs draft-save <chat> <text> [--parse-mode md|html|plain] [--reply-to N] [--no-webpage]`
 saves a draft to a chat's input box — nothing is sent to anyone; the user opens the chat
 and sends it manually. `html` (<b>, <i>, <u>, <s>, <code>, <pre>, <a href>, <blockquote> —
