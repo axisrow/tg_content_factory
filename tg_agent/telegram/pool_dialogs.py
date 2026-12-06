@@ -1330,6 +1330,12 @@ class DialogsMixin:
         Unlike resolve_channel, this returns users, bots, channels, groups, and mini-apps.
         If phone is given, tries that account first, then falls back to any available client.
         Returns dict with channel_id, title, username, channel_type or None on failure.
+
+        Raises:
+            HandledFloodWaitError, TelegramRateLimitedError — every attempt was refused
+                (a local guard or Telegram's flood wait). A refusal is not a miss: it
+                leaves as itself, with its deadline (#2150).
+            RuntimeError("no_client") — no connected/available Telegram account.
         """
         identifier = re.sub(r"(t\.me/[^/\s]+)/\d+$", r"\1", identifier)
         if identifier.lstrip("-").isdigit():
@@ -1353,12 +1359,15 @@ class DialogsMixin:
                     return result
             return await self.get_available_client()
 
-        last_flood_error: HandledFloodWaitError | None = None
+        # A refusal waits for the end of the rotation: the next account may
+        # answer. Only when every attempt was refused does it leave as itself —
+        # a lookup a local guard held back is not a miss (#2150).
+        last_refusal: HandledFloodWaitError | TelegramRateLimitedError | None = None
         for _attempt in range(3):
             result = await _get_client()
             if not result:
-                if last_flood_error is not None:
-                    raise last_flood_error
+                if last_refusal is not None:
+                    raise last_refusal
                 raise RuntimeError("no_client")
             session, used_phone = result
             try:
@@ -1372,7 +1381,7 @@ class DialogsMixin:
                 logger.warning("resolve_any_entity: timed out for '%s'", identifier)
                 return None
             except HandledFloodWaitError as exc:
-                last_flood_error = exc
+                last_refusal = exc
                 continue
             except (UsernameNotOccupiedError, UsernameInvalidError) as e:
                 logger.warning("resolve_any_entity: username not found '%s': %s", identifier, e)
@@ -1385,6 +1394,7 @@ class DialogsMixin:
                     used_phone,
                     exc.retry_after_sec,
                 )
+                last_refusal = exc
                 continue
             except Exception as e:
                 logger.warning(
@@ -1393,8 +1403,8 @@ class DialogsMixin:
                 return None
             finally:
                 await self.release_client(used_phone)
-        if last_flood_error is not None:
-            raise last_flood_error
+        if last_refusal is not None:
+            raise last_refusal
         return None
 
     def _entity_to_dict(self, entity) -> dict:

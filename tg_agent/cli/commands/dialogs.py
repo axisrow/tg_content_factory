@@ -165,6 +165,13 @@ async def _dialogs_resolve(args, db, pool) -> None:
         return
     try:
         entity = await pool.resolve_any_entity(args.identifier, phone=phone)
+    except (HandledFloodWaitError, TelegramRateLimitedError) as exc:
+        # A lookup a guard refused is not a miss (#2150): the curated line
+        # `dialogs send` prints, led by the paused family — the line itself
+        # carries none. Both refusals are RuntimeErrors too, so this arm is first.
+        family = exc.category if isinstance(exc, TelegramRateLimitedError) else None
+        lead = f"Resolve refused (family {family}):" if family else "Resolve refused:"
+        cli_error(f"{lead} {describe_rpc_failure(exc)}")
     except RuntimeError as exc:
         if "no_client" in str(exc):
             cli_error("No connected accounts.")
