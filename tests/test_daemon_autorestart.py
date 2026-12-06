@@ -18,8 +18,24 @@ import subprocess
 import time
 from pathlib import Path
 
+import pytest
+
 from tg_agent.cli import daemon_autorestart
+from tg_agent.cli import process_control as control
 from tg_agent.cli.daemon_autorestart import is_stale
+
+
+@pytest.fixture(autouse=True)
+def worker_lock_released_with_test():
+    """A registration a test makes is released before the test ends (#2136).
+
+    ``register_current_process`` keeps the project lock open until
+    ``unregister_current_process``; one left behind stays open until the worker
+    exits and is reported there as an unclosed file.
+    """
+    held = set(control._WORKER_LOCKS)
+    yield
+    assert not set(control._WORKER_LOCKS) - held, "worker lock left registered"
 
 
 def _touch(path: Path) -> None:
@@ -80,13 +96,15 @@ def test_is_stale_ignores_non_python_files(tmp_path):
 def test_pid_file_mtime_is_the_daemon_start_proxy(tmp_path):
     """The staleness contract: the PID file is (re)written fresh at worker
     startup, so its mtime is the daemon build time."""
-    from tg_agent.cli.process_control import register_current_process
+    from tg_agent.cli.process_control import register_current_process, unregister_current_process
 
     pid_file = tmp_path / "tg_search.pid"
     register_current_process(pid_file)
-
-    assert int(pid_file.read_text()) == os.getpid()
-    assert abs(pid_file.stat().st_mtime - time.time()) < 60
+    try:
+        assert int(pid_file.read_text()) == os.getpid()
+        assert abs(pid_file.stat().st_mtime - time.time()) < 60
+    finally:
+        unregister_current_process(pid_file)
 
 
 class _FakeSubprocess:

@@ -10,6 +10,19 @@ import pytest
 from tg_agent.cli import process_control as control
 
 
+@pytest.fixture(autouse=True)
+def worker_lock_released_with_test():
+    """A registration a test makes is released before the test ends (#2136).
+
+    ``register_current_process`` keeps the project lock open until
+    ``unregister_current_process``; one left behind stays open until the worker
+    exits and is reported there as an unclosed file.
+    """
+    held = set(control._WORKER_LOCKS)
+    yield
+    assert not set(control._WORKER_LOCKS) - held, "worker lock left registered"
+
+
 def test_foreign_project_cannot_stop_registered_process(tmp_path, monkeypatch):
     owner = tmp_path / "owner"
     caller = tmp_path / "caller"
@@ -30,6 +43,7 @@ def test_foreign_project_cannot_stop_registered_process(tmp_path, monkeypatch):
         assert child.poll() is None
         assert path.exists()
     finally:
+        control.unregister_current_process(path)
         child.terminate()
         child.wait(timeout=5)
 
@@ -38,6 +52,7 @@ def test_registration_records_owner_and_cleanup_removes_it(tmp_path):
     path = tmp_path / "worker.pid"
     control.register_current_process(path)
     owner = control.read_process_owner(path)
+    assert owner is not None
     assert owner["pid"] == os.getpid()
     assert owner["project_root"] == str(Path.cwd().resolve())
     assert owner["executable"] == str(Path(sys.executable).resolve())
@@ -63,11 +78,14 @@ def test_legacy_numeric_pid_without_provenance_is_not_signalled(tmp_path, monkey
 def test_corrupt_owner_record_refuses_stop(tmp_path, monkeypatch):
     path = tmp_path / "worker.pid"
     control.register_current_process(path)
-    control.owner_file_path(path).write_text("{broken")
-    monkeypatch.setattr(control, "is_expected_server_process", lambda pid: True)
-    with pytest.raises(control.ProcessControlError, match="owner"):
-        control.stop_server(path)
-    assert path.exists()
+    try:
+        control.owner_file_path(path).write_text("{broken")
+        monkeypatch.setattr(control, "is_expected_server_process", lambda pid: True)
+        with pytest.raises(control.ProcessControlError, match="owner"):
+            control.stop_server(path)
+        assert path.exists()
+    finally:
+        control.unregister_current_process(path)
 
 
 def test_owner_project_can_stop_registered_process(tmp_path, monkeypatch):
@@ -86,6 +104,7 @@ def test_owner_project_can_stop_registered_process(tmp_path, monkeypatch):
         assert not path.exists()
         assert not control.owner_file_path(path).exists()
     finally:
+        control.unregister_current_process(path)
         child.terminate()
         child.wait(timeout=5)
 
@@ -101,7 +120,9 @@ def test_stop_accepts_the_process_own_ps_executable_view(tmp_path, monkeypatch):
             registration.setattr(control.os, "getpid", lambda: child.pid)
             registration.setattr(control, "process_executable", lambda pid: bundle_view)
             control.register_current_process(path)
-        assert control.read_process_owner(path)["executable_observed"] == bundle_view
+        owner = control.read_process_owner(path)
+        assert owner is not None
+        assert owner["executable_observed"] == bundle_view
         monkeypatch.setattr(control, "is_expected_server_process", lambda pid: pid == child.pid)
         monkeypatch.setattr(control, "is_process_alive", lambda pid: child.poll() is None)
         monkeypatch.setattr(control, "process_executable", lambda pid: bundle_view)
@@ -109,5 +130,6 @@ def test_stop_accepts_the_process_own_ps_executable_view(tmp_path, monkeypatch):
         assert outcome.result == control.StopResult.STOPPED
         assert child.poll() is not None
     finally:
+        control.unregister_current_process(path)
         child.terminate()
         child.wait(timeout=5)
