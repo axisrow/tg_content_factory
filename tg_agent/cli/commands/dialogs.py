@@ -6,7 +6,7 @@ import csv
 import io
 import json
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import datetime, timezone
 from enum import Enum
 
@@ -294,36 +294,44 @@ async def _dialogs_join(args, db, pool) -> None:
         print(f"Joined/subscribed to {result.target} as {result.phone} ({mode}).")
     # The line above is true to Telegram whatever its record came to. What could not
     # be kept goes to stderr and fails the command (#2173): exit 0 and the bare line
-    # read as a clean join while `join-status` stayed empty.
+    # read as a clean join while `join-status` stayed empty. A join that is not on
+    # record has nothing that follows it. One that is runs the post-join check first —
+    # its window comes once — and the note follows the verdict.
     notes = result.notes()
-    if notes:
+    if result.status == "joined" and result.journal_error is None:
+        await _watch_joined(args, db, pool, result, joined_at, notes)
+    elif notes:
         cli_error("\n".join(notes))
-    if result.status == "joined":
-        await _watch_joined(args, db, pool, result, joined_at)
 
 
-async def _watch_joined(args, db, pool, result: JoinDialogResult, joined_at: datetime) -> None:
+async def _watch_joined(
+    args, db, pool, result: JoinDialogResult, joined_at: datetime, notes: Sequence[str] = ()
+) -> None:
     """The check after a join (#2154): ``--watch`` seconds of the chat's messages, then the
     account's standing there. The verdict is the command's last line; a join that held is
-    still a join when the check could not complete — the exit code says it did not."""
+    still a join when the check could not complete — the exit code says it did not. The
+    notes of the join's own record (#2173) follow the verdict on stderr."""
+    problems = list(notes)
     watch = getattr(args, "watch", DEFAULT_WATCH_SEC)
-    if watch <= 0:
-        return
-    if result.chat_id is None:
-        print("Watch skipped: the join's answer named no chat.")
-        return
-    try:
-        verdict = await watch_join(
-            pool, db.repos.join_log, phone=result.phone, chat_id=result.chat_id, joined=joined_at, watch_sec=watch
-        )
-    except Exception as exc:
-        reason = error_text(exc)
-        # A daemon too old for the op answers this; it serves after one restart.
-        hint = " Restart it once: `tg-agent restart`." if "unknown relay operation" in reason else ""
-        cli_error(f"Joined, but the watch window failed: {reason}.{hint}")
-    print(verdict.line)
-    if verdict.exit_code:
-        cli_error("\n".join(f"Join check: {problem}" for problem in verdict.problems))
+    if watch > 0:
+        if result.chat_id is None:
+            print("Watch skipped: the join's answer named no chat.")
+        else:
+            try:
+                verdict = await watch_join(
+                    pool, db.repos.join_log, phone=result.phone, chat_id=result.chat_id,
+                    joined=joined_at, watch_sec=watch,
+                )
+            except Exception as exc:
+                reason = error_text(exc)
+                # A daemon too old for the op answers this; it serves after one restart.
+                hint = " Restart it once: `tg-agent restart`." if "unknown relay operation" in reason else ""
+                problems.append(f"Joined, but the watch window failed: {reason}.{hint}")
+            else:
+                print(verdict.line)
+                problems.extend(f"Join check: {problem}" for problem in verdict.problems)
+    if problems:
+        cli_error("\n".join(problems))
 
 
 async def _dialogs_topics(args, db, pool) -> None:

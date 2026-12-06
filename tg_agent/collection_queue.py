@@ -667,7 +667,7 @@ class CollectionQueue:
 
         Returns the outcome of a task that waits, or ``None`` when the pass goes on —
         no request waits, or one was approved since (``joined`` is journaled and the
-        requester remembered as the account the chat is read by).
+        requester remembered as an account that can read the chat).
         """
         if self._join_log is None:
             return None
@@ -699,20 +699,26 @@ class CollectionQueue:
         if verdict in ("none", "joined"):
             # Approved since — or approved between the two reads of the journal.
             return None
-        note = (
-            "Отложено: заявка на вступление ждёт одобрения администратора"
-            if verdict == "waiting"
-            else f"Отложено: не удалось проверить заявку на вступление: {reason}"
-        )
         run_after = datetime.now(timezone.utc) + timedelta(seconds=self.JOIN_REQUEST_RETRY_SEC)
+        if verdict == "waiting":
+            note = "Отложено: заявка на вступление ждёт одобрения администратора"
+            # The designed outcome, once per deferral: a request waits for an admin.
+            logger.info(
+                "Rescheduled collection task %d for channel %d until %s: the join request waits for an admin",
+                task_id, channel.channel_id, run_after.isoformat(),
+            )
+        else:
+            note = f"Отложено: не удалось проверить заявку на вступление: {reason}"
+            # Not a wait: the requester's standing could not be asked. Said here too, and
+            # loudly — a refusal every five minutes (a removed account, a flood) must not
+            # read as the designed wait.
+            logger.warning(
+                "Rescheduled collection task %d for channel %d until %s: the requester's standing "
+                "could not be asked: %s",
+                task_id, channel.channel_id, run_after.isoformat(), reason,
+            )
         await self._defer_collection_task(
             task_id, channel, force=force, full=full, run_after=run_after, note=note
-        )
-        logger.info(
-            "Rescheduled collection task %d for channel %d until %s: the join request waits for an admin",
-            task_id,
-            channel.channel_id,
-            run_after.isoformat(),
         )
         return CollectionFailureOutcome(keep_known_task_id=True)
 

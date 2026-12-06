@@ -44,6 +44,11 @@ DEFAULT_WAIT_TIMEOUT_SEC = 60
 
 PUSH_KIND = "wait.message"
 
+#: The fields the join watch reads (#2154). They ride a push only when the subscriber
+#: asked for them (``watch_fields``): a CLI on an older build builds its record from the
+#: first seven keys and has no place for these.
+WATCH_FIELDS = ("sender_id", "is_bot", "has_buttons", "mentioned")
+
 #: How much longer than the waiting CLI's own deadline the session owner keeps
 #: a relayed wait alive (#1981): a push still has to reach the CLI. The CLI's
 #: disconnect ends the op first whenever it is done waiting.
@@ -82,8 +87,13 @@ class NormalizedIncoming:
         say whether the author is a bot. Never read it as "not a bot" (#2154)."""
         return self.has_buttons is None
 
-    def as_item(self) -> dict:
-        return asdict(self)
+    def as_item(self, *, watch_fields: bool = False) -> dict:
+        """The push record: the first seven keys, plus :data:`WATCH_FIELDS` when asked."""
+        item = asdict(self)
+        if not watch_fields:
+            for field in WATCH_FIELDS:
+                del item[field]
+        return item
 
 
 #: Why a burst record lists a sender as unknown (#1986).
@@ -353,6 +363,7 @@ async def chat_events(
     first_wait_sec: float,
     settle_sec: float,
     client: Any | None = None,
+    watch_fields: bool = False,
 ) -> AsyncIterator[asyncio.Queue]:
     """New messages of ``chat_id`` on ``phone``'s connection, in one queue, for as long
     as the caller keeps the context open.
@@ -365,7 +376,8 @@ async def chat_events(
     relay this process holds the connection and a Telethon handler feeds the queue
     directly: ``client`` is that connection when the caller already has it, else the
     pool's own. A failure of the relayed op is dropped into the queue for the
-    collector to raise.
+    collector to raise. ``watch_fields`` asks the owner for :data:`WATCH_FIELDS` on
+    every pushed record — an owner that does not know the flag sends without them.
     """
     queue: asyncio.Queue = asyncio.Queue()
     connection = getattr(pool, "relay", None)
@@ -393,6 +405,7 @@ async def chat_events(
                 first_wait_sec=first_wait_sec,
                 settle_sec=settle_sec,
                 timeout_sec=first_wait_sec + settle_sec + RELAY_GRACE_SEC,
+                watch_fields=watch_fields,
             )
         except asyncio.CancelledError:
             raise

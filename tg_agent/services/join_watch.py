@@ -29,6 +29,7 @@ from tg_agent.services.telegram_actions import (
 )
 from tg_agent.telegram import incoming_wait
 from tg_agent.telegram.incoming_wait import NormalizedIncoming
+from tg_agent.telegram.utils import is_channel_peer_id
 from tg_agent.utils.errors import error_text
 from tg_agent.utils.sanitize import sanitize_user_content
 
@@ -45,6 +46,10 @@ _OLD_OWNER = (
     "the session owner predates the watch fields and cannot tell a bot's message from any "
     "other (restart it once: tg-agent restart)"
 )
+
+#: The verdict's tail for a basic group: ``channels.getParticipant`` serves channels and
+#: supergroups alone, so its standing is neither asked nor missed.
+_NO_STANDING = "standing not asked: a basic group has none"
 
 
 def challenge_in(arrivals: list[tuple[datetime, NormalizedIncoming]]) -> tuple[datetime, NormalizedIncoming] | None:
@@ -99,9 +104,11 @@ class JoinWatch:
             return "restricted"
         if self.challenge is not None:
             return "challenge"
-        # A window that ran and could see bots: no challenge came. Without a window
-        # (``watch_sec=0``) a member says nothing more — its ``joined`` row was just written.
-        return "clean" if self.watched_sec > 0 and not self.blind else None
+        # A window that ran and could see bots, over a standing that was asked and says
+        # member: no challenge came. Without a window the member needs no row — ``joined``
+        # was just written; without the answer (not asked, or not answered) ``clean`` would
+        # vouch for a membership nothing verified.
+        return "clean" if self.watched_sec > 0 and not self.blind and self.membership == MEMBER else None
 
     @property
     def problems(self) -> tuple[str, ...]:
@@ -134,7 +141,12 @@ class JoinWatch:
             head = f"clean — no challenge in {self.watched_sec:g} s"
         else:
             head = "unknown"
-        standing = "member" if self.membership == MEMBER else f"standing not checked: {self.status_error}"
+        if self.membership == MEMBER:
+            standing = "member"
+        elif self.status_error is not None:
+            standing = f"standing not checked: {self.status_error}"
+        else:
+            standing = _NO_STANDING
         return f"{head}; {standing}"
 
     def _challenge(self) -> str:
@@ -154,14 +166,18 @@ async def watch_join(
     """Listen to ``chat_id`` for ``watch_sec`` after a join, then ask for the account's
     standing there, and journal both. ``watch_sec=0`` asks the standing alone.
 
-    A relay that fails under the window raises; nothing is journaled then.
+    A relay that fails under the window raises; nothing is journaled then. A basic
+    group has no standing to ask — ``channels.getParticipant`` serves channels and
+    supergroups alone — so there the window's verdict is the whole of it.
 
     The journal: a challenge is its own row with the bot and the seconds it took; so
-    are a restriction and an account already out of the chat, and a clean window with
-    its length — the owner calibrates the default window on those. A row the database
-    refused comes back in ``problems`` (#2173): a verdict that is not on record does
-    not pass for one. A window of a session owner too old for the watch fields is
-    journaled as nothing: it is not a clean one.
+    are a restriction and an account already out of the chat. ``clean`` is a member
+    with no challenge, vouched for by the standing: the window's length on its row is
+    what the owner calibrates the default on. A standing that was not answered
+    journals no ``clean`` — the pair stays ``joined`` until a check vouches for it. A
+    row the database refused comes back in ``problems`` (#2173): a verdict that is
+    not on record does not pass for one. A window of a session owner too old for
+    the watch fields is journaled as nothing: it is not a clean one.
     """
     arrivals: list[tuple[datetime, NormalizedIncoming]] = []
     watched = 0.0
@@ -179,12 +195,15 @@ async def watch_join(
             message_id=challenge.message_id,
             text=sanitize_user_content(challenge.text, max_length=_CHALLENGE_TEXT, preserve_emoji=True),
         ))
-    membership, status_error = await _standing(pool, phone=phone, chat_id=chat_id)
+    if is_channel_peer_id(chat_id):
+        membership, status_error = await _standing(pool, phone=phone, chat_id=chat_id)
+    else:
+        membership, status_error = None, None  # a basic group: nothing to ask, nothing missed
     # The pair's status is its latest row: a restriction keeps the challenge's bot
     # and delay, so `dialogs join-status` still names what needs the human check.
     refused += await _journal_standing(
         repo, phone=phone, chat_id=chat_id, membership=membership,
-        clean=challenge is None and watched > 0 and not blind,
+        clean=challenge is None and watched > 0 and not blind and membership == MEMBER,
         bot_username=challenge.sender_name if challenge else None,
         delay_sec=(challenge_at - joined).total_seconds() if challenge_at else None,
         watched_sec=watched or None,
@@ -204,10 +223,12 @@ async def follow_join_request(
     ``none`` — no pair of the chat waits; read on. ``waiting`` — the requester is not
     a member yet, and the pass waits with it. ``joined`` — an admin approved it since:
     ``joined`` is journaled with the standing the same request answered, and the
-    requester is remembered as the account the chat is read by. A row the database
-    refused is logged (there is no caller to tell in the queue): the next pass then
-    finds the request again and writes the row anew. Raises whatever stopped the
-    standing check.
+    requester is remembered as an account that can read the chat
+    (``remember_channel_phone``). The pick follows a remembered account for a chat
+    without a @username; a chat with one is readable by any account and its pick is
+    not pinned (#2003). A row the database refused is logged (there is no caller to
+    tell in the queue): the next pass then finds the request again and writes the row
+    anew. Raises whatever stopped the standing check.
     """
     request = await repo.latest_request(marked_channel_id(channel_id))
     if request is None:
@@ -241,15 +262,20 @@ async def refresh_join_status(
     with the reason — not checked, or checked but with the row the database refused
     (#2173); their rows stay as they were.
 
-    A pair whose standing differs from its status gets a row: a verified member is
-    ``clean`` (a pair in ``challenge`` keeps it — the human check is not ours to
-    confirm), a restricted account ``restricted``, an account that is out ``kicked``.
+    A pair whose standing differs from its status gets a row: a member is ``clean``
+    — a restriction the admin lifted is on record then — a restricted account
+    ``restricted`` (under a pending challenge, with its bot and delay), an account
+    that is out ``kicked``. A pair in ``challenge`` whose account is still a member
+    keeps it: the human check is not ours to confirm. A basic group has no standing
+    to ask and is left alone.
     """
     unchecked: list[tuple[dict, str]] = []
     for row in await repo.latest_per_chat(phone=phone, limit=limit, events=MEMBER_EVENTS):
         phone_of, chat_id = row["phone"], row["chat_id"]
         if chat_id is None:
             unchecked.append((row, "the journal row names no chat"))
+            continue
+        if not is_channel_peer_id(chat_id):
             continue
         if phone_of not in getattr(pool, "clients", {}):
             unchecked.append((row, "account not connected"))
@@ -259,7 +285,12 @@ async def refresh_join_status(
             unchecked.append((row, error or "standing not checked"))
             continue
         if event := _refreshed_event(row["event"], membership):
-            refused = await _journal(repo, phone=phone_of, chat_id=chat_id, event=event)
+            # A mute under a pending challenge keeps what needs the human check on its row.
+            challenge = {"bot_username": row["bot_username"], "delay_sec": row["delay_sec"]}
+            refused = await _journal(
+                repo, phone=phone_of, chat_id=chat_id, event=event,
+                **(challenge if row["event"] == "challenge" else {}),
+            )
             if refused:
                 unchecked.append((row, _refusal(event, refused)[0]))
     return unchecked
@@ -300,20 +331,31 @@ def _refusal(event: str, reason: str | None) -> tuple[str, ...]:
 
 def _refreshed_event(status: str, membership: Standing) -> str | None:
     """The row a re-check adds to a pair in ``status`` found ``membership``; ``None`` when
-    nothing changed. ``status`` is one of :data:`~tg_agent.database.repositories.join_log.MEMBER_EVENTS`."""
+    nothing changed. ``status`` is one of :data:`~tg_agent.database.repositories.join_log.MEMBER_EVENTS`.
+
+    A member found again — never checked, or muted the last time — is ``clean``: a
+    lifted restriction reaches the journal (criterion 5 of #2154), and the pair stops
+    asking for a human check it no longer needs. A pair in ``challenge`` keeps it.
+    """
     if membership == LEFT:
         return "kicked"
     if membership == RESTRICTED:
         return None if status == "restricted" else "restricted"
-    return "clean" if status == "joined" else None
+    return "clean" if status in ("joined", "restricted") else None
 
 
 async def _listen(
     pool: Any, *, phone: str, chat_id: int, seconds: float
 ) -> tuple[list[tuple[datetime, NormalizedIncoming]], float]:
-    """The chat's arrivals of a ``seconds`` window and how long it lasted."""
+    """The chat's arrivals of a ``seconds`` window and how long it lasted.
+
+    The settle tail is the window itself. The owner re-arms its hold to
+    ``settle_sec + grace`` at every pushed match (#1981): with no tail, an owner that
+    woke on a re-arm would close the window seconds after the chat's first message and
+    a challenge that follows would never be pushed — read as a clean window.
+    """
     async with incoming_wait.chat_events(
-        pool, phone=phone, chat_id=chat_id, first_wait_sec=seconds, settle_sec=0.0
+        pool, phone=phone, chat_id=chat_id, first_wait_sec=seconds, settle_sec=seconds, watch_fields=True
     ) as queue:
         started = time.monotonic()
         arrivals = await incoming_wait.collect_window(queue, seconds=seconds)

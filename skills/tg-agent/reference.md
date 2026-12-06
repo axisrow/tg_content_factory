@@ -353,22 +353,26 @@ search-query list | get | add | edit | delete | toggle | run | stats
   `dialogs.join`, the `join_channel` tools — goes through one funnel. At most
   **2 joins in 24 h** per account: the third is refused before any Telegram
   request (exit **1**, stderr names `--force`); a gate-deferred call does not
-  count. `Join request sent …` (exit **0**) is not a join yet; the collection
-  daemon follows the request — a pass over a chat whose request waits asks the
-  requester's standing first and waits (5 min) until an admin approves it.
+  count, and a request an admin approves is one join — the approval does not
+  spend the limit again. `Join request sent …` (exit **0**) is not a join yet;
+  the collection daemon follows the request — a pass over a chat whose request
+  waits asks the requester's standing first and waits (5 min) until an admin
+  approves it.
 - **The check after a join (#2154):** `dialogs join` then watches the chat for
   `--watch` seconds (default 50, `0` = off) and asks for the account's standing
-  there (one `channels.getParticipant`). The **last line is the verdict**, its
-  first word the journal event of the pair: `clean — no challenge in 50 s;
-  member` (no anti-bot message, a member), `challenge from @bot after N s —
-  needs a human check; member` (a bot's message addressed to this account — a
-  mention — or with inline buttons; other bots' chatter is not a challenge),
-  `restricted — …` (the chat limits the account: it reads, it cannot write),
-  `kicked — the account is already out of the chat`. Exit **1** when the window
-  could not run (the reason on stderr), or when the verdict is on stdout but
-  is not one to trust as it stands: the session owner is too old to tell a
-  bot's message (`tg-agent restart`), the standing was not checked, the account
-  is already out, or the journal row of the verdict was not written (#2173).
+  there (one `channels.getParticipant`; a basic group has no standing to ask —
+  there the window's verdict is the whole of it). The **last line is the
+  verdict**, its first word the journal event of the pair: `clean — no
+  challenge in 50 s; member` (no anti-bot message, a member), `challenge from
+  @bot after N s — needs a human check; member` (a bot's message addressed to
+  this account — a mention — or with inline buttons; other bots' chatter is not
+  a challenge), `restricted — …` (the chat limits the account: it reads, it
+  cannot write), `kicked — the account is already out of the chat`. Exit **1**
+  when the window could not run (the reason on stderr), or when the verdict is
+  on stdout but is not one to trust as it stands: the session owner is too old
+  to tell a bot's message (`tg-agent restart`), the standing was not checked
+  (nothing is journaled as clean then), the account is already out, or the
+  journal row of the verdict was not written (#2173).
   Tell the user about a `challenge` or `restricted` line — the button is theirs
   to press; the tool never presses it.
   The check runs on `dialogs join` alone: the queued `dialogs.join` and the
@@ -378,17 +382,20 @@ search-query list | get | add | edit | delete | toggle | run | stats
   journal — the latest event of each account × chat pair (`requested`,
   `joined`, `clean` = member, `challenge`, `restricted`, `kicked` = not a
   member); local store, no Telegram calls. `--refresh` re-checks every chat an
-  account is in (one request per chat), journals what changed and prints the
-  table; a pair it could not check (its account is not connected), or whose row
-  the database refused, goes to stderr and the exit code is **1**.
+  account is in (one request per chat; a basic group is left alone), journals
+  what changed — a lifted restriction is `clean` again — and prints the table;
+  a pair it could not check (its account is not connected), or whose row the
+  database refused, goes to stderr and the exit code is **1**.
 - **An acknowledged join with a record the database refused (#2173):** when the
   journal row or the dialog cache clear is not saved, `dialogs join` keeps its
   own line on stdout (`Joined/subscribed …` / `Join request sent …` — the join
-  happened), names what was not kept on stderr and exits **1** before the
-  post-join check runs. A journal row that was not written is not counted by
-  the join limit and is not in `dialogs join-status`: never send a second join
-  to recover the record. The queued `dialogs.join` ends `succeeded` with the
-  reason as `detail=`.
+  happened) and names what was not kept on stderr. A journal row that was not
+  written exits **1** before the post-join check runs: it is not counted by
+  the join limit and is not in `dialogs join-status` — never send a second
+  join to recover the record. When only the dialog cache clear failed, the row
+  on record, the check runs first (its window comes once) and the note follows
+  the verdict, exit **1** as well. The queued `dialogs.join` ends `succeeded`
+  with the reason as `detail=`.
 - `search-query add|edit --exclude-patterns` (one per line, `\n`): a pattern is
   a literal, case-insensitive substring, and it means the same for
   `search-query run`, the daily stats and the notifications (#2047) —

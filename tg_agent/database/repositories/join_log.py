@@ -65,12 +65,28 @@ class JoinLogRepository:
         return int(cur.lastrowid or 0)
 
     async def joins_since(self, phone: str, *, since: datetime) -> list[dict]:
-        """The account's ``joined``/``requested`` rows at or after ``since``, oldest first."""
+        """The account's joins at or after ``since``, oldest first — one row per join.
+
+        A join is its ``requested`` or its ``joined`` row. The ``joined`` row that
+        completes the account's own request of the same chat — an admin approved it
+        (#2154) — is that request's outcome, not a second join: the limit does not
+        count it, and an approval a day late spends nothing. A chat joined again after
+        that is a join.
+        """
         marks = ", ".join("?" for _ in JOIN_EVENTS)
+        # Not a join of its own: a ``joined`` row whose pair's previous join event is
+        # the account's request. A row that names no chat matches no earlier row.
         cur = await self._db.execute(
-            f"SELECT id, phone, chat_id, target, event, at FROM join_log"
-            f" WHERE phone = ? AND at >= ? AND event IN ({marks}) ORDER BY at, id",
-            (phone, utc_isoformat(since), *JOIN_EVENTS),
+            f"SELECT p.id, p.phone, p.chat_id, p.target, p.event, p.at FROM join_log p"
+            f" WHERE p.phone = ? AND p.at >= ? AND p.event IN ({marks})"
+            f" AND NOT (p.event = ? AND COALESCE(("
+            f"  SELECT prev.event FROM join_log prev"
+            f"  WHERE prev.phone = p.phone AND prev.chat_id = p.chat_id AND prev.id < p.id"
+            f"  AND prev.event IN ({marks})"
+            f"  ORDER BY prev.id DESC LIMIT 1"
+            f" ), '') = ?)"
+            " ORDER BY p.at, p.id",
+            (phone, utc_isoformat(since), *JOIN_EVENTS, "joined", *JOIN_EVENTS, "requested"),
         )
         return [dict(row) for row in await cur.fetchall()]
 
@@ -101,14 +117,19 @@ class JoinLogRepository:
         """The newest pair whose status is still a ``requested`` join of the chat (a marked
         ``-100…`` id) — the request the collection queue waits for (#2154) — or ``None``.
 
-        ponytail: the newest waiting pair alone — one account asks for a chat at a time;
-        answer every waiting pair when two accounts request one chat.
+        ``None`` too once any account of the chat is a member: the chat is read then,
+        and another account's waiting request does not stop it.
         """
+        member_marks = ", ".join("?" for _ in MEMBER_EVENTS)
         cur = await self._db.execute(
             "SELECT j.* FROM join_log j JOIN ("
             " SELECT phone, MAX(id) AS id FROM join_log WHERE chat_id = ? GROUP BY phone"
-            ") last ON last.id = j.id WHERE j.event = 'requested' ORDER BY j.id DESC LIMIT 1",
-            (chat_id,),
+            ") last ON last.id = j.id WHERE j.event = 'requested'"
+            " AND NOT EXISTS (SELECT 1 FROM join_log m JOIN ("
+            " SELECT phone, MAX(id) AS id FROM join_log WHERE chat_id = ? GROUP BY phone"
+            f") mine ON mine.id = m.id WHERE m.event IN ({member_marks}))"
+            " ORDER BY j.id DESC LIMIT 1",
+            (chat_id, chat_id, *MEMBER_EVENTS),
         )
         row = await cur.fetchone()
         return dict(row) if row is not None else None

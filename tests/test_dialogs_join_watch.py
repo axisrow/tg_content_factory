@@ -571,8 +571,8 @@ async def test_the_queue_finds_the_newest_waiting_request_of_a_chat(db):
 async def test_an_approval_is_not_a_second_join_for_the_limit(db):
     """A request, then the admin's approval journaled by the queue: one join for the limit.
     Counted as two, one request ate both of an account's joins in 24 h."""
-    await _seed(db, CLUB, "requested", T1)
-    await _seed(db, CLUB, "joined", T1 + timedelta(hours=1))
+    await _seed(db, CLUB, "requested", _ago(hours=3))
+    await _seed(db, CLUB, "joined", _ago(hours=2))
 
     rows = await db.repos.join_log.joins_since(PHONE, since=_ago(hours=24))
 
@@ -728,7 +728,8 @@ async def test_a_basic_group_is_asked_for_no_standing(db):
     verdict = await _watch(db, transport, watch_sec=0.1, chat_id=BASIC_GROUP)
 
     assert (verdict.membership, verdict.status_error, verdict.exit_code) == (None, None, 0)
-    assert verdict.line == "clean — no challenge in 0.1 s; standing not asked: a basic group has none"
+    assert verdict.line.startswith("clean — no challenge in 0.1")
+    assert verdict.line.endswith("; standing not asked: a basic group has none")
     assert transport.status_requests == []
     assert await _rows(db) == []
 
