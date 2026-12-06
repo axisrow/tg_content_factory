@@ -646,9 +646,14 @@ text is a machine reading, not a verbatim quote.
 history (people, bots and Saved Messages, both directions) into the local `dm_messages`
 archive — no TTL, idempotent/resumable. Each run takes a FRESH dialog snapshot first
 (same engine as `dialogs refresh`, rate-limited per page), then reads history per chat;
-a partial snapshot or flood marks the run incomplete — rerun the command, it continues
+a partial snapshot, a flood wait or a local refusal leaves the run incomplete: the
+summary line says `incomplete` and the command exits 1 (#2058). Each dialog not read
+to its end gets one stderr line with its reason, and a run the snapshot or the history
+gate stopped gets one line for the stop — a refusal or a pause names its retry
+deadline, none carries a traceback. Rerun the command after the deadline: it continues
 from its own per-chat cursors (a single message the live listener archived is not a
-full dump: the old history under it is still read, #2044). On an archive filled by an
+full dump: the old history under it is still read, #2044). A complete archive exits 0.
+On an archive filled by an
 older version the first run walks every listed dialog from its oldest message again —
 no earlier run recorded where it stopped — so start it knowingly, in a quiet window,
 on a non-primary account first. Local DB write, no Telegram send.

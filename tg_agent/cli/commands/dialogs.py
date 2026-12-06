@@ -847,17 +847,23 @@ async def _dialogs_archive_history(args, db, pool) -> None:
             )
     stats = await backfill_account(pool, db, phone, chat_ids=chat_ids)
     incoming, outgoing = await db.repos.dm_messages.count_by_direction(phone)
+    # Недочитанный диалог или остановленный прогон оставляют архив неполным:
+    # сводка говорит это прямо, причины уходят в stderr, код выхода — 1 (#2058).
+    incomplete = stats.get("incomplete", False)
     print(
         f"Archive for {phone}: dialogs={stats['dialogs']} "
-        f"archived_now={stats['archived']} errors={stats['errors']} | "
+        f"archived_now={stats['archived']} errors={stats['errors']}"
+        f"{' incomplete' if incomplete else ''} | "
         f"total incoming={incoming} outgoing={outgoing}"
     )
-    if stats.get("incomplete"):
+    if incomplete:
         print(
-            "ПРОГОН НЕ ЗАВЕРШЁН: насыщен history-гейт или не сошёлся свежий "
-            "снимок диалогов. Запусти команду ещё раз — бэкфилл продолжится "
-            "с курсоров архива."
+            "ПРОГОН НЕ ЗАВЕРШЁН: архив неполный, причины — в stderr. "
+            "Запусти команду ещё раз — бэкфилл продолжится с курсоров архива."
         )
+        # `incomplete` ставит только `_fail` бэкфилла — и всегда вслед за строкой
+        # причины, так что строка здесь есть.
+        cli_error("\n".join(stats["failed"]))
 
 
 async def _dialogs_export_history(args, db, pool) -> None:
@@ -1882,7 +1888,11 @@ def dialogs_archive_history(
     incoming and outgoing messages in the dm_messages table (no TTL).
     Resumable: every run continues from where the previous one stopped reading,
     per chat. Next to a running daemon it reads on the daemon's connection
-    (#1868).
+    (#1868). Exits 1 when a dialog was not read to its end or the run stopped:
+    the summary says `incomplete`; each reason is one line on stderr — one per
+    dialog not read to its end, one for a run the snapshot or the history gate
+    stopped — and a refusal or a pause names its retry deadline. The saved
+    archive and cursors stay (#2058).
     """
     _run_dialogs(ctx, "archive-history", phone=phone, chat_id=chat_id)
 
