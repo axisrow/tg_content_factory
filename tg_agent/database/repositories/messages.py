@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import logging
 from contextlib import asynccontextmanager
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, AsyncIterator
 
 from tg_agent.database.pool import ReadConnection
@@ -867,8 +867,6 @@ class MessagesRepository(MessageEmbeddingsMixin, MessageSearchMixin, MessageAnal
         """Return messages from the given channels newer than *since_hours* ago."""
         if not channel_ids:
             return []
-        from datetime import datetime, timezone
-
         cutoff = (datetime.now(timezone.utc) - timedelta(hours=since_hours)).replace(tzinfo=None)
         cutoff_str = cutoff.isoformat()
         placeholders = ",".join("?" * len(channel_ids))
@@ -883,3 +881,16 @@ class MessagesRepository(MessageEmbeddingsMixin, MessageSearchMixin, MessageAnal
         )
         rows = await cur.fetchall()
         return self._rows_to_messages(rows)
+
+    async def has_messages_since(self, channel_id: int, since: datetime, *, up_to: int) -> bool:
+        """Хранится ли у канала пост от ``since`` (включительно) с id не выше ``up_to``.
+
+        Граница первичного сбора (#2164) — дата; ответ говорит, хранит ли канал
+        пост новее неё, который коллектор читал (``up_to`` — курсор прохода).
+        Выше курсора посты в сторе оставляет только поиск, не сбор.
+        """
+        cur = await self._db.execute(
+            "SELECT 1 FROM messages WHERE channel_id = ? AND date >= ? AND message_id <= ? LIMIT 1",
+            (channel_id, since.isoformat(), up_to),
+        )
+        return await cur.fetchone() is not None

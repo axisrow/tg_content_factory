@@ -602,7 +602,7 @@ class CollectionQueue:
             saved_before = 0
             try:
                 saved_before = await self._saved_before(task_id, full)
-                archive_until, payload = self._archive_until(channel, stored_payload, full=full)
+                archive_until, payload = self._archive_until(stored_payload, full=full)
                 await self._channels.update_collection_task(
                     task_id, CollectionTaskStatus.RUNNING, payload=payload
                 )
@@ -656,23 +656,26 @@ class CollectionQueue:
 
     @staticmethod
     def _archive_until(
-        channel: Channel, stored_payload: dict[str, Any], *, full: bool
+        stored_payload: dict[str, Any], *, full: bool
     ) -> tuple[datetime | None, dict[str, Any] | None]:
-        """Where the task's archive ends (#2130), and the payload to store when
-        the mark is new. ``stored_payload`` is the task row's, as read before
-        the dispatch.
+        """Where a ``full`` task's archive ends (#2130), and the payload to
+        store when the mark is new. ``stored_payload`` is the task row's, as
+        read before the dispatch.
 
-        A task that starts with an empty cursor reads the channel's archive and
-        notifies for none of it. Its first pass is silent by the cursor; a cut
-        one is continued from a cursor that already moved, so the moment the
-        task began lives on the row — stored before the first pass runs, read
-        before every later one.
+        A ``full`` task starts from the top like a first run: its first pass is
+        silent by the cursor, a cut one is continued from a cursor that already
+        moved, so the moment the task began lives on the row — stored before
+        the first pass runs, read before every later one.
+
+        An initial collection carries no mark here: its boundary is the
+        channel's, written by the collector and read by every pass of the
+        channel (#2164). A row marked before that (#2130) keeps its mark.
         """
         payload = dict(stored_payload)
         stored = payload.get("archive_until")
         if stored is not None:
             return datetime.fromisoformat(cast("str", stored)), None
-        if not (full or channel.last_collected_id == 0):
+        if not full:
             return None, None
         began = datetime.now(timezone.utc)
         payload["archive_until"] = began.isoformat()

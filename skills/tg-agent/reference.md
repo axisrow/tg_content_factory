@@ -158,14 +158,19 @@ filter analyze | apply | reset | precheck | suspects | toggle | flag | purge | p
   adds to it, and `--wait` prints that sum. When the task ends `completed` or
   `failed`, its `run_after` and the deferral note are cleared — a finished task
   continues nowhere; a cancelled task keeps them (#2017).
-  An initial collection — a task that starts with an empty cursor — notifies
-  for nothing it reads, in every pass of that task (#2130): the first pass by
-  its cursor, a continued one by the moment the task began, which the queue
-  keeps on the row. A post published at or after that moment is not archive:
-  the initial task leaves it to the next regular collection, which notifies
-  for it. Known limit: when a first-run task ends `failed`, the rest of the
-  archive is left to that regular collection, which notifies for it as for new
-  posts.
+  An initial collection — one that starts with an empty cursor — notifies
+  for nothing it reads (#2130, #2164): what was posted before it began is
+  archive for every later pass of the channel, be it the next task, a rerun
+  of the command after an interrupted read, or the worker after a restart.
+  A post published at or after that moment is not archive: it is left to the
+  next regular collection, which notifies for it once. A `--full` collection
+  on a channel that was never collected is its initial collection too.
+  Limit of the date boundary: a post brought into the channel from elsewhere
+  that still carries a date older than the collection's start is read as
+  archive when it is the first unread post before the channel's first
+  regular pass.
+  A pass an exception ends — a dropped connection, a refused page — checked
+  the posts it saved against the notification rules before it failed (#2159).
   A `--full` task a flood wait or the gate cuts short still reads from the top
   (#2055), so its last pass counts for the whole task. A task whose worker died
   inside a pass starts its count over at the next start.

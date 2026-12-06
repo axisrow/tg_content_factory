@@ -310,6 +310,7 @@ async def test_collector_active_count_reflects_parallel_runs():
 async def test_collect_single_channel_task_cancel_event_clears_idle_global_cancel():
     pool = _make_pool()
     db = MagicMock()
+    db.repos.channels.set_channel_archive_until = AsyncMock()  # a first run begins the archive
     collector = Collector(pool, db, SchedulerConfig())
     collector._load_min_subscribers_filter = AsyncMock(return_value=0)
     collector._collect_channel = AsyncMock(return_value=0)
@@ -331,6 +332,7 @@ async def test_collect_single_channel_task_cancel_event_clears_idle_global_cance
 async def test_collect_single_channel_task_cancel_event_preserves_active_global_cancel():
     pool = _make_pool()
     db = MagicMock()
+    db.repos.channels.set_channel_archive_until = AsyncMock()  # a first run begins the archive
     collector = Collector(pool, db, SchedulerConfig())
     collector._load_min_subscribers_filter = AsyncMock(return_value=0)
     collector._collect_channel = AsyncMock(return_value=0)

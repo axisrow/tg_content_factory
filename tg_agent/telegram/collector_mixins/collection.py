@@ -64,6 +64,7 @@ from tg_agent.telegram.collector_types import (
     unknown_tl_type_note,
 )
 from tg_agent.telegram.flood_scope import COLLECTION_ALLOWED_FAMILIES, LOOKUP_FAMILIES
+from tg_agent.utils.datetime import normalize_utc
 from tg_agent.utils.safe_logging import mask_phone
 
 if TYPE_CHECKING:
@@ -368,12 +369,20 @@ class CollectionMixin:
         a failed flush reads on once its batch is stored (#2160). A
         cancelled or stopping run returns as before.
 
-        ``archive_until`` marks a task that began with an empty cursor (#2130):
-        what the task reads is the channel's archive, and no pass of it
-        notifies — not this one, not a continuation of a cut one. The mark is
-        the moment the task began: a pass reads nothing posted at or after it
-        and stops there, so those posts reach the next regular collection,
-        which notifies for them.
+        What was posted before the channel's initial collection began is the
+        channel's archive, and no pass notifies for it — whoever runs that
+        pass (#2164). A pass that starts with an empty cursor begins the
+        collection and writes the moment on the channel before it reads — a
+        ``full`` one too: on a channel never collected before, ``full`` is
+        that collection. Every later pass, of this task or of another, reads
+        the archive silently and stops at the first post dated at or after the
+        mark, which is left to the next regular collection.
+
+        ``archive_until`` is the mark of a ``full`` task (#2130): what the task
+        reads is archive, and no pass of it notifies. The task reads up to its
+        mark — the channel's boundary is not where a ``full`` task stops — and
+        a collection that begins under such a mark begins at it, not at the
+        moment of the pass.
         """
         if channel.is_filtered and not force:
             logger.info(
@@ -386,9 +395,14 @@ class CollectionMixin:
         self._auto_delete_cached = None
         self._active_collection_count = int(getattr(self, "_active_collection_count", 0) or 0) + 1
         try:
+            if channel.last_collected_id == 0 and channel.archive_until is None:
+                # The channel begins its initial collection — a ``full`` run on
+                # a channel never collected before is that collection too.
+                channel = await self._begin_channel_archive(channel, began=archive_until)
             if full:
-                channel = Channel(**{**channel.model_dump(), "last_collected_id": 0})
-
+                channel = Channel(
+                    **{**channel.model_dump(), "last_collected_id": 0, "archive_until": None}
+                )
             min_subs = await self._load_min_subscribers_filter()
             return await self._collect_channel(
                 channel,
@@ -400,6 +414,22 @@ class CollectionMixin:
             )
         finally:
             self._active_collection_count = max(0, self._active_collection_count - 1)
+
+    async def _begin_channel_archive(
+        self: "Collector", channel: Channel, *, began: datetime | None = None
+    ) -> Channel:
+        """The channel begins its initial collection (#2164): the moment is the
+        boundary of its archive from now on.
+
+        Written before anything is read, so a worker that stops inside the
+        pass leaves it where the next pass finds it. ``began`` is the mark of a
+        task that began this collection before the channel had a boundary
+        (#2158): the boundary is that moment, not this one, so a post published
+        while the task waited is not archive.
+        """
+        began = began or datetime.now(timezone.utc)
+        await self._db.repos.channels.set_channel_archive_until(channel.channel_id, began)
+        return channel.model_copy(update={"archive_until": began})
 
     async def collect_all_channels(self: "Collector") -> dict:
         """Collect messages from all active channels. Returns stats."""
@@ -795,7 +825,8 @@ class CollectionMixin:
         if not state.saw_topic_message and any(m.topic_id is not None for m in batch):
             state.saw_topic_message = True
         # Only retain objects when they are needed downstream (notifications).
-        if state.should_notify:
+        # A pass reading the channel's archive notifies for none of it (#2164).
+        if state.should_notify and state.stream_outcome.archive != "archive":
             state.notification_messages.extend(batch)
         logger.info(
             "Channel %d (%s): persisted %d messages, total %d, account=%s",
@@ -912,6 +943,10 @@ class CollectionMixin:
         # the cursor a cut iteration advanced must not turn the next one into
         # a notifying pass.
         started_empty = channel.last_collected_id == 0
+        # The channel's archive boundary (#2164). A pass marked by a ``full``
+        # task reads archive whole, not up to it; the stream keeps the boundary
+        # out of such a pass.
+        archive_boundary = channel.archive_until
         # Accounts that already failed a live resolve for this channel in this
         # pass (resolve backoff / limiter / fresh long flood). Used to rotate
         # the channel to a different account instead of deferring it while a
@@ -946,6 +981,10 @@ class CollectionMixin:
             )
             flush_batch = partial(self._flush_collection_batch, state)
             limit = None
+            # An exception that ended the pass (#2159): what the pass saved is
+            # checked against the rules below, once it is stored, and the
+            # exception goes on after that.
+            failure: Exception | None = None
 
             try:
                 outcome = await self._resolve_channel_entity(
@@ -972,9 +1011,10 @@ class CollectionMixin:
                     # After the resolve, once per collected channel: key= tells a
                     # cached access hash from a live lookup (#1877).
                     logger.info(
-                        "Collecting channel %d (%s), first_run=%s, archive=%s, min_id=%d, limit=%s, "
-                        "account=%s, key=%s",
-                        channel_id, state.channel_log_name, is_first_run, reads_archive, min_id, limit,
+                        "Collecting channel %d (%s), first_run=%s, archive=%s, boundary=%s, min_id=%d, "
+                        "limit=%s, account=%s, key=%s",
+                        channel_id, state.channel_log_name, is_first_run, reads_archive,
+                        archive_boundary is not None and archive_until is None, min_id, limit,
                         mask_phone(phone), outcome.source or "numeric",
                     )
                     if not await self._apply_pre_collection_filters(
@@ -1003,6 +1043,7 @@ class CollectionMixin:
                             flush_batch=flush_batch,
                             outcome=state.stream_outcome,
                             archive_until=archive_until,
+                            archive_boundary=archive_boundary,
                         ),
                         operation="collect_channel_stream_messages",
                         phone=phone,
@@ -1070,6 +1111,8 @@ class CollectionMixin:
                         self._config.collection_stream_timeout_sec,
                     )
                 state.stream_idle_timeout = True
+            except Exception as exc:
+                failure = exc
             finally:
                 state.stop_due_to_persistence_error = await self._finalize_collection_pass(
                     state=state, flush_batch=flush_batch, session=session,
@@ -1082,8 +1125,14 @@ class CollectionMixin:
             # so without this their search-query matches would be lost forever.
             # The pass drains its notification buffer on success, so this is idempotent
             # and exactly-once across every exit path below: stop/idle return
-            # (#1127/#1168), FloodWait rotation/return (#1169), normal completion.
+            # (#1127/#1168), FloodWait rotation/return (#1169), normal completion,
+            # and a pass an exception ended (#2159).
             await self._notify_collection_pass(state, channel.username)
+
+            if failure is not None:
+                # What the pass saved is stored and the cursor sits past it: no
+                # later pass reads it again, so it is checked here or never.
+                raise failure
 
             if state.persistence_error is not None and not self._is_collection_cancelled(cancel_event):
                 # The pass could not write what it read, or move the cursor
@@ -1582,10 +1631,15 @@ class CollectionMixin:
                 except Exception:
                     logger.warning("notification backlog rescan failed", exc_info=True)
                     backlog = []
+                # #2159: what was posted before a channel's initial collection
+                # began is archive its first run stored without a ledger row —
+                # no rescan re-presents it.
+                boundaries = {c.channel_id: c.archive_until for c in channels if getattr(c, "archive_until", None)}
                 seen = {(m.channel_id, m.message_id) for m in candidates}
                 for m in backlog:
                     key = (m.channel_id, m.message_id)
-                    if key not in seen:
+                    until = boundaries.get(m.channel_id)
+                    if key not in seen and (until is None or normalize_utc(m.date) >= until):
                         seen.add(key)
                         candidates.append(m)
 

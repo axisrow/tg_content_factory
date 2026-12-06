@@ -143,6 +143,11 @@ class ChannelsRepository:
             linked_chat_id=row["linked_chat_id"] if "linked_chat_id" in keys else None,
             has_comments=bool(row["has_comments"]) if "has_comments" in keys and row["has_comments"] else False,
             last_collected_id=row["last_collected_id"],
+            archive_until=(
+                parse_datetime(row["archive_until"])
+                if "archive_until" in keys and row["archive_until"]
+                else None
+            ),
             added_at=parse_datetime(row["added_at"]),
             created_at=(
                 parse_datetime(row["created_at"])
@@ -282,6 +287,19 @@ class ChannelsRepository:
             WHERE channel_id = ?
             """,
             (last_id, last_id, channel_id),
+        )
+
+    async def set_channel_archive_until(self, channel_id: int, until: datetime) -> None:
+        """Записать момент начала первичного сбора канала (#2164) — только если его ещё нет.
+
+        Граница пишется один раз за канал: второй вызов строку не меняет.
+        """
+        assert self._database is not None, (
+            "ChannelsRepository.set_channel_archive_until requires a Database reference"
+        )
+        await self._database.execute_write(
+            "UPDATE channels SET archive_until = ? WHERE channel_id = ? AND archive_until IS NULL",
+            (until.isoformat(), channel_id),
         )
 
     async def _channel_row_for_decision(

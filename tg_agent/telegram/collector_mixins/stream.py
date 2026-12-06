@@ -102,16 +102,26 @@ class StreamMixin:
         flush_batch: Callable[[list[Message]], Awaitable[bool]],
         outcome: _StreamOutcome,
         archive_until: datetime | None = None,
+        archive_boundary: datetime | None = None,
     ) -> None:
         """Stream messages from `entity` into `messages_batch`, flushing at the
         batch boundary via `flush_batch`. Mutates `messages_batch` in place and
         records abort flags on `outcome` so partial progress survives a FloodWait
         or idle-timeout raised mid-stream (see _StreamOutcome).
 
-        With ``archive_until`` — the moment a task that began with an empty
-        cursor started (#2130) — the stream ends at the first post dated at or
-        after it: what was posted since the task began is not archive, and is
-        left to the next regular collection.
+        With ``archive_until`` — the mark of a ``full`` task (#2130) — the stream
+        ends at the first post dated at or after it: what was posted since the
+        task began is not archive, and is left to the next regular collection.
+
+        With ``archive_boundary`` — the moment the channel's initial collection
+        began (#2164) — the pass's first post says what it reads, as long as no
+        regular pass has stored a post of its own yet. One dated before the
+        boundary is archive the collection has not read to its end: the pass
+        reads it silently (``outcome.archive``) and ends at the first post dated
+        at or after the boundary, left to the next regular collection. A first
+        post dated at or after it makes the pass a regular one. A pass that
+        carries ``archive_until`` reads archive whole: the boundary is not its
+        end.
         """
         # #2005: the sustained history hour delays, never skips. Wait BEFORE
         # the idle-timeout harness below starts — the idle timer caps the wait
@@ -194,6 +204,17 @@ class StreamMixin:
             await _cancel_next_task("next-cancel")
             raise asyncio.TimeoutError
 
+        # #2164: the boundary while the channel's archive is still unread — until
+        # a regular pass stores a post of its own, dated at or after it, below
+        # the cursor.
+        unread: datetime | None = None
+        if (
+            archive_boundary is not None
+            and archive_until is None
+            and not await self._db.repos.messages.has_messages_since(channel_id, archive_boundary, up_to=min_id)
+        ):
+            unread = archive_boundary
+
         try:
             while True:
                 msg = await _next_message()
@@ -201,6 +222,11 @@ class StreamMixin:
                 message = build_message_from_telethon(msg, channel_id)
                 if archive_until is not None and message.date >= archive_until:
                     break
+                if unread is not None:
+                    if outcome.archive == "archive" and message.date >= unread:
+                        break  # the archive is read to its end
+                    if outcome.archive is None:
+                        outcome.archive = "archive" if message.date < unread else "new"
                 messages_batch.append(message)
 
                 if (

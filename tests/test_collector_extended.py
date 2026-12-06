@@ -47,6 +47,7 @@ def mock_db():
     db.execute = AsyncMock()
     db.set_channels_filtered_bulk = AsyncMock()
     db.update_channel_last_id = AsyncMock()
+    db.repos.channels.set_channel_archive_until = AsyncMock()
     db.update_channel_meta = AsyncMock()
     db.set_channel_active = AsyncMock()
     db.get_channel_stats = AsyncMock(return_value=[])
