@@ -603,19 +603,19 @@ def test_cli_dialogs_archive_history_a_stopped_run_fails_the_command(cli_db, cap
     one line on stderr with its retry deadline, the rerun advice is printed. The
     real backfill, not a stats double."""
     from tests.test_dm_archive import (
-        _AlwaysRefuseGate,
         _dialog,
         _FakeMessage,
         _FakePool,
         _FakeRawClient,
         _FakeSnapshot,
+        _ScriptedGate,
         _stub_history_since,
     )
     from tg_agent.telegram import dm_archive
 
     monkeypatch.setattr(dm_archive, "read_dialog_history_since", _stub_history_since({42: [_FakeMessage(10)]}))
     pool = _FakePool(_FakeRawClient(), _FakeSnapshot([_dialog(42)]))
-    pool._rate_limit_gate = _AlwaysRefuseGate(0.01, 7.0)
+    pool._rate_limit_gate = _ScriptedGate(0.01, 7.0)
     args = _ns(dialogs_action="archive-history", phone="+111", chat_id=None)
 
     with pytest.raises(typer.Exit) as excinfo:

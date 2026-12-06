@@ -472,9 +472,11 @@ async def test_backfill_progress_line_counts_the_dialogs_own_new_messages(tmp_pa
         await db.close()
 
 
-class _AlwaysRefuseGate(TelegramRateLimitGate):
-    """Гейт, всегда отказывающий: сервис гардится isinstance-ом (как в backends).
-    `answers` — сколько ждать на каждой следующей пробе (последняя повторяется)."""
+class _ScriptedGate(TelegramRateLimitGate):
+    """Гейт с заданными ответами проб: сервис гардится isinstance-ом (как в
+    backends), поэтому подменяется сам `try_acquire`. `answers` — сколько ждать
+    на каждой следующей пробе (последняя повторяется); без аргументов всегда
+    отказывает."""
 
     def __init__(self, *answers: float):
         super().__init__(time_func=lambda: 0.0)
@@ -497,7 +499,7 @@ async def test_backfill_gate_saturation_stops_before_reading(tmp_path, monkeypat
         stub = _stub_history_since({42: [_FakeMessage(10)]})
         monkeypatch.setattr(dm_archive, "read_dialog_history_since", stub)
         pool = _FakePool(client, _FakeSnapshot([_dialog(42)]))
-        gate = _AlwaysRefuseGate(0.01, 7.0)  # первая проба — подождать, вторая — срок
+        gate = _ScriptedGate(0.01, 7.0)  # первая проба — подождать, вторая — срок
         pool._rate_limit_gate = gate
 
         stats = await backfill_account(pool, db, "+111", progress=False)
@@ -510,6 +512,36 @@ async def test_backfill_gate_saturation_stops_before_reading(tmp_path, monkeypat
             "dm_archive: +111 chat 42 (ЧАТ): the history gate is saturated — stopped here, "
             "this and the later dialogs were not read; retry in 7s"
         ]
+    finally:
+        await db.close()
+
+
+@pytest.mark.parametrize(
+    ("answers", "probes", "chat_id"),
+    [((0.01, 0.0), 2, 42), ((0.0,), 1, 43)],
+    ids=["freed-on-the-retry", "taken-at-once"],
+)
+async def test_backfill_a_gate_that_frees_reads_the_dialog_to_its_end(
+    tmp_path, monkeypatch, answers, probes, chat_id
+):
+    """Здоровый путь слота на настоящем гейте (#2058, ревью): любое ненулевое
+    от слота останавливает прогон, поэтому «слот взят» — 0.0 — на обеих пробах.
+    Гейт отказал один раз и взял на второй: прогон ждёт и читает диалог до
+    конца, две пробы; взял на первой — одна проба. Без incomplete и failed."""
+    db = await _make_db(tmp_path)
+    try:
+        client = _FakeRawClient()
+        stub = _stub_history_since({chat_id: [_FakeMessage(10)]})
+        monkeypatch.setattr(dm_archive, "read_dialog_history_since", stub)
+        pool = _FakePool(client, _FakeSnapshot([_dialog(chat_id)]))
+        gate = _ScriptedGate(*answers)
+        pool._rate_limit_gate = gate
+
+        stats = await backfill_account(pool, db, "+111", progress=False)
+
+        assert stats == {"dialogs": 1, "archived": 1, "errors": 0}
+        assert gate.calls == probes
+        assert [call["chat_id"] for call in client.history_calls] == [chat_id]
     finally:
         await db.close()
 
