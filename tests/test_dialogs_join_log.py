@@ -65,7 +65,8 @@ _CACHED = {"channel_id": CLUB, "title": "Club", "username": "club", "channel_typ
 
 JOINED_LINE = "Joined/subscribed to @third as +7001 (public)."
 REQUESTED_LINE = (
-    "Join request sent to @third as +7001 (public) — it waits for an admin's approval."
+    "Join request sent to @third as +7001 (public) — it waits for an admin's approval; "
+    "the collection daemon follows the request."
 )
 JOURNAL_NOTE = (
     "Join journal not written, the record needs reconciliation: synthetic write failure. "

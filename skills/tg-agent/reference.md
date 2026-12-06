@@ -367,9 +367,10 @@ search-query list | get | add | edit | delete | toggle | run | stats
   `kicked — the account is already out of the chat`. Exit **1** when the window
   could not run (the reason on stderr), or when the verdict is on stdout but
   is not one to trust as it stands: the session owner is too old to tell a
-  bot's message (`tg-agent restart`), the standing was not checked, or the
-  account is already out. Tell the user about a `challenge` or `restricted`
-  line — the button is theirs to press; the tool never presses it.
+  bot's message (`tg-agent restart`), the standing was not checked, the account
+  is already out, or the journal row of the verdict was not written (#2173).
+  Tell the user about a `challenge` or `restricted` line — the button is theirs
+  to press; the tool never presses it.
   The check runs on `dialogs join` alone: the queued `dialogs.join` and the
   `join_channel` tools join without it, and `dialogs join-status --refresh`
   re-checks those pairs later.
@@ -378,8 +379,8 @@ search-query list | get | add | edit | delete | toggle | run | stats
   `joined`, `clean` = member, `challenge`, `restricted`, `kicked` = not a
   member); local store, no Telegram calls. `--refresh` re-checks every chat an
   account is in (one request per chat), journals what changed and prints the
-  table; a pair it could not check (its account is not connected) goes to
-  stderr and the exit code is **1**.
+  table; a pair it could not check (its account is not connected), or whose row
+  the database refused, goes to stderr and the exit code is **1**.
 - **An acknowledged join with a record the database refused (#2173):** when the
   journal row or the dialog cache clear is not saved, `dialogs join` keeps its
   own line on stdout (`Joined/subscribed …` / `Join request sent …` — the join

@@ -298,7 +298,8 @@ async def _dialogs_join(args, db, pool) -> None:
     notes = result.notes()
     if notes:
         cli_error("\n".join(notes))
-    await _watch_joined(args, db, pool, result, joined_at)
+    if result.status == "joined":
+        await _watch_joined(args, db, pool, result, joined_at)
 
 
 async def _watch_joined(args, db, pool, result: JoinDialogResult, joined_at: datetime) -> None:
@@ -1440,13 +1441,12 @@ async def _dialogs_join_status(args, db, pool) -> None:
     await repo.describe(rows)
     _print_join_status(rows, args.output_format)
     if unchecked:
-        # The table stays on stdout; what could not be checked goes to stderr, and the
-        # report does not pass for complete (#2058).
+        # The table stays on stdout; what the refresh did not settle goes to stderr, and
+        # the report does not pass for complete (#2058) — a row refused included (#2173).
         await repo.describe([row for row, _ in unchecked])
         cli_error(
-            "\n".join(
-                f"Not checked: {row['phone']} {_join_chat_name(row)} — {reason}" for row, reason in unchecked
-            )
+            "Join status refresh incomplete:\n"
+            + "\n".join(f"  {row['phone']} {_join_chat_name(row)} — {reason}" for row, reason in unchecked)
         )
 
 

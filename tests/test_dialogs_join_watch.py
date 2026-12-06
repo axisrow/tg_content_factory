@@ -676,6 +676,22 @@ async def test_without_a_window_only_the_standing_is_journaled(db):
     assert [row["event"] for row in await _rows(db)] == ["restricted"]
 
 
+@pytest.mark.anyio
+async def test_a_verdict_row_the_database_refused_is_reported_not_passed_as_written(db, caplog):
+    """#2173's rule for the join's own row holds for the rows that follow it: the verdict
+    is learned and said, but a record that does not exist is named — and the log keeps
+    one line of it, no traceback."""
+    with patch.object(db.repos.join_log, "record", AsyncMock(side_effect=RuntimeError("disk full"))):
+        verdict = await _watch(db, watch_sec=0.1)
+
+    assert (verdict.event, verdict.membership) == ("clean", "member")
+    assert verdict.exit_code == 1
+    assert verdict.problems == (
+        "the `clean` row of the join journal was not written: disk full — `dialogs join-status` will not show it",
+    )
+    assert not [record for record in caplog.records if record.exc_info]
+
+
 # --------------------------------------------------------------------------- #
 # dialogs join over the production app
 # --------------------------------------------------------------------------- #
@@ -732,6 +748,26 @@ def test_a_standing_check_that_failed_fails_the_join_and_keeps_the_verdict(cli_e
     assert _last_line(result).startswith("clean")
     assert "rpc broken" in result.stderr
     assert [row["event"] for row in _journaled(cli_env)] == ["joined", "clean"]
+
+
+def test_a_verdict_row_the_database_refused_fails_the_join_with_the_verdict_kept(cli_env):
+    """#2173 for the rows after the join: the verdict is on stdout, the missing record on
+    stderr, and the exit code is not a clean join's."""
+    transport = _Transport()
+    record = cli_env.repos.join_log.record
+
+    async def _refuse_verdicts(**fields):
+        if fields["event"] != "joined":
+            raise RuntimeError("disk full")
+        return await record(**fields)
+
+    with patch.object(cli_env.repos.join_log, "record", side_effect=_refuse_verdicts):
+        result, _ = _run(cli_env, transport, "@third", "--phone", PHONE, "--yes", "--watch", "0.1")
+
+    assert result.exit_code == 1
+    assert _last_line(result).startswith("clean")
+    assert "the `clean` row of the join journal was not written: disk full" in result.stderr
+    assert [row["event"] for row in _journaled(cli_env)] == ["joined"]
 
 
 def test_watch_zero_leaves_the_join_as_it_was(cli_env):
@@ -892,8 +928,25 @@ def test_refresh_names_a_chat_it_could_not_check_and_fails(cli_env):
     result, _ = _status(cli_env, "--refresh", transport=_Transport(), phones=(PHONE,))
 
     assert result.exit_code == 1
-    assert "Not checked" in result.stderr and "account not connected" in result.stderr
+    assert "refresh incomplete" in result.stderr and "account not connected" in result.stderr
     assert [row["event"] for row in _journaled(cli_env, OTHER)] == ["joined"]
+
+
+def test_refresh_names_a_row_the_database_refused_and_fails(cli_env):
+    """Checked, but the record of it was refused (#2173): said on stderr, the pair keeps
+    its row, the exit code says the refresh did not settle."""
+    _seeded(cli_env, (CLUB, "joined"))
+
+    async def _refuse(**fields):
+        raise RuntimeError("disk full")
+
+    with patch.object(cli_env.repos.join_log, "record", side_effect=_refuse):
+        result, _ = _status(cli_env, "--refresh")
+
+    assert result.exit_code == 1
+    assert "refresh incomplete" in result.stderr
+    assert "the `clean` row of the join journal was not written: disk full" in result.stderr
+    assert [row["event"] for row in _journaled(cli_env)] == ["joined"]
 
 
 def test_refresh_opens_a_pool_only_when_asked(cli_env):

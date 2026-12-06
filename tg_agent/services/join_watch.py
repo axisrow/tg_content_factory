@@ -67,7 +67,8 @@ class JoinWatch:
 
     ``event`` is the journal's word for the pair now — ``challenge``, ``restricted``,
     ``kicked`` or ``clean`` — or ``None`` when nothing could be said. ``line`` is the
-    verdict a caller prints last; ``problems`` say why the check is not complete.
+    verdict a caller prints last; ``problems`` say why the check is not complete: the
+    journal keeps no row of it, or not the whole of it.
     """
 
     joined: datetime
@@ -77,6 +78,8 @@ class JoinWatch:
     challenge_at: datetime | None = None
     status_error: str | None = None
     blind: bool = False
+    #: The verdict rows the database refused (#2173): learned, but not on record.
+    journal_errors: tuple[str, ...] = ()
 
     @property
     def bot_username(self) -> str | None:
@@ -109,7 +112,7 @@ class JoinWatch:
             problems.append(f"the account's standing in the chat was not checked: {self.status_error}")
         if self.membership == LEFT:
             problems.append("the account is already out of the chat — kicked or banned right after the join")
-        return tuple(problems)
+        return (*problems, *self.journal_errors)
 
     @property
     def exit_code(self) -> int:
@@ -155,9 +158,10 @@ async def watch_join(
 
     The journal: a challenge is its own row with the bot and the seconds it took; so
     are a restriction and an account already out of the chat, and a clean window with
-    its length — the owner calibrates the default window on those. Whatever a caller
-    learns here is already in the journal. A window of a session owner too old for the
-    watch fields is journaled as nothing: it is not a clean one.
+    its length — the owner calibrates the default window on those. A row the database
+    refused comes back in ``problems`` (#2173): a verdict that is not on record does
+    not pass for one. A window of a session owner too old for the watch fields is
+    journaled as nothing: it is not a clean one.
     """
     arrivals: list[tuple[datetime, NormalizedIncoming]] = []
     watched = 0.0
@@ -165,19 +169,20 @@ async def watch_join(
         arrivals, watched = await _listen(pool, phone=phone, chat_id=chat_id, seconds=watch_sec)
     blind = any(item.blind for _, item in arrivals)
     challenge_at = challenge = None
+    refused: tuple[str, ...] = ()
     if found := challenge_in(arrivals):
         challenge_at, challenge = found
-        await _journal(
+        refused = _refusal("challenge", await _journal(
             repo, phone=phone, chat_id=chat_id, event="challenge", at=challenge_at,
             bot_username=challenge.sender_name,
             delay_sec=(challenge_at - joined).total_seconds(),
             message_id=challenge.message_id,
             text=sanitize_user_content(challenge.text, max_length=_CHALLENGE_TEXT, preserve_emoji=True),
-        )
+        ))
     membership, status_error = await _standing(pool, phone=phone, chat_id=chat_id)
     # The pair's status is its latest row: a restriction keeps the challenge's bot
     # and delay, so `dialogs join-status` still names what needs the human check.
-    await _journal_standing(
+    refused += await _journal_standing(
         repo, phone=phone, chat_id=chat_id, membership=membership,
         clean=challenge is None and watched > 0 and not blind,
         bot_username=challenge.sender_name if challenge else None,
@@ -186,7 +191,7 @@ async def watch_join(
     )
     return JoinWatch(
         joined=joined, watched_sec=watched, membership=membership, challenge=challenge,
-        challenge_at=challenge_at, status_error=status_error, blind=blind,
+        challenge_at=challenge_at, status_error=status_error, blind=blind, journal_errors=refused,
     )
 
 
@@ -199,8 +204,10 @@ async def follow_join_request(
     ``none`` — no pair of the chat waits; read on. ``waiting`` — the requester is not
     a member yet, and the pass waits with it. ``joined`` — an admin approved it since:
     ``joined`` is journaled with the standing the same request answered, and the
-    requester is remembered as the account the chat is read by. Raises whatever
-    stopped the standing check.
+    requester is remembered as the account the chat is read by. A row the database
+    refused is logged (there is no caller to tell in the queue): the next pass then
+    finds the request again and writes the row anew. Raises whatever stopped the
+    standing check.
     """
     request = await repo.latest_request(marked_channel_id(channel_id))
     if request is None:
@@ -230,8 +237,9 @@ async def refresh_join_status(
     pool: Any, repo: JoinLogRepository, *, phone: str | None = None, limit: int = 200
 ) -> list[tuple[dict, str]]:
     """Re-check the chats the accounts are in (#2154) and journal what changed: one
-    ``channels.getParticipant`` per pair. Returns the pairs that could not be checked
-    with the reason — their rows stay as they were.
+    ``channels.getParticipant`` per pair. Returns the pairs the refresh did not settle
+    with the reason — not checked, or checked but with the row the database refused
+    (#2173); their rows stay as they were.
 
     A pair whose standing differs from its status gets a row: a verified member is
     ``clean`` (a pair in ``challenge`` keeps it — the human check is not ours to
@@ -251,19 +259,22 @@ async def refresh_join_status(
             unchecked.append((row, error or "standing not checked"))
             continue
         if event := _refreshed_event(row["event"], membership):
-            await _journal(repo, phone=phone_of, chat_id=chat_id, event=event)
+            refused = await _journal(repo, phone=phone_of, chat_id=chat_id, event=event)
+            if refused:
+                unchecked.append((row, _refusal(event, refused)[0]))
     return unchecked
 
 
 async def _journal_standing(
     repo: JoinLogRepository, *, phone: str, chat_id: int, membership: Standing | None, clean: bool = False,
     **carried: Any,
-) -> None:
+) -> tuple[str, ...]:
     """The row a standing adds to a pair: ``kicked`` for an account that is out,
     ``restricted`` for one the chat limits, ``clean`` for a window that saw no challenge
     (``clean``) — nothing for a member without a window (its ``joined`` row was just
     written), nor under a challenge that already said what needs the human check.
-    ``carried`` is the challenge's bot and delay, and the window's length.
+    ``carried`` is the challenge's bot and delay, and the window's length. Returns what
+    there is to say of a row the database refused.
     """
     if membership == LEFT:
         event = "kicked"
@@ -272,8 +283,19 @@ async def _journal_standing(
     elif clean:
         event = "clean"
     else:
-        return
-    await _journal(repo, phone=phone, chat_id=chat_id, event=event, **carried)
+        return ()
+    return _refusal(event, await _journal(repo, phone=phone, chat_id=chat_id, event=event, **carried))
+
+
+def _refusal(event: str, reason: str | None) -> tuple[str, ...]:
+    """What a refused journal row leaves the caller to know (#2173): the verdict was
+    learned, but it is not on record."""
+    if reason is None:
+        return ()
+    return (
+        f"the `{event}` row of the join journal was not written: {reason} — "
+        "`dialogs join-status` will not show it",
+    )
 
 
 def _refreshed_event(status: str, membership: Standing) -> str | None:
@@ -306,12 +328,16 @@ async def _standing(pool: Any, *, phone: str, chat_id: int) -> tuple[Standing | 
         return None, error_text(exc)
 
 
-async def _journal(repo: Any, **fields: Any) -> None:
-    """One verdict row. Like the join's own row (PR 2166), one that cannot be written is
-    logged — the verdict is the caller's to print either way."""
+async def _journal(repo: JoinLogRepository, **fields: Any) -> str | None:
+    """One journal row. A row that cannot be written never passes as written (#2173): the
+    reason comes back to the caller, and the log keeps one line of it — no traceback,
+    as with the join's own row."""
     try:
         await repo.record(**fields)
-    except Exception:
+    except Exception as exc:
+        reason = error_text(exc)
         logger.warning(
-            "join_log write failed for the %s event of %s", fields.get("event"), fields.get("phone"), exc_info=True
+            "join_log write failed for the %s event of %s: %s", fields.get("event"), fields.get("phone"), reason
         )
+        return reason
+    return None
