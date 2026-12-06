@@ -364,8 +364,9 @@ class CollectionMixin:
         A pass the stream idle timeout cuts short does not return a count: it
         raises :class:`CollectionStreamIdleError` once everything it read is
         saved (#2015). A pass that could not write what it read raises
-        :class:`CollectionPersistenceError` (#2149). A cancelled or stopping
-        run returns as before.
+        :class:`CollectionPersistenceError` (#2149). A stream that ended at
+        a failed flush reads on once its batch is stored (#2160). A
+        cancelled or stopping run returns as before.
 
         ``archive_until`` marks a task that began with an empty cursor (#2130):
         what the task reads is the channel's archive, and no pass of it
@@ -762,12 +763,12 @@ class CollectionMixin:
         try:
             await self._db.insert_messages_batch(batch)
         except DatabaseBusyError as exc:
-            # Transient lock — not a real persistence failure. Stop this
-            # cycle cleanly; last_collected_id is untouched so the batch
-            # is re-collected next time. Avoids the misleading
-            # "Failed to persist N/N messages" error.
+            # Transient lock — the batch is not stored whole, so the stream
+            # ends with the reason kept (#2149); last_collected_id is
+            # untouched, and the leftover flush gives the batch one more
+            # attempt when the stream ends.
             logger.warning(
-                "Channel %d (%s): DB busy during flush; will retry next cycle",
+                "Channel %d (%s): DB busy during flush; the batch is retried when the stream ends",
                 state.channel_id,
                 state.channel_log_name,
             )
@@ -1108,6 +1109,17 @@ class CollectionMixin:
                 # The runtime paused and the run is stopping. Message data is
                 # never lost (the finally flushed + advanced).
                 return total_collected + state.collected_count
+
+            if state.stream_outcome.stop_due_to_persistence_error:
+                # The stream ended at a flush that failed, and the leftover
+                # flush stored that batch: the tail was never requested. Read
+                # on from the cursor that flush moved, as a rotation does —
+                # not as if the history ended there (#2160). A batch the
+                # leftover flush could not store was raised above; a run
+                # stopping under a paused runtime returned above.
+                total_collected += state.collected_count
+                channel = channel.model_copy(update={"last_collected_id": state.persisted_max_msg_id})
+                continue
 
             if state.schema_drift_exc is not None:
                 # Rotate AFTER the finally: the leftover flush just advanced
