@@ -25,6 +25,7 @@ from telethon_floodgate import (
 )
 
 from tg_agent.models import DmMessage
+from tg_agent.parsers import marked_channel_id
 from tg_agent.telegram import dm_archive
 from tg_agent.telegram.dm_archive import backfill_account
 
@@ -559,6 +560,116 @@ async def test_backfill_chat_ids_filter(tmp_path, monkeypatch):
 
         assert stats["dialogs"] == 1
         assert [call["chat_id"] for call in client.history_calls] == [43]
+    finally:
+        await db.close()
+
+
+# A requested id that is not a personal dialog (#2162): one line per kind — an
+# id the account's dialog list does not hold, and one it holds as something
+# else. The snapshot rows carry bare positive ids, the way the dialog sweep
+# writes them (`entity.id`); a channel or a group may be asked for in its marked
+# form too, and is then named by its type, not reported absent.
+_CHANNEL, _GROUP = 1234567890, 88
+_ABSENT = (
+    "the id is not in the account's dialog list (a typo, another account's dialog or a deleted dialog)"
+)
+_LISTED_AS = "it is in the account's dialog list as a"
+_NOT_PERSONAL = (
+    pytest.param(777, _ABSENT, id="absent"),
+    pytest.param(_CHANNEL, f"{_LISTED_AS} channel", id="channel-bare"),
+    pytest.param(marked_channel_id(_CHANNEL), f"{_LISTED_AS} channel", id="channel-marked"),
+    pytest.param(_GROUP, f"{_LISTED_AS} group", id="group-bare"),
+    pytest.param(-_GROUP, f"{_LISTED_AS} group", id="group-marked"),
+)
+
+
+@pytest.mark.parametrize(("requested", "where"), _NOT_PERSONAL)
+async def test_backfill_refuses_a_requested_id_that_is_not_a_personal_dialog(
+    tmp_path, monkeypatch, requested, where
+):
+    """#2162: `chat_ids` naming an id that is not a personal dialog of the account —
+    a channel or a group it is in, an id its dialog list does not hold — narrowed
+    the run to nothing and answered `dialogs=0`, a complete run. It is an invalid
+    request: refused on the fresh snapshot, before any history is read, and the
+    line says which of the two it is."""
+    db = await _make_db(tmp_path)
+    try:
+        client = _FakeRawClient()
+        stub = _stub_history_since({42: [_FakeMessage(10)]})
+        monkeypatch.setattr(dm_archive, "read_dialog_history_since", stub)
+        pool = _FakePool(
+            client,
+            _FakeSnapshot([_dialog(42), _dialog(_CHANNEL, "channel", "КАНАЛ"), _dialog(_GROUP, "group", "ГРУППА")]),
+        )
+
+        with pytest.raises(dm_archive.NotPersonalDialogError) as excinfo:
+            await backfill_account(pool, db, "+111", chat_ids={requested}, progress=False)
+
+        assert str(excinfo.value) == f"{requested} — not a personal dialog of +111: {where}"
+        assert client.history_calls == []
+        assert await db.repos.dm_messages.count("+111") == 0
+    finally:
+        await db.close()
+
+
+async def test_backfill_reads_the_negative_spelling_of_a_personal_dialog(tmp_path, monkeypatch):
+    """#2162: the request check and the narrowing compare the same bare ids, so an
+    id that passes the check is read. `-42` is the plain negative spelling of
+    dialog 42 under the pool's `bare_channel_id` rule, the one the other id
+    options go by. Normalizing the check alone would let it pass and narrow the
+    run to nothing — the empty success again."""
+    db = await _make_db(tmp_path)
+    try:
+        client = _FakeRawClient()
+        stub = _stub_history_since({42: [_FakeMessage(10)]})
+        monkeypatch.setattr(dm_archive, "read_dialog_history_since", stub)
+        pool = _FakePool(client, _FakeSnapshot([_dialog(42)]))
+
+        stats = await backfill_account(pool, db, "+111", chat_ids={-42}, progress=False)
+
+        assert stats == {"dialogs": 1, "archived": 1, "errors": 0}
+        assert [call["chat_id"] for call in client.history_calls] == [42]
+    finally:
+        await db.close()
+
+
+async def test_backfill_refuses_a_requested_set_before_reading_any_of_it(tmp_path, monkeypatch):
+    """#2162: a foreign id among valid ones refuses the whole request before any
+    history is read — the valid one is not read either. The request is what was
+    wrong; the caller sends it again without the foreign id."""
+    db = await _make_db(tmp_path)
+    try:
+        client = _FakeRawClient()
+        stub = _stub_history_since({42: [_FakeMessage(10)]})
+        monkeypatch.setattr(dm_archive, "read_dialog_history_since", stub)
+        pool = _FakePool(client, _FakeSnapshot([_dialog(42)]))
+
+        with pytest.raises(dm_archive.NotPersonalDialogError) as excinfo:
+            await backfill_account(pool, db, "+111", chat_ids={42, 777}, progress=False)
+
+        # The foreign id is named, not the valid one.
+        assert str(excinfo.value) == f"777 — not a personal dialog of +111: {_ABSENT}"
+        assert client.history_calls == []
+        assert await db.repos.dm_messages.count("+111") == 0
+    finally:
+        await db.close()
+
+
+@pytest.mark.parametrize("channel_type", ["dm", "bot", "saved"])
+async def test_backfill_reads_a_requested_dialog_of_every_personal_type(tmp_path, monkeypatch, channel_type):
+    """#2162: the refusal draws the line at the personal types — a person, a bot
+    and Saved Messages asked for by id are all read."""
+    db = await _make_db(tmp_path)
+    try:
+        client = _FakeRawClient()
+        stub = _stub_history_since({42: [_FakeMessage(10)]})
+        monkeypatch.setattr(dm_archive, "read_dialog_history_since", stub)
+        pool = _FakePool(client, _FakeSnapshot([_dialog(42, channel_type)]))
+
+        stats = await backfill_account(pool, db, "+111", chat_ids={42}, progress=False)
+
+        assert stats == {"dialogs": 1, "archived": 1, "errors": 0}
+        assert [call["chat_id"] for call in client.history_calls] == [42]
     finally:
         await db.close()
 

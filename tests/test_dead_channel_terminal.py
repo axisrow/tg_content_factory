@@ -27,7 +27,9 @@ from tg_agent.services.collection_service import CollectionService
 from tg_agent.services.task_enqueuer import TaskEnqueuer
 from tg_agent.telegram.collector_types import ChannelCollectionTerminalError
 
-_TERMINAL_AT = datetime(2026, 11, 6, 12, 0, tzinfo=timezone.utc)
+# An hour old, so the stamp is "fresh" whatever day the suite runs: the fixed
+# date this used to be crossed the 30-day defer window on 2026-12-06.
+_TERMINAL_AT = datetime.now(timezone.utc) - timedelta(hours=1)
 
 
 async def _stamp(db: Database, pk: int | None, code: str = "UsernameInvalidError", at=None) -> None:
@@ -333,7 +335,9 @@ class TestReviewListTerminal:
         from tests.test_cli_channel_commands import _ns, run
 
         pk = cli_add_channel(cli_env, channel_id=700, title="DeadCh")
-        asyncio.run(_stamp(cli_env, pk, "UsernameResolveMiss"))
+        # The list prints the stamp it was given; the date itself is this test's own.
+        stamped_at = datetime(2026, 11, 6, 12, 0, tzinfo=timezone.utc)
+        asyncio.run(_stamp(cli_env, pk, "UsernameResolveMiss", at=stamped_at))
 
         run(_ns(channel_action="review-list", terminal=True))
         out = capsys.readouterr().out
