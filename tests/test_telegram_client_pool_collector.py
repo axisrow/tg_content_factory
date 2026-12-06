@@ -53,6 +53,7 @@ from tg_agent.telegram.client_pool import (
 from tg_agent.telegram.collector import (
     AllCollectionClientsFloodedError,
     AllStatsClientsFloodedError,
+    CollectionPersistenceError,
     Collector,
     NoActiveCollectionClientsError,
     NoActiveStatsClientsError,
@@ -3472,7 +3473,7 @@ async def test_collect_channel_username_not_occupied_deactivates():
 
 @pytest.mark.anyio
 async def test_collect_channel_flush_error_in_finally():
-    """Error flushing batch in finally block sets stop_due_to_persistence_error."""
+    """A tail the final flush could not store ends the pass with its reason (#2149)."""
     ch = Channel(channel_id=123, title="Test", username="test")
     msgs = [make_mock_message(11, text="msg")]
 
@@ -3494,14 +3495,15 @@ async def test_collect_channel_flush_error_in_finally():
     db.get_setting = AsyncMock(return_value=None)
 
     collector = Collector(pool, db, SchedulerConfig())
-    result = await collector._collect_channel(ch)
-    # Should return without crashing (error caught in finally)
-    assert result == 0
+    with pytest.raises(CollectionPersistenceError) as unwritten:
+        await collector._collect_channel(ch)
+    assert str(unwritten.value) == "Write failed: 1 message(s) read by this pass were not stored (db error)"
 
 
 @pytest.mark.anyio
 async def test_collect_channel_update_last_id_error():
-    """Error updating last_collected_id in finally is caught."""
+    """A cursor that could not be moved ends the pass with its reason (#2149):
+    the messages are stored, and the next pass reads them again."""
     ch = Channel(channel_id=123, title="Test", username="test")
     msgs = [make_mock_message(11, text="msg")]
 
@@ -3531,8 +3533,12 @@ async def test_collect_channel_update_last_id_error():
     db.get_notification_queries = AsyncMock(return_value=[])
 
     collector = Collector(pool, db, SchedulerConfig())
-    result = await collector._collect_channel(ch)
-    assert result == 1
+    with pytest.raises(CollectionPersistenceError) as unwritten:
+        await collector._collect_channel(ch)
+    assert str(unwritten.value) == (
+        "Write failed: the channel's last_collected_id could not be moved to 11 (db error); "
+        "1 message(s) read by this pass are stored and will be read again"
+    )
 
 
 # ---------------------------------------------------------------------------

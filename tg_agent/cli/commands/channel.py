@@ -48,6 +48,7 @@ from tg_agent.telegram.block_state import blocked_accounts_suffix
 from tg_agent.telegram.collector import (
     RESOLVE_USERNAME_BACKOFF_BUFFER_SEC,
     AllCollectionClientsFloodedError,
+    CollectionPersistenceError,
     CollectionStreamIdleError,
     Collector,
     UsernameResolveFloodWaitDeferredError,
@@ -1688,6 +1689,17 @@ async def collect_impl(
                 f"Channel {ch.channel_id} was not read to the end: {error_text(exc)}; "
                 f"{interrupted_collect_advice(full=bool(full), collected=exc.collected)}"
             )
+        except CollectionPersistenceError as exc:
+            # Not a completed collect either: what the pass read is not stored
+            # whole, or the cursor did not move past it (#2149). The cursor
+            # sits past the stored part only, so a rerun reads the rest.
+            await db.update_collection_task(
+                task_id,
+                CollectionTaskStatus.FAILED,
+                messages_collected=exc.collected,
+                error=error_text(exc),
+            )
+            cli_error(f"Channel {ch.channel_id} was not collected to the store: {error_text(exc)}")
         except Exception as exc:
             await db.update_collection_task(
                 task_id,

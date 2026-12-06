@@ -25,6 +25,7 @@ from tg_agent.telegram.block_state import blocked_accounts_suffix
 from tg_agent.telegram.collector import (
     RESOLVE_USERNAME_BACKOFF_BUFFER_SEC,
     AllCollectionClientsFloodedError,
+    CollectionPersistenceError,
     CollectionStreamIdleError,
     Collector,
     NoActiveCollectionClientsError,
@@ -805,7 +806,8 @@ class CollectionQueue:
         cancelled, else marks it COMPLETED with an optional "skipped" note when
         the channel became filtered mid-run. Split out of ``_run_single_worker``
         (#922). A pass the stream idle timeout cut short never gets here: it is
-        raised to ``_handle_stream_idle``.
+        raised to ``_handle_stream_idle`` — and one that could not write what
+        it read to ``_handle_unwritten_pass``.
         """
         # The collect run already succeeded here — messages are saved and
         # last_collected_id is advanced. A transient DatabaseBusyError on these
@@ -928,6 +930,12 @@ class CollectionQueue:
             # Neither a failed pass nor a finished one: the stream went silent
             # before the end of the history, and the task says so (#2015).
             return await self._handle_stream_idle(task_id, channel, exc, force=force, saved_before=saved_before)
+        if isinstance(exc, CollectionPersistenceError):
+            # Neither a finished pass nor a retry-worthy one: the database
+            # refused a write, and the task says which (#2149).
+            return await self._handle_unwritten_pass(
+                task_id, channel, exc, force=force, full=full, saved_before=saved_before
+            )
         if isinstance(exc, AllCollectionClientsFloodedError):
             run_after = exc.next_available_at + timedelta(seconds=5)
             # The window and what blocks each account: the pick's own verdict
@@ -1188,6 +1196,66 @@ class CollectionQueue:
             self.RETRY_PASS_MAX_ATTEMPTS,
         )
         return CollectionFailureOutcome(keep_known_task_id=True)
+
+    async def _handle_unwritten_pass(
+        self,
+        task_id: int,
+        channel: Channel,
+        exc: CollectionPersistenceError,
+        *,
+        force: bool,
+        full: bool,
+        saved_before: int = 0,
+    ) -> CollectionFailureOutcome:
+        """End a pass that could not write what it read (#2149).
+
+        A busy database is waited for: the task is deferred with the reason and
+        read again from the cursor, bounded like an idle pass. Any other write
+        failure is the task's verdict at once — FAILED with the reason and
+        what the pass did store. No retry pass, and no #1895 pause: a database
+        that refuses a write is not the channel's fault, and it does not come
+        right in thirty seconds.
+        """
+        # What the task saved: the earlier passes plus this one (#2017).
+        saved = saved_before + exc.collected
+        attempts = self._retry_pass.get(task_id, 0) + 1
+        if (
+            exc.cause is not None
+            and _is_transient_busy_error(exc.cause)
+            and attempts < self.RETRY_PASS_MAX_ATTEMPTS
+        ):
+            self._retry_pass[task_id] = attempts
+            run_after = datetime.now(timezone.utc) + timedelta(seconds=self.RETRY_PASS_DELAY_SEC)
+            note = (
+                f"Отложено: {error_text(exc)}; повтор в "
+                f"{run_after.astimezone(timezone.utc).isoformat()} "
+                f"(попытка {attempts + 1} из {self.RETRY_PASS_MAX_ATTEMPTS})"
+            )
+            await self._defer_collection_task(
+                task_id, channel, force=force, full=full, run_after=run_after, note=note,
+                messages_collected=saved,
+            )
+            logger.info(
+                "Rescheduled collection task %d for channel %d until %s: the database is "
+                "busy (attempt %d of %d)",
+                task_id,
+                channel.channel_id,
+                run_after.isoformat(),
+                attempts + 1,
+                self.RETRY_PASS_MAX_ATTEMPTS,
+            )
+            return CollectionFailureOutcome(keep_known_task_id=True)
+        self._retry_pass.pop(task_id, None)
+        await self._update_task_status_shutdown_safe(
+            task_id, CollectionTaskStatus.FAILED, messages_collected=saved, error=error_text(exc)
+        )
+        logger.warning(
+            "Task %d for channel %d failed: the pass could not write what it read: %s",
+            task_id,
+            channel.channel_id,
+            error_text(exc),
+        )
+        return CollectionFailureOutcome()
 
     async def _handle_terminal_username_error(
         self, task_id: int, channel: Channel, terminal_code: str

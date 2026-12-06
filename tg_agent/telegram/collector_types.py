@@ -80,6 +80,9 @@ class CollectionPassState:
     # to the task note.
     blocked_note: str | None = None
     stream_outcome: _StreamOutcome = field(default_factory=_StreamOutcome)
+    # The first write the pass could not make (#2149); the pass raises it
+    # once its client is released. A later one adds nothing the log lacks.
+    persistence_error: CollectionPersistenceError | None = None
 
     def __post_init__(self) -> None:
         self.persisted_max_msg_id = self.min_id
@@ -143,6 +146,49 @@ class CollectionStreamIdleError(Exception):
         self.timeout_sec = timeout_sec
         self.blocked = blocked
         self.retry_at = retry_at
+
+
+class CollectionPersistenceError(Exception):
+    """A collection pass could not write what it read to the database (#2149).
+
+    Raised instead of a count, so no task completes as if the pass had stored
+    everything. The channel's ``last_collected_id`` never sits past a message
+    that is not stored: the next pass reads the unsaved part again.
+
+    ``stage`` names the write that failed — ``"messages"`` (read messages were
+    not stored whole), ``"progress"`` (the task's count) or ``"cursor"`` (the
+    channel's ``last_collected_id``). ``unsaved`` is how many read messages are
+    not stored, ``collected`` how many this pass stored before the failed
+    write, ``cursor`` the ``last_collected_id`` that could not be written.
+    ``cause`` is the database error, or ``None`` when the insert only left the
+    messages missing: it logs its own error and answers 0.
+    """
+
+    def __init__(
+        self,
+        *,
+        stage: str,
+        unsaved: int = 0,
+        collected: int = 0,
+        cursor: int | None = None,
+        cause: BaseException | None = None,
+    ) -> None:
+        if stage == "messages":
+            failed = f"{unsaved} message(s) read by this pass were not stored"
+            rest = f"; {collected} stored before them" if collected else ""
+        elif stage == "progress":
+            failed = "the task's progress could not be written"
+            rest = f"; {collected} message(s) read by this pass are stored"
+        elif stage == "cursor":
+            failed = f"the channel's last_collected_id could not be moved to {cursor}"
+            rest = f"; {collected} message(s) read by this pass are stored and will be read again"
+        else:
+            raise ValueError(f"unknown persistence stage: {stage}")
+        if cause is not None:
+            failed += f" ({cause})"
+        super().__init__(f"Write failed: {failed}{rest}")
+        self.collected = collected
+        self.cause = cause
 
 
 class NoActiveCollectionClientsError(RuntimeError):

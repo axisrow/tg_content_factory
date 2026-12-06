@@ -9,7 +9,12 @@ from telethon.tl import types
 
 from tg_agent.models import Channel, ChannelStats, Message, SearchQuery
 from tg_agent.services.notification_matcher import NotificationMatcher
-from tg_agent.telegram.collector import AllStatsClientsFloodedError, Collector, NoActiveStatsClientsError
+from tg_agent.telegram.collector import (
+    AllStatsClientsFloodedError,
+    CollectionPersistenceError,
+    Collector,
+    NoActiveStatsClientsError,
+)
 from tg_agent.telegram.flood_scope import COLLECTION_ALLOWED_FAMILIES, LOOKUP_FAMILIES
 
 
@@ -143,8 +148,11 @@ async def test_flush_batch_persistence_error(collector, mock_pool, mock_db):
     # Mock execute to return empty list (persistence failed)
     mock_db.execute.return_value.fetchall.return_value = []
 
-    res = await collector._collect_channel(channel)
-    assert res == 0  # persisted_max_msg_id not updated, stop_due_to_persistence_error = True
+    # Nothing read was stored: the pass says so instead of returning a count (#2149).
+    with pytest.raises(CollectionPersistenceError) as unwritten:
+        await collector._collect_channel(channel)
+    assert str(unwritten.value) == "Write failed: 1 message(s) read by this pass were not stored"
+    mock_db.update_channel_last_id.assert_not_awaited()  # the cursor stays past nothing unstored
 
 
 @pytest.mark.anyio

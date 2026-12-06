@@ -139,6 +139,16 @@ filter analyze | apply | reset | precheck | suspects | toggle | flag | purge | p
   continues from the saved place, up to three passes, and then ends `failed` with
   the reason. A `full` task that saved something continues from the saved cursor;
   one that saved nothing stays `full` and reads from the top.
+  A pass that could not write what it read is not a completed collect either
+  (#2149): messages that were not stored, a cursor that did not move or a count
+  that was not written end the task `failed` with the reason — the write, how
+  many messages were not stored and what became of the rest — and `--wait`
+  exits 1 with it; without a daemon both commands exit 1 with it on stderr.
+  The cursor never sits past a message that is not stored, so the next pass
+  reads that part again. A busy database (locked past SQLite's own wait) is
+  waited for instead: the task stays `pending` with `run_after` and a note
+  naming the refused write, and is read again from the cursor — up to three
+  passes, then `failed` with the reason.
   A task's `messages_collected` is what all its passes saved together, through
   every deferral alike (the idle timeout, a flood wait, the gate): the next pass
   adds to it, and `--wait` prints that sum. When the task ends `completed` or

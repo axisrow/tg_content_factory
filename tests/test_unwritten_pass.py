@@ -11,14 +11,17 @@ SQLite triggers, as in the owner's live run; nothing reaches Telegram.
 from __future__ import annotations
 
 import asyncio
+from typing import cast
 
 import pytest
 import typer
 
 from tests.helpers import AsyncIterMessages
 from tests.helpers import cli_ns as ns
+from tests.test_collection_queue_db_pull import _FakeCollector
 from tests.test_interrupted_pass import (
     _ensure_db_open,
+    _five_then_silence,
     _no_daemon_patches,
     _posts,
     _seed_channel,
@@ -29,6 +32,7 @@ from tests.test_interrupted_pass import (
 from tg_agent.collection_queue import CollectionQueue
 from tg_agent.database import Database, DatabaseBusyError
 from tg_agent.models import Channel, CollectionTaskStatus
+from tg_agent.telegram.collector import CollectionPersistenceError, Collector
 
 _REFUSAL = "synthetic write failure"
 _POSTS = 67
@@ -196,6 +200,24 @@ async def test_posts_the_pass_could_not_store_are_read_again(tmp_path):
         await db.close()
 
 
+@pytest.mark.anyio
+async def test_a_pass_that_idled_and_could_not_write_reports_the_write(db, monkeypatch):
+    """Both at once: the stream went silent, and the posts it did read were
+    not stored. The pass names the write — the unsaved posts are what needs
+    the database, and the retry reads them again either way."""
+    stored = await _seed_channel(db, -100407)
+    collector, _pool, _requests = _stalling_collector(db, _five_then_silence)
+    _busy_database(monkeypatch, db, left=None)
+
+    with pytest.raises(CollectionPersistenceError) as unwritten:
+        await collector.collect_single_channel(stored, force=True)
+
+    assert "5 message(s) read by this pass were not stored" in str(unwritten.value)
+    refreshed = await db.get_channel_by_channel_id(-100407)
+    assert refreshed is not None
+    assert refreshed.last_collected_id == 0
+
+
 # === a busy database is waited for, not failed ===
 
 
@@ -291,6 +313,51 @@ async def test_a_database_that_stays_busy_ends_the_task_failed(tmp_path, monkeyp
         if queue is not None:
             await queue.shutdown()
         await db.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("busy", [True, False], ids=["busy", "refused"])
+async def test_the_row_keeps_what_the_earlier_passes_saved(db, monkeypatch, busy):
+    """The count on the row is the earlier passes plus the unwritten one — on
+    a deferral and on a failure alike (#2017)."""
+    monkeypatch.setattr(CollectionQueue, "RETRY_PASS_DELAY_SEC", 0.3)
+    stored = await _seed_channel(db, -100406)
+    task_id = await db.create_collection_task(-100406, "Unwritten")
+    await db.update_collection_task_progress(task_id, 100)
+    cause: Exception = (
+        DatabaseBusyError("Database is busy. Retry the request in a few seconds.")
+        if busy
+        else RuntimeError("disk full")
+    )
+    queue = CollectionQueue(cast("Collector", _FakeCollector()), db)
+    try:
+        await queue._handle_unwritten_pass(
+            task_id,
+            stored,
+            CollectionPersistenceError(stage="progress", collected=7, cause=cause),
+            force=False,
+            full=False,
+            saved_before=100,
+        )
+        task = await db.get_collection_task(task_id)
+
+        assert task is not None
+        assert task.messages_collected == 107
+        reason = "the task's progress could not be written"
+        if busy:
+            assert task.status == CollectionTaskStatus.PENDING
+            assert reason in (task.note or "")
+            # The same task continues, and its end still says 107.
+            task = await _wait_task(db, task_id, settled=False)
+            assert task.status == CollectionTaskStatus.COMPLETED
+            assert task.messages_collected == 107
+        else:
+            assert task.status == CollectionTaskStatus.FAILED
+            assert task.error is not None
+            assert reason in task.error
+            assert task.run_after is None
+    finally:
+        await queue.shutdown()
 
 
 # === channel collection in-process: the same truth without a daemon ===

@@ -57,6 +57,7 @@ from tg_agent.telegram.collector_types import (
     AllCollectionClientsFloodedError,
     ChannelCollectionTerminalError,
     CollectionPassState,
+    CollectionPersistenceError,
     CollectionStreamIdleError,
     NoActiveCollectionClientsError,
     _format_channel_log_name,
@@ -87,6 +88,29 @@ class SampleChannelError(RuntimeError):
     proactive rate limit, or an unresolvable peer. Distinct from an empty read
     (channel exists, zero messages), which stays ``[]`` so the CLI can keep
     "No messages found." a valid exit-0 answer."""
+
+
+def _unwritten(
+    state: CollectionPassState,
+    stage: str,
+    exc: BaseException | None = None,
+    *,
+    unsaved: int = 0,
+    cursor: int | None = None,
+) -> None:
+    """Keep the first write a pass could not make as its reason (#2149).
+
+    What the pass stored before it is read off the state, so the reason says
+    where the cursor sits. A later failure of the same pass stays in the log.
+    """
+    if state.persistence_error is None:
+        state.persistence_error = CollectionPersistenceError(
+            stage=stage,
+            unsaved=unsaved,
+            collected=state.total_before + state.collected_count,
+            cursor=cursor,
+            cause=exc,
+        )
 
 
 class CollectionMixin:
@@ -339,7 +363,9 @@ class CollectionMixin:
 
         A pass the stream idle timeout cuts short does not return a count: it
         raises :class:`CollectionStreamIdleError` once everything it read is
-        saved (#2015). A cancelled or stopping run returns as before.
+        saved (#2015). A pass that could not write what it read raises
+        :class:`CollectionPersistenceError` (#2149). A cancelled or stopping
+        run returns as before.
 
         ``archive_until`` marks a task that began with an empty cursor (#2130):
         what the task reads is the channel's archive, and no pass of it
@@ -722,14 +748,20 @@ class CollectionMixin:
     async def _flush_collection_batch(
         self: "Collector", state: CollectionPassState, batch: list[Message]
     ) -> bool:
-        """Persist and verify one batch before recording any progress."""
+        """Persist and verify one batch before recording any progress.
+
+        ``False`` ends the stream. With ``state.persistence_error`` set, a write
+        failed and the pass reports it (#2149): the batch is not stored whole,
+        or — the batch emptied — stored, only its progress not written. Without
+        one, the run is stopping under a paused runtime and returns as before.
+        """
         if not batch:
             return True
 
         expected_ids = {message.message_id for message in batch}
         try:
             await self._db.insert_messages_batch(batch)
-        except DatabaseBusyError:
+        except DatabaseBusyError as exc:
             # Transient lock — not a real persistence failure. Stop this
             # cycle cleanly; last_collected_id is untouched so the batch
             # is re-collected next time. Avoids the misleading
@@ -739,6 +771,7 @@ class CollectionMixin:
                 state.channel_id,
                 state.channel_log_name,
             )
+            _unwritten(state, "messages", exc, unsaved=len(batch))
             return False
         persisted_ids = await self._verify_persisted_ids(state.channel_id, expected_ids)
         missing_ids = expected_ids - persisted_ids
@@ -752,6 +785,7 @@ class CollectionMixin:
                 state.channel_log_name,
                 state.persisted_max_msg_id,
             )
+            _unwritten(state, "messages", unsaved=len(missing_ids))
             return False
 
         state.persisted_max_msg_id = max(state.persisted_max_msg_id, max(expected_ids))
@@ -770,7 +804,22 @@ class CollectionMixin:
             mask_phone(state.phone),
         )
         if state.progress_callback:
-            await state.progress_callback(state.total_before + state.collected_count)
+            try:
+                await state.progress_callback(state.total_before + state.collected_count)
+            except Exception as exc:
+                # The batch is stored and counted: flushing it again would
+                # count it twice, so the stream ends here with nothing left.
+                batch.clear()
+                logger.error(
+                    "Channel %d (%s): %d messages stored, but the task's progress "
+                    "was not written: %s",
+                    state.channel_id,
+                    state.channel_log_name,
+                    state.collected_count,
+                    exc,
+                )
+                _unwritten(state, "progress", exc)
+                return False
         if not await self._wait_if_live_runtime_paused(stop_event=state.cancel_event):
             return False
         return True
@@ -794,7 +843,9 @@ class CollectionMixin:
         """Flush the tail, advance the verified cursor and release the client.
 
         Read state after the flush, so a final partial batch contributes its
-        cursor. Each cleanup operation retains its independent error handling.
+        cursor. Each cleanup operation retains its independent error handling,
+        and a write that fails is kept as the pass's reason (#2149) — the first
+        one; the rest stay in the log.
         """
         state.stop_due_to_persistence_error = state.stream_outcome.stop_due_to_persistence_error
         # Flush remaining messages — each operation is protected independently so
@@ -804,6 +855,9 @@ class CollectionMixin:
                 if not await self._channel_still_exists(state.channel_id):
                     state.messages_batch = []
                 else:
+                    # The batch the stream could not flush gets one more
+                    # attempt here: its outcome is the pass's.
+                    state.persistence_error = None
                     state.stop_due_to_persistence_error = not await flush_batch(state.messages_batch)
         except Exception as flush_err:
             logger.error(
@@ -812,6 +866,7 @@ class CollectionMixin:
                 state.channel_id,
                 flush_err,
             )
+            _unwritten(state, "messages", flush_err, unsaved=len(state.messages_batch))
             state.stop_due_to_persistence_error = True
         try:
             if state.persisted_max_msg_id > state.min_id and await self._channel_still_exists(state.channel_id):
@@ -822,6 +877,7 @@ class CollectionMixin:
                 state.channel_id,
                 update_err,
             )
+            _unwritten(state, "cursor", update_err, cursor=state.persisted_max_msg_id)
         await self._release_collection_client(
             state.phone,
             session,
@@ -841,7 +897,8 @@ class CollectionMixin:
         """Collect new messages from a single channel. Returns count.
 
         A pass the stream idle timeout cuts short raises
-        :class:`CollectionStreamIdleError` instead (see
+        :class:`CollectionStreamIdleError` instead, a pass that could not
+        write what it read :class:`CollectionPersistenceError` (see
         :meth:`collect_single_channel`).
         """
         total_collected = 0
@@ -1023,6 +1080,14 @@ class CollectionMixin:
             # (#1127/#1168), FloodWait rotation/return (#1169), normal completion.
             await self._notify_collection_pass(state, channel.username)
 
+            if state.persistence_error is not None and not self._is_collection_cancelled(cancel_event):
+                # The pass could not write what it read, or move the cursor
+                # past it: not a finished pass (#2149). The cursor sits past
+                # the stored part only, so the next pass reads the rest again.
+                # A cancelled or stopping run returns as before — its caller
+                # owns the cancel.
+                raise state.persistence_error
+
             if state.stream_idle_timeout:
                 # The pass stopped before the end of the history. What it read
                 # is saved and the cursor sits past it; the tail was never
@@ -1040,7 +1105,8 @@ class CollectionMixin:
                 )
 
             if state.stop_due_to_persistence_error:
-                # Message data is never lost (the finally flushed + advanced).
+                # The runtime paused and the run is stopping. Message data is
+                # never lost (the finally flushed + advanced).
                 return total_collected + state.collected_count
 
             if state.schema_drift_exc is not None:

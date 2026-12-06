@@ -19,6 +19,7 @@ from tg_agent.models import Channel, ChannelStats, CollectionTaskStatus, Message
 from tg_agent.telegram.backends import TelegramTransportSession
 from tg_agent.telegram.collector import (
     AllCollectionClientsFloodedError,
+    CollectionPersistenceError,
     CollectionStreamIdleError,
     Collector,
     NoActiveCollectionClientsError,
@@ -1483,17 +1484,20 @@ async def test_progress_callback_invoked_on_batch_flush(db):
 
 @pytest.mark.anyio
 async def test_collect_channel_checks_notifications_on_persistence_error(db):
-    """#1127: when a mid-pass persistence failure stops collection
-    (``stop_due_to_persistence_error`` set in ``_finalize_collection_pass``),
-    the messages that *did* persist (batch A) must still be checked against
-    notification queries before the early return. ``last_collected_id`` has
-    already advanced past them in the finally block, so skipping the check
+    """#1127: when a mid-pass persistence failure stops collection, the
+    messages that *did* persist (batch A) must still be checked against
+    notification queries before the pass reports the failure. ``last_collected_id``
+    has already advanced past them in the finally block, so skipping the check
     would lose their matches forever.
 
     Repro: batch A (ids 6,7) flushes successfully mid-stream and is accumulated
-    for notifications; batch B (ids 8,9) fails to persist →
-    ``stop_due_to_persistence_error`` is set. The pre-fix early-return branch
-    skipped ``_check_collected_notification_queries`` for the persisted batch.
+    for notifications; batch B (ids 8,9) is refused by a busy database — and so
+    is its leftover retry in ``_finalize_collection_pass``. The pass then
+    raises instead of returning a count (#2149), naming what was not stored
+    and what was.
+
+    The pre-fix early-return branch skipped ``_check_collected_notification_queries``
+    for the persisted batch.
     """
     ch = Channel(
         channel_id=-100201,
@@ -1523,8 +1527,8 @@ async def test_collect_channel_checks_notifications_on_persistence_error(db):
 
     async def _flaky_insert(batch):
         # Batch A (first flush) persists; every later flush (the failing batch
-        # and its leftover retry in _finalize_collection_pass) raises a
-        # transient lock → flush returns False → stop_due_to_persistence_error.
+        # and its leftover retry in _finalize_collection_pass) meets a busy
+        # database.
         insert_calls["n"] += 1
         if insert_calls["n"] == 1:
             return await real_insert(batch)
@@ -1537,10 +1541,14 @@ async def test_collect_channel_checks_notifications_on_persistence_error(db):
     ) as check_mock, patch.object(
         collector, "_maybe_enqueue_auto_translate", new=AsyncMock()
     ):
-        count = await collector._collect_channel(ch)
+        with pytest.raises(CollectionPersistenceError) as unwritten:
+            await collector._collect_channel(ch)
 
-    # Batch A persisted and was counted; batch B failed.
-    assert count == 2
+    # Batch A persisted and was counted; batch B did not — and the pass says so.
+    assert unwritten.value.collected == 2
+    assert "2 message(s) read by this pass were not stored" in str(unwritten.value)
+    assert "2 stored before them" in str(unwritten.value)
+    assert isinstance(unwritten.value.cause, DatabaseBusyError)
     # last_collected_id advanced to batch A's max — proving the next run would
     # skip these messages via the min_id filter, so the notification check MUST
     # run THIS pass.
@@ -1552,6 +1560,141 @@ async def test_collect_channel_checks_notifications_on_persistence_error(db):
     assert check_mock.await_args is not None
     checked_ids = {m.message_id for m in check_mock.await_args.args[0]}
     assert checked_ids == {6, 7}
+    pool.release_client.assert_awaited_with("+7000")  # reported only once the client is released
+
+
+@pytest.mark.anyio
+async def test_collect_channel_flushes_a_busy_batch_once_more_before_reporting_it(db):
+    """A batch a busy database refused gets one more flush when the pass ends:
+    that attempt's outcome is the pass's (#2149). Stored — and the pass returns
+    its count like any other, with nothing left to report."""
+    ch = Channel(channel_id=-100202, title="Busy Once", last_collected_id=5)
+    await db.add_channel(ch)
+
+    mock_messages = [_make_mock_message(i, text=f"msg {i}") for i in range(6, 10)]
+    mock_client = AsyncMock()
+    mock_client.get_entity = AsyncMock(return_value=SimpleNamespace())
+    mock_client.iter_messages = MagicMock(return_value=_AsyncIterMessages(mock_messages))
+    pool = make_mock_pool(get_available_client=AsyncMock(return_value=(mock_client, "+7000")))
+    collector = Collector(pool, db, SchedulerConfig(delay_between_requests_sec=0))
+
+    real_insert = db.insert_messages_batch
+    insert_calls = {"n": 0}
+
+    async def _busy_once(batch):
+        insert_calls["n"] += 1
+        if insert_calls["n"] == 2:
+            raise DatabaseBusyError("Database is busy. Retry the request in a few seconds.")
+        return await real_insert(batch)
+
+    db.insert_messages_batch = _busy_once
+
+    with patch("tg_agent.telegram.collector_mixins.stream.MESSAGE_FLUSH_BATCH_SIZE", 2):
+        count = await collector._collect_channel(ch)
+
+    assert insert_calls["n"] == 3  # A, B refused, B stored by the leftover flush
+    assert count == 4
+    updated = await db.get_channel_by_channel_id(ch.channel_id)
+    assert updated is not None
+    assert updated.last_collected_id == 9
+
+
+@pytest.mark.anyio
+async def test_collect_channel_counts_a_stored_batch_once_when_its_progress_write_fails(db):
+    """A stored batch whose progress write failed is not flushed a second time
+    when the pass ends: that flush would count the batch twice (#2149)."""
+    ch = Channel(channel_id=-100203, title="No Progress", last_collected_id=5)
+    await db.add_channel(ch)
+    messages = [_make_mock_message(i, text=f"msg {i}") for i in (6, 7, 8)]
+    mock_client = AsyncMock()
+    mock_client.get_entity = AsyncMock(return_value=SimpleNamespace())
+    mock_client.iter_messages = MagicMock(return_value=_AsyncIterMessages(messages))
+    pool = make_mock_pool(get_available_client=AsyncMock(return_value=(mock_client, "+7000")))
+    collector = Collector(pool, db, SchedulerConfig(delay_between_requests_sec=0))
+    progress = AsyncMock(side_effect=RuntimeError("progress refused"))
+
+    with patch("tg_agent.telegram.collector_mixins.stream.MESSAGE_FLUSH_BATCH_SIZE", 2):
+        with pytest.raises(CollectionPersistenceError) as unwritten:
+            await collector._collect_channel(ch, progress_callback=progress)
+
+    assert progress.await_count == 1  # the mid-stream flush; nothing was left to flush again
+    assert unwritten.value.collected == 2
+    assert str(unwritten.value) == (
+        "Write failed: the task's progress could not be written (progress refused); "
+        "2 message(s) read by this pass are stored"
+    )
+    updated = await db.get_channel_by_channel_id(ch.channel_id)
+    assert updated is not None
+    assert updated.last_collected_id == 7  # the cursor sits past the stored batch
+
+
+@pytest.mark.anyio
+async def test_collect_channel_names_the_unstored_batch_over_a_later_failed_write(db):
+    """Two writes fail in one pass: the reason is the posts that were not
+    stored — the first failure — and the cursor that did not move stays in the
+    log (#2149)."""
+    ch = Channel(channel_id=-100205, title="Twice Refused", last_collected_id=5)
+    await db.add_channel(ch)
+    messages = [_make_mock_message(i, text=f"msg {i}") for i in (6, 7, 8, 9)]
+    mock_client = AsyncMock()
+    mock_client.get_entity = AsyncMock(return_value=SimpleNamespace())
+    mock_client.iter_messages = MagicMock(return_value=_AsyncIterMessages(messages))
+    pool = make_mock_pool(get_available_client=AsyncMock(return_value=(mock_client, "+7000")))
+    real_insert = db.insert_messages_batch
+    insert_calls = {"n": 0}
+
+    async def _second_batch_refused(batch):
+        insert_calls["n"] += 1
+        return await real_insert(batch) if insert_calls["n"] == 1 else 0
+
+    db.insert_messages_batch = _second_batch_refused
+    db.update_channel_last_id = AsyncMock(side_effect=RuntimeError("cursor refused"))
+    collector = Collector(pool, db, SchedulerConfig(delay_between_requests_sec=0))
+
+    with patch("tg_agent.telegram.collector_mixins.stream.MESSAGE_FLUSH_BATCH_SIZE", 2):
+        with pytest.raises(CollectionPersistenceError) as unwritten:
+            await collector._collect_channel(ch)
+
+    assert str(unwritten.value) == (
+        "Write failed: 2 message(s) read by this pass were not stored; 2 stored before them"
+    )
+
+
+@pytest.mark.anyio
+async def test_collect_channel_cancelled_run_answers_as_before_a_failed_write(db):
+    """A cancelled run keeps its old answer even when a write failed: its
+    caller owns the cancel (#2149) — the queue cancels or requeues the task."""
+    ch = Channel(channel_id=-100204, title="Cancelled and Busy", last_collected_id=5)
+    await db.add_channel(ch)
+    await db.update_channel_last_id(-100204, 5)
+    cancel_event = asyncio.Event()
+
+    def _iter_messages(_entity, *, min_id=None, **_kwargs):
+        async def _stream():
+            if min_id is not None:  # the pass's own stream, after the pre-filters
+                cancel_event.set()
+            for message in (_make_mock_message(i, text=f"msg {i}") for i in (6, 7)):
+                yield message
+
+        return _stream()
+
+    mock_client = AsyncMock()
+    mock_client.get_entity = AsyncMock(return_value=SimpleNamespace())
+    mock_client.iter_messages = MagicMock(side_effect=_iter_messages)
+    pool = make_mock_pool(get_available_client=AsyncMock(return_value=(mock_client, "+7000")))
+    db.insert_messages_batch = AsyncMock(  # type: ignore[method-assign]
+        side_effect=DatabaseBusyError("database is locked")
+    )
+    collector = Collector(pool, db, SchedulerConfig(delay_between_requests_sec=0))
+
+    count = await collector._collect_channel(ch, cancel_event=cancel_event)
+
+    assert cancel_event.is_set()
+    assert count == 0
+    pool.release_client.assert_awaited_with("+7000")
+    updated = await db.get_channel_by_channel_id(ch.channel_id)
+    assert updated is not None
+    assert updated.last_collected_id == 5
 
 
 @pytest.mark.anyio
@@ -2140,19 +2283,22 @@ async def test_collect_channel_does_not_advance_last_id_when_flush_fails(db):
     db.insert_messages_batch = AsyncMock(return_value=0)  # type: ignore[method-assign]
 
     collector = Collector(pool, db, SchedulerConfig(delay_between_requests_sec=0))
-    count = await collector._collect_channel(stored)
+    # The pass reports what it could not store instead of a count (#2149).
+    with pytest.raises(CollectionPersistenceError) as unwritten:
+        await collector._collect_channel(stored)
 
     updated = next(c for c in await db.get_channels() if c.channel_id == -100126)
-    assert count == 0
+    assert str(unwritten.value) == "Write failed: 1 message(s) read by this pass were not stored"
     assert updated.last_collected_id == 5
 
 
 @pytest.mark.anyio
 async def test_collect_channel_db_busy_during_flush_keeps_cursor(db):
     """Characterization (#884, safety net for #885): a transient DatabaseBusyError
-    raised by insert_messages_batch during flush is swallowed by _flush_batch
-    (returns False) — the cycle stops cleanly, no messages are counted and
-    last_collected_id is left untouched so the batch is re-collected next run."""
+    raised by insert_messages_batch during flush stops the cycle cleanly — no
+    messages are counted and last_collected_id is left untouched so the batch is
+    re-collected next run. The pass reports the busy database instead of a count
+    (#2149); the queue waits it out."""
     from tg_agent.database import DatabaseBusyError
 
     ch = Channel(channel_id=-100127, title="Busy", username="busy", last_collected_id=5)
@@ -2173,10 +2319,12 @@ async def test_collect_channel_db_busy_during_flush_keeps_cursor(db):
     )
 
     collector = Collector(pool, db, SchedulerConfig(delay_between_requests_sec=0))
-    count = await collector._collect_channel(stored)
+    with pytest.raises(CollectionPersistenceError) as unwritten:
+        await collector._collect_channel(stored)
 
     updated = next(c for c in await db.get_channels() if c.channel_id == -100127)
-    assert count == 0
+    assert isinstance(unwritten.value.cause, DatabaseBusyError)
+    assert "1 message(s) read by this pass were not stored" in str(unwritten.value)
     assert updated.last_collected_id == 5
 
 
