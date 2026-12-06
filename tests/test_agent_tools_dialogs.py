@@ -380,7 +380,7 @@ class TestDialogsToolJoinChannel:
         )
 
         text = _text(result)
-        assert "заявка" in text and "подписан/вступил" not in text
+        assert "подал заявку на вступление" in text and "подписан/вступил" not in text
 
     @pytest.mark.anyio
     @pytest.mark.parametrize("tool_name", JOIN_TOOL_NAMES)

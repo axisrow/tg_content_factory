@@ -219,6 +219,10 @@ CLI_REAL_TG_MANUAL_OR_EXCLUDED_COMMANDS: dict[tuple[str, ...], str] = {
         "(send rows + the local channel catalogs) — DB-only read, no Telegram "
         "requests (#2122)"
     ),
+    ("dialogs", "join-status"): (
+        "join journal report — the latest event of each account x chat pair over "
+        "the local store — DB-only read, no Telegram requests (#2154)"
+    ),
     ("export", "telegram"): (
         "offline DB→file export (writes a data/exports tree, needs --channel-id); "
         "no live Telegram, covered by unit/integration tests"

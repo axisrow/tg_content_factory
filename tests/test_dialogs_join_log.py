@@ -153,6 +153,16 @@ async def test_the_window_holds_the_account_s_joined_and_requested_rows_oldest_f
     assert [(row["event"], row["chat_id"]) for row in rows] == [("requested", _mark(NEWS))]
 
 
+async def test_the_window_edge_is_inside(db):
+    edge = _ago(hours=10)
+    await _record(db, "+7005", CLUB, "joined", edge)
+
+    inside = await db.repos.join_log.joins_since("+7005", since=edge)
+    outside = await db.repos.join_log.joins_since("+7005", since=edge + timedelta(microseconds=1))
+
+    assert [len(inside), len(outside)] == [1, 0]
+
+
 async def test_the_latest_event_of_a_pair_is_its_status(db):
     await _record(db, PHONE, CLUB, "joined", _ago(hours=2))
     await _record(db, PHONE, CLUB, "challenge", _ago(hours=1), bot_username="@keeper_bot", delay_sec=2)
@@ -390,9 +400,12 @@ def test_join_status_shows_the_latest_event_of_each_pair_newest_first(cli_env):
     # date, phone, chat, status, detail — one line per account x chat pair.
     for cell in ("2026-12-06 07:00 UTC", PHONE, "challenge", "@keeper_bot", "after 2 s"):
         assert cell in club, club
-    # The other account's row comes first; an untracked chat shows its bare id.
-    assert str(NEWS) in lines[2] and OTHER in lines[2]
-    assert len([line for line in lines if str(NEWS) in line]) == 2
+    # The newest pair comes first; an untracked chat shows its bare id.
+    first = next(line for line in lines if OTHER in line)
+    assert "2026-12-06 08:00 UTC" in first and str(NEWS) in first and "joined" in first
+    assert lines.index(first) < lines.index(club)
+    requested = next(line for line in lines if "waits for an admin" in line)
+    assert str(NEWS) in requested and "requested" in requested
 
 
 def test_join_status_json_is_one_stable_schema(cli_env):

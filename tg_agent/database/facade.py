@@ -33,6 +33,7 @@ from tg_agent.database.repositories.filters import FilterRepository
 from tg_agent.database.repositories.generated_images import GeneratedImagesRepository
 from tg_agent.database.repositories.generation_runs import GenerationRunsRepository
 from tg_agent.database.repositories.incoming_dms import IncomingDmsRepository
+from tg_agent.database.repositories.join_log import JoinLogRepository
 from tg_agent.database.repositories.messages import MessageSearchPage, MessagesRepository
 from tg_agent.database.repositories.notification_bots import NotificationBotsRepository
 from tg_agent.database.repositories.notified_messages import NotifiedMessagesRepository
@@ -164,6 +165,7 @@ class Database:
         self._seeding: SeedingRepository | None = None
         self._observed_deletions: ObservedDeletionsRepository | None = None
         self._sent_messages: SentMessagesRepository | None = None
+        self._join_log: JoinLogRepository | None = None
         self._repos: DatabaseRepositories | None = None
 
     async def initialize(self) -> None:
@@ -231,6 +233,7 @@ class Database:
         self._seeding = SeedingRepository(read_db, database=self)
         self._observed_deletions = ObservedDeletionsRepository(read_db, database=self)
         self._sent_messages = SentMessagesRepository(read_db, database=self)
+        self._join_log = JoinLogRepository(read_db, database=self)
         self._repos = DatabaseRepositories(
             accounts=self._accounts,
             channels=self._channels,
@@ -262,6 +265,7 @@ class Database:
             seeding=self._seeding,
             observed_deletions=self._observed_deletions,
             sent_messages=self._sent_messages,
+            join_log=self._join_log,
         )
 
         await self._accounts.migrate_sessions()

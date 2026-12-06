@@ -31,6 +31,7 @@ from tg_agent.database.repositories.filters import FilterRepository
 from tg_agent.database.repositories.generated_images import GeneratedImagesRepository
 from tg_agent.database.repositories.generation_runs import GenerationRunsRepository
 from tg_agent.database.repositories.incoming_dms import IncomingDmsRepository
+from tg_agent.database.repositories.join_log import JoinLogRepository
 from tg_agent.database.repositories.messages import MessageSearchPage, MessagesRepository
 from tg_agent.database.repositories.notification_bots import NotificationBotsRepository
 from tg_agent.database.repositories.notified_messages import NotifiedMessagesRepository
@@ -113,6 +114,7 @@ class DatabaseRepositories:
     seeding: SeedingRepository
     observed_deletions: ObservedDeletionsRepository
     sent_messages: SentMessagesRepository
+    join_log: JoinLogRepository
 
 
 # ---------------------------------------------------------------------------

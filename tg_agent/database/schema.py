@@ -857,4 +857,22 @@ CREATE TABLE IF NOT EXISTS sent_messages (
 CREATE UNIQUE INDEX IF NOT EXISTS sent_messages_unique
     ON sent_messages(phone, IFNULL(chat_id, 0), message_id);
 CREATE INDEX IF NOT EXISTS sent_messages_sent_at ON sent_messages(sent_at);
+-- Join journal (#2154): one row per event of an account's join of a chat.
+-- `joined` and `requested` are written when Telegram answered the join — they
+-- are what the limit (2 joins / 24 h per account) counts; a call a local gate
+-- deferred writes nothing. chat_id mirrors sent_messages (marked -100…); the
+-- latest row of an (account, chat) pair is the pair's status. Kept forever.
+CREATE TABLE IF NOT EXISTS join_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    phone TEXT NOT NULL,
+    chat_id INTEGER,
+    event TEXT NOT NULL,
+    at TEXT NOT NULL,
+    bot_username TEXT,
+    delay_sec REAL,
+    watched_sec REAL,
+    message_id INTEGER,
+    text TEXT
+);
+CREATE INDEX IF NOT EXISTS join_log_phone_at ON join_log(phone, at);
 """ + SESSION_ENTITIES_SQL + ";\n"

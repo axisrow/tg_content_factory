@@ -340,6 +340,17 @@ search-query list | get | add | edit | delete | toggle | run | stats
   Client reports = one call: filter by `--phone`/`--chat` (`--chat` takes a
   channel id in either form — bare or marked `-100…`, #1926)/`--date-from`/
   `--date-to`, `--format csv` for spreadsheets. No Telegram requests.
+- **Join limit and journal (#2154):** every join — `dialogs join`, the queued
+  `dialogs.join` and the `join_channel` tools — goes through one funnel. An
+  account makes at most **2 joins in 24 h**: the third is refused before any
+  Telegram request (exit **1**; stderr lists the two joins and names
+  `--force`) and nothing reaches the journal. A call a local gate deferred
+  («deferred by gate; retry in N») spent nothing and does not count. A chat
+  that admits members by request answers `Join request sent … — it waits for an
+  admin's approval` (exit **0**): it is not a join yet. Every join Telegram
+  answered lands in the join journal; `dialogs join-status [--phone P]
+  [--limit N] [--format table|json]` shows the latest event of each
+  account × chat pair — local store, no Telegram calls.
 - `search-query add|edit --exclude-patterns` (one per line, `\n`): a pattern is
   a literal, case-insensitive substring, and it means the same for
   `search-query run`, the daily stats and the notifications (#2047) —
@@ -581,6 +592,7 @@ search-query list | get | add | edit | delete | toggle | run | stats
 ```
 dialogs list | refresh | resolve | topics
 dialogs sent-list
+dialogs join-status
 dialogs read | export-history | send | forward | edit-message | edit-message-media | delete-message | react | pin-message | unpin-message
 dialogs draft-save | draft-list
 dialogs download-media | transcribe | mark-read | archive | unarchive
