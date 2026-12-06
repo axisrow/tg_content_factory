@@ -3,6 +3,9 @@
 Fake/harness only: no live Telegram. The transport is a double that resolves every
 identifier to one peer and joins or raises as told; the commands run as the production
 Typer ``app`` over ``CliRunner`` with a tmp-dir DB through ``cli_env``.
+
+A join Telegram answered is reported with whatever its record could not keep
+(#2173): the write failures are SQLite triggers, as in the owner's live run.
 """
 
 from __future__ import annotations
@@ -21,8 +24,9 @@ from telethon_floodgate import TelegramRpcDeferredError
 from typer.testing import CliRunner
 
 from tg_agent.cli.typer_app import app
-from tg_agent.models import Channel
+from tg_agent.models import Channel, TelegramCommand, TelegramCommandStatus
 from tg_agent.services.telegram_actions import TelegramActionService
+from tg_agent.services.telegram_command_dispatcher import TelegramCommandDispatcher
 from tg_agent.telegram.relay import error_payload, rebuild_error
 
 #: Bare ids as the catalogs keep them; the journal stores each one as ``-100<bare>``.
@@ -40,6 +44,37 @@ T4 = datetime(2026, 12, 6, 8, 0, tzinfo=timezone.utc)
 FIELDS = (
     "at", "phone", "chat_id", "target", "username", "title", "event",
     "bot_username", "delay_sec", "watched_sec", "message_id", "text",
+)
+
+#: The owner's live form of #2173: SQLite refuses a write after Telegram answered
+#: the join. A real trigger, as in the collection write failures (#2149).
+_REFUSAL = "synthetic write failure"
+_REFUSALS = {
+    "join_log": (
+        "CREATE TRIGGER refuse_join_log BEFORE INSERT ON join_log "
+        f"BEGIN SELECT RAISE(ABORT, '{_REFUSAL}'); END"
+    ),
+    "dialog_cache": (
+        "CREATE TRIGGER refuse_dialog_cache BEFORE DELETE ON dialog_cache "
+        f"BEGIN SELECT RAISE(ABORT, '{_REFUSAL}'); END"
+    ),
+}
+#: One cached dialog of the account: a trigger fires per deleted row, so the
+#: cache clear must have a row to refuse.
+_CACHED = {"channel_id": CLUB, "title": "Club", "username": "club", "channel_type": "supergroup"}
+
+JOINED_LINE = "Joined/subscribed to @third as +7001 (public)."
+REQUESTED_LINE = (
+    "Join request sent to @third as +7001 (public) — it waits for an admin's approval."
+)
+JOURNAL_NOTE = (
+    "Join journal not written, the record needs reconciliation: synthetic write failure. "
+    "Telegram {answered}, but the join limit does not count it and `dialogs join-status` "
+    "will not list it. Do not send a second {again} to recover the record."
+)
+CACHE_NOTE = (
+    "Dialog cache not cleared after the join: synthetic write failure — run "
+    f"`dialogs refresh --phone {PHONE}` to see the chat in `dialogs list`."
 )
 
 
@@ -97,18 +132,28 @@ class _Transport:
         return SimpleNamespace(chats=[self.peer])
 
 
-def _pool(transport) -> MagicMock:
+def _pool(transport, db=None) -> MagicMock:
     pool = MagicMock()
     pool.clients = {PHONE: object(), OTHER: object()}
     pool.get_native_client_by_phone = AsyncMock(return_value=(transport, PHONE))
     pool.release_client = AsyncMock()
     pool.disconnect_all = AsyncMock()
+    if db is not None:
+        pool._db = db  # the dialog cache a join clears is this store's
     return pool
+
+
+async def _refuse(db, *tables: str) -> None:
+    """Make SQLite refuse every write to ``tables`` of ``db``."""
+    if "dialog_cache" in tables:
+        await db.repos.dialog_cache.replace_dialogs(PHONE, [_CACHED])
+    for table in tables:
+        await db.execute(_REFUSALS[table])
 
 
 def _run(cli_env, transport, *argv):
     """``dialogs join …`` over the production app; one DB for every call of a test."""
-    pool = _pool(transport)
+    pool = _pool(transport, cli_env)
 
     async def _init_pool(config, db, **_kwargs):
         from tg_shared.auth import TelegramAuth
@@ -370,26 +415,48 @@ async def test_an_invite_join_records_the_chat_it_joined(db):
 
 
 @pytest.mark.anyio
-async def test_a_journal_failure_does_not_fail_a_join(db):
-    """The join already happened: a row that could not be written is logged, not raised."""
+@pytest.mark.parametrize(
+    "tables", [("join_log",), ("dialog_cache",), ("join_log", "dialog_cache")], ids=["journal", "cache", "both"]
+)
+async def test_nothing_after_telegram_s_answer_raises_over_the_join(db, tables):
+    """Once Telegram answered, a bookkeeping write the database refuses is said on
+    the result: the join is neither a clean success nor a failure (#2173)."""
+    await _refuse(db, *tables)
     transport = _Transport()
-    with patch.object(db.repos.join_log, "record", AsyncMock(side_effect=RuntimeError("disk full"))):
-        result = await TelegramActionService(_pool(transport), db).join_dialog(phone=PHONE, target="@third")
 
-    assert (result.status, transport.join_calls) == ("joined", 1)
+    result = await TelegramActionService(_pool(transport, db), db).join_dialog(phone=PHONE, target="@third")
+
+    assert (result.status, result.chat_id, transport.join_calls) == ("joined", _mark(CLUB), 1)
+    refused = set(tables)
+    assert (result.journal_error, result.cache_error) == (
+        _REFUSAL if "join_log" in refused else None, _REFUSAL if "dialog_cache" in refused else None
+    )
+    # The row the database took is there; the one it refused is not passed as written.
+    assert await _events(db) == ([] if "join_log" in refused else ["joined"])
+    # A cache clear that went through emptied the cache; a refused one left it stale.
+    assert await db.repos.dialog_cache.count_dialogs(PHONE) == (1 if "dialog_cache" in refused else 0)
 
 
 @pytest.mark.anyio
-async def test_the_journal_keeps_a_join_whose_dialog_cache_could_not_be_cleared(db):
-    """The row is the limit's memory: it is written before the cache convenience."""
-    transport = _Transport()
-    pool = _pool(transport)
-    pool.invalidate_dialogs_cache = MagicMock(side_effect=RuntimeError("dialog cache is locked"))
+async def test_a_refused_journal_row_without_a_message_is_named_by_its_class(db):
+    with patch.object(db.repos.join_log, "record", AsyncMock(side_effect=RuntimeError())):
+        result = await TelegramActionService(_pool(_Transport(), db), db).join_dialog(
+            phone=PHONE, target="@third"
+        )
 
-    with pytest.raises(RuntimeError, match="dialog cache is locked"):
+    assert result.journal_error == "RuntimeError"
+
+
+@pytest.mark.anyio
+async def test_the_journal_keeps_a_join_whose_cache_clear_was_cancelled(db):
+    """The row is the limit's memory: it is written before the cache convenience,
+    so a run cancelled at the cache leaves the join journaled."""
+    pool = _pool(_Transport(), db)
+    pool.invalidate_dialogs_cache = AsyncMock(side_effect=asyncio.CancelledError())
+
+    with pytest.raises(asyncio.CancelledError):
         await TelegramActionService(pool, db).join_dialog(phone=PHONE, target="@third")
 
-    assert transport.join_calls == 1
     assert await _events(db) == ["joined"]
 
 
@@ -431,9 +498,106 @@ def test_a_join_keeps_its_line_and_is_journaled(cli_env):
     result = _run(cli_env, transport, "@third", "--phone", PHONE, "--yes")
 
     assert result.exit_code == 0, result.output
-    assert "Joined/subscribed to @third as +7001 (public)." in result.stdout
+    # Nothing refused: the line alone, nothing on stderr.
+    assert (result.stdout, result.stderr) == (JOINED_LINE + "\n", "")
     rows = asyncio.run(cli_env.repos.join_log.joins_since(PHONE, since=_ago(hours=24)))
     assert [(row["event"], row["target"]) for row in rows] == [("joined", "@third")]
+
+
+@pytest.mark.parametrize(
+    ("outcome", "line", "answered", "again"),
+    [
+        (None, JOINED_LINE, "acknowledged the join", "join"),
+        (InviteRequestSentError(None), REQUESTED_LINE, "took the join request", "request"),
+    ],
+    ids=["joined", "requested"],
+)
+def test_an_acknowledged_join_whose_row_the_database_refused_is_reported_with_it(
+    cli_env, outcome, line, answered, again
+):
+    """The owner's live run (#2173): Telegram answered, SQLite refused the journal
+    insert. Exit 0 and the bare line used to read as a clean join while
+    `join-status` stayed empty. The line is still printed — the join happened —
+    the missing record is on stderr, and the exit code is not a clean join's."""
+    asyncio.run(_refuse(cli_env, "join_log"))
+    transport = _Transport(outcome=outcome)
+
+    result = _run(cli_env, transport, "@third", "--phone", PHONE, "--yes")
+
+    assert transport.join_calls == 1
+    assert result.exit_code == 1
+    assert (result.stdout, result.stderr) == (
+        line + "\n", JOURNAL_NOTE.format(answered=answered, again=again) + "\n"
+    )
+    # The report lists journaled rows only: what the note says of it is true.
+    assert _items(cli_env, "--phone", PHONE) == []
+
+
+def test_a_database_that_refuses_every_write_still_reports_the_acknowledged_join(cli_env):
+    """The journal row and then the cache clear are refused — a busy or read-only
+    database refuses both. The second refusal used to raise over the first: the
+    caller got an error for a join that happened, and could send it again."""
+    asyncio.run(_refuse(cli_env, "join_log", "dialog_cache"))
+    transport = _Transport()
+
+    result = _run(cli_env, transport, "@third", "--phone", PHONE, "--yes")
+
+    assert transport.join_calls == 1
+    assert result.exit_code == 1
+    assert (result.stdout, result.stderr) == (
+        JOINED_LINE + "\n",
+        JOURNAL_NOTE.format(answered="acknowledged the join", again="join") + "\n" + CACHE_NOTE + "\n",
+    )
+    assert _items(cli_env, "--phone", PHONE) == []
+
+
+def test_a_join_whose_dialog_cache_could_not_be_cleared_keeps_its_line_and_its_row(cli_env):
+    """The row is written and only the cache convenience failed: the join is reported
+    as happened with the remedy on stderr, not as an error of the join."""
+    asyncio.run(_refuse(cli_env, "dialog_cache"))
+    transport = _Transport()
+
+    result = _run(cli_env, transport, "@third", "--phone", PHONE, "--yes")
+
+    assert result.exit_code == 1
+    assert (result.stdout, result.stderr) == (JOINED_LINE + "\n", CACHE_NOTE + "\n")
+    assert transport.join_calls == 1
+    assert _journaled(cli_env) == ["joined"]
+    # The stale cache the note tells to refresh is still there.
+    assert asyncio.run(cli_env.repos.dialog_cache.count_dialogs(PHONE)) == 1
+
+
+# --------------------------------------------------------------------------- #
+# the queued join
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.anyio
+async def test_a_queued_join_whose_row_the_database_refused_succeeds_and_says_so(db):
+    """The queue end to end (#2173): the dispatcher's journal row is refused after
+    Telegram answered. The command is ``succeeded`` — the join happened — and the
+    row says what the record lacks, in the key the queue status prints. A
+    ``failed`` row reads as a join to run again."""
+    repo = db.repos.telegram_commands
+    await _refuse(db, "join_log")
+    transport = _Transport()
+    command_id = await repo.create_command(
+        TelegramCommand(command_type="dialogs.join", payload={"phone": PHONE, "target": "@third"})
+    )
+
+    await TelegramCommandDispatcher(db, _pool(transport, db))._run_iteration()
+
+    stored = await repo.get_command(command_id)
+    assert stored is not None
+    assert (stored.status, stored.error, stored.run_after) == (TelegramCommandStatus.SUCCEEDED, None, None)
+    assert stored.result_payload == {
+        "phone": PHONE,
+        "target": "@third",
+        "via_invite": False,
+        "status": "joined",
+        "detail": JOURNAL_NOTE.format(answered="acknowledged the join", again="join"),
+    }
+    assert (transport.join_calls, await _events(db)) == (1, [])
 
 
 def test_a_sent_join_request_is_reported_as_sent(cli_env):

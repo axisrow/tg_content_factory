@@ -359,6 +359,36 @@ class TestDialogsToolJoinChannel:
 
     @pytest.mark.anyio
     @pytest.mark.parametrize("tool_name", JOIN_TOOL_NAMES)
+    async def test_with_confirm_reports_a_join_whose_row_was_not_written(self, mock_db, tool_name):
+        """Telegram answered and the journal row was refused (#2173): the join is
+        still reported as happened, and the missing record follows it."""
+        mock_db.get_accounts = AsyncMock(
+            return_value=[SimpleNamespace(phone="+79001234567", is_primary=True)]
+        )
+        mock_db.get_setting = AsyncMock(return_value=None)
+        mock_client = AsyncMock()
+        mock_client.get_entity = AsyncMock(return_value="entity")
+        mock_client.get_input_entity = AsyncMock(return_value="entity")
+        mock_client.join_channel = AsyncMock()
+        mock_pool = MagicMock()
+        mock_pool.get_native_client_by_phone = AsyncMock(return_value=(mock_client, "+79001234567"))
+        mock_pool.release_client = AsyncMock()
+        mock_db.repos.join_log = SimpleNamespace(
+            joins_since=AsyncMock(return_value=[]), record=AsyncMock(side_effect=RuntimeError("disk full"))
+        )
+
+        handlers = _get_tool_handlers(mock_db, client_pool=mock_pool)
+        result = await handlers[tool_name](
+            {"phone": "+79001234567", "target": "@prog_ai", "confirm": True}
+        )
+
+        text = _text(result)
+        assert "подписан/вступил" in text and "Ошибка подписки" not in text
+        assert "Join journal not written, the record needs reconciliation: disk full." in text
+        assert "Do not send a second join to recover the record." in text
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("tool_name", JOIN_TOOL_NAMES)
     async def test_with_confirm_reports_a_sent_join_request(self, mock_db, tool_name):
         """A request that waits for an admin is not a join (#2154)."""
         mock_db.get_accounts = AsyncMock(
