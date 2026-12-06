@@ -401,6 +401,7 @@ class CollectionTasksRepository:
         run_after: datetime | None = None,
         result_payload: dict[str, Any] | None = None,
         close_deferral: bool = False,
+        payload: dict[str, Any] | None = None,
     ) -> int:
         """Update a task's status (and optional fields). Returns affected rowcount,
         so callers can tell a real update apart from a no-op (missing id, or a
@@ -408,6 +409,8 @@ class CollectionTasksRepository:
 
         ``close_deferral`` also closes what a deferral left open (#2017): the
         stored ``run_after`` is cleared and the note becomes ``note``, or none.
+        ``payload`` replaces the task's payload — the queue stores a task's
+        archive mark with the status its first pass starts with (#2130).
         """
         assert self._database is not None, (
             "CollectionTasksRepository.update_collection_task requires a Database reference"
@@ -444,6 +447,9 @@ class CollectionTasksRepository:
         if result_payload is not None:
             sets.append("result_payload = ?")
             params.append(safe_json_dumps(result_payload))
+        if payload is not None:
+            sets.append("payload = ?")
+            params.append(self._serialize_payload(payload))
         params.append(task_id)
         # Defense in depth (#633 bug #30): a user-issued CANCELLED is terminal and
         # must not be silently overwritten by a late RUNNING/COMPLETED/FAILED from a

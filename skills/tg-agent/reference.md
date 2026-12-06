@@ -144,6 +144,14 @@ filter analyze | apply | reset | precheck | suspects | toggle | flag | purge | p
   adds to it, and `--wait` prints that sum. When the task ends `completed` or
   `failed`, its `run_after` and the deferral note are cleared — a finished task
   continues nowhere; a cancelled task keeps them (#2017).
+  An initial collection — a task that starts with an empty cursor — notifies
+  for nothing it reads, in every pass of that task (#2130): the first pass by
+  its cursor, a continued one by the moment the task began, which the queue
+  keeps on the row. A post published at or after that moment is not archive:
+  the initial task leaves it to the next regular collection, which notifies
+  for it. Known limit: when a first-run task ends `failed`, the rest of the
+  archive is left to that regular collection, which notifies for it as for new
+  posts.
   A `--full` task a flood wait or the gate cuts short still reads from the top
   (#2055), so its last pass counts for the whole task. A task whose worker died
   inside a pass starts its count over at the next start.

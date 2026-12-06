@@ -328,6 +328,7 @@ class CollectionMixin:
         progress_callback: Callable[[int], Awaitable[None]] | None = None,
         force: bool = False,
         cancel_event: asyncio.Event | None = None,
+        archive_until: datetime | None = None,
     ) -> int:
         """Collect messages from a single channel. If full=True, reset last_collected_id to 0.
 
@@ -339,6 +340,13 @@ class CollectionMixin:
         A pass the stream idle timeout cuts short does not return a count: it
         raises :class:`CollectionStreamIdleError` once everything it read is
         saved (#2015). A cancelled or stopping run returns as before.
+
+        ``archive_until`` marks a task that began with an empty cursor (#2130):
+        what the task reads is the channel's archive, and no pass of it
+        notifies — not this one, not a continuation of a cut one. The mark is
+        the moment the task began: a pass reads nothing posted at or after it
+        and stops there, so those posts reach the next regular collection,
+        which notifies for them.
         """
         if channel.is_filtered and not force:
             logger.info(
@@ -361,6 +369,7 @@ class CollectionMixin:
                 force=force,
                 min_subs=min_subs,
                 cancel_event=cancel_event,
+                archive_until=archive_until,
             )
         finally:
             self._active_collection_count = max(0, self._active_collection_count - 1)
@@ -827,6 +836,7 @@ class CollectionMixin:
         force: bool = False,
         min_subs: int = 0,
         cancel_event: asyncio.Event | None = None,
+        archive_until: datetime | None = None,
     ) -> int:
         """Collect new messages from a single channel. Returns count.
 
@@ -835,6 +845,11 @@ class CollectionMixin:
         :meth:`collect_single_channel`).
         """
         total_collected = 0
+        # A run that began with an empty cursor reads the archive in every
+        # iteration of its own, a rotation to another account included (#2130):
+        # the cursor a cut iteration advanced must not turn the next one into
+        # a notifying pass.
+        started_empty = channel.last_collected_id == 0
         # Accounts that already failed a live resolve for this channel in this
         # pass (resolve backoff / limiter / fresh long flood). Used to rotate
         # the channel to a different account instead of deferring it while a
@@ -857,11 +872,14 @@ class CollectionMixin:
             session, phone, resolve_cache_only = acquired
 
             is_first_run = channel.last_collected_id == 0
+            # The task's archive, whatever the cursor says: a run that began
+            # empty, or a task the queue marked as one that did (#2130).
+            reads_archive = started_empty or archive_until is not None
             state = CollectionPassState(
                 channel_id=channel_id, min_id=min_id, phone=phone,
                 channel_log_name=_format_channel_log_name(channel),
                 total_before=total_collected, is_first_run=is_first_run,
-                should_notify=self._notifier is not None and not is_first_run,
+                should_notify=self._notifier is not None and not reads_archive,
                 progress_callback=progress_callback, cancel_event=cancel_event,
             )
             flush_batch = partial(self._flush_collection_batch, state)
@@ -892,9 +910,10 @@ class CollectionMixin:
                     # After the resolve, once per collected channel: key= tells a
                     # cached access hash from a live lookup (#1877).
                     logger.info(
-                        "Collecting channel %d (%s), first_run=%s, min_id=%d, limit=%s, account=%s, key=%s",
-                        channel_id, state.channel_log_name, is_first_run, min_id, limit, mask_phone(phone),
-                        outcome.source or "numeric",
+                        "Collecting channel %d (%s), first_run=%s, archive=%s, min_id=%d, limit=%s, "
+                        "account=%s, key=%s",
+                        channel_id, state.channel_log_name, is_first_run, reads_archive, min_id, limit,
+                        mask_phone(phone), outcome.source or "numeric",
                     )
                     if not await self._apply_pre_collection_filters(
                         channel,
@@ -921,6 +940,7 @@ class CollectionMixin:
                             messages_batch=state.messages_batch,
                             flush_batch=flush_batch,
                             outcome=state.stream_outcome,
+                            archive_until=archive_until,
                         ),
                         operation="collect_channel_stream_messages",
                         phone=phone,
