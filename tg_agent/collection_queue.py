@@ -21,6 +21,7 @@ from tg_agent.database.bundles import ChannelBundle
 from tg_agent.live_runtime_pause import LiveRuntimePauseGate
 from tg_agent.models import Channel, CollectionTaskStatus
 from tg_agent.runtime import wake
+from tg_agent.telegram.block_state import blocked_accounts_suffix
 from tg_agent.telegram.collector import (
     RESOLVE_USERNAME_BACKOFF_BUFFER_SEC,
     AllCollectionClientsFloodedError,
@@ -893,9 +894,13 @@ class CollectionQueue:
             return await self._handle_stream_idle(task_id, channel, exc, force=force, saved_before=saved_before)
         if isinstance(exc, AllCollectionClientsFloodedError):
             run_after = exc.next_available_at + timedelta(seconds=5)
+            # The window and what blocks each account: the pick's own verdict
+            # (#1847). The window alone named neither the limiter nor the
+            # account (#2004).
             note = (
                 "Отложено: все аккаунты во Flood Wait "
                 f"до {exc.next_available_at.astimezone(timezone.utc).isoformat()}"
+                f"{blocked_accounts_suffix(exc.accounts)}"
             )
             await self._defer_collection_task(
                 task_id, channel, force=force, full=full, run_after=run_after, note=note
@@ -903,10 +908,11 @@ class CollectionQueue:
             # Designed quiet waiting (#1879): one INFO line per task, not a
             # warning mass — only "no active connected clients" stays loud.
             logger.info(
-                "Rescheduled collection task %d for channel %d until %s: all clients flooded",
+                "Rescheduled collection task %d for channel %d until %s: all clients flooded%s",
                 task_id,
                 channel.channel_id,
                 run_after.isoformat(),
+                blocked_accounts_suffix(exc.accounts),
             )
             return CollectionFailureOutcome(keep_known_task_id=True)
         if isinstance(exc, UsernameResolveFloodWaitDeferredError):

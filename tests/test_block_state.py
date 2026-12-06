@@ -15,10 +15,12 @@ from types import SimpleNamespace
 from telethon_floodgate import FloodCircuitBreaker, TelegramRateLimitGate
 
 from tg_agent.telegram.block_state import (
+    blocked_accounts_suffix,
     blocked_read_note,
     blocked_read_until,
     log_block_transitions,
     read_block_state,
+    stored_family_floods,
 )
 
 PHONE = "+70000000001"
@@ -254,8 +256,6 @@ def test_family_pause_is_reported_without_guards():
 async def test_history_pause_reaches_the_collector_note_from_the_store(db):
     """The note and the retry time read the store, not the pool's TTL cache: a
     pause another process wrote is named at the idle that follows it."""
-    from tg_agent.telegram.block_state import stored_family_floods
-
     until = datetime.now(timezone.utc) + timedelta(minutes=10)
     await db.repos.accounts.set_family_flood(PHONE, "history", until)
     pool = _pool(_db=db)
@@ -274,8 +274,6 @@ async def test_history_pause_reaches_the_collector_note_from_the_store(db):
 async def test_unrelated_family_pause_is_a_snapshot_block_only(db):
     """A pause on username lookups does not hold the history stream: the
     snapshot reports it, the collector's note does not blame it."""
-    from tg_agent.telegram.block_state import stored_family_floods
-
     until = datetime.now(timezone.utc) + timedelta(minutes=10)
     await db.repos.accounts.set_family_flood(PHONE, "resolve", until)
     pool = _pool(_db=db)
@@ -288,8 +286,6 @@ async def test_unrelated_family_pause_is_a_snapshot_block_only(db):
 
 async def test_expired_pause_blocks_nothing(db):
     """An expired row is no block — the store filters it, and so does the state."""
-    from tg_agent.telegram.block_state import stored_family_floods
-
     past = datetime.now(timezone.utc) - timedelta(seconds=1)
     await db.repos.accounts.set_family_flood(PHONE, "history", past)
     pool = _pool(_db=db)
@@ -311,18 +307,30 @@ def _broken_store() -> SimpleNamespace:
 async def test_unreadable_store_yields_no_pauses():
     """A diagnostics read never raises: a store that cannot answer leaves the
     surfaces that asked working, without the pauses."""
-    from tg_agent.telegram.block_state import stored_family_floods
-
     pool = _pool(_db=_broken_store())
     assert await stored_family_floods(pool) == {}
     assert await blocked_read_note(pool, PHONE) is None
 
 
 async def test_pool_without_a_store_has_no_pauses():
-    from tg_agent.telegram.block_state import stored_family_floods
-
     assert await stored_family_floods(_pool()) == {}
     assert await stored_family_floods(SimpleNamespace()) == {}
+
+
+def test_blocked_accounts_suffix_names_each_account_or_nothing():
+    """The pick's own words for each blocked account, phones masked; nothing at
+    all without rows — a note without accounts reads exactly as before."""
+    until = datetime(2026, 12, 5, 16, 58, tzinfo=timezone.utc)
+    rows = (
+        ("+70000000001", until, "family: history"),
+        ("+70000000002", until, "family: history, breaker suspension"),
+    )
+    assert blocked_accounts_suffix(rows) == (
+        "; family: history, phone +70...0001, window opens ~2026-12-05T16:58:00+00:00"
+        "; family: history, breaker suspension, phone +70...0002, window opens ~2026-12-05T16:58:00+00:00"
+    )
+    assert blocked_accounts_suffix(()) == ""
+    assert blocked_accounts_suffix(None) == ""
 
 
 def test_family_pause_logs_once_per_edge(caplog):

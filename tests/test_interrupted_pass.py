@@ -65,6 +65,8 @@ _ACCOUNT = "+7000"
 # A full-length phone: its masked form in a note is the one the repo renders.
 _PAUSED_PHONE = "+70000000001"
 _PAUSED = "family: history, phone +70...0001"
+# The same block as a deferral note appends it.
+_PAUSED_SUFFIX = "; " + _PAUSED + ", window opens ~{until}"
 
 
 class _SilentAfterStream:
@@ -747,10 +749,10 @@ async def test_stream_idle_under_a_stored_pause_names_the_pause(tmp_path):
 
 
 @pytest.mark.anyio
-async def test_all_accounts_deferral_names_what_blocks_each_account(real_pool_harness_factory, db):
+async def test_all_accounts_deferral_names_what_blocks_each_account(real_pool_harness_factory, db, caplog):
     """One account, its history reads paused: the pick refuses it, and the
-    deferral on the task names the pause and the account — the pick's own
-    verdict (#1847), not only the window (#2004)."""
+    deferral on the task and in the log names the pause and the account — the
+    pick's own verdict (#1847), not only the window (#2004)."""
     harness = real_pool_harness_factory()
     harness.queue_cli_client(phone=_PAUSED_PHONE, client=FakeCliTelethonClient())
     await harness.add_account(_PAUSED_PHONE, session_string="s1", is_primary=True)
@@ -761,10 +763,10 @@ async def test_all_accounts_deferral_names_what_blocks_each_account(real_pool_ha
     try:
         stored = await _seed_channel(db, -100222)
         queue = CollectionQueue(collector, db)
-        task_id = await queue.enqueue(stored, force=True)
-        assert task_id is not None
-
-        task = await _wait_task(db, task_id, settled=True)
+        with caplog.at_level(logging.INFO, logger="tg_agent.collection_queue"):
+            task_id = await queue.enqueue(stored, force=True)
+            assert task_id is not None
+            task = await _wait_task(db, task_id, settled=True)
 
         assert task.status == CollectionTaskStatus.PENDING
         assert task.run_after is not None
@@ -774,6 +776,12 @@ async def test_all_accounts_deferral_names_what_blocks_each_account(real_pool_ha
         assert _PAUSED in note
         assert f"window opens ~{until.isoformat()}" in note
         assert _PAUSED_PHONE not in note
+        # One quiet line for the task, and it says the same as the row.
+        rescheduled = [record.getMessage() for record in caplog.records if "all clients flooded" in record.getMessage()]
+        assert rescheduled == [
+            f"Rescheduled collection task {task_id} for channel -100222 until {task.run_after.isoformat()}: "
+            f"all clients flooded{_PAUSED_SUFFIX.format(until=until.isoformat())}"
+        ]
     finally:
         if queue is not None:
             await queue.shutdown()
