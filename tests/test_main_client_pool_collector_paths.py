@@ -692,10 +692,23 @@ class TestClientPoolResolveChannel:
 
     @pytest.mark.anyio
     async def test_resolve_no_client(self):
+        """An empty pick with nothing paused-for-lookup (no accounts at all)
+        stays the no-accounts signature (#2059 kept this contract: only a
+        pool paused for the lookup itself raises the refusal with a deadline)."""
+        from types import SimpleNamespace
+
         from tg_agent.telegram.client_pool import ClientPool
 
         pool = ClientPool.__new__(ClientPool)
         pool.get_available_client = AsyncMock(return_value=None)
+        pool.get_stats_availability = AsyncMock(
+            return_value=SimpleNamespace(
+                state="no_connected_active",
+                retry_after_sec=None,
+                next_available_at_utc=None,
+                accounts=(),
+            )
+        )
         with pytest.raises(RuntimeError, match="no_client"):
             await pool.resolve_channel("@test_channel")
 

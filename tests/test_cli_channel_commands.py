@@ -17,6 +17,59 @@ from tests.helpers import fake_asyncio_run, make_cli_config, make_cli_db
 from tg_agent.cli.commands.channel import _handle_tag, run, tag_add_impl, tag_get_impl, tag_set_impl
 from tg_agent.database import Database
 
+
+@pytest.mark.anyio
+async def test_channel_add_lets_a_local_refusal_reach_the_receipt(capsys):
+    """#2059: `channel add` must not swallow a local-limit refusal into
+    "Could not resolve channel" (both refusal classes are RuntimeError
+    subclasses, the old arms ate them): the refusal escapes add_impl to
+    main()'s curated receipt funnel instead."""
+    from types import SimpleNamespace
+
+    from telethon_floodgate import TelegramRateLimitedError
+
+    from tg_agent.cli import runtime
+    from tg_agent.cli.commands.channel import add_impl
+    from tg_agent.config import AppConfig
+    from tg_shared.auth import TelegramAuth
+
+    deferred = TelegramRateLimitedError(
+        "+70000000001",
+        "resolve",
+        3600,
+        message="username resolve deferred: every connected account is paused "
+        "by the local flood guard; retry in 3600s",
+    )
+    fake_pool = SimpleNamespace(
+        clients={"+70000000001": object()},
+        resolve_channel=AsyncMock(side_effect=deferred),
+        disconnect_all=AsyncMock(),
+    )
+    db = MagicMock()
+    db.close = AsyncMock()
+
+    async def fake_init_db(_config_path):
+        return AppConfig(), db
+
+    async def fake_init_pool(_config, _db, **_kwargs):
+        return TelegramAuth(0, ""), fake_pool
+
+    with patch.object(runtime, "init_db", fake_init_db), patch.object(
+        runtime, "init_pool", fake_init_pool
+    ):
+        with pytest.raises(TelegramRateLimitedError) as excinfo:
+            await add_impl("unused.yaml", identifier="@somechannel")
+
+    assert excinfo.value is deferred
+    # One capture: a second readouterr() returns an empty capture, so half of
+    # a chained assertion checks nothing. The old swallowed path printed
+    # "Could not resolve channel: ..." to stderr — exclude that signature,
+    # not just the hint (cli_error prints to stderr).
+    captured = capsys.readouterr()
+    assert "Could not resolve channel" not in captured.out + captured.err
+    assert "No connected accounts" not in captured.out + captured.err
+
+
 # ---------------------------------------------------------------------------
 # _handle_tag (pure logic + db mock)
 # ---------------------------------------------------------------------------

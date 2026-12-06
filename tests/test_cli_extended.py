@@ -395,6 +395,32 @@ class TestCLIChannelExtended:
             "1 of 1 channel(s) could not be imported — no connected account." in captured.err
         )
 
+    def test_import_paused_lookup_stops_and_names_the_refusal(self, cli_env_with_mock_pool, capsys):
+        """#2059: a paused lookup will not free up mid-import — the loop stops
+        like the no-account case (one pick, not one per identifier) and the
+        closing line names the refusal with its deadline."""
+        from telethon_floodgate import TelegramRateLimitedError
+
+        db, pool = cli_env_with_mock_pool
+        pool.resolve_channel.side_effect = TelegramRateLimitedError(
+            "+70000000001",
+            "resolve",
+            3600,
+            message="username resolve deferred: every connected account is paused "
+            "by the local flood guard (family: resolve) until "
+            "2026-12-06T12:00:00+00:00; retry in 3600s",
+        )
+        from tg_agent.cli.commands.channel import run
+
+        with pytest.raises(typer.Exit) as excinfo:
+            run(_ns(channel_action="import", source="@any,@other"))
+        assert excinfo.value.exit_code == 1
+        captured = capsys.readouterr()
+        assert "Failed: 2" in captured.out
+        assert pool.resolve_channel.await_count == 1, "one pick, not one per identifier"
+        assert "could not be imported: username resolve deferred" in captured.err
+        assert "retry in 3600s" in captured.err
+
     def test_stats_unknown_identifier(self, cli_env, capsys):
         # A missing target is a failure: exit 1, the reason on stderr (#1933).
         with patch("tg_agent.cli.commands.channel.runtime.init_pool", AsyncMock()):
