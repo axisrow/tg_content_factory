@@ -11,7 +11,7 @@ SQLite triggers, as in the owner's live run; nothing reaches Telegram.
 from __future__ import annotations
 
 import asyncio
-from typing import cast
+from typing import Any, cast
 
 import pytest
 import typer
@@ -265,6 +265,9 @@ async def test_a_busy_database_is_waited_for_not_failed(tmp_path, monkeypatch):
         assert "67 message(s) read by this pass were not stored" in (waiting.note or "")
         assert waiting.messages_collected == 0
         assert await _stored_message_ids(db, -100403) == []
+        # The task began with an empty cursor: its archive mark (#2130) is on
+        # the row, and the deferral leaves it there for the retry.
+        assert cast("dict[str, Any]", waiting.payload or {}).get("archive_until") is not None
 
         task = await _wait_task(db, task_id, settled=False)
 
