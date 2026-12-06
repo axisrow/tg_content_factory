@@ -52,7 +52,7 @@ from tests.test_interrupted_pass import (
     _stored_message_ids,
     _wait_task,
 )
-from tests.test_unwritten_pass import _busy_database
+from tests.test_unwritten_pass import _busy_database, _hold_at_deferral
 from tg_agent.collection_queue import CollectionQueue
 from tg_agent.config import SchedulerConfig
 from tg_agent.database import Database
@@ -907,15 +907,19 @@ async def test_the_queue_continues_an_idle_pass_the_check_could_not_hide(tmp_pat
     try:
         with caplog.at_level(logging.ERROR, logger="tg_agent.telegram.collector"):
             queue = CollectionQueue(collector, db)
+            _hold_at_deferral(monkeypatch, queue, db)
             task_id = await queue.enqueue(await _stored(db, -100471), force=True)
             assert task_id is not None
             waiting = await _wait_task(db, task_id, settled=True)
+
+            assert waiting.status == CollectionTaskStatus.PENDING
+            assert "таймаутом простоя" in (waiting.note or "")  # the idle timeout, not a generic retry
+            assert "сохранено 5 сообщ." in (waiting.note or "")
+            assert waiting.messages_collected == 5
+
+            queue.resume()
             task = await _wait_task(db, task_id, settled=False)
 
-        assert waiting.status == CollectionTaskStatus.PENDING
-        assert "таймаутом простоя" in (waiting.note or "")  # the idle timeout, not a generic retry
-        assert "сохранено 5 сообщ." in (waiting.note or "")
-        assert waiting.messages_collected == 5
         assert requests == [130, 135]
         assert task.status == CollectionTaskStatus.COMPLETED
         assert task.messages_collected == 5

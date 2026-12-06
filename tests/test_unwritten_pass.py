@@ -264,6 +264,22 @@ def _busy_cursor(monkeypatch, db: Database, *, moving_to: int) -> None:
     monkeypatch.setattr(db, "update_channel_last_id", _locked_cursor)
 
 
+def _hold_at_deferral(monkeypatch, queue: CollectionQueue, db: Database) -> None:
+    """Pause the queue the moment a deferral is written.
+
+    The row then stays `pending` for as long as the test reads it. Polled
+    alone, a reader that stalls for the whole retry window sees the retry
+    that followed instead (PR 2174's first CI run). `queue.resume()` lets
+    the retry start."""
+    reschedule = db.repos.tasks.reschedule_collection_task
+
+    async def _pausing(task_id: int, **kwargs) -> None:
+        await reschedule(task_id, **kwargs)
+        queue.pause()
+
+    monkeypatch.setattr(db.repos.tasks, "reschedule_collection_task", _pausing)
+
+
 @pytest.mark.anyio
 async def test_a_busy_database_is_waited_for_not_failed(tmp_path, monkeypatch):
     """A locked database is not a verdict: the task is deferred with a note and
@@ -414,6 +430,7 @@ async def test_a_retry_over_an_unmoved_cursor_counts_the_posts_once(tmp_path, mo
         )
         _busy_cursor(monkeypatch, db, moving_to=_POSTS)
         queue = CollectionQueue(collector, db)
+        _hold_at_deferral(monkeypatch, queue, db)
         task_id = await queue.enqueue(stored, force=True)
         assert task_id is not None
 
@@ -431,6 +448,7 @@ async def test_a_retry_over_an_unmoved_cursor_counts_the_posts_once(tmp_path, mo
         refreshed = await db.get_channel_by_channel_id(-100468)
         assert refreshed is not None and refreshed.last_collected_id == 0
 
+        queue.resume()
         task = await _wait_task(db, task_id, settled=False)
 
         assert task.status == CollectionTaskStatus.COMPLETED
@@ -470,6 +488,7 @@ async def test_a_retry_over_unstored_posts_adds_what_it_stores(tmp_path, monkeyp
         )
         _busy_database(monkeypatch, db, left=2, after=1)  # the second batch, then its leftover flush
         queue = CollectionQueue(collector, db)
+        _hold_at_deferral(monkeypatch, queue, db)
         task_id = await queue.enqueue(stored, force=True)
         assert task_id is not None
 
@@ -481,6 +500,7 @@ async def test_a_retry_over_unstored_posts_adds_what_it_stores(tmp_path, monkeyp
         assert requests == [0]
         assert await _stored_message_ids(db, -100469) == [1, 2]
 
+        queue.resume()
         task = await _wait_task(db, task_id, settled=False)
 
         assert task.status == CollectionTaskStatus.COMPLETED
@@ -515,6 +535,7 @@ async def test_a_cursor_that_did_not_move_drops_only_what_sits_above_it(tmp_path
         _busy_database(monkeypatch, db, left=1, after=1)
         _busy_cursor(monkeypatch, db, moving_to=6)
         queue = CollectionQueue(collector, db)
+        _hold_at_deferral(monkeypatch, queue, db)
         task_id = await queue.enqueue(stored, force=True)
         assert task_id is not None
 
@@ -528,6 +549,7 @@ async def test_a_cursor_that_did_not_move_drops_only_what_sits_above_it(tmp_path
         refreshed = await db.get_channel_by_channel_id(-100470)
         assert refreshed is not None and refreshed.last_collected_id == 4
 
+        queue.resume()
         task = await _wait_task(db, task_id, settled=False)
 
         assert task.status == CollectionTaskStatus.COMPLETED
