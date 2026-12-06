@@ -635,12 +635,16 @@ class TelegramCommandDispatcher(
             target=payload["target"],
             force=bool(payload.get("force", False)),
         )
+        # The join happened, so the command succeeded — and the row says what its
+        # record lacks, in the key the queue status prints: a `failed` row reads as
+        # a join to run again (#2116, #2173).
+        notes = result.notes()
         return {
             "phone": result.phone,
             "target": result.target,
             "via_invite": result.via_invite,
             "status": result.status,
-        }
+        } | ({"detail": " ".join(notes)} if notes else {})
 
     async def _handle_dialogs_download_media(self, payload: dict[str, Any]) -> dict[str, Any]:
         phone = str(payload["phone"])
