@@ -1272,7 +1272,7 @@ async def test_unknown_tl_type_is_skipped_with_warning_not_traceback(tmp_path, c
         )
         assert not [r for r in records if r.levelno >= logging.ERROR or r.exc_info]
         task = await _get_task(db, task_id)
-        assert task.status == "pending"  # FAILED → rescheduled for the retry pass
+        assert task.status == "pending"  # deferred for the retry pass, never written FAILED
         assert "Retry pass 2/3" in (task.note or "")
     finally:
         if queue is not None:
@@ -1447,7 +1447,7 @@ async def _wait_for_failed_pass_streak(
 
 @pytest.mark.anyio
 async def test_retry_pass_flaky_then_success_completes(tmp_path, monkeypatch):
-    """TypeNotFoundError once → FAILED → retry pass requeues → completed."""
+    """TypeNotFoundError once → deferred → retry pass requeues → completed."""
     monkeypatch.setattr(CollectionQueue, "RETRY_PASS_DELAY_SEC", 0)
     db = Database(str(tmp_path / "queue.db"))
     await db.initialize()
