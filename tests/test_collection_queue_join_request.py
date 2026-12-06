@@ -7,6 +7,7 @@ transport answers ``channels.getParticipant`` as told. No live Telegram.
 from __future__ import annotations
 
 import asyncio
+import logging
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
@@ -127,14 +128,21 @@ async def _pass(queue: CollectionQueue, channel: Channel, db: Database) -> Any:
 
 
 async def _requested(db) -> Channel:
-    """A tracked private supergroup the account asked to join; the request still waits."""
-    await db.add_channel(Channel(channel_id=CLUB, title="Club", channel_type="supergroup", is_active=True))
-    await db.repos.join_log.record(
-        phone=PHONE, chat_id=_mark(CLUB), event="requested", target="https://t.me/+AAAAExampleHash"
+    """A tracked public supergroup the account asked to join by its @username; the request
+    still waits. That join is the one whose journal row carries the chat id — a request
+    by an invite link names no chat."""
+    await db.add_channel(
+        Channel(channel_id=CLUB, title="Club", username="club", channel_type="supergroup", is_active=True)
     )
+    await db.repos.join_log.record(phone=PHONE, chat_id=_mark(CLUB), event="requested", target="@club")
     channel = await db.get_channel_by_channel_id(CLUB)
     assert channel is not None
     return channel
+
+
+def _queue_log(caplog) -> list:
+    """What the queue itself logged during a pass."""
+    return [record for record in caplog.records if record.name == "tg_agent.collection_queue"]
 
 
 @pytest.fixture
@@ -149,7 +157,7 @@ async def queue_db(tmp_path):
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("bundled", [False, True], ids=["database", "channel-bundle"])
-async def test_a_chat_with_a_request_waits_for_the_admin_before_it_is_read(queue_db, bundled):
+async def test_a_chat_with_a_request_waits_for_the_admin_before_it_is_read(queue_db, bundled, caplog):
     queue: CollectionQueue | None = None
     try:
         channel = await _requested(queue_db)
@@ -158,7 +166,8 @@ async def test_a_chat_with_a_request_waits_for_the_admin_before_it_is_read(queue
         queue = _make_queue(collector, queue_db, bundled=bundled)
         before = datetime.now(timezone.utc)
 
-        task = await _pass(queue, channel, queue_db)
+        with caplog.at_level(logging.INFO, logger="tg_agent.collection_queue"):
+            task = await _pass(queue, channel, queue_db)
 
         assert (task.status, task.error) == ("pending", None)
         assert task.run_after is not None and task.run_after >= before + timedelta(minutes=5)
@@ -171,6 +180,9 @@ async def test_a_chat_with_a_request_waits_for_the_admin_before_it_is_read(queue
         assert [row["event"] for row in await _rows(queue_db)] == ["requested"]
         # The delayed requeue owns the waiting task: one owner, no double pick-up.
         assert task.id in queue._known_task_ids and len(queue._delayed_requeues) == 1
+        # A request that waits is the designed outcome: one line, at INFO.
+        waits = [record for record in _queue_log(caplog) if "waits for an admin" in record.getMessage()]
+        assert len(waits) == 1 and waits[0].levelno == logging.INFO
     finally:
         if queue is not None:
             await queue.shutdown()
@@ -201,7 +213,7 @@ async def test_a_waiting_request_never_earns_the_three_private_errors_that_deact
 
 
 @pytest.mark.anyio
-async def test_an_approved_request_is_journaled_as_joined_and_the_chat_is_read_by_the_requester(queue_db):
+async def test_an_approved_request_is_journaled_as_joined_and_the_requester_is_remembered(queue_db):
     queue: CollectionQueue | None = None
     try:
         channel = await _requested(queue_db)
@@ -218,8 +230,12 @@ async def test_an_approved_request_is_journaled_as_joined_and_the_chat_is_read_b
         assert [(row["event"], row["chat_id"]) for row in await _rows(queue_db)] == [
             ("requested", _mark(CLUB)), ("joined", _mark(CLUB)),
         ]
-        # A private chat is read by the account the approval let in.
+        # The requester is remembered as an account that can read the chat.
         collector._pool.remember_channel_phone.assert_awaited_once_with(CLUB, PHONE)
+        # The approval is not a second join: the limit still sees the request alone.
+        since = datetime.now(timezone.utc) - timedelta(hours=24)
+        limit = await queue_db.repos.join_log.joins_since(PHONE, since=since)
+        assert [row["event"] for row in limit] == ["requested"]
     finally:
         if queue is not None:
             await queue.shutdown()
@@ -247,9 +263,10 @@ async def test_a_restricted_requester_is_joined_restricted_and_read(queue_db):
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("refusal", ["busy", "refused"], ids=["account-busy", "telegram-refused"])
-async def test_a_check_that_could_not_run_defers_the_task_with_its_reason(queue_db, refusal):
+async def test_a_check_that_could_not_run_defers_the_task_with_its_reason(queue_db, refusal, caplog):
     """The requester's account is busy, or Telegram refused the request: the chat is
-    neither read by another account nor failed — the pass waits, and the task row says why."""
+    neither read by another account nor failed — the pass waits, the task row says why,
+    and so does the log: a refusal every five minutes must not read as a quiet wait."""
     queue: CollectionQueue | None = None
     try:
         channel = await _requested(queue_db)
@@ -260,7 +277,8 @@ async def test_a_check_that_could_not_run_defers_the_task_with_its_reason(queue_
         queue = _make_queue(collector, queue_db)
         before = datetime.now(timezone.utc)
 
-        task = await _pass(queue, channel, queue_db)
+        with caplog.at_level(logging.INFO, logger="tg_agent.collection_queue"):
+            task = await _pass(queue, channel, queue_db)
 
         # Not the queue's own retry pass (30 s, three attempts, then FAILED): the request
         # gate's deferral — five minutes, no budget spent, the note naming the request.
@@ -270,6 +288,11 @@ async def test_a_check_that_could_not_run_defers_the_task_with_its_reason(queue_
         assert "заявку на вступление" in (task.note or "") and expected in (task.note or "")
         assert collector.calls == []
         assert [row["event"] for row in await _rows(queue_db)] == ["requested"]
+        # The log names the reason at WARNING: a refusal is not a quiet wait for an admin.
+        warnings = [
+            record.getMessage() for record in _queue_log(caplog) if record.levelno >= logging.WARNING
+        ]
+        assert warnings and all(expected in line and "waits for an admin" not in line for line in warnings)
     finally:
         if queue is not None:
             await queue.shutdown()

@@ -561,7 +561,9 @@ def test_a_join_whose_dialog_cache_could_not_be_cleared_keeps_its_line_and_its_r
     asyncio.run(_refuse(cli_env, "dialog_cache"))
     transport = _Transport()
 
-    result = _run(cli_env, transport, "@third", "--phone", PHONE, "--yes")
+    # The join alone: with the row on record the post-join check follows (#2154) and is
+    # `tests/test_dialogs_join_watch.py`'s.
+    result = _run(cli_env, transport, "@third", "--phone", PHONE, "--yes", "--watch", "0")
 
     assert result.exit_code == 1
     assert (result.stdout, result.stderr) == (JOINED_LINE + "\n", CACHE_NOTE + "\n")

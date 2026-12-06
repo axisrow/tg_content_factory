@@ -671,12 +671,21 @@ def _wait_event(chat_id: int, message_id: int, text: str, *, out: bool = False,
     return SimpleNamespace(chat_id=chat_id, chat=SimpleNamespace(title="Чат"), message=message)
 
 
-async def _attached_handler(owner_client: ListeningOwnerClient) -> Any:
+async def _attached_handler(owner_client: ListeningOwnerClient, index: int = 0) -> Any:
     for _ in range(200):
-        if owner_client.added:
-            return owner_client.added[0]
+        if len(owner_client.added) > index:
+            return owner_client.added[index]
         await asyncio.sleep(0.01)
     raise AssertionError("the wait.messages op never attached its handler")
+
+
+def _bot_event(chat_id: int, message_id: int):
+    """An anti-bot's message: the author is a bot, the account is mentioned, inline buttons."""
+    bot = SimpleNamespace(bot=True, username="keeper_bot", first_name="Keeper", last_name=None)
+    message = SimpleNamespace(out=False, id=message_id, text="press the button", action=None, date=None,
+                              sender=bot, sender_id=9201, mentioned=True,
+                              reply_markup=types.ReplyInlineMarkup(rows=[]))
+    return SimpleNamespace(chat_id=chat_id, chat=SimpleNamespace(title="Чат"), message=message)
 
 
 async def test_wait_messages_pushes_matches_and_detaches_on_cancel():
@@ -726,6 +735,32 @@ async def test_wait_messages_pushes_matches_and_detaches_on_cancel():
     # The context closed the connection: the server cancelled the op, which
     # detaches its handler in the finally.
     assert owner_client.removed == [owner_client.added[0]]
+
+
+async def test_wait_messages_sends_the_watch_fields_only_to_who_asks():
+    """#2154: the join watch asks for the watch fields (``watch_fields``) — the author's
+    id, whether it is a bot, the buttons, the mention; ``messages wait`` does not, and a
+    CLI on an older build reads exactly the first seven keys of the record."""
+    owner_client = ListeningOwnerClient()
+    pushes: list[dict] = []
+    async with running({PHONE: owner_client}) as (_server, connection):
+        connection.on_push(pushes.append)
+        for asked, message_id in ((False, 7), (True, 8)):
+            index = len(owner_client.added)  # the handler this op is about to attach
+            op = asyncio.create_task(connection.call(
+                "wait.messages", phone=PHONE, chat_id=-100123, timeout_sec=5, watch_fields=asked,
+            ))
+            handler = await _attached_handler(owner_client, index)
+            await handler(_bot_event(-100123, message_id))
+            op.cancel()
+            await asyncio.gather(op, return_exceptions=True)
+
+    assert [push["message_id"] for push in pushes] == [7, 8]
+    assert sorted(pushes[0]) == sorted([
+        "push", "phone", "chat_id", "chat_title", "message_id", "sender_name", "text", "date",
+    ])
+    assert (pushes[1]["is_bot"], pushes[1]["has_buttons"], pushes[1]["mentioned"]) == (True, True, True)
+    assert pushes[1]["sender_id"] == 9201
 
 
 async def test_wait_messages_op_ends_by_its_window_and_detaches():

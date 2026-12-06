@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -38,7 +38,10 @@ from tg_agent.telegram.relay import RelayRemoteError
 CLUB = 2000000001  # a public supergroup with an anti-bot
 NEWS = 2000000002  # a channel
 CLOSED = 2000000003  # a private supergroup
-FORUM, OLDER = 2000000005, 2000000006  # two more joined chats: one challenge pending, one restricted
+WAITS = 2000000004  # a supergroup whose join request still waits for an admin
+FORUM, OLDER, LIFTED, PENDING = 2000000005, 2000000006, 2000000007, 2000000008  # four more joined chats
+#: A basic group: its id carries no ``-100`` marker — `channels.getParticipant` does not serve it.
+BASIC_GROUP = -987654321
 PHONE, OTHER = "+7001", "+7999"
 ME = 9101  # the joining account's own user id
 KEEPER, CHATTER = 9201, 9202  # two bots of CLUB: the anti-bot, and one that posts levels
@@ -50,6 +53,15 @@ WATCH_FIELDS = ("sender_id", "is_bot", "has_buttons", "mentioned")
 
 def _mark(bare: int) -> int:
     return int(f"-100{bare}")
+
+
+def _at(hour: int) -> datetime:
+    """A stamp on the fixed day of the seeded rows."""
+    return datetime(2026, 12, 5, hour, tzinfo=timezone.utc)
+
+
+def _ago(**kwargs) -> datetime:
+    return datetime.now(timezone.utc) - timedelta(**kwargs)
 
 
 # --------------------------------------------------------------------------- #
@@ -204,7 +216,7 @@ class _FakeRelay:
         self.push_handler({"push": "wait.message", **record})
 
 
-def _pool(transport, *, client=None, relay=None, phones=(PHONE, OTHER)) -> MagicMock:
+def _pool(transport, *, client=None, relay=None, phones=(PHONE, OTHER), db=None) -> MagicMock:
     pool = MagicMock()
     pool.clients = {phone: object() for phone in phones}
     if PHONE in pool.clients:
@@ -214,6 +226,8 @@ def _pool(transport, *, client=None, relay=None, phones=(PHONE, OTHER)) -> Magic
     pool.release_client = AsyncMock()
     pool.disconnect_all = AsyncMock()
     pool.remember_channel_phone = AsyncMock()
+    if db is not None:
+        pool._db = db  # the dialog cache a join clears is this store's
     return pool
 
 
@@ -237,7 +251,7 @@ def _last_line(result) -> str:
 
 def _run(cli_env, transport, *argv, script=(), relay=None):
     """``dialogs join …`` over the production app; one DB for every call of a test."""
-    pool = _pool(transport, client=_WatchClient(*script), relay=relay)
+    pool = _pool(transport, client=_WatchClient(*script), relay=relay, db=cli_env)
 
     async def _init_pool(config, db, **_kwargs):
         from tg_shared.auth import TelegramAuth
@@ -315,7 +329,12 @@ async def test_a_real_message_is_told_apart_as_a_bot_s_with_buttons_and_a_mentio
     # Telethon renders the text with its entities: the name mention stays visible in it.
     assert (record.sender_name, record.message_id) == ("@keeper_bot", 501)
     assert record.text == f"[Ann](tg://user?id={ME}), press the button"
-    assert record.as_item()["is_bot"] is True
+    # The push of a session owner carries the watch fields to a subscriber that asked
+    # for them alone: a CLI on an older build reads exactly the first seven keys.
+    assert record.as_item(watch_fields=True)["is_bot"] is True
+    assert list(record.as_item()) == [
+        "phone", "chat_id", "chat_title", "message_id", "sender_name", "text", "date",
+    ]
 
 
 def test_a_person_s_message_is_no_bot_s():
@@ -534,14 +553,51 @@ async def test_the_transport_sends_get_participant_as_its_own_priced_operation(c
 
 @pytest.mark.anyio
 async def test_the_queue_finds_the_newest_waiting_request_of_a_chat(db):
-    await _seed(db, CLUB, "requested", T1, target="@club")
-    await db.repos.join_log.record(phone=OTHER, chat_id=_mark(CLUB), event="joined", at=NOW)
+    await _seed(db, CLUB, "requested", _at(6), target="@club")
+    await db.repos.join_log.record(phone=OTHER, chat_id=_mark(CLUB), event="requested", at=_at(7))
 
-    assert (await db.repos.join_log.latest_request(_mark(CLUB)))["phone"] == PHONE
+    assert (await db.repos.join_log.latest_request(_mark(CLUB)))["phone"] == OTHER  # the newest waiting
 
-    await _seed(db, CLUB, "joined", datetime.now(timezone.utc))  # an admin approved it since
+    # Another account's request does not stop a chat some account already reads.
+    await db.repos.join_log.record(phone=OTHER, chat_id=_mark(CLUB), event="joined", at=_at(8))
+    assert await db.repos.join_log.latest_request(_mark(CLUB)) is None
+
+    await _seed(db, CLUB, "joined", _at(9))  # an admin approved the first account's since
     assert await db.repos.join_log.latest_request(_mark(CLUB)) is None
     assert await db.repos.join_log.latest_request(_mark(NEWS)) is None
+
+
+@pytest.mark.anyio
+async def test_an_approval_is_not_a_second_join_for_the_limit(db):
+    """A request, then the admin's approval journaled by the queue: one join for the limit.
+    Counted as two, one request ate both of an account's joins in 24 h."""
+    await _seed(db, CLUB, "requested", T1)
+    await _seed(db, CLUB, "joined", T1 + timedelta(hours=1))
+
+    rows = await db.repos.join_log.joins_since(PHONE, since=_ago(hours=24))
+
+    assert [(row["event"], row["chat_id"]) for row in rows] == [("requested", _mark(CLUB))]
+
+
+@pytest.mark.anyio
+async def test_a_late_approval_does_not_extend_the_limit(db):
+    """The request is what the account did; its approval a day later spends nothing."""
+    await _seed(db, CLUB, "requested", _ago(hours=25))
+    await _seed(db, CLUB, "joined", _ago(minutes=5))
+
+    assert await db.repos.join_log.joins_since(PHONE, since=_ago(hours=24)) == []
+
+
+@pytest.mark.anyio
+async def test_a_rejoin_after_an_approved_request_is_a_join(db):
+    """Only the row that completes a request is free: joining the chat again is a join."""
+    await _seed(db, CLUB, "requested", _ago(hours=20))
+    await _seed(db, CLUB, "joined", _ago(hours=19))
+    await _seed(db, CLUB, "joined", _ago(hours=1))
+
+    rows = await db.repos.join_log.joins_since(PHONE, since=_ago(hours=24))
+
+    assert [row["event"] for row in rows] == ["requested", "joined"]
 
 
 @pytest.mark.anyio
@@ -550,14 +606,11 @@ async def test_the_pairs_of_given_states_are_listed_alone(db):
     a request that still waits and an account that is out are not."""
     from tg_agent.database.repositories.join_log import MEMBER_EVENTS
 
-    def _at(hour: int) -> datetime:
-        return datetime(2026, 12, 5, hour, tzinfo=timezone.utc)
-
     await _seed(db, CLUB, "joined", _at(6))
     await _seed(db, NEWS, "requested", _at(5))
     await _seed(db, CLOSED, "restricted", _at(7))
-    await _seed(db, 2000000004, "challenge", _at(8), bot_username="@keeper_bot", delay_sec=2.0)
-    await _seed(db, 2000000005, "kicked", _at(9))
+    await _seed(db, WAITS, "challenge", _at(8), bot_username="@keeper_bot", delay_sec=2.0)
+    await _seed(db, FORUM, "kicked", _at(9))
 
     assert MEMBER_EVENTS == ("joined", "clean", "challenge", "restricted")
     assert [row["event"] for row in await db.repos.join_log.latest_per_chat(events=MEMBER_EVENTS)] == [
@@ -573,13 +626,13 @@ async def test_the_pairs_of_given_states_are_listed_alone(db):
 # --------------------------------------------------------------------------- #
 
 
-async def _watch(db, transport=None, *script, watch_sec=0.2, relay=None):
+async def _watch(db, transport=None, *script, watch_sec=0.2, relay=None, chat_id=None):
     from tg_agent.services import join_watch
 
     pool = _pool(transport or _Transport(), client=_WatchClient(*script), relay=relay)
     return await join_watch.watch_join(
-        pool, db.repos.join_log, phone=PHONE, chat_id=_mark(CLUB), joined=datetime.now(timezone.utc),
-        watch_sec=watch_sec,
+        pool, db.repos.join_log, phone=PHONE, chat_id=_mark(CLUB) if chat_id is None else chat_id,
+        joined=datetime.now(timezone.utc), watch_sec=watch_sec,
     )
 
 
@@ -655,12 +708,29 @@ async def test_an_older_session_owner_is_never_read_as_a_clean_window(db):
 
 
 @pytest.mark.anyio
-async def test_a_failed_standing_check_keeps_the_window_s_verdict_and_names_the_failure(db):
+async def test_a_failed_standing_check_keeps_the_window_s_verdict_and_journals_no_clean(db):
+    """``clean`` is a verified member with no challenge: with the standing not checked the
+    window's verdict is said and nothing is journaled as clean — the pair stays ``joined``
+    until a check can vouch for it."""
     verdict = await _watch(db, _Transport(RuntimeError("rpc broken")), watch_sec=0.1)
 
-    assert (verdict.event, verdict.membership, verdict.status_error) == ("clean", None, "rpc broken")
-    assert "rpc broken" in verdict.line and verdict.exit_code == 1
-    assert [row["event"] for row in await _rows(db)] == ["clean"]
+    assert (verdict.event, verdict.membership, verdict.status_error) == (None, None, "rpc broken")
+    assert verdict.line.startswith("clean") and "rpc broken" in verdict.line and verdict.exit_code == 1
+    assert await _rows(db) == []
+
+
+@pytest.mark.anyio
+async def test_a_basic_group_is_asked_for_no_standing(db):
+    """`channels.getParticipant` serves channels and supergroups only: for a basic group
+    the window runs, the standing question is not sent, and nothing fails."""
+    transport = _Transport()
+
+    verdict = await _watch(db, transport, watch_sec=0.1, chat_id=BASIC_GROUP)
+
+    assert (verdict.membership, verdict.status_error, verdict.exit_code) == (None, None, 0)
+    assert verdict.line == "clean — no challenge in 0.1 s; standing not asked: a basic group has none"
+    assert transport.status_requests == []
+    assert await _rows(db) == []
 
 
 @pytest.mark.anyio
@@ -739,7 +809,7 @@ def test_an_account_kicked_right_after_the_join_fails_it(cli_env):
 
 def test_a_standing_check_that_failed_fails_the_join_and_keeps_the_verdict(cli_env):
     """The join held and the window was clean — both said — but the promised standing is
-    missing, so the command does not pass for complete."""
+    missing: the command does not pass for complete, and nothing is journaled as clean."""
     result, _ = _run(
         cli_env, _Transport(RuntimeError("rpc broken")), "@third", "--phone", PHONE, "--yes", "--watch", "0.1"
     )
@@ -747,7 +817,7 @@ def test_a_standing_check_that_failed_fails_the_join_and_keeps_the_verdict(cli_e
     assert result.exit_code == 1
     assert _last_line(result).startswith("clean")
     assert "rpc broken" in result.stderr
-    assert [row["event"] for row in _journaled(cli_env)] == ["joined", "clean"]
+    assert [row["event"] for row in _journaled(cli_env)] == ["joined"]
 
 
 def test_a_verdict_row_the_database_refused_fails_the_join_with_the_verdict_kept(cli_env):
@@ -833,7 +903,10 @@ def test_the_watch_runs_over_the_relay_to_the_session_owner(cli_env):
     assert _last_line(result).startswith("challenge from @keeper_bot after")
     ((op, fields),) = relay.calls
     assert op == "wait.messages" and (fields["phone"], fields["chat_id"]) == (PHONE, _mark(CLUB))
-    assert fields["first_wait_sec"] == 0.3
+    # The owner re-arms its hold to ``settle_sec + grace`` at every push (#1981): the settle
+    # tail is the window itself, so an early message cannot close the window under it —
+    # a challenge that follows is pushed too. The watch fields are asked for by name.
+    assert (fields["first_wait_sec"], fields["settle_sec"], fields["watch_fields"]) == (0.3, 0.3, True)
     assert [row["event"] for row in _journaled(cli_env)] == ["joined", "challenge"]
 
 
@@ -859,46 +932,107 @@ def test_a_watch_over_a_dead_session_owner_fails_with_its_reason(cli_env):
     assert [row["event"] for row in _journaled(cli_env)] == ["joined"]
 
 
+def test_the_window_is_kept_when_only_the_dialog_cache_could_not_be_cleared(cli_env):
+    """The join's row is on record and only the cache convenience failed (#2173): the window
+    comes once and runs all the same — a later `--refresh` asks the standing, never the
+    challenge — and the note follows the verdict, exit 1."""
+    asyncio.run(
+        cli_env.repos.dialog_cache.replace_dialogs(
+            PHONE, [{"channel_id": CLUB, "title": "Club", "username": "club", "channel_type": "supergroup"}]
+        )
+    )
+    asyncio.run(
+        cli_env.execute(
+            "CREATE TRIGGER refuse_dialog_cache BEFORE DELETE ON dialog_cache "
+            "BEGIN SELECT RAISE(ABORT, 'synthetic write failure'); END"
+        )
+    )
+    transport = _Transport()
+
+    result, _ = _run(
+        cli_env, transport, "@third", "--phone", PHONE, "--yes", "--watch", "0.3",
+        script=((0.0, _challenge()),),
+    )
+
+    assert result.exit_code == 1
+    lines = result.stdout.strip().splitlines()
+    assert lines[-2] == "Joined/subscribed to @third as +7001 (public)."
+    assert lines[-1].startswith("challenge from @keeper_bot after")
+    assert "Dialog cache not cleared after the join: synthetic write failure" in result.stderr
+    assert [row["event"] for row in _journaled(cli_env)] == ["joined", "challenge"]
+
+
 # --------------------------------------------------------------------------- #
 # dialogs join-status --refresh
 # --------------------------------------------------------------------------- #
 
 
 def test_refresh_re_checks_each_joined_chat_once_and_journals_what_changed(cli_env):
-    """An admin may lift a restriction, an anti-bot may kick later: the journal follows.
+    """An admin may lift a restriction, an anti-bot may mute later: the journal follows.
     A pair whose standing did not change gets no row — a pending human check is not
     ours to confirm."""
     transport = _Transport(answers={
-        NEWS: _banned(), CLOSED: errors.UserNotParticipantError(None), OLDER: _banned(),
+        NEWS: _banned(), CLOSED: errors.UserNotParticipantError(None), FORUM: _banned(), OLDER: _banned(),
     })
 
-    def _at(hour: int) -> dict:
-        return {"at": datetime(2026, 12, 5, hour, tzinfo=timezone.utc)}
+    def _stamp(hour: int) -> dict:
+        return {"at": _at(hour)}
 
     _seeded(
         cli_env,
-        (CLUB, "joined", _at(6)), (NEWS, "clean", _at(7)), (CLOSED, "restricted", _at(8)),
-        (FORUM, "challenge", {**_at(9), "bot_username": "@keeper_bot", "delay_sec": 2.0}),
-        (OLDER, "restricted", _at(10)), (2000000004, "requested", _at(11)),
+        (WAITS, "requested", _stamp(6)),
+        (CLUB, "joined", _stamp(7)),  # never checked: a member
+        (NEWS, "clean", _stamp(8)),  # muted since
+        (CLOSED, "restricted", _stamp(9)),  # out since
+        (FORUM, "challenge", {**_stamp(10), "bot_username": "@keeper_bot", "delay_sec": 2.0}),  # muted since
+        (OLDER, "restricted", _stamp(11)),  # still muted
+        (LIFTED, "restricted", _stamp(12)),  # a member again
+        (PENDING, "challenge", {**_stamp(13), "bot_username": "@keeper_bot", "delay_sec": 3.0}),  # still a member
     )
 
     result, init_pool = _status(cli_env, "--refresh", "--format", "json", transport=transport)
 
     assert result.exit_code == 0, result.output
     init_pool.assert_called_once()
-    assert sorted(chat for chat, _ in transport.status_requests) == [CLUB, NEWS, CLOSED, FORUM, OLDER]
+    assert sorted(chat for chat, _ in transport.status_requests) == [
+        CLUB, NEWS, CLOSED, FORUM, OLDER, LIFTED, PENDING,
+    ]
     assert {item["chat_id"]: item["event"] for item in json.loads(result.stdout)} == {
-        _mark(CLUB): "clean", _mark(NEWS): "restricted", _mark(CLOSED): "kicked",
-        _mark(FORUM): "challenge", _mark(OLDER): "restricted", _mark(2000000004): "requested",
+        _mark(WAITS): "requested", _mark(CLUB): "clean", _mark(NEWS): "restricted",
+        _mark(CLOSED): "kicked", _mark(FORUM): "restricted", _mark(OLDER): "restricted",
+        _mark(LIFTED): "clean", _mark(PENDING): "challenge",
     }
+    rows = _journaled(cli_env)
     journal: dict[int, list[str]] = {}
-    for row in _journaled(cli_env):
+    for row in rows:
         journal.setdefault(row["chat_id"], []).append(row["event"])
     assert journal == {
-        _mark(CLUB): ["joined", "clean"], _mark(NEWS): ["clean", "restricted"],
-        _mark(CLOSED): ["restricted", "kicked"],  # stayed as it was:
-        _mark(FORUM): ["challenge"], _mark(OLDER): ["restricted"], _mark(2000000004): ["requested"],
+        _mark(WAITS): ["requested"], _mark(CLUB): ["joined", "clean"],
+        _mark(NEWS): ["clean", "restricted"], _mark(CLOSED): ["restricted", "kicked"],
+        # stayed as it was — nothing written:
+        _mark(OLDER): ["restricted"], _mark(PENDING): ["challenge"],
+        # the lifted restriction is a clean member again:
+        _mark(LIFTED): ["restricted", "clean"],
+        _mark(FORUM): ["challenge", "restricted"],
     }
+    # A mute under a pending challenge keeps what needs the human check on its row.
+    restricted = next(row for row in rows if row["chat_id"] == _mark(FORUM) and row["event"] == "restricted")
+    assert (restricted["bot_username"], restricted["delay_sec"]) == ("@keeper_bot", 2.0)
+
+
+def test_refresh_leaves_a_basic_group_alone(cli_env):
+    """`channels.getParticipant` is for channels and supergroups: a basic group's pair is
+    neither asked nor reported — it must not fail every refresh of the journal."""
+    asyncio.run(
+        cli_env.repos.join_log.record(phone=PHONE, chat_id=BASIC_GROUP, event="joined", at=T1)
+    )
+    transport = _Transport()
+
+    result, _ = _status(cli_env, "--refresh", transport=transport)
+
+    assert result.exit_code == 0, result.output
+    assert transport.status_requests == []
+    assert [row["event"] for row in _journaled(cli_env)] == ["joined"]
 
 
 def test_refresh_shows_member_restricted_or_out_per_chat(cli_env):
