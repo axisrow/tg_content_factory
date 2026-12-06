@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from telethon_floodgate import TelegramRateLimitedError
 
 from tg_agent.database import Database
 
@@ -67,7 +68,8 @@ def _make_pool():
     pool.release_client = AsyncMock()
     pool.get_available_client = AsyncMock()
     pool._resolve_rate_limiter = ResolveRateLimiter()
-    pool._resolve_username_backoff_until_utc = None
+    # A legacy scalar on purpose: the mixin repairs it on first use.
+    pool._resolve_username_backoff_until_utc = None  # pyright: ignore[reportAttributeAccessIssue]
     return pool
 
 
@@ -391,6 +393,7 @@ class TestResolveAnyEntityClientPool:
              patch("tg_agent.telegram.pool_dialogs.run_with_flood_wait", side_effect=_fake_flood_wait):
             result = await pool.resolve_any_entity("@alxz500")
 
+        assert result is not None
         assert result["title"] == "Alex"
 
     @pytest.mark.anyio
@@ -593,6 +596,22 @@ class TestResolveEntityTool:
         text = _text(result)
 
         assert "runtime" in text
+        assert "не найдена" not in text
+
+    @pytest.mark.anyio
+    async def test_local_refusal_keeps_its_deadline_and_is_not_a_miss(self, mock_db):
+        """#2150: the pool raises a lookup a guard refused — the tool keeps the
+        deadline and does not call the entity absent."""
+        pool = MagicMock()
+        pool.resolve_any_entity = AsyncMock(
+            side_effect=TelegramRateLimitedError("+7001", "default", 497.0)
+        )
+        handlers = _get_tool_handlers(mock_db, client_pool=pool)
+
+        result = await handlers["resolve_entity"]({"identifier": "me"})
+        text = _text(result)
+
+        assert "retry in 497" in text
         assert "не найдена" not in text
 
     @pytest.mark.anyio
