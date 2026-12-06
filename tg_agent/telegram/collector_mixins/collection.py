@@ -99,12 +99,12 @@ def _unwritten(
     *,
     unsaved: int = 0,
     cursor: int | None = None,
-    read_again: int = 0,
-) -> None:
+) -> CollectionPersistenceError:
     """Keep the first write a pass could not make as its reason (#2149).
 
     What the pass stored before it is read off the state, so the reason says
     where the cursor sits. A later failure of the same pass stays in the log.
+    Answers the reason kept — the first one, should a later write fail too.
     """
     if state.persistence_error is None:
         state.persistence_error = CollectionPersistenceError(
@@ -113,8 +113,8 @@ def _unwritten(
             collected=state.total_before + state.collected_count,
             cursor=cursor,
             cause=exc,
-            read_again=read_again,
         )
+    return state.persistence_error
 
 
 def _pass_end(failure: Exception | None, state: CollectionPassState) -> str:
@@ -948,11 +948,11 @@ class CollectionMixin:
                 state.channel_id,
                 update_err,
             )
-            # What this round stored sits above a cursor that did not move:
-            # the next pass reads and counts it again (#2170).
-            _unwritten(
-                state, "cursor", update_err, cursor=state.persisted_max_msg_id,
-                read_again=state.collected_count,
+            # The cursor stayed where the round began, so what the round stored
+            # is read and counted again by the next pass: it is no base for the
+            # retry's count, whichever write is the pass's reason (#2170).
+            _unwritten(state, "cursor", update_err, cursor=state.persisted_max_msg_id).read_again = (
+                state.collected_count
             )
         await self._release_collection_client(
             state.phone,
