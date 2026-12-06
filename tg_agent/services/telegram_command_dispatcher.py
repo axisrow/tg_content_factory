@@ -629,11 +629,18 @@ class TelegramCommandDispatcher(
         return NotificationTargetService(NotificationBundle.from_database(self._db), self._pool)
 
     async def _handle_dialogs_join(self, payload: dict[str, Any]) -> dict[str, Any]:
-        result = await TelegramActionService(self._pool).join_dialog(
+        # The dispatcher's journal backs the join limit, as for the CLI (#2154).
+        result = await TelegramActionService(self._pool, self._db).join_dialog(
             phone=str(payload["phone"]),
             target=payload["target"],
+            force=bool(payload.get("force", False)),
         )
-        return {"phone": result.phone, "target": result.target, "via_invite": result.via_invite}
+        return {
+            "phone": result.phone,
+            "target": result.target,
+            "via_invite": result.via_invite,
+            "status": result.status,
+        }
 
     async def _handle_dialogs_download_media(self, payload: dict[str, Any]) -> dict[str, Any]:
         phone = str(payload["phone"])

@@ -32,6 +32,7 @@ from tg_agent.services.channel_service import ChannelService
 from tg_agent.services.chat_history_export import export_chat_history
 from tg_agent.services.telegram_actions import (
     BROADCAST_STAT_FIELDS,
+    JoinLimitExceededError,
     TelegramActionClientUnavailableError,
     TelegramActionMessageNotFoundError,
     TelegramActionNoMediaError,
@@ -266,16 +267,24 @@ async def _dialogs_join(args, db, pool) -> None:
         return
 
     try:
-        result = await TelegramActionService(pool).join_dialog(
+        # One join funnel for every surface: the limit and the journal live in it (#2154).
+        result = await TelegramActionService(pool, db=db).join_dialog(
             phone=phone,
             target=args.target,
+            force=getattr(args, "force", False),
         )
-        mode = "invite" if result.via_invite else "public"
-        print(f"Joined/subscribed to {result.target} as {result.phone} ({mode}).")
+    except JoinLimitExceededError as exc:
+        cli_error(f"{error_text(exc)}\nNothing was sent to Telegram. Pass --force to join anyway.")
     except TelegramActionClientUnavailableError:
         cli_error(f"Client for {phone} unavailable (flood-wait or not connected).")
     except Exception as exc:
         cli_error(f"Error joining channel/group: {error_text(exc)}")
+
+    mode = "invite" if result.via_invite else "public"
+    if result.status == "requested":
+        print(f"Join request sent to {result.target} as {result.phone} ({mode}) — it waits for an admin's approval.")
+        return
+    print(f"Joined/subscribed to {result.target} as {result.phone} ({mode}).")
 
 
 async def _dialogs_topics(args, db, pool) -> None:
@@ -1202,6 +1211,20 @@ class SentListFormat(str, Enum):
     json = "json"
 
 
+class JoinStatusFormat(str, Enum):
+    """``dialogs join-status --format`` choices (#2154)."""
+
+    table = "table"
+    json = "json"
+
+
+#: The keys of one ``dialogs join-status`` JSON item, in order.
+_JOIN_STATUS_FIELDS = (
+    "at", "phone", "chat_id", "target", "username", "title", "event",
+    "bot_username", "delay_sec", "watched_sec", "message_id", "text",
+)
+
+
 #: How much of a send's text the report carries (#2122: "the first ~100 characters").
 _SENT_TEXT_PREVIEW = 100
 
@@ -1316,6 +1339,49 @@ async def _dialogs_sent_list(args, db, pool) -> None:
     _print_sent_list(rows, args.output_format)
 
 
+def _join_event_detail(item: dict) -> str:
+    """What a journal event asks of the operator; an event that asks nothing prints nothing."""
+    if item["event"] == "requested":
+        return "join request sent — waits for an admin's approval"
+    if item["event"] == "challenge":
+        return f"from {item['bot_username']} after {item['delay_sec']:g} s — needs a human check"
+    return ""
+
+
+def _print_join_status(rows: list[dict], fmt: str) -> None:
+    """Render the join journal — the latest event of each account x chat pair (#2154)."""
+    items = [{key: row[key] for key in _JOIN_STATUS_FIELDS} for row in rows]
+    if fmt == "json":
+        print(json.dumps(items, ensure_ascii=False, indent=2))
+        return
+    if not items:
+        print("No joins journaled.")
+        return
+    print(f"Join status: {len(items)}\n")
+    columns = "{:<20} {:<13} {:<12} {:<10} "
+    print(columns.format("Date", "Phone", "Chat", "Status") + "Detail")
+    for item in items:
+        # A tracked or cached chat is named by its @username; an untracked one by what the join
+        # was asked by — else its bare id. A request by an invite link has no chat id at all.
+        if item["username"]:
+            chat = "@" + item["username"]
+        elif item["target"]:
+            chat = item["target"]
+        else:
+            chat = str(bare_channel_id(item["chat_id"])) if item["chat_id"] else "invite link"
+        print(
+            columns.format(item["at"][:16].replace("T", " ") + " UTC", item["phone"], chat, item["event"])
+            + _join_event_detail(item)
+        )
+
+
+async def _dialogs_join_status(args, db, pool) -> None:
+    repo = db.repos.join_log
+    rows = await repo.latest_per_chat(phone=args.phone, limit=args.limit)
+    await repo.describe(rows)
+    _print_join_status(rows, args.output_format)
+
+
 async def _dialogs_queue(args, db, pool) -> None:
     service = TelegramCommandService(db)
     if args.queue_action == "status":
@@ -1390,7 +1456,7 @@ async def _dialogs_queue(args, db, pool) -> None:
 # so a malformed value fails before any connection is made.
 _PERMISSION_BOOL_FIELDS = frozenset({"send_messages", "send_media"})
 # DB-only views: never worth a Telegram connection.
-_POOL_FREE_ACTIONS = frozenset({"queue", "cache-status", "sent-list"})
+_POOL_FREE_ACTIONS = frozenset({"queue", "cache-status", "sent-list", "join-status"})
 
 
 # action -> (handler, needs_channel_service_cls). Depth-2 `queue` dispatches on
@@ -1431,6 +1497,7 @@ _DIALOGS_HANDLERS: dict[str, tuple[Callable[..., Awaitable[None]], bool]] = {
     "create-group": (_dialogs_create_channel, False),
     "cache-status": (_dialogs_cache_status, False),
     "sent-list": (_dialogs_sent_list, False),
+    "join-status": (_dialogs_join_status, False),
     "queue": (_dialogs_queue, False),
 }
 
@@ -1507,7 +1574,7 @@ def run(args: argparse.Namespace) -> None:
 
 # --------------------------------------------------------------------------- #
 # dialogs → list / refresh / resolve / leave / join / topics / cache-clear /
-#   cache-status / sent-list / send / forward / edit-message / delete-message /
+#   cache-status / sent-list / join-status / send / forward / edit-message / delete-message /
 #   create-channel / create-group / pin-message / react / unpin-message /
 #   download-media / participants / edit-admin / edit-permissions / kick /
 #   broadcast-stats / archive / unarchive / mark-read /
@@ -1602,9 +1669,12 @@ def dialogs_join(
     target: str = typer.Argument(..., help="@username, t.me link, or invite link"),
     phone: str | None = typer.Option(None, "--phone", help="Account phone (default: primary account)"),
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt"),
+    force: bool = typer.Option(
+        False, "--force", help="Bypass the account's join limit (2 joins in 24 h); the join is journaled"
+    ),
 ) -> None:
     """Join/subscribe to a channel or group."""
-    _run_dialogs(ctx, "join", target=target, phone=phone, yes=yes)
+    _run_dialogs(ctx, "join", target=target, phone=phone, yes=yes, force=force)
 
 
 @dialogs_app.command("topics")
@@ -1665,6 +1735,19 @@ def dialogs_sent_list(
         limit=limit,
         output_format=output_format.value,
     )
+
+
+@dialogs_app.command("join-status")
+def dialogs_join_status(
+    ctx: typer.Context,
+    phone: str | None = typer.Option(None, "--phone", help="Filter by joining account"),
+    limit: int = typer.Option(200, "--limit", min=1, help="Max account x chat pairs (newest first)"),
+    output_format: JoinStatusFormat = typer.Option(
+        JoinStatusFormat.table, "--format", help="Output format (default: table)"
+    ),
+) -> None:
+    """Join journal: the latest event of each account x chat pair — local store only, no Telegram requests."""
+    _run_dialogs(ctx, "join-status", phone=phone, limit=limit, output_format=output_format.value)
 
 
 @dialogs_app.command("send", context_settings=_NEG_ID_POSITIONAL)

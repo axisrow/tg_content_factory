@@ -21,7 +21,11 @@ from tg_agent.agent.tools._registry import (
 )
 from tg_agent.agent.tools._telegram_runtime import prepare_telegram_tool
 from tg_agent.parsers import normalize_identifier
-from tg_agent.services.telegram_actions import TelegramActionClientUnavailableError, TelegramActionService
+from tg_agent.services.telegram_actions import (
+    JoinLimitExceededError,
+    TelegramActionClientUnavailableError,
+    TelegramActionService,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -327,12 +331,20 @@ def register(db, client_pool, embedding_service, **kwargs):
         if gate:
             return gate
         try:
-            result = await TelegramActionService(client_pool).join_dialog(
+            # The join funnel with its limit and journal (#2154) — for the tool as for the CLI.
+            result = await TelegramActionService(client_pool, db).join_dialog(
                 phone=phone,
                 target=target,
             )
             mode = "по invite-ссылке" if result.via_invite else "по публичному идентификатору"
+            if result.status == "requested":
+                return _text_response(
+                    f"Аккаунт {result.phone} подал заявку на вступление в {result.target} ({mode}) — "
+                    "ждёт одобрения администратора, это ещё не вступление."
+                )
             return _text_response(f"Аккаунт {result.phone} подписан/вступил в {result.target} ({mode}).")
+        except JoinLimitExceededError as e:
+            return _text_response(f"Лимит вступлений: {e}\nОбход — только решением владельца: dialogs join --force.")
         except TelegramActionClientUnavailableError:
             return _text_response(f"Клиент для {phone} не найден или flood-wait активен.")
         except Exception as e:

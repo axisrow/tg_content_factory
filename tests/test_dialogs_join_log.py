@@ -1,0 +1,560 @@
+"""`dialogs join` keeps a join journal and limits an account to two joins in 24 h (#2154).
+
+Fake/harness only: no live Telegram. The transport is a double that resolves every
+identifier to one peer and joins or raises as told; the commands run as the production
+Typer ``app`` over ``CliRunner`` with a tmp-dir DB through ``cli_env``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+from telethon.errors import InviteRequestSentError
+from telethon.tl.functions.channels import JoinChannelRequest
+from telethon.tl.types import InputChannel, PeerChannel
+from telethon_floodgate import TelegramRpcDeferredError
+from typer.testing import CliRunner
+
+from tg_agent.cli.typer_app import app
+from tg_agent.models import Channel
+from tg_agent.services.telegram_actions import TelegramActionService
+from tg_agent.telegram.relay import error_payload, rebuild_error
+
+#: Bare ids as the catalogs keep them; the journal stores each one as ``-100<bare>``.
+CLUB = 2000000001  # a public supergroup
+NEWS = 2000000002  # a channel
+PHONE, OTHER = "+7001", "+7999"
+
+#: Fixed stamps of the report tests, oldest first.
+T1 = datetime(2026, 12, 6, 5, 0, tzinfo=timezone.utc)
+T2 = datetime(2026, 12, 6, 6, 0, tzinfo=timezone.utc)
+T3 = datetime(2026, 12, 6, 7, 0, tzinfo=timezone.utc)
+T4 = datetime(2026, 12, 6, 8, 0, tzinfo=timezone.utc)
+
+#: The JSON schema of ``dialogs join-status``: every item carries exactly these keys, in this order.
+FIELDS = (
+    "at", "phone", "chat_id", "target", "username", "title", "event",
+    "bot_username", "delay_sec", "watched_sec", "message_id", "text",
+)
+
+
+def _mark(bare: int) -> int:
+    return int(f"-100{bare}")
+
+
+def _ago(**kwargs) -> datetime:
+    return datetime.now(timezone.utc) - timedelta(**kwargs)
+
+
+async def _record(db, phone, chat_id, event, at, **fields) -> None:
+    """One journal event; ``chat_id`` is a bare id (``None`` names no chat), ``at`` a moment."""
+    marked = None if chat_id is None else _mark(chat_id)
+    await db.repos.join_log.record(phone=phone, chat_id=marked, event=event, at=at, **fields)
+
+
+def _seed(db, *args, **kwargs) -> None:
+    asyncio.run(_record(db, *args, **kwargs))
+
+
+async def _events(db, phone=PHONE) -> list[str]:
+    """The account's joined/requested events of the last 24 h, oldest first."""
+    rows = await db.repos.join_log.joins_since(phone, since=_ago(hours=24))
+    return [row["event"] for row in rows]
+
+
+def _journaled(db, phone=PHONE) -> list[str]:
+    return asyncio.run(_events(db, phone))
+
+
+class _Transport:
+    """A client double: every identifier resolves to one peer; ``join_channel`` joins or raises."""
+
+    def __init__(self, *, outcome: BaseException | None = None):
+        self.peer = PeerChannel(CLUB)
+        self.outcome = outcome
+        self.join_calls = 0
+
+    async def get_input_entity(self, identifier):
+        return self.peer
+
+    async def get_entity(self, identifier):
+        return self.peer
+
+    async def join_channel(self, entity):
+        self.join_calls += 1
+        if self.outcome is not None:
+            raise self.outcome
+
+    async def import_chat_invite(self, invite):
+        self.join_calls += 1
+        if self.outcome is not None:
+            raise self.outcome
+        return SimpleNamespace(chats=[self.peer])
+
+
+def _pool(transport) -> MagicMock:
+    pool = MagicMock()
+    pool.clients = {PHONE: object(), OTHER: object()}
+    pool.get_native_client_by_phone = AsyncMock(return_value=(transport, PHONE))
+    pool.release_client = AsyncMock()
+    pool.disconnect_all = AsyncMock()
+    return pool
+
+
+def _run(cli_env, transport, *argv):
+    """``dialogs join …`` over the production app; one DB for every call of a test."""
+    pool = _pool(transport)
+
+    async def _init_pool(config, db, **_kwargs):
+        from tg_shared.auth import TelegramAuth
+
+        return TelegramAuth(0, ""), pool
+
+    with patch.object(cli_env, "close", new=AsyncMock()), patch(
+        "tg_agent.cli.commands.dialogs.runtime.init_pool", side_effect=_init_pool
+    ):
+        return CliRunner().invoke(app, ["dialogs", "join", *argv])
+
+
+def _status(cli_env, *argv):
+    with patch.object(cli_env, "close", new=AsyncMock()):
+        return CliRunner().invoke(app, ["dialogs", "join-status", *argv])
+
+
+def _items(cli_env, *argv) -> list[dict]:
+    result = _status(cli_env, "--format", "json", *argv)
+    assert result.exit_code == 0, result.output
+    return json.loads(result.stdout)
+
+
+def _seed_report(cli_env) -> None:
+    """Three account x chat pairs: a joined chat that got a challenge, a pending request, another account."""
+    _seed(cli_env, PHONE, CLUB, "joined", T2)
+    _seed(cli_env, PHONE, CLUB, "challenge", T3, bot_username="@keeper_bot", delay_sec=2.0,
+          message_id=7, text="Press the button")
+    _seed(cli_env, PHONE, NEWS, "requested", T1, target="@news")
+    _seed(cli_env, OTHER, NEWS, "joined", T4)
+    asyncio.run(cli_env.add_channel(Channel(channel_id=CLUB, title="Club", username="club")))
+
+
+# --------------------------------------------------------------------------- #
+# the journal
+# --------------------------------------------------------------------------- #
+
+
+async def test_the_window_holds_the_account_s_joined_and_requested_rows_oldest_first(db):
+    """Only a join that reached Telegram counts: a ``challenge`` is a verdict, not a join."""
+    await _record(db, PHONE, CLUB, "joined", _ago(hours=25))
+    await _record(db, PHONE, CLUB, "challenge", _ago(hours=3), bot_username="@keeper_bot", delay_sec=2)
+    await _record(db, PHONE, NEWS, "requested", _ago(hours=23, minutes=59))
+    await _record(db, OTHER, CLUB, "joined", _ago(hours=1))
+
+    rows = await db.repos.join_log.joins_since(PHONE, since=_ago(hours=24))
+
+    assert [(row["event"], row["chat_id"]) for row in rows] == [("requested", _mark(NEWS))]
+
+
+async def test_the_window_edge_is_inside(db):
+    edge = _ago(hours=10)
+    await _record(db, "+7005", CLUB, "joined", edge)
+
+    inside = await db.repos.join_log.joins_since("+7005", since=edge)
+    outside = await db.repos.join_log.joins_since("+7005", since=edge + timedelta(microseconds=1))
+
+    assert [len(inside), len(outside)] == [1, 0]
+
+
+async def test_rows_that_name_no_chat_are_pairs_of_their_own(db):
+    await _record(db, PHONE, None, "requested", T1)
+    await _record(db, PHONE, None, "requested", T2)
+    await _record(db, PHONE, CLUB, "joined", T3)
+
+    rows = await db.repos.join_log.latest_per_chat()
+
+    assert [(row["chat_id"], row["event"]) for row in rows] == [
+        (_mark(CLUB), "joined"), (None, "requested"), (None, "requested"),
+    ]
+
+
+async def test_the_latest_event_of_a_pair_is_its_status(db):
+    await _record(db, PHONE, CLUB, "joined", _ago(hours=2))
+    await _record(db, PHONE, CLUB, "challenge", _ago(hours=1), bot_username="@keeper_bot", delay_sec=2)
+    await _record(db, PHONE, NEWS, "joined", _ago(hours=3))
+    await _record(db, OTHER, NEWS, "joined", _ago(minutes=30))
+
+    rows = await db.repos.join_log.latest_per_chat()
+
+    assert [(row["phone"], row["chat_id"], row["event"]) for row in rows] == [
+        (OTHER, _mark(NEWS), "joined"), (PHONE, _mark(CLUB), "challenge"), (PHONE, _mark(NEWS), "joined"),
+    ]
+    own = await db.repos.join_log.latest_per_chat(phone=PHONE)
+    assert [(row["chat_id"], row["event"]) for row in own] == [(_mark(CLUB), "challenge"), (_mark(NEWS), "joined")]
+
+
+async def test_a_tracked_chat_is_named_from_the_catalog(db):
+    await db.add_channel(Channel(channel_id=CLUB, title="Club", username="club"))
+    await _record(db, PHONE, CLUB, "joined", _ago(hours=1))
+    await _record(db, PHONE, NEWS, "joined", _ago(hours=2))
+
+    rows = await db.repos.join_log.latest_per_chat()
+    await db.repos.join_log.describe(rows)
+
+    assert [(row["username"], row["title"]) for row in rows] == [("club", "Club"), (None, None)]
+
+
+async def test_an_untracked_chat_is_named_from_any_account_s_dialogs(db):
+    await db.repos.dialog_cache.replace_dialogs(
+        OTHER, [{"channel_id": NEWS, "title": "Hobby chat", "username": "hobbychat", "channel_type": "supergroup"}]
+    )
+    await _record(db, PHONE, NEWS, "joined", _ago(hours=2))
+
+    rows = await db.repos.join_log.latest_per_chat()
+    await db.repos.join_log.describe(rows)
+
+    assert [(row["username"], row["title"]) for row in rows] == [("hobbychat", "Hobby chat")]
+
+
+# --------------------------------------------------------------------------- #
+# the join funnel: the limit
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.anyio
+async def test_a_third_join_in_24_h_is_refused_before_telegram(db):
+    from tg_agent.services.telegram_actions import JoinLimitExceededError
+
+    await _record(db, PHONE, CLUB, "joined", _ago(hours=2))
+    await _record(db, PHONE, NEWS, "requested", _ago(hours=1))
+    transport = _Transport()
+    pool = _pool(transport)
+
+    with pytest.raises(JoinLimitExceededError) as refused:
+        await TelegramActionService(pool, db).join_dialog(phone=PHONE, target="@third")
+
+    # Nothing was asked of the pool and nothing of Telegram; the journal did not grow.
+    pool.get_native_client_by_phone.assert_not_awaited()
+    assert transport.join_calls == 0
+    assert await _events(db) == ["joined", "requested"]
+    text = str(refused.value)
+    for part in (PHONE, "2 joins", str(CLUB), str(NEWS), "joined", "requested"):
+        assert part in text, text
+
+
+@pytest.mark.anyio
+async def test_a_join_older_than_the_window_does_not_count(db):
+    await _record(db, PHONE, CLUB, "joined", _ago(hours=24, seconds=30))
+    await _record(db, PHONE, NEWS, "joined", _ago(hours=24, seconds=20))
+    transport = _Transport()
+
+    result = await TelegramActionService(_pool(transport), db).join_dialog(phone=PHONE, target="@third")
+
+    assert (result.status, result.chat_id, transport.join_calls) == ("joined", _mark(CLUB), 1)
+
+
+@pytest.mark.anyio
+async def test_force_joins_over_the_limit_and_still_journals(db):
+    await _record(db, PHONE, CLUB, "joined", _ago(hours=2))
+    await _record(db, PHONE, NEWS, "joined", _ago(hours=1))
+    transport = _Transport()
+
+    result = await TelegramActionService(_pool(transport), db).join_dialog(
+        phone=PHONE, target="@third", force=True
+    )
+
+    assert (result.status, transport.join_calls) == ("joined", 1)
+    assert await _events(db) == ["joined", "joined", "joined"]
+
+
+@pytest.mark.anyio
+async def test_the_limit_is_per_account(db):
+    await _record(db, OTHER, CLUB, "joined", _ago(hours=2))
+    await _record(db, OTHER, NEWS, "joined", _ago(hours=1))
+    transport = _Transport()
+
+    result = await TelegramActionService(_pool(transport), db).join_dialog(phone=PHONE, target="@third")
+
+    assert (result.phone, transport.join_calls) == (PHONE, 1)
+
+
+# --------------------------------------------------------------------------- #
+# the join funnel: the outcome
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("arrives_through_the_relay", [False, True], ids=["owned-client", "relay"])
+async def test_a_sent_join_request_is_a_status_not_an_error(db, arrives_through_the_relay):
+    """A gateway-bound process gets the owner's answer through the relay, which rebuilds it
+    as the same class — so ``requested`` holds on the relayed path too."""
+    sent: BaseException = InviteRequestSentError(JoinChannelRequest(InputChannel(CLUB, 1)))
+    if arrives_through_the_relay:
+        sent = rebuild_error(error_payload(sent))
+
+    result = await TelegramActionService(_pool(_Transport(outcome=sent)), db).join_dialog(
+        phone=PHONE, target="@third"
+    )
+
+    assert (result.status, result.chat_id) == ("requested", _mark(CLUB))
+    rows = await db.repos.join_log.joins_since(PHONE, since=_ago(hours=24))
+    assert [(row["event"], row["chat_id"]) for row in rows] == [("requested", _mark(CLUB))]
+
+
+@pytest.mark.anyio
+async def test_a_request_by_an_invite_link_keeps_its_target_and_no_chat(db):
+    """Telegram's answer to such a request names no chat: the row keeps the link it was
+    asked by and no id, each one is a pair of its own, and the limit names it by the link."""
+    from tg_agent.services.telegram_actions import JoinLimitExceededError
+
+    link = "https://t.me/+AAAAExampleHash"
+    service = TelegramActionService(_pool(_Transport(outcome=InviteRequestSentError(None))), db)
+    for _attempt in range(2):
+        result = await service.join_dialog(phone=PHONE, target=link)
+        assert (result.via_invite, result.status, result.chat_id) == (True, "requested", None)
+    pairs = await db.repos.join_log.latest_per_chat()
+    assert [(row["chat_id"], row["target"], row["event"]) for row in pairs] == [
+        (None, link, "requested"), (None, link, "requested"),
+    ]
+
+    with pytest.raises(JoinLimitExceededError) as refused:
+        await service.join_dialog(phone=PHONE, target="@third")
+
+    assert [row["chat_id"] for row in refused.value.joins] == [None, None]
+    assert str(refused.value).count(link) == 2 and "invite link" not in str(refused.value)
+
+
+@pytest.mark.anyio
+async def test_a_sent_join_request_spends_the_limit(db):
+    from tg_agent.services.telegram_actions import JoinLimitExceededError
+
+    await _record(db, PHONE, CLUB, "requested", _ago(hours=3))
+    await _record(db, PHONE, NEWS, "requested", _ago(hours=2))
+    transport = _Transport(outcome=InviteRequestSentError(None))
+
+    with pytest.raises(JoinLimitExceededError):
+        await TelegramActionService(_pool(transport), db).join_dialog(phone=PHONE, target="@third")
+
+    assert transport.join_calls == 0
+
+
+@pytest.mark.anyio
+async def test_a_join_the_gate_deferred_is_not_journaled_and_spends_nothing(db):
+    deferred = TelegramRpcDeferredError(PHONE, "telegram_join_channel", 162.0, "JoinChannelRequest")
+    service = TelegramActionService(_pool(_Transport(outcome=deferred)), db)
+
+    for _attempt in range(2):
+        with pytest.raises(TelegramRpcDeferredError):
+            await service.join_dialog(phone=PHONE, target="@third")
+
+    assert await _events(db) == []
+    # The two refusals left the account's two joins intact.
+    transport = _Transport()
+    await TelegramActionService(_pool(transport), db).join_dialog(phone=PHONE, target="@third")
+    await TelegramActionService(_pool(transport), db).join_dialog(phone=PHONE, target="@third")
+    assert transport.join_calls == 2
+
+
+@pytest.mark.anyio
+async def test_an_invite_join_records_the_chat_it_joined(db):
+    result = await TelegramActionService(_pool(_Transport()), db).join_dialog(
+        phone=PHONE, target="https://t.me/+AAAAExampleHash"
+    )
+
+    assert (result.via_invite, result.chat_id) == (True, _mark(CLUB))
+    rows = await db.repos.join_log.joins_since(PHONE, since=_ago(hours=24))
+    assert [(row["event"], row["chat_id"]) for row in rows] == [("joined", _mark(CLUB))]
+
+
+@pytest.mark.anyio
+async def test_a_journal_failure_does_not_fail_a_join(db):
+    """The join already happened: a row that could not be written is logged, not raised."""
+    transport = _Transport()
+    with patch.object(db.repos.join_log, "record", AsyncMock(side_effect=RuntimeError("disk full"))):
+        result = await TelegramActionService(_pool(transport), db).join_dialog(phone=PHONE, target="@third")
+
+    assert (result.status, transport.join_calls) == ("joined", 1)
+
+
+@pytest.mark.anyio
+async def test_the_journal_keeps_a_join_whose_dialog_cache_could_not_be_cleared(db):
+    """The row is the limit's memory: it is written before the cache convenience."""
+    transport = _Transport()
+    pool = _pool(transport)
+    pool.invalidate_dialogs_cache = MagicMock(side_effect=RuntimeError("dialog cache is locked"))
+
+    with pytest.raises(RuntimeError, match="dialog cache is locked"):
+        await TelegramActionService(pool, db).join_dialog(phone=PHONE, target="@third")
+
+    assert transport.join_calls == 1
+    assert await _events(db) == ["joined"]
+
+
+# --------------------------------------------------------------------------- #
+# dialogs join over the production app
+# --------------------------------------------------------------------------- #
+
+
+def test_the_third_join_is_refused_with_its_two_joins_and_the_bypass(cli_env):
+    _seed(cli_env, PHONE, CLUB, "joined", _ago(hours=2))
+    _seed(cli_env, PHONE, NEWS, "requested", _ago(hours=1))
+    transport = _Transport()
+
+    result = _run(cli_env, transport, "@third", "--phone", PHONE, "--yes")
+
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    for part in (PHONE, str(CLUB), str(NEWS), "joined", "requested", "--force"):
+        assert part in result.stderr, result.stderr
+    assert transport.join_calls == 0
+    assert _journaled(cli_env) == ["joined", "requested"]
+
+
+def test_force_lets_the_third_join_through(cli_env):
+    _seed(cli_env, PHONE, CLUB, "joined", _ago(hours=2))
+    _seed(cli_env, PHONE, NEWS, "joined", _ago(hours=1))
+    transport = _Transport()
+
+    result = _run(cli_env, transport, "@third", "--phone", PHONE, "--yes", "--force")
+
+    assert result.exit_code == 0, result.output
+    assert transport.join_calls == 1
+    assert _journaled(cli_env) == ["joined", "joined", "joined"]
+
+
+def test_a_join_keeps_its_line_and_is_journaled(cli_env):
+    transport = _Transport()
+
+    result = _run(cli_env, transport, "@third", "--phone", PHONE, "--yes")
+
+    assert result.exit_code == 0, result.output
+    assert "Joined/subscribed to @third as +7001 (public)." in result.stdout
+    rows = asyncio.run(cli_env.repos.join_log.joins_since(PHONE, since=_ago(hours=24)))
+    assert [(row["event"], row["target"]) for row in rows] == [("joined", "@third")]
+
+
+def test_a_sent_join_request_is_reported_as_sent(cli_env):
+    transport = _Transport(outcome=InviteRequestSentError(None))
+
+    result = _run(cli_env, transport, "@third", "--phone", PHONE, "--yes")
+
+    assert result.exit_code == 0, result.output
+    # A request is an outcome, not an error: the verdict is the last line.
+    assert result.stdout.strip().splitlines()[-1].startswith("Join request sent to @third as +7001")
+    assert "Error joining" not in result.stderr
+    assert _journaled(cli_env) == ["requested"]
+
+
+def test_a_join_the_gate_deferred_fails_as_before_and_leaves_no_row(cli_env):
+    deferred = TelegramRpcDeferredError(PHONE, "telegram_join_channel", 162.0, "JoinChannelRequest")
+
+    result = _run(cli_env, _Transport(outcome=deferred), "@third", "--phone", PHONE, "--yes")
+
+    assert result.exit_code == 1
+    assert "retry in 162.0s" in result.stderr and result.stdout == ""
+    assert _journaled(cli_env) == []
+
+
+# --------------------------------------------------------------------------- #
+# dialogs join-status
+# --------------------------------------------------------------------------- #
+
+
+def test_join_status_shows_the_latest_event_of_each_pair_newest_first(cli_env):
+    _seed_report(cli_env)
+
+    result = _status(cli_env)
+
+    assert result.exit_code == 0, result.output
+    lines = result.stdout.splitlines()
+    assert "Join status: 3" in lines[0]
+    club = next(line for line in lines if "@club" in line)
+    # date, phone, chat, status, detail — one line per account x chat pair.
+    for cell in ("2026-12-06 07:00 UTC", PHONE, "challenge", "@keeper_bot", "after 2 s"):
+        assert cell in club, club
+    # The newest pair comes first; an untracked chat shows its bare id.
+    first = next(line for line in lines if OTHER in line)
+    assert "2026-12-06 08:00 UTC" in first and str(NEWS) in first and "joined" in first
+    assert lines.index(first) < lines.index(club)
+    requested = next(line for line in lines if "waits for an admin" in line)
+    # An untracked chat is named by what the join was asked by, not by its id.
+    assert "@news" in requested and str(NEWS) not in requested
+
+
+def test_join_status_json_is_one_stable_schema(cli_env):
+    _seed_report(cli_env)
+
+    items = _items(cli_env)
+
+    assert [(item["phone"], item["chat_id"], item["event"]) for item in items] == [
+        (OTHER, _mark(NEWS), "joined"), (PHONE, _mark(CLUB), "challenge"), (PHONE, _mark(NEWS), "requested"),
+    ]
+    for item in items:
+        assert tuple(item) == FIELDS
+    assert items[1] == {
+        "at": "2026-12-06T07:00:00+00:00",
+        "phone": PHONE,
+        "chat_id": _mark(CLUB),
+        "target": None,
+        "username": "club",
+        "title": "Club",
+        "event": "challenge",
+        "bot_username": "@keeper_bot",
+        "delay_sec": 2.0,
+        "watched_sec": None,
+        "message_id": 7,
+        "text": "Press the button",
+    }
+
+
+def test_join_status_names_a_request_sent_through_an_invite_link(cli_env):
+    """No chat id comes back with such a request: the report shows what it was asked by."""
+    link = "https://t.me/+AAAAExampleHash"
+    asyncio.run(
+        cli_env.repos.join_log.record(phone=PHONE, chat_id=None, event="requested", at=T1, target=link)
+    )
+
+    result = _status(cli_env)
+
+    assert result.exit_code == 0, result.output
+    line = next(row for row in result.stdout.splitlines() if PHONE in row)
+    assert link in line and "waits for an admin" in line
+    assert [(item["chat_id"], item["target"]) for item in _items(cli_env)] == [(None, link)]
+
+
+def test_join_status_narrows_by_phone_and_limit(cli_env):
+    _seed_report(cli_env)
+
+    assert [item["chat_id"] for item in _items(cli_env, "--phone", PHONE)] == [_mark(CLUB), _mark(NEWS)]
+    assert [item["chat_id"] for item in _items(cli_env, "--limit", "1")] == [_mark(NEWS)]
+
+
+def test_an_empty_journal_is_not_a_failure(cli_env):
+    empty = _status(cli_env)
+    as_json = _status(cli_env, "--format", "json")
+
+    assert empty.exit_code == 0 and "No joins journaled." in empty.stdout
+    assert as_json.exit_code == 0 and json.loads(as_json.stdout) == []
+
+
+def test_join_status_opens_no_pool(cli_env):
+    """A local-store read: no client pool is built, with or without a daemon."""
+    _seed_report(cli_env)
+    init_pool = AsyncMock()
+
+    with patch("tg_agent.cli.commands.dialogs.runtime.init_pool", init_pool):
+        result = _status(cli_env)
+
+    assert result.exit_code == 0, result.output
+    init_pool.assert_not_called()
+
+
+def test_a_garbage_format_or_limit_is_a_usage_error(cli_env):
+    _seed_report(cli_env)
+
+    assert _status(cli_env, "--limit", "1").exit_code == 0
+    assert _status(cli_env, "--format", "xml").exit_code == 2
+    assert _status(cli_env, "--limit", "0").exit_code == 2

@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from telethon.errors import InviteRequestSentError
 
 from tests.agent_tools_helpers import _get_tool_handlers, _text
 
@@ -344,6 +345,8 @@ class TestDialogsToolJoinChannel:
         mock_pool = MagicMock()
         mock_pool.get_native_client_by_phone = AsyncMock(return_value=(mock_client, "+79001234567"))
         mock_pool.release_client = AsyncMock()
+        # The tool goes through the join funnel (#2154): an empty journal lets the join through.
+        mock_db.repos.join_log = SimpleNamespace(joins_since=AsyncMock(return_value=[]), record=AsyncMock())
 
         handlers = _get_tool_handlers(mock_db, client_pool=mock_pool)
         result = await handlers[tool_name](
@@ -353,6 +356,58 @@ class TestDialogsToolJoinChannel:
         text = _text(result)
         assert "подписан/вступил" in text
         mock_client.join_channel.assert_awaited_once_with("entity")
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("tool_name", JOIN_TOOL_NAMES)
+    async def test_with_confirm_reports_a_sent_join_request(self, mock_db, tool_name):
+        """A request that waits for an admin is not a join (#2154)."""
+        mock_db.get_accounts = AsyncMock(
+            return_value=[SimpleNamespace(phone="+79001234567", is_primary=True)]
+        )
+        mock_db.get_setting = AsyncMock(return_value=None)
+        mock_client = AsyncMock()
+        mock_client.get_entity = AsyncMock(return_value="entity")
+        mock_client.get_input_entity = AsyncMock(return_value="entity")
+        mock_client.join_channel = AsyncMock(side_effect=InviteRequestSentError(None))
+        mock_pool = MagicMock()
+        mock_pool.get_native_client_by_phone = AsyncMock(return_value=(mock_client, "+79001234567"))
+        mock_pool.release_client = AsyncMock()
+        mock_db.repos.join_log = SimpleNamespace(joins_since=AsyncMock(return_value=[]), record=AsyncMock())
+
+        handlers = _get_tool_handlers(mock_db, client_pool=mock_pool)
+        result = await handlers[tool_name](
+            {"phone": "+79001234567", "target": "@prog_ai", "confirm": True}
+        )
+
+        text = _text(result)
+        assert "подал заявку на вступление" in text and "подписан/вступил" not in text
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("tool_name", JOIN_TOOL_NAMES)
+    async def test_the_join_limit_refuses_before_telegram(self, mock_db, tool_name):
+        """Two joins in 24 h: the third is refused before any request (#2154)."""
+        mock_db.get_accounts = AsyncMock(
+            return_value=[SimpleNamespace(phone="+79001234567", is_primary=True)]
+        )
+        mock_db.get_setting = AsyncMock(return_value=None)
+        mock_client = AsyncMock()
+        mock_client.get_input_entity = AsyncMock(return_value="entity")
+        mock_client.join_channel = AsyncMock()
+        mock_pool = MagicMock()
+        mock_pool.get_native_client_by_phone = AsyncMock(return_value=(mock_client, "+79001234567"))
+        mock_pool.release_client = AsyncMock()
+        joins = [{"chat_id": -100111, "event": "joined", "at": "2026-12-06T06:00:00+00:00"},
+                 {"chat_id": -100222, "event": "requested", "at": "2026-12-06T07:00:00+00:00"}]
+        mock_db.repos.join_log = SimpleNamespace(joins_since=AsyncMock(return_value=joins), record=AsyncMock())
+
+        handlers = _get_tool_handlers(mock_db, client_pool=mock_pool)
+        result = await handlers[tool_name](
+            {"phone": "+79001234567", "target": "@prog_ai", "confirm": True}
+        )
+
+        text = _text(result)
+        assert "Лимит вступлений" in text and "--force" in text
+        mock_client.join_channel.assert_not_awaited()
 
 
 class TestDialogsToolGetForumTopics:
