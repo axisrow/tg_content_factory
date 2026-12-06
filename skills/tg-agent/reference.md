@@ -693,10 +693,10 @@ gate stopped gets one line for the stop — a refusal or a pause names its retry
 deadline, none carries a traceback. Rerun the command after the deadline: it continues
 from its own per-chat cursors (a single message the live listener archived is not a
 full dump: the old history under it is still read, #2044). A complete archive exits 0.
-On an archive filled by an
-older version the first run walks every listed dialog from its oldest message again —
-no earlier run recorded where it stopped — so start it knowingly, in a quiet window,
-on a non-primary account first. Local DB write, no Telegram send.
+On an archive filled by an older version the first run walks every listed dialog from
+its oldest message again — no earlier run recorded where it stopped — so start it
+knowingly, in a quiet window, on a non-primary account first. Local DB write, no
+Telegram send.
 `dialogs download-media` writes to `--output-dir` (default: current directory); the agent
 tool (which carries no directory by contract) lands files in the runtime data root (`./data/downloads`, overridable via `TG_AGENT_DATA_DIR`) — never inside the
 installed package (#1595).
