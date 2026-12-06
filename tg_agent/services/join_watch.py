@@ -97,7 +97,7 @@ class JoinWatch:
         if self.challenge is not None:
             return "challenge"
         # A window that ran and could see bots: no challenge came. Without a window
-        # (the queue's approval check) a member needs no row — ``joined`` was just written.
+        # (``watch_sec=0``) a member says nothing more — its ``joined`` row was just written.
         return "clean" if self.watched_sec > 0 and not self.blind else None
 
     @property

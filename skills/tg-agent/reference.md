@@ -364,11 +364,12 @@ search-query list | get | add | edit | delete | toggle | run | stats
   needs a human check; member` (a bot's message addressed to this account — a
   mention — or with inline buttons; other bots' chatter is not a challenge),
   `restricted — …` (the chat limits the account: it reads, it cannot write),
-  `kicked — the account is already out of the chat`. Exit **1** with the
-  verdict still on stdout: the window could not run, the session owner is too
-  old to tell a bot's message (`tg-agent restart`), the standing was not
-  checked, or the account is already out. Tell the user about a `challenge` or
-  `restricted` line — the button is theirs to press; the tool never presses it.
+  `kicked — the account is already out of the chat`. Exit **1** when the window
+  could not run (the reason on stderr), or when the verdict is on stdout but
+  is not one to trust as it stands: the session owner is too old to tell a
+  bot's message (`tg-agent restart`), the standing was not checked, or the
+  account is already out. Tell the user about a `challenge` or `restricted`
+  line — the button is theirs to press; the tool never presses it.
   The check runs on `dialogs join` alone: the queued `dialogs.join` and the
   `join_channel` tools join without it, and `dialogs join-status --refresh`
   re-checks those pairs later.

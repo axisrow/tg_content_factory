@@ -321,7 +321,7 @@ async def _watch_joined(args, db, pool, result: JoinDialogResult, joined_at: dat
         hint = " Restart it once: `tg-agent restart`." if "unknown relay operation" in reason else ""
         cli_error(f"Joined, but the watch window failed: {reason}.{hint}")
     print(verdict.line)
-    if verdict.problems:
+    if verdict.exit_code:
         cli_error("\n".join(f"Join check: {problem}" for problem in verdict.problems))
 
 

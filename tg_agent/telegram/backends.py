@@ -1411,9 +1411,9 @@ class TelegramTransportSession:
         )
         return await self._run("telegram_get_participants", awaitable)
 
-    async def get_participant(self, entity: Any, participant: Any = None) -> Any:
-        """One ``channels.getParticipant`` (#2154) — by default the account's own standing
-        in the channel or supergroup ``entity`` (TL: the participant is an input peer).
+    async def get_participant(self, entity: Any) -> Any:
+        """One ``channels.getParticipant`` (#2154): the account's own standing in the
+        channel or supergroup ``entity`` (TL: the participant is an input peer).
 
         Telethon resolves both arguments on the call, on a relayed client too: the
         channel becomes an ``InputChannel`` and ``InputPeerSelf`` stands for the account.
@@ -1423,7 +1423,7 @@ class TelegramTransportSession:
 
         return await self._run(
             "telegram_get_participant",
-            self._client(GetParticipantRequest(channel=entity, participant=participant or InputPeerSelf())),
+            self._client(GetParticipantRequest(channel=entity, participant=InputPeerSelf())),
         )
 
     def _collect_with_page_gate(
