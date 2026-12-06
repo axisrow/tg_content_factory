@@ -20,6 +20,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import typer
+from telethon.errors import FloodWaitError, TypeNotFoundError
 from telethon_floodgate import (
     FloodCircuitBreaker,
     TelegramRateLimitedError,
@@ -346,6 +347,158 @@ async def test_full_task_that_saved_nothing_stays_full(tmp_path, monkeypatch):
         await db.close()
 
 
+# === a cut ``full`` read continues from what it stored (#2055) ===
+
+
+def _history_above(min_id: int, last: int = 127) -> AsyncIterator:
+    """The history a pass reads when it starts where the cut pass saved."""
+    return AsyncIterMessages(_posts(min_id + 1, last))
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("cut", ["flood_wait", "idle"])
+async def test_full_read_below_the_cursor_continues_from_what_it_stored(tmp_path, monkeypatch, cut):
+    """The owner's live run: a ``full`` task on a channel whose cursor sits
+    above is cut below that cursor.
+
+    The cursor only moves forward, so the cut pass left it where it was, and
+    the row says nothing about how far the read got. The read still goes on
+    from the last post the cut pass stored — in the same pass after a short
+    FloodWait, or in the task's retry after an idle one — and the task ends
+    with the whole history. It used to continue from the row's cursor: a
+    12.9k-post channel read 3000 posts below its old cursor and the task said
+    ``completed``."""
+    monkeypatch.setattr(CollectionQueue, "RETRY_PASS_DELAY_SEC", 0.0)
+    db = Database(str(tmp_path / "queue.db"))
+    await db.initialize()
+    queue: CollectionQueue | None = None
+    try:
+        await _seed_channel(db, -100231)
+        await db.update_channel_last_id(-100231, 10)  # collected up to here; the store was purged since
+        stored = await db.get_channel_by_channel_id(-100231)
+        assert stored is not None
+        cuts = {
+            "flood_wait": lambda: _CutByLimit(_posts(1, 5), FloodWaitError(request=None, capture=3)),
+            "idle": lambda: _SilentAfterStream(_posts(1, 5)),
+        }
+
+        def _answer(min_id: int) -> AsyncIterator:
+            if min_id == 0:
+                return cuts[cut]()
+            return _history_above(min_id, 14)
+
+        collector, _pool, requests = _stalling_collector(db, _answer)
+        queue = CollectionQueue(collector, db)
+        task_id = await queue.enqueue(stored, force=True, full=True)
+        assert task_id is not None
+
+        task = await _wait_task(db, task_id, settled=False)
+
+        assert task.status == CollectionTaskStatus.COMPLETED
+        assert requests == [0, 5]  # the saved place, not the row's cursor
+        assert task.messages_collected == 14
+        assert await _stored_message_ids(db, -100231) == list(range(1, 15))
+    finally:
+        if queue is not None:
+            await queue.shutdown()
+        await db.close()
+
+
+@pytest.mark.anyio
+async def test_full_task_cut_by_a_long_flood_wait_resumes_after_its_deferral(tmp_path):
+    """The issue's own run: 100 saved, then Telegram flood-waits the history
+    for longer than a pass waits and no account can take the read. The task is
+    deferred with where its pass saved on its row; the retry — here of a worker
+    that started while the task waited — reads on from there, not from the top."""
+    db = Database(str(tmp_path / "queue.db"))
+    await db.initialize()
+    first: CollectionQueue | None = None
+    second: CollectionQueue | None = None
+    try:
+        stored = await _seed_channel(db, -100232)
+
+        def _answer(min_id: int) -> AsyncIterator:
+            if len(requests) == 1:
+                return _CutByLimit(_posts(1, 100), FloodWaitError(request=None, capture=600))
+            return _history_above(min_id)
+
+        collector, pool, requests = _stalling_collector(db, _answer)
+        client = pool.clients[_ACCOUNT]
+        pool.get_available_client = AsyncMock(side_effect=[(client, _ACCOUNT), None])
+        until = datetime.now(timezone.utc) + timedelta(seconds=600)
+        pool.get_stats_availability = AsyncMock(
+            return_value=SimpleNamespace(
+                state="all_flooded",
+                retry_after_sec=600,
+                next_available_at_utc=until,
+                accounts=((_ACCOUNT, until, "family: history"),),
+            )
+        )
+        first = CollectionQueue(collector, db)
+        task_id = await first.enqueue(stored, force=True, full=True)
+        assert task_id is not None
+
+        waiting = await _wait_task(db, task_id, settled=True)
+
+        assert requests == [0]
+        assert waiting.status == CollectionTaskStatus.PENDING
+        assert waiting.messages_collected == 100
+        assert "Flood Wait" in (waiting.note or "")
+        assert cast("dict[str, Any]", waiting.payload or {}).get("resume_from") == 100
+        await first.shutdown()
+        first = None
+
+        # The window is over by the time the next worker starts.
+        await db.repos.tasks.reschedule_collection_task(
+            task_id, run_after=datetime.now(timezone.utc) - timedelta(seconds=1)
+        )
+        collector, _pool, requests = _stalling_collector(db, _history_above)
+        second = CollectionQueue(collector, db)
+        await second.requeue_startup_tasks()
+
+        task = await _wait_task(db, task_id, settled=False)
+
+        assert requests == [100]  # from the saved place, not from the top
+        assert task.status == CollectionTaskStatus.COMPLETED
+        assert task.messages_collected == 127  # the 100 the first pass saved and the 27 after them
+        assert await _stored_message_ids(db, -100232) == list(range(1, 128))
+    finally:
+        for queue in (first, second):
+            if queue is not None:
+                await queue.shutdown()
+        await db.close()
+
+
+@pytest.mark.anyio
+async def test_full_read_cut_by_a_schema_drift_rotation_continues_from_what_it_stored(db):
+    """The rotation after a schema-drift parse failure continues the same way
+    as the one after a FloodWait: from the last post the cut pass stored."""
+    await _seed_channel(db, -100233)
+    await db.update_channel_last_id(-100233, 127)
+    stored = await db.get_channel_by_channel_id(-100233)
+    assert stored is not None
+
+    def _answer(min_id: int) -> AsyncIterator:
+        if min_id == 0:
+            return _CutByLimit(_posts(1, 100), TypeNotFoundError(0x1C32B11C, b"\x1c\xb12\x1c"))
+        return _history_above(min_id)
+
+    collector, pool, requests = _stalling_collector(db, _answer)
+    drifted = pool.clients[_ACCOUNT]
+    rotated = AsyncMock()
+    rotated.get_entity = drifted.get_entity
+    rotated.iter_messages = drifted.iter_messages
+    pool.clients["+7001"] = rotated
+    pool.get_available_client = AsyncMock(side_effect=[(drifted, _ACCOUNT), (rotated, "+7001")])
+    pool.has_rotatable_resolve_phone = AsyncMock(return_value=True)
+
+    count = await collector.collect_single_channel(stored, full=True)
+
+    assert requests == [0, 100]  # the saved place, not the row's cursor
+    assert count == 127
+    assert await _stored_message_ids(db, -100233) == list(range(1, 128))
+
+
 @pytest.mark.anyio
 async def test_stream_idle_gives_up_after_the_retry_budget(tmp_path, monkeypatch):
     """Three idle passes end the task failed with the reason — never completed,
@@ -586,10 +739,11 @@ async def test_count_carries_over_a_second_cut(tmp_path, monkeypatch, second_cut
 
 
 @pytest.mark.anyio
-async def test_full_task_cut_by_a_limit_counts_once(tmp_path, monkeypatch):
-    """A ``full`` task a limit cuts short reads from the top again (#2055): the
-    second pass counts the first 100 a second time, so it stands for the whole
-    task — 127, not 100 on top of 127."""
+async def test_full_task_cut_by_a_limit_reads_on_from_what_it_stored(tmp_path, monkeypatch):
+    """The issue's own run: a ``full`` task reads 100 posts, then the gate
+    refuses the next page. The same task is deferred and reads on from the
+    100th — not from the top, transferring the 100 again — and says 127: the
+    100 its first pass saved and the 27 after them."""
     _short_limit_waits(monkeypatch)
     db = Database(str(tmp_path / "queue.db"))
     await db.initialize()
@@ -600,7 +754,7 @@ async def test_full_task_cut_by_a_limit_counts_once(tmp_path, monkeypatch):
         def _answer(min_id: int) -> AsyncIterator:
             if len(requests) == 1:
                 return _cut_by_gate(_posts(1, 100))
-            return AsyncIterMessages(_posts(1, 127))
+            return _history_above(min_id)
 
         collector, _pool, requests = _stalling_collector(db, _answer)
         queue = CollectionQueue(collector, db)
@@ -609,9 +763,10 @@ async def test_full_task_cut_by_a_limit_counts_once(tmp_path, monkeypatch):
 
         task = await _wait_task(db, task_id, settled=False)
 
-        assert requests == [0, 0]
+        assert requests == [0, 100]
         assert task.status == CollectionTaskStatus.COMPLETED
         assert task.messages_collected == 127
+        assert cast("dict[str, Any]", task.payload or {}).get("resume_from") == 100
         assert await _stored_message_ids(db, -100210) == list(range(1, 128))
     finally:
         if queue is not None:
