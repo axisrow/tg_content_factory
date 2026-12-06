@@ -626,12 +626,17 @@ async def test_dialogs_send_silent():
 
 async def test_dialogs_join():
     pool = _mock_pool()
-    d = _dispatcher(pool=pool)
-    result = MagicMock(phone="+1", target="@chan", via_invite=False)
+    db = _mock_db()
+    d = _dispatcher(db=db, pool=pool)
+    result = SimpleNamespace(phone="+1", target="@chan", via_invite=False, status="requested", chat_id=-1001)
     with patch.object(mod, "TelegramActionService") as svc_cls:
         svc_cls.return_value.join_dialog = AsyncMock(return_value=result)
-        r = await d._handle_dialogs_join({"phone": "+1", "target": "@chan"})
-    assert r == {"phone": "+1", "target": "@chan", "via_invite": False}
+        forced = await d._handle_dialogs_join({"phone": "+1", "target": "@chan", "force": True})
+        plain = await d._handle_dialogs_join({"phone": "+1", "target": "@chan"})
+    # One join funnel for the queue too (#2154): the journal is the dispatcher's, force comes from the payload.
+    svc_cls.assert_called_once_with(pool, db)
+    assert [call.kwargs["force"] for call in svc_cls.return_value.join_dialog.await_args_list] == [True, False]
+    assert forced == plain == {"phone": "+1", "target": "@chan", "via_invite": False, "status": "requested"}
 
 
 async def test_dialogs_resolve():
