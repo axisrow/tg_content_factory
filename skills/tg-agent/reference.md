@@ -356,6 +356,13 @@ search-query list | get | add | edit | delete | toggle | run | stats
   count. `Join request sent …` (exit **0**) is not a join yet.
   `dialogs join-status [--phone P] [--format table|json]` reads the journal —
   the latest event of each account × chat pair; local store, no Telegram calls.
+- **An acknowledged join with a record the database refused (#2173):** when the
+  journal row or the dialog cache clear is not saved, `dialogs join` keeps its
+  own line on stdout (`Joined/subscribed …` / `Join request sent …` — the join
+  happened), names what was not kept on stderr and exits **1**. A journal row
+  that was not written is not counted by the join limit and is not in
+  `dialogs join-status`: never send a second join to recover the record. The
+  queued `dialogs.join` ends `succeeded` with the reason as `detail=`.
 - `search-query add|edit --exclude-patterns` (one per line, `\n`): a pattern is
   a literal, case-insensitive substring, and it means the same for
   `search-query run`, the daily stats and the notifications (#2047) —

@@ -283,8 +283,14 @@ async def _dialogs_join(args, db, pool) -> None:
     mode = "invite" if result.via_invite else "public"
     if result.status == "requested":
         print(f"Join request sent to {result.target} as {result.phone} ({mode}) — it waits for an admin's approval.")
-        return
-    print(f"Joined/subscribed to {result.target} as {result.phone} ({mode}).")
+    else:
+        print(f"Joined/subscribed to {result.target} as {result.phone} ({mode}).")
+    # The line above is true to Telegram whatever its record came to. What could not
+    # be kept goes to stderr and fails the command (#2173): exit 0 and the bare line
+    # read as a clean join while `join-status` stayed empty.
+    notes = result.notes()
+    if notes:
+        cli_error("\n".join(notes))
 
 
 async def _dialogs_topics(args, db, pool) -> None:
