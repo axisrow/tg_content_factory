@@ -235,9 +235,11 @@ class JoinDialogResult:
                 f"will not list it. Do not send a second {again} to recover the record."
             )
         if self.cache_error is not None:
+            # No promise of the chat in `dialogs list`: a request that waits for an
+            # admin has not joined it.
             notes.append(
                 f"Dialog cache not cleared after the join: {self.cache_error} — run "
-                f"`dialogs refresh --phone {self.phone}` to see the chat in `dialogs list`."
+                f"`dialogs refresh --phone {self.phone}` before trusting `dialogs list`."
             )
         return notes
 

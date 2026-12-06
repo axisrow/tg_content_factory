@@ -74,7 +74,7 @@ JOURNAL_NOTE = (
 )
 CACHE_NOTE = (
     "Dialog cache not cleared after the join: synthetic write failure — run "
-    f"`dialogs refresh --phone {PHONE}` to see the chat in `dialogs list`."
+    f"`dialogs refresh --phone {PHONE}` before trusting `dialogs list`."
 )
 
 
