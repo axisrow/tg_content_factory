@@ -387,6 +387,11 @@ class CollectionMixin:
         a failed flush reads on once its batch is stored (#2160). A
         cancelled or stopping run returns as before.
 
+        A pass that notifies for nothing and reports to no task moves the
+        channel's cursor with every batch it stores (#2171): a process killed
+        mid-pass leaves it where the next run of the channel reads on, and only
+        what was not flushed is read again.
+
         What was posted before the channel's initial collection began is the
         channel's archive, and no pass notifies for it — whoever runs that
         pass (#2164). A pass that starts with an empty cursor begins the
@@ -803,7 +808,9 @@ class CollectionMixin:
         failed and the pass reports it (#2149): the batch is not stored whole,
         or — the batch emptied — stored, only its progress not written. Without
         one, the run is stopping under a paused runtime and returns as before;
-        that batch is emptied too, being stored and counted (#2161).
+        that batch is emptied too, being stored and counted (#2161). A batch
+        nothing of which is looked at again after the pass moves the channel's
+        cursor at once (#2171).
         """
         if not batch:
             return True
@@ -846,6 +853,14 @@ class CollectionMixin:
         # A pass reading the channel's archive notifies for none of it (#2164).
         if state.should_notify and state.stream_outcome.archive != "archive":
             state.notification_messages.extend(batch)
+        elif state.progress_callback is None:
+            # A one-shot pass that notifies for nothing (#2171): nothing depends on
+            # this batch being read again, so the channel's cursor follows it at
+            # once — a process killed mid-pass leaves it where the next one
+            # continues. A task's pass keeps the cursor for the end of the pass:
+            # the count of a worker that died is started over because its next
+            # pass reads the batches again (#2017).
+            await self._checkpoint_cursor(state)
         logger.info(
             "Channel %d (%s): persisted %d messages, total %d, account=%s",
             state.channel_id,
@@ -877,6 +892,25 @@ class CollectionMixin:
             batch.clear()
             return False
         return True
+
+    async def _checkpoint_cursor(self: "Collector", state: CollectionPassState) -> None:
+        """Move the channel's cursor to what the pass stored so far (#2171).
+
+        Written for a channel that still exists, like the pass's own write. A
+        checkpoint the database refuses is not the pass's failure: the write at
+        the end of the pass is (#2149), and until then the cursor simply sits
+        lower.
+        """
+        try:
+            if await self._channel_still_exists(state.channel_id):
+                await self._db.update_channel_last_id(state.channel_id, state.persisted_max_msg_id)
+        except Exception:
+            logger.debug(
+                "Channel %d (%s): cursor checkpoint at %d not written",
+                state.channel_id,
+                state.channel_log_name,
+                state.persisted_max_msg_id,
+            )
 
     async def _notify_collection_pass(
         self: "Collector", state: CollectionPassState, channel_username: str | None, *,

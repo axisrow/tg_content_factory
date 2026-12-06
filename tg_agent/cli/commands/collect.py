@@ -10,10 +10,13 @@ from tg_agent.cli import runtime, worker_handoff
 from tg_agent.cli.commands.channel import _handoff_collect_to_worker, report_pending_approval, stamp_terminal_verdict
 from tg_agent.cli.commands.common import (
     _NEG_ID_POSITIONAL,
+    CollectStoppedError,
     apply_startup,
     cli_error,
     interrupted_collect_advice,
     run_async,
+    stop_on_termination,
+    stopped_collect_error,
 )
 from tg_agent.database.bundles import ChannelBundle
 from tg_agent.services.collection_service import CollectionService
@@ -121,7 +124,14 @@ async def collect_impl(
             if channel.is_filtered:
                 cli_error(f"Channel {channel_id} is filtered and excluded from collection")
             try:
-                count = await collector.collect_single_channel(channel, full=full)
+                with stop_on_termination() as stop:
+                    count = await collector.collect_single_channel(channel, full=full, cancel_event=stop)
+                if stop.is_set():
+                    raise CollectStoppedError(count)
+            except CollectStoppedError as cut:
+                # What the pass read is saved and the cursor sits past it; the
+                # tail was not read (#2171).
+                cli_error(stopped_collect_error(channel_id, full=bool(full), collected=cut.collected))
             except UsernameResolveFloodWaitDeferredError as exc:
                 retry_at = exc.next_available_at.astimezone().isoformat()
                 print(f"Username resolve Flood Wait active until {retry_at}; try again later.")

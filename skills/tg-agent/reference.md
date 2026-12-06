@@ -132,13 +132,34 @@ filter analyze | apply | reset | precheck | suspects | toggle | flag | purge | p
   A read the stream idle timeout cuts short is not a completed collect (#2015) —
   what it read is saved, the tail is not. Without a daemon, `channel collect` and
   `collect --channel-id` exit 1 with the reason on stderr and the line says how to
-  continue: a rerun continues from the saved place, except a `--full` one, which
-  reads from the top — so a `--full` run that saved something is continued without
-  the flag. On the daemon's queue the task stays `pending` with `run_after` and a
-  note naming the timeout, the count that pass saved and the retry; the same task
-  continues from the saved place, up to three passes, and then ends `failed` with
-  the reason. A `full` task that saved something continues from the saved cursor;
-  one that saved nothing stays `full` and reads from the top.
+  continue: a rerun continues from the saved place; a `--full` run that saved
+  something is continued without the flag — `channel collect --full` continues
+  an unfinished first collection too (#2171 below). On the daemon's queue the
+  task stays `pending` with `run_after` and a note naming the timeout, the count
+  that pass saved and the retry; the same task continues from the saved place,
+  up to three passes, and then ends `failed` with the reason. A `full` task that
+  saved something continues from the saved cursor; one that saved nothing stays
+  `full` and reads from the top.
+  A collect this process runs that SIGTERM or SIGHUP stops is the same kind of
+  incomplete read (#2171): the batch the pass held is flushed, the cursor sits
+  past it, both commands exit 1 with the reason and the advice, and `channel
+  collect` leaves its task `failed` with them. A process killed outright
+  (SIGKILL) cannot do that, and needs no repair: without a daemon (and in the
+  `collect_all_channels` tool) a pass that notifies for nothing moves the
+  channel's cursor with every batch it stores, so the rerun — the same command,
+  with or without `--full` — asks only for the posts above the stored batches;
+  what the killed pass had not flushed is read again and nothing is stored
+  twice. Without a daemon `channel collect --full` continues a first collection
+  an earlier run left unfinished — no stored post is dated at or after the
+  channel's archive boundary, and the channel's latest task did not complete —
+  from the stored cursor, silently, up to the moment it starts, and says so on
+  stdout. A channel whose latest run completed is read from the top, as
+  `--full` always read it. `collect --channel-id --full` keeps no task row and
+  reads from the top: continue its interrupted run without the flag. An
+  incremental pass is not checkpointed — its posts are matched against the
+  notification rules when it ends, and a dead pass is read again — and the
+  daemon's queue is unchanged: a worker killed inside a pass leaves its task to
+  read the pass again.
   A pass that could not write what it read is not a completed collect either
   (#2149): messages that were not stored, a cursor that did not move or a count
   that was not written end the task `failed` with the reason — the write, how
