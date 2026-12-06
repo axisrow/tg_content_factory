@@ -442,8 +442,9 @@ search-query list | get | add | edit | delete | toggle | run | stats
   detect` first) and answers a message already in the target language with
   `Nothing to translate`, exit 0 (#1964).
 - **Flood/throttle errors carry RPC attribution (#1828):** `dialogs
-  send`/`forward`/`edit-message` refusals (and pipeline publish receipts)
-  print one curated line — `local throttling by <budget>` (refused before any
+  send`/`forward`/`edit-message`/`resolve` refusals (and pipeline publish
+  receipts) print one curated line — `local throttling by <budget>` (refused
+  before any
   dispatch) or `Telegram FloodWait` (the server answered), plus
   `rpc=<constructor>`, the outer operation, the delivery verdict
   (`not dispatched` / `partially dispatched` / `delivery uncertain`) and the
@@ -567,6 +568,17 @@ All of these touch the user's live Telegram account — see Safety in SKILL.md.
 the local store (live read empty or failed) are labeled `(stored)` in the
 output header, and a failed live read exits 1 with the reason on stderr even
 when stored rows print (#1927).
+`dialogs resolve <identifier>` (@username, t.me link, `me` or a numeric id)
+looks the entity up live and prints its `Title` / `Type` / `ID`. A lookup a
+guard or a flood wait held back is a refusal, never a miss: one stderr line,
+exit 1 — wait for the deadline it names. A refusal by a local guard is
+`Resolve refused (family <name>): <the curated line of the flood/throttle
+bullet above>`; a Telegram flood wait is the same line under the bare lead
+`Resolve refused:`. `Entity '<identifier>' not found.` (exit 1) is what the
+command prints when no guard refused the lookup and nothing was resolved: a
+name nobody holds, an entity this account cannot see, or a lookup that failed
+— a timeout or an RPC error, named in the log at WARNING. It is not proof
+that the identifier is wrong (#2150).
 `dialogs send` posts a message to a chat by identifier (links render without a
 Telegram web preview); `--parse-mode plain|md|html` picks the text markup — the
 default is `md`, Telethon's Markdown (`**bold**`, `` `code` ``, `__italic__`,

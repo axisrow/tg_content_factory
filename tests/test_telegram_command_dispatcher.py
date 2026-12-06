@@ -650,6 +650,31 @@ async def test_dialogs_resolve_not_found_raises():
         await d._handle_dialogs_resolve({"identifier": "@nope"})
 
 
+async def test_dialogs_resolve_refused_by_a_local_guard_waits_for_its_deadline(db):
+    """#2150: a queued `dialogs.resolve` whose lookup the guard refused is a
+    deferral with the reason and the deadline — the pool raises the refusal now
+    (it used to answer None), and a miss used to be the only way out."""
+    repo = db.repos.telegram_commands
+    pool = _mock_pool()
+    pool.resolve_any_entity = AsyncMock(
+        side_effect=TelegramRpcDeferredError("+1", "rpc_default", 600.0, "GetUsersRequest", budget="flood_backoff")
+    )
+    command_id = await repo.create_command(
+        TelegramCommand(command_type="dialogs.resolve", payload={"identifier": "me"})
+    )
+    dispatcher = TelegramCommandDispatcher(db, pool)
+
+    await dispatcher._run_iteration()
+
+    stored = await repo.get_command(command_id)
+    assert stored is not None
+    assert stored.status == TelegramCommandStatus.PENDING
+    assert stored.run_after is not None
+    assert stored.error == "local throttling by flood_backoff, rpc=GetUsersRequest, not dispatched; retry in 600s"
+    assert stored.result_payload["state"] == "waiting_flood_wait"
+    assert stored.result_payload["refused_by"] == "flood_backoff"
+
+
 async def test_dialogs_edit_message():
     pool = _mock_pool()
     c = _client_mock()

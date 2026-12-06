@@ -131,6 +131,41 @@ def test_cli_create_resolves_username_via_pool(cli_db, capsys):
     pool.disconnect_all.assert_awaited_once()
 
 
+def test_cli_create_username_refused_is_not_could_not_resolve(cli_db, capsys):
+    """#2150: a lookup the guard refused leaves `create_impl` for main()'s
+    `Refused:` receipt (exit 1). It is not folded into "could not resolve",
+    and no monitor is written for it."""
+    from telethon_floodgate import TelegramRateLimitedError
+
+    pool = MagicMock()
+    pool.resolve_any_entity = AsyncMock(side_effect=TelegramRateLimitedError("+1234", "default", 497.0))
+    pool.disconnect_all = AsyncMock()
+
+    async def fake_init_db(_):
+        return None, cli_db
+
+    async def fake_init_pool(_config, _db):
+        return None, pool
+
+    _reopen(cli_db)
+    with (
+        patch("tg_agent.cli.commands.ping.runtime.init_db", side_effect=fake_init_db),
+        patch("tg_agent.cli.commands.ping.runtime.init_pool", side_effect=fake_init_pool),
+        pytest.raises(TelegramRateLimitedError) as excinfo,
+    ):
+        ping_cli.run_async(
+            ping_cli.create_impl(
+                "cfg", phone="+1234", dialog_id=None, username="@friend",
+                text="ping", days=30, title=None,
+            )
+        )
+
+    assert excinfo.value.category == "default"
+    assert "could not resolve" not in capsys.readouterr().err
+    assert _monitors(cli_db) == []
+    pool.disconnect_all.assert_awaited_once()
+
+
 def test_cli_list_prints_monitors(cli_db, capsys):
     _run_ping_impl(
         lambda: ping_cli.create_impl(

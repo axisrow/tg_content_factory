@@ -22,7 +22,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import typer
-from telethon_floodgate import FloodWaitInfo, HandledFloodWaitError
+from telethon_floodgate import (
+    FloodWaitInfo,
+    HandledFloodWaitError,
+    TelegramRateLimitedError,
+    TelegramRpcDeferredError,
+)
 
 from tg_agent.cli.commands import (
     account,
@@ -249,6 +254,40 @@ class TestDialogsExitCodes:
         with pytest.raises(typer.Exit) as excinfo:
             asyncio.run(_dialogs_resolve(_dlg_args(identifier="@dlg"), MagicMock(), pool))
         _assert_exit(excinfo, capsys, "Entity '@dlg' not found")
+
+    @pytest.mark.parametrize(
+        ("refusal", "family"),
+        [
+            (
+                TelegramRpcDeferredError(
+                    PHONE, "rpc_default", 496.6, "GetUsersRequest", category="default", budget="flood_backoff"
+                ),
+                "family default",
+            ),
+            (TelegramRateLimitedError(PHONE, "default", 496.6), "family default"),
+            (HandledFloodWaitError(_flood_info(497)), None),
+        ],
+        ids=["rpc-guard", "family-pause", "telegram-flood-wait"],
+    )
+    def test_resolve_entity_refused_is_not_a_miss(self, refusal, family, capsys):
+        """#2150: a lookup the guard refused is a refusal, never "not found" —
+        one curated line with the deadline, exit 1, and no raw phone."""
+        from tg_agent.cli.commands.dialogs import _dialogs_resolve
+
+        pool = _dlg_pool(resolve_any=refusal)
+        with pytest.raises(typer.Exit) as excinfo:
+            asyncio.run(_dialogs_resolve(_dlg_args(identifier="me"), MagicMock(), pool))
+        assert excinfo.value.exit_code == 1
+        err = capsys.readouterr().err
+        assert err.startswith("Resolve refused")
+        assert "retry in 49" in err
+        assert "not found" not in err
+        assert "Error resolving entity" not in err
+        assert PHONE not in err
+        if family is not None:
+            assert err.startswith("Resolve refused (family default): ")
+        else:
+            assert err.startswith("Resolve refused: ")
 
     @pytest.mark.parametrize(
         ("exc", "fragment"),
