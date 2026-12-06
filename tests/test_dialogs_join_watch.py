@@ -1035,7 +1035,7 @@ def test_refresh_re_checks_each_joined_chat_once_and_journals_what_changed(cli_e
     assert result.exit_code == 0, result.output
     init_pool.assert_called_once()
     assert sorted(chat for chat, _ in transport.status_requests) == [
-        CLUB, NEWS, CLOSED, FORUM, OLDER, LIFTED, PENDING, WAITS, NEWS2,
+        CLUB, NEWS, CLOSED, WAITS, FORUM, OLDER, LIFTED, PENDING, NEWS2,
     ]
     assert {item["chat_id"]: item["event"] for item in json.loads(result.stdout)} == {
         _mark(WAITS): "requested", _mark(NEWS2): "joined",

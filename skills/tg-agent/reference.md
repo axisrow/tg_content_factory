@@ -353,11 +353,11 @@ search-query list | get | add | edit | delete | toggle | run | stats
   `dialogs.join`, the `join_channel` tools — goes through one funnel. At most
   **2 joins in 24 h** per account: the third is refused before any Telegram
   request (exit **1**, stderr names `--force`); a gate-deferred call does not
-  count, and a request an admin approves is one join — the approval does not
-  spend the limit again. `Join request sent …` (exit **0**) is not a join yet;
-  the collection daemon follows the request — a pass over a chat whose request
-  waits asks the requester's standing first and waits (5 min) until an admin
-  approves it.
+  count, and a request an admin approves is one join — the approval row names
+  its request (`approves_request`) and does not spend the limit again. `Join
+  request sent …` (exit **0**) is not a join yet; the collection daemon follows
+  the request — a pass over a chat whose request waits asks the requester's
+  standing first and waits (5 min) until an admin approves it.
 - **The check after a join (#2154):** `dialogs join` then watches the chat for
   `--watch` seconds (default 50, `0` = off) and asks for the account's standing
   there (one `channels.getParticipant`; a basic group has no standing to ask —
@@ -367,7 +367,11 @@ search-query list | get | add | edit | delete | toggle | run | stats
   @bot after N s — needs a human check; member` (a bot's message addressed to
   this account — a mention — or with inline buttons; other bots' chatter is not
   a challenge), `restricted — …` (the chat limits the account: it reads, it
-  cannot write), `kicked — the account is already out of the chat`. Exit **1**
+  cannot write), `kicked — the account is already out of the chat`. The first
+  word is the journal event of the pair once one is on record: `clean` is
+  written only when the standing was asked and says member — for a basic group,
+  or when the standing could not be checked, the word is the window's verdict
+  alone and no `clean` row follows. Exit **1**
   when the window could not run (the reason on stderr), or when the verdict is
   on stdout but is not one to trust as it stands: the session owner is too old
   to tell a bot's message (`tg-agent restart`), the standing was not checked
@@ -382,10 +386,11 @@ search-query list | get | add | edit | delete | toggle | run | stats
   journal — the latest event of each account × chat pair (`requested`,
   `joined`, `clean` = member, `challenge`, `restricted`, `kicked` = not a
   member); local store, no Telegram calls. `--refresh` re-checks every chat an
-  account is in (one request per chat; a basic group is left alone), journals
-  what changed — a lifted restriction is `clean` again — and prints the table;
-  a pair it could not check (its account is not connected), or whose row the
-  database refused, goes to stderr and the exit code is **1**.
+  account is in or asked to join (one request per chat; a basic group is left
+  alone, a request still waiting is left to the queue), journals what changed —
+  a lifted restriction is `clean` again, an approved request `joined` — and
+  prints the table; a pair it could not check (its account is not connected),
+  or whose row the database refused, goes to stderr and the exit code is **1**.
 - **An acknowledged join with a record the database refused (#2173):** when the
   journal row or the dialog cache clear is not saved, `dialogs join` keeps its
   own line on stdout (`Joined/subscribed …` / `Join request sent …` — the join

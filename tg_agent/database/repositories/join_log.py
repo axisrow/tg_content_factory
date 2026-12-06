@@ -52,15 +52,18 @@ class JoinLogRepository:
         watched_sec: float | None = None,
         message_id: int | None = None,
         text: str | None = None,
+        approves_request: int | None = None,
     ) -> int:
-        """One event row — ``at`` defaults to now; ``target`` is what the join was asked by."""
+        """One event row — ``at`` defaults to now; ``target`` is what the join was asked by;
+        ``approves_request`` marks the row as the approval of that ``requested`` row."""
         assert self._database is not None, "JoinLogRepository.record requires a Database reference"
         cur = await self._database.execute_write(
             "INSERT INTO join_log"
-            "(phone, chat_id, target, event, at, bot_username, delay_sec, watched_sec, message_id, text)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "(phone, chat_id, target, event, at, bot_username, delay_sec, watched_sec, message_id, text,"
+            " approves_request)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (phone, chat_id, target, event, utc_isoformat(at or datetime.now(timezone.utc)),
-             bot_username, delay_sec, watched_sec, message_id, text),
+             bot_username, delay_sec, watched_sec, message_id, text, approves_request),
         )
         return int(cur.lastrowid or 0)
 
@@ -70,23 +73,16 @@ class JoinLogRepository:
         A join is its ``requested`` or its ``joined`` row. The ``joined`` row that
         completes the account's own request of the same chat — an admin approved it
         (#2154) — is that request's outcome, not a second join: the limit does not
-        count it, and an approval a day late spends nothing. A chat joined again after
-        that is a join.
+        count it, and an approval a day late spends nothing. The row says so itself
+        (``approves_request``): a join of the account's own after a declined request is
+        a join like any other.
         """
         marks = ", ".join("?" for _ in JOIN_EVENTS)
-        # Not a join of its own: a ``joined`` row whose pair's previous join event is
-        # the account's request. A row that names no chat matches no earlier row.
         cur = await self._db.execute(
             f"SELECT p.id, p.phone, p.chat_id, p.target, p.event, p.at FROM join_log p"
-            f" WHERE p.phone = ? AND p.at >= ? AND p.event IN ({marks})"
-            f" AND NOT (p.event = ? AND COALESCE(("
-            f"  SELECT prev.event FROM join_log prev"
-            f"  WHERE prev.phone = p.phone AND prev.chat_id = p.chat_id AND prev.id < p.id"
-            f"  AND prev.event IN ({marks})"
-            f"  ORDER BY prev.id DESC LIMIT 1"
-            f" ), '') = ?)"
+            f" WHERE p.phone = ? AND p.at >= ? AND p.event IN ({marks}) AND p.approves_request IS NULL"
             " ORDER BY p.at, p.id",
-            (phone, utc_isoformat(since), *JOIN_EVENTS, "joined", *JOIN_EVENTS, "requested"),
+            (phone, utc_isoformat(since), *JOIN_EVENTS),
         )
         return [dict(row) for row in await cur.fetchall()]
 

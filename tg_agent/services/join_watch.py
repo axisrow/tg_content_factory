@@ -222,8 +222,9 @@ async def follow_join_request(
 
     ``none`` — no pair of the chat waits; read on. ``waiting`` — the requester is not
     a member yet, and the pass waits with it. ``joined`` — an admin approved it since:
-    ``joined`` is journaled with the standing the same request answered, and the
-    requester is remembered as an account that can read the chat
+    ``joined`` is journaled — naming the request it completes, so the limit does not
+    count it again — with the standing the same request answered, and the requester
+    is remembered as an account that can read the chat
     (``remember_channel_phone``). The pick follows a remembered account for a chat
     without a @username; a chat with one is readable by any account and its pick is
     not pinned (#2003). A row the database refused is logged (there is no caller to
@@ -241,7 +242,7 @@ async def follow_join_request(
         return "waiting"
     await _journal(
         repo, phone=phone, chat_id=chat_id, target=request.get("target"),
-        event="joined", at=datetime.now(timezone.utc),
+        event="joined", at=datetime.now(timezone.utc), approves_request=request["id"],
     )
     remember = getattr(pool, "remember_channel_phone", None)
     if callable(remember):
@@ -257,20 +258,22 @@ async def follow_join_request(
 async def refresh_join_status(
     pool: Any, repo: JoinLogRepository, *, phone: str | None = None, limit: int = 200
 ) -> list[tuple[dict, str]]:
-    """Re-check the chats the accounts are in (#2154) and journal what changed: one
-    ``channels.getParticipant`` per pair. Returns the pairs the refresh did not settle
-    with the reason — not checked, or checked but with the row the database refused
-    (#2173); their rows stay as they were.
+    """Re-check the pairs the accounts are in or asked to join (#2154) and journal what
+    changed: one ``channels.getParticipant`` per pair. Returns the pairs the refresh did
+    not settle with the reason — not checked, or checked but with the row the database
+    refused (#2173); their rows stay as they were.
 
-    A pair whose standing differs from its status gets a row: a member is ``clean``
+    A pair whose standing differs from its status gets its rows: a member is ``clean``
     — a restriction the admin lifted is on record then — a restricted account
     ``restricted`` (under a pending challenge, with its bot and delay), an account
     that is out ``kicked``. A pair in ``challenge`` whose account is still a member
-    keeps it: the human check is not ours to confirm. A basic group has no standing
-    to ask and is left alone.
+    keeps it: the human check is not ours to confirm. A request still waiting is
+    left to the queue; one the queue never looked at — another account of the chat
+    is a member — is journaled ``joined`` once its account is in. A basic group has
+    no standing to ask and is left alone.
     """
     unchecked: list[tuple[dict, str]] = []
-    for row in await repo.latest_per_chat(phone=phone, limit=limit, events=MEMBER_EVENTS):
+    for row in await repo.latest_per_chat(phone=phone, limit=limit, events=(*MEMBER_EVENTS, "requested")):
         phone_of, chat_id = row["phone"], row["chat_id"]
         if chat_id is None:
             unchecked.append((row, "the journal row names no chat"))
@@ -284,12 +287,13 @@ async def refresh_join_status(
         if membership is None:
             unchecked.append((row, error or "standing not checked"))
             continue
-        if event := _refreshed_event(row["event"], membership):
+        for event in _refreshed_events(row["event"], membership):
             # A mute under a pending challenge keeps what needs the human check on its row.
             challenge = {"bot_username": row["bot_username"], "delay_sec": row["delay_sec"]}
             refused = await _journal(
                 repo, phone=phone_of, chat_id=chat_id, event=event,
                 **(challenge if row["event"] == "challenge" else {}),
+                **({"approves_request": row["id"]} if row["event"] == "requested" else {}),
             )
             if refused:
                 unchecked.append((row, _refusal(event, refused)[0]))
@@ -329,19 +333,26 @@ def _refusal(event: str, reason: str | None) -> tuple[str, ...]:
     )
 
 
-def _refreshed_event(status: str, membership: Standing) -> str | None:
-    """The row a re-check adds to a pair in ``status`` found ``membership``; ``None`` when
-    nothing changed. ``status`` is one of :data:`~tg_agent.database.repositories.join_log.MEMBER_EVENTS`.
+def _refreshed_events(status: str, membership: Standing) -> tuple[str, ...]:
+    """The rows a re-check adds to a pair in ``status`` found ``membership``; ``()`` when
+    nothing changed. ``status`` is one of :data:`~tg_agent.database.repositories.join_log.MEMBER_EVENTS`,
+    or ``requested``.
 
     A member found again — never checked, or muted the last time — is ``clean``: a
     lifted restriction reaches the journal (criterion 5 of #2154), and the pair stops
     asking for a human check it no longer needs. A pair in ``challenge`` keeps it.
     """
+    if status == "requested":
+        # A request the queue never looked at (another account of the chat is a member):
+        # its approval is on record here. One still waiting is left to the queue.
+        if membership == MEMBER:
+            return ("joined",)
+        return ("joined", "restricted") if membership == RESTRICTED else ()
     if membership == LEFT:
-        return "kicked"
+        return ("kicked",)
     if membership == RESTRICTED:
-        return None if status == "restricted" else "restricted"
-    return "clean" if status in ("joined", "restricted") else None
+        return () if status == "restricted" else ("restricted",)
+    return ("clean",) if status in ("joined", "restricted") else ()
 
 
 async def _listen(

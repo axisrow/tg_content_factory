@@ -700,26 +700,31 @@ class CollectionQueue:
             # Approved since — or approved between the two reads of the journal.
             return None
         run_after = datetime.now(timezone.utc) + timedelta(seconds=self.JOIN_REQUEST_RETRY_SEC)
+        note = (
+            "Отложено: заявка на вступление ждёт одобрения администратора"
+            if verdict == "waiting"
+            else f"Отложено: не удалось проверить заявку на вступление: {reason}"
+        )
+        await self._defer_collection_task(
+            task_id, channel, force=force, full=full, run_after=run_after, note=note
+        )
+        # Said after the deferral is on the row: a refused write leaves no line
+        # promising a deferral that did not happen (the failure's own line follows).
         if verdict == "waiting":
-            note = "Отложено: заявка на вступление ждёт одобрения администратора"
             # The designed outcome, once per deferral: a request waits for an admin.
             logger.info(
                 "Rescheduled collection task %d for channel %d until %s: the join request waits for an admin",
                 task_id, channel.channel_id, run_after.isoformat(),
             )
         else:
-            note = f"Отложено: не удалось проверить заявку на вступление: {reason}"
-            # Not a wait: the requester's standing could not be asked. Said here too, and
-            # loudly — a refusal every five minutes (a removed account, a flood) must not
-            # read as the designed wait.
+            # Not a wait: the requester's standing could not be asked. Said here too,
+            # and loudly — a refusal every five minutes (a removed account, a flood)
+            # must not read as the designed wait.
             logger.warning(
                 "Rescheduled collection task %d for channel %d until %s: the requester's standing "
                 "could not be asked: %s",
                 task_id, channel.channel_id, run_after.isoformat(), reason,
             )
-        await self._defer_collection_task(
-            task_id, channel, force=force, full=full, run_after=run_after, note=note
-        )
         return CollectionFailureOutcome(keep_known_task_id=True)
 
     async def _saved_before(self, task_id: int, full: bool) -> int:
