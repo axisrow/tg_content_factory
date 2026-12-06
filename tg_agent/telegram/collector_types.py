@@ -45,9 +45,14 @@ class _StreamOutcome:
     and the streamer mutates it in place via ``append``/``clear``).
     """
 
-    __slots__ = ("retire_client", "stop_due_to_persistence_error")
+    __slots__ = ("archive", "retire_client", "stop_due_to_persistence_error")
 
     def __init__(self) -> None:
+        # #2164: what the pass reads where the channel has an archive it may not
+        # have read to its end — ``None`` where there is nothing to decide, else
+        # ``"archive"`` from the first post dated before the boundary, or
+        # ``"new"`` from the first one dated at or after it.
+        self.archive: str | None = None
         self.retire_client = False
         self.stop_due_to_persistence_error = False
 

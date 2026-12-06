@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
+
 import pytest
 
 from tg_agent.models import Channel
@@ -241,6 +243,22 @@ async def test_update_channel_last_id_missing_channel_noop(channels_repo):
 
     channel = await channels_repo.get_channel_by_channel_id(99999)
     assert channel is None
+
+
+# set_channel_archive_until tests
+
+
+async def test_set_channel_archive_until_is_written_once(channels_repo):
+    """The boundary of an initial collection (#2164) is the moment that
+    collection began — none until it begins, and a later one does not move it."""
+    began = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    await channels_repo.add_channel(make_channel(12345))
+    assert (await channels_repo.get_channel_by_channel_id(12345)).archive_until is None
+
+    await channels_repo.set_channel_archive_until(12345, began)
+    await channels_repo.set_channel_archive_until(12345, began + timedelta(days=1))
+
+    assert (await channels_repo.get_channel_by_channel_id(12345)).archive_until == began
 
 
 # set_channel_active tests

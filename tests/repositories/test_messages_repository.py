@@ -947,6 +947,24 @@ async def test_get_recent_for_channels_empty_ids(messages_repo):
     assert await messages_repo.get_recent_for_channels([], since_hours=24) == []
 
 
+async def test_has_messages_since_counts_what_the_collector_read_past(messages_repo):
+    """Whether a channel holds a post dated at or after a moment and below its
+    cursor (#2164): what a regular pass stored — not a post above the cursor,
+    where only a search could have left it."""
+    since = datetime(2026, 6, 1, tzinfo=timezone.utc)
+    await messages_repo.insert_messages_batch(
+        [
+            make_message(channel_id=2694960513, message_id=1, text="before", date=since - timedelta(seconds=1)),
+            make_message(channel_id=2694960513, message_id=2, text="at", date=since),
+        ]
+    )
+
+    assert not await messages_repo.has_messages_since(2694960513, since, up_to=1)
+    assert await messages_repo.has_messages_since(2694960513, since, up_to=2)
+    assert not await messages_repo.has_messages_since(2694960513, since + timedelta(seconds=1), up_to=2)
+    assert not await messages_repo.has_messages_since(99999, since, up_to=2)
+
+
 # premium_search_query tag + cleanup tests
 
 

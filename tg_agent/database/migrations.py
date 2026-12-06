@@ -67,6 +67,10 @@ SCHEMA_REPAIR_COLUMNS: Mapping[str, ColumnSpec] = {
         # honors only 'human'; everything else rotates.
         "preferred_phone_origin": "preferred_phone_origin TEXT",
         "last_collected_id": "last_collected_id INTEGER DEFAULT 0",
+        # The moment the channel's initial collection began (#2164): what was
+        # posted before it is archive — not notified, not rescanned. NULL = the
+        # collection has not begun, or began before the column did.
+        "archive_until": "archive_until TEXT",
         "needs_review": "needs_review INTEGER DEFAULT 0",
         "review_reason": "review_reason TEXT",
         # Terminal username-failure stamp (#1783): last terminal collection

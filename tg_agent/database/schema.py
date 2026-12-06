@@ -33,6 +33,9 @@ CREATE TABLE IF NOT EXISTS channels (
     is_active INTEGER DEFAULT 1,
     active_origin TEXT NOT NULL DEFAULT 'auto',
     last_collected_id INTEGER DEFAULT 0,
+    -- The moment the channel's initial collection began (#2164): what was
+    -- posted before it is archive — never notified, never rescanned.
+    archive_until TEXT,
     added_at TEXT DEFAULT (datetime('now')),
     channel_type TEXT,
     is_filtered INTEGER DEFAULT 0,

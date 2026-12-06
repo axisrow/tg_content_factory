@@ -141,6 +141,10 @@ class Channel(BaseModel):
     linked_chat_id: int | None = None
     has_comments: bool = False
     last_collected_id: int = 0
+    # The moment the channel's initial collection began (#2164). What was
+    # posted before it is archive: no pass notifies for it unread, and the
+    # notification rescan does not re-present it. None until it begins.
+    archive_until: datetime | None = None
     preferred_phone: str | None = None
     # Who wrote it (#2003): 'human' = deliberate override (honored by the
     # collection pick), 'auto' = system-discovered routing (rotates instead).

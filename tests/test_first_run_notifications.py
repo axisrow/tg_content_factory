@@ -7,9 +7,14 @@ continued from the saved place (#2015) — looked like an ordinary collection an
 sent the archive's matches to the notification bot. The owner's live run: 7937
 posts over three passes, 7933 matches from the archive, two messages from the bot.
 
-The mark lives on the task now: the moment it began. Every pass of that task
-reads the archive as it stood then and notifies for none of it; a post dated at
-or after the mark is left to the next regular collection, which notifies for it.
+The mark is the channel's now: the moment its initial collection began, kept on
+the channel row. Whoever reads what was posted before it — the task that began
+it, the next task, a command rerun without a daemon — reads the archive and
+notifies for none of it (#2164); a post dated at or after the mark is left to
+the next regular collection, which notifies for it. The 24-hour rescan that
+retries a failed send re-presents nothing posted before the mark either
+(#2159) — the first run stores its archive without ledger rows, and a rescan
+that looked past the mark sent a day of archive to the bot.
 
 Real collection queue, collector, matcher and SQLite throughout; Telegram's
 answers and the bot are test doubles.
@@ -25,22 +30,28 @@ from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+import typer
 from telethon.errors import FloodWaitError
 
 from tests.helpers import AsyncIterMessages, make_mock_message, make_mock_pool
 from tests.test_interrupted_pass import (
     _ACCOUNT,
     _cut_by_gate,
+    _CutByLimit,
+    _ensure_db_open,
+    _gate_refusal,
+    _no_daemon_patches,
     _seed_channel,
     _SilentAfterStream,
     _stored_message_ids,
     _wait_task,
 )
+from tests.test_unwritten_pass import _busy_database
 from tg_agent.collection_queue import CollectionQueue
 from tg_agent.config import SchedulerConfig
 from tg_agent.database import Database
 from tg_agent.database.bundles import ChannelBundle
-from tg_agent.models import CollectionTaskStatus, SearchQuery
+from tg_agent.models import Channel, CollectionTaskStatus, SearchQuery
 from tg_agent.telegram.collector import Collector
 
 _RULE = "post"  # the notification rule; every post the fake history answers carries it
@@ -85,10 +96,20 @@ async def _ledger(db: Database, channel_id: int) -> list[int]:
     return [row["message_id"] for row in await cursor.fetchall()]
 
 
-async def _cursor(db: Database, channel_id: int) -> int:
+async def _stored(db: Database, channel_id: int) -> Channel:
+    """The channel row as it is now."""
     channel = await db.get_channel_by_channel_id(channel_id)
     assert channel is not None
-    return channel.last_collected_id
+    return channel
+
+
+async def _cursor(db: Database, channel_id: int) -> int:
+    return (await _stored(db, channel_id)).last_collected_id
+
+
+def _above(history: list) -> Callable[[int], AsyncIterator]:
+    """A history every stream reads by its ``min_id``: the posts above the cursor."""
+    return lambda min_id: AsyncIterMessages([message for message in history if message.id > min_id])
 
 
 async def _wait_until(condition: Callable[[], bool]) -> None:
@@ -444,6 +465,7 @@ async def test_an_ordinary_task_is_not_marked_and_notifies_as_before(tmp_path, m
         assert _sent(bot) == [_many_matches(-100405, 5, 131), _many_matches(-100405, 5, 136)]
         assert await _ledger(db, -100405) == list(range(131, 141))
         assert "archive_until" not in cast("dict[str, Any]", task.payload)
+        assert (await _stored(db, -100405)).archive_until is None  # the row carries none either
     finally:
         if queue is not None:
             await queue.shutdown()
@@ -493,13 +515,14 @@ async def test_a_first_run_stays_one_through_its_own_flood_rotation(db):
     assert await _ledger(db, -100407) == []
 
 
-# === the mark lives on the task row ===
+# === the mark lives on the channel row ===
 
 
 @pytest.mark.anyio
-async def test_the_mark_is_on_the_row_before_the_first_pass_ends(tmp_path):
-    """Written when the pass is dispatched, not when it is deferred: a worker
-    that stops in the middle of the pass leaves the mark on the row all the same."""
+async def test_the_mark_is_on_the_channel_before_the_first_pass_ends(tmp_path):
+    """Written on the channel before the first pass reads, not when it is
+    deferred: a worker that stops in the middle of the pass leaves the mark
+    where the next pass finds it. The task row carries no mark of its own."""
     db = await _queue_db(tmp_path)
     gate = asyncio.Event()
     queue: CollectionQueue | None = None
@@ -515,13 +538,12 @@ async def test_the_mark_is_on_the_row_before_the_first_pass_ends(tmp_path):
 
         await _wait_until(lambda: requests == [0])  # the first pass is reading
 
+        mark = (await _stored(db, -100408)).archive_until
+        assert mark is not None and mark >= before  # the moment the pass began
         task = await db.get_collection_task(task_id)
         assert task is not None
         assert task.status == CollectionTaskStatus.RUNNING
-        payload = cast("dict[str, Any]", task.payload)
-        mark = payload.get("archive_until")
-        assert isinstance(mark, str), payload
-        assert datetime.fromisoformat(mark) >= before  # the moment the pass began
+        assert "archive_until" not in cast("dict[str, Any]", task.payload)
 
         gate.set()
         task = await _wait_task(db, task_id, settled=False)
@@ -622,3 +644,550 @@ async def test_a_status_update_can_carry_the_mark_on_every_road_to_the_row(db, e
     assert task is not None
     assert task.status == CollectionTaskStatus.RUNNING
     assert task.payload == mark
+
+
+# === the rescan does not send what the first run read (#2159) ===
+
+
+@pytest.mark.anyio
+async def test_two_new_posts_after_a_first_run_are_two_notifications(tmp_path):
+    """#2159, the issue's own run: 200 posts of the last hour and a rule every
+    one of them matches. The first run is silent — and the archive stays
+    unsent: two new posts, one per pass, are two notifications, one for each
+    post. The rescan that retries a failed send re-presents neither the
+    archive nor the post it already sent."""
+    db = await _queue_db(tmp_path)
+    try:
+        stored = await _seed_channel(db, -100420)
+        await _add_rule(db)
+        history = _posts(1, 200, date=datetime.now(timezone.utc) - timedelta(hours=1))
+        collector, _pool, bot, _requests = _notifying_collector(db, _above(history))
+
+        first = await collector.collect_single_channel(stored, force=True)
+        history += _fresh(201)
+        second = await collector.collect_single_channel(await _stored(db, -100420), force=True)
+        history += _fresh(202)
+        third = await collector.collect_single_channel(await _stored(db, -100420), force=True)
+
+        assert (first, second, third) == (200, 1, 1)
+        assert _sent(bot) == [_one_match(-100420, 201), _one_match(-100420, 202)]
+        assert await _ledger(db, -100420) == [201, 202]
+    finally:
+        await db.close()
+
+
+@pytest.mark.anyio
+async def test_a_failed_send_is_still_retried_by_the_rescan(tmp_path):
+    """The rescan keeps its contract (#838/1): a send that failed is retried on
+    the next pass, next to what that pass collected. The first run's mark cuts
+    the archive out of the rescan — and nothing after the mark."""
+    db = await _queue_db(tmp_path)
+    try:
+        stored = await _seed_channel(db, -100421)
+        await _add_rule(db)
+        history = _posts(1, 130)
+        collector, _pool, bot, _requests = _notifying_collector(db, _above(history))
+        bot.notify = AsyncMock(side_effect=[True, False, True])
+
+        await collector.collect_single_channel(stored, force=True)
+        for message_id in (131, 132, 133):
+            history += _fresh(message_id)
+            await collector.collect_single_channel(await _stored(db, -100421), force=True)
+
+        assert _sent(bot) == [
+            _one_match(-100421, 131),
+            _one_match(-100421, 132),  # the send that failed
+            _many_matches(-100421, 2, 133),  # retried with the next pass's own post
+        ]
+        assert await _ledger(db, -100421) == [131, 132, 133]
+    finally:
+        await db.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "cut", [ConnectionError("connection reset"), _gate_refusal()], ids=["connection", "gate"]
+)
+async def test_a_pass_an_exception_cuts_short_still_notifies_for_what_it_saved(db, cut):
+    """A pass an exception cuts short — the network dropped, the gate refused
+    the next page — saved its posts before it failed. They are checked against
+    the rules like any pass's: the next pass starts above them and never reads
+    them again."""
+    await _seed_channel(db, -100422)
+    await db.update_channel_last_id(-100422, 130)  # collected long ago: an ordinary pass
+    await _add_rule(db)
+    collector, _pool, bot, _requests = _notifying_collector(
+        db, lambda _min_id: _CutByLimit(_posts(131, 135), cut)
+    )
+
+    with pytest.raises(type(cut)):
+        await collector.collect_single_channel(await _stored(db, -100422), force=True)
+
+    assert await _stored_message_ids(db, -100422) == list(range(131, 136))
+    assert await _cursor(db, -100422) == 135
+    assert _sent(bot) == [_many_matches(-100422, 5, 131)]
+    assert await _ledger(db, -100422) == list(range(131, 136))
+
+
+# === the archive is the channel's, whoever reads it (#2164) ===
+
+
+@pytest.mark.anyio
+async def test_the_archive_stays_archive_for_the_next_task_after_a_failed_one(tmp_path, monkeypatch):
+    """#2164, the first path: the first run's task is cut three times, saves 15
+    of 130 posts and ends ``failed``. The next task of the channel reads the
+    other 115 — as archive: nothing to the bot, nothing in the ledger. The new
+    post after them is one notification."""
+    monkeypatch.setattr(CollectionQueue, "RETRY_PASS_DELAY_SEC", 0.0)
+    db = await _queue_db(tmp_path)
+    queue: CollectionQueue | None = None
+    try:
+        stored = await _seed_channel(db, -100423)
+        await _add_rule(db)
+        fresh: list = []
+
+        def _answer(min_id: int) -> AsyncIterator:
+            if min_id < 15:  # the first task: five posts, then silence — three times
+                return _SilentAfterStream(_posts(min_id + 1, min_id + 5))
+            if min_id == 15:
+                return AsyncIterMessages(_posts(16, 130))
+            if not fresh:
+                fresh.extend(_fresh(131))
+            return AsyncIterMessages(fresh)
+
+        collector, _pool, bot, requests = _notifying_collector(db, _answer)
+        queue = CollectionQueue(collector, db)
+
+        first = await queue.enqueue(stored, force=True)
+        assert first is not None
+        task = await _wait_task(db, first, settled=False)
+        assert task.status == CollectionTaskStatus.FAILED
+        assert task.messages_collected == 15
+
+        second = await queue.enqueue(stored, force=True)
+        assert second is not None
+        task = await _wait_task(db, second, settled=False)
+        assert task.status == CollectionTaskStatus.COMPLETED
+        assert task.messages_collected == 115
+        assert requests == [0, 5, 10, 15]
+        assert await _stored_message_ids(db, -100423) == list(range(1, 131))
+        assert _sent(bot) == []
+        assert await _ledger(db, -100423) == []
+
+        third = await queue.enqueue(stored, force=True)
+        assert third is not None
+        task = await _wait_task(db, third, settled=False)
+        assert task.status == CollectionTaskStatus.COMPLETED
+        assert task.messages_collected == 1
+        assert _sent(bot) == [_one_match(-100423, 131)]
+        assert await _ledger(db, -100423) == [131]
+        assert "archive_until" not in cast("dict[str, Any]", task.payload)  # the mark is the channel's
+    finally:
+        if queue is not None:
+            await queue.shutdown()
+        await db.close()
+
+
+@pytest.mark.anyio
+async def test_the_archive_stays_archive_for_the_next_task_after_a_cancelled_one(tmp_path, monkeypatch):
+    """#2164, the second path: the operator cancels the first run's task while
+    it waits to continue. The archive is no less archive for that: the next
+    task reads its 125 posts in silence, and the new post is one notification."""
+    monkeypatch.setattr(CollectionQueue, "RETRY_PASS_DELAY_SEC", 60.0)
+    db = await _queue_db(tmp_path)
+    queue: CollectionQueue | None = None
+    try:
+        stored = await _seed_channel(db, -100424)
+        await _add_rule(db)
+        fresh: list = []
+
+        def _answer(min_id: int) -> AsyncIterator:
+            if min_id == 0:
+                return _SilentAfterStream(_posts(1, 5))
+            if min_id == 5:
+                return AsyncIterMessages(_posts(6, 130))
+            if not fresh:
+                fresh.extend(_fresh(131))
+            return AsyncIterMessages(fresh)
+
+        collector, _pool, bot, requests = _notifying_collector(db, _answer)
+        queue = CollectionQueue(collector, db)
+        first = await queue.enqueue(stored, force=True)
+        assert first is not None
+        waiting = await _wait_task(db, first, settled=True)  # cut after five posts; it waits
+
+        assert waiting.messages_collected == 5
+        assert await queue.cancel_task(first) is True
+
+        second = await queue.enqueue(stored, force=True)
+        assert second is not None
+        task = await _wait_task(db, second, settled=False)
+        assert task.status == CollectionTaskStatus.COMPLETED
+        assert task.messages_collected == 125
+        assert requests == [0, 5]
+        assert await _stored_message_ids(db, -100424) == list(range(1, 131))
+        assert _sent(bot) == []
+        assert await _ledger(db, -100424) == []
+
+        third = await queue.enqueue(stored, force=True)
+        assert third is not None
+        task = await _wait_task(db, third, settled=False)
+        assert task.status == CollectionTaskStatus.COMPLETED
+        assert task.messages_collected == 1
+        assert _sent(bot) == [_one_match(-100424, 131)]
+        assert await _ledger(db, -100424) == [131]
+    finally:
+        if queue is not None:
+            await queue.shutdown()
+        await db.close()
+
+
+@pytest.mark.anyio
+async def test_the_archive_stays_archive_for_the_next_task_after_an_abandoned_full_one(
+    tmp_path, monkeypatch
+):
+    """#2164 on the ``full`` road: a ``full`` task on a channel that was never
+    collected is cut short and cancelled while it waits. The next task reads
+    the other 125 posts as archive — silently — and the new post is one
+    notification."""
+    monkeypatch.setattr(CollectionQueue, "RETRY_PASS_DELAY_SEC", 60.0)
+    db = await _queue_db(tmp_path)
+    queue: CollectionQueue | None = None
+    try:
+        stored = await _seed_channel(db, -100432)
+        await _add_rule(db)
+        fresh: list = []
+
+        def _answer(min_id: int) -> AsyncIterator:
+            if min_id == 0:
+                return _SilentAfterStream(_posts(1, 5))
+            if min_id == 5:
+                return AsyncIterMessages(_posts(6, 130))
+            if not fresh:
+                fresh.extend(_fresh(131))
+            return AsyncIterMessages(fresh)
+
+        collector, _pool, bot, requests = _notifying_collector(db, _answer)
+        queue = CollectionQueue(collector, db)
+        first = await queue.enqueue(stored, force=True, full=True)
+        assert first is not None
+        waiting = await _wait_task(db, first, settled=True)  # cut after five posts; it waits
+
+        assert waiting.messages_collected == 5
+        assert await queue.cancel_task(first) is True
+
+        second = await queue.enqueue(stored, force=True)
+        assert second is not None
+        task = await _wait_task(db, second, settled=False)
+        assert task.status == CollectionTaskStatus.COMPLETED
+        assert task.messages_collected == 125
+        assert requests == [0, 5]
+        assert await _stored_message_ids(db, -100432) == list(range(1, 131))
+        assert _sent(bot) == []
+        assert await _ledger(db, -100432) == []
+
+        third = await queue.enqueue(stored, force=True)
+        assert third is not None
+        task = await _wait_task(db, third, settled=False)
+        assert task.status == CollectionTaskStatus.COMPLETED
+        assert task.messages_collected == 1
+        assert _sent(bot) == [_one_match(-100432, 131)]
+        assert await _ledger(db, -100432) == [131]
+    finally:
+        if queue is not None:
+            await queue.shutdown()
+        await db.close()
+
+
+@pytest.mark.anyio
+async def test_a_refused_flush_inside_an_archive_pass_reads_on_silently(tmp_path, monkeypatch):
+    """The path PR #2168 opened, under the boundary: the database refuses a
+    batch of a pass that reads the archive, the leftover flush stores it, and
+    the pass goes round again for the tail. That round reads under the same
+    boundary — nothing of the archive reaches the bot."""
+    monkeypatch.setattr("tg_agent.telegram.collector_mixins.stream.MESSAGE_FLUSH_BATCH_SIZE", 2)
+    db = await _queue_db(tmp_path)
+    queue: CollectionQueue | None = None
+    try:
+        stored = await _seed_channel(db, -100434)
+        # An initial collection cut after five posts: the rest is its archive.
+        await db.update_channel_last_id(-100434, 5)
+        await db.repos.channels.set_channel_archive_until(-100434, datetime(2025, 1, 2, tzinfo=timezone.utc))
+        await _add_rule(db)
+        collector, _pool, bot, requests = _notifying_collector(
+            db, lambda min_id: AsyncIterMessages(_posts(min_id + 1, 11))
+        )
+        _busy_database(monkeypatch, db, left=1)
+        queue = CollectionQueue(collector, db)
+        task_id = await queue.enqueue(stored, force=True)
+        assert task_id is not None
+
+        task = await _wait_task(db, task_id, settled=False)
+
+        assert task.status == CollectionTaskStatus.COMPLETED
+        assert task.messages_collected == 6
+        assert requests == [5, 7]  # the first batch refused, stored by the leftover flush; the tail read on
+        assert await _cursor(db, -100434) == 11
+        assert _sent(bot) == []
+        assert await _ledger(db, -100434) == []
+    finally:
+        if queue is not None:
+            await queue.shutdown()
+        await db.close()
+
+
+@pytest.mark.anyio
+async def test_the_archive_stays_archive_for_the_next_task_after_an_unwritten_pass(tmp_path, monkeypatch):
+    """#2164, a path the issue read off the code: a continuation of the first
+    run cannot move the cursor (#2149) and the task ends ``failed`` at once —
+    130 posts stored, the cursor still at five. The next task reads over what
+    is stored and the rest as archive, silently; the new post is one
+    notification."""
+    monkeypatch.setattr(CollectionQueue, "RETRY_PASS_DELAY_SEC", 0.0)
+    db = await _queue_db(tmp_path)
+    queue: CollectionQueue | None = None
+    try:
+        stored = await _seed_channel(db, -100429)
+        await _add_rule(db)
+        fresh: list = []
+
+        def _answer(min_id: int) -> AsyncIterator:
+            if min_id == 0:
+                return _SilentAfterStream(_posts(1, 5))
+            if min_id == 5:
+                return AsyncIterMessages(_posts(6, 130))
+            if not fresh:
+                fresh.extend(_fresh(131))
+            return AsyncIterMessages(fresh)
+
+        collector, _pool, bot, requests = _notifying_collector(db, _answer)
+        write = db.update_channel_last_id
+        full_disk_for: list[int] = [130]  # the one cursor write the disk refuses
+
+        async def _move_cursor(channel_id: int, last_id: int) -> None:
+            if last_id in full_disk_for:
+                full_disk_for.remove(last_id)
+                raise OSError(28, "No space left on device")
+            await write(channel_id, last_id)
+
+        monkeypatch.setattr(db, "update_channel_last_id", _move_cursor)
+        queue = CollectionQueue(collector, db)
+        first = await queue.enqueue(stored, force=True)
+        assert first is not None
+
+        task = await _wait_task(db, first, settled=False)
+        assert task.status == CollectionTaskStatus.FAILED
+        assert "last_collected_id could not be moved" in (task.error or "")
+        assert await _cursor(db, -100429) == 5  # the posts are stored; the cursor is not past them
+
+        second = await queue.enqueue(stored, force=True)
+        assert second is not None
+        task = await _wait_task(db, second, settled=False)
+        assert task.status == CollectionTaskStatus.COMPLETED
+        assert task.messages_collected == 125
+        assert requests == [0, 5, 5]
+        assert await _cursor(db, -100429) == 130
+        assert _sent(bot) == []
+        assert await _ledger(db, -100429) == []
+
+        third = await queue.enqueue(stored, force=True)
+        assert third is not None
+        task = await _wait_task(db, third, settled=False)
+        assert task.status == CollectionTaskStatus.COMPLETED
+        assert task.messages_collected == 1
+        assert _sent(bot) == [_one_match(-100429, 131)]
+        assert await _ledger(db, -100429) == [131]
+    finally:
+        if queue is not None:
+            await queue.shutdown()
+        await db.close()
+
+
+@pytest.fixture
+def collect_cli(cli_db, cli_init_patch):
+    """``collect --channel-id`` without a daemon: this process collects itself."""
+    with cli_init_patch(cli_db, "tg_agent.cli.commands.collect.runtime.init_db"):
+        yield cli_db
+
+
+def test_a_rerun_without_a_daemon_reads_the_rest_of_the_archive_in_silence(collect_cli, capsys):
+    """#2164, the third path — the one the command itself points to. A cut
+    ``collect --channel-id`` exits 1 and says to rerun it from the saved place.
+    That rerun reads the other 125 posts of the archive silently, and the new
+    post after them is one notification."""
+    db = collect_cli
+    asyncio.run(db.add_channel(Channel(channel_id=-100425, title="Cut Short")))
+    asyncio.run(_add_rule(db))
+    history = _posts(6, 130)
+
+    def _answer(min_id: int) -> AsyncIterator:
+        return _SilentAfterStream(_posts(1, 5)) if min_id == 0 else _above(history)(min_id)
+
+    collector, pool, bot, _requests = _notifying_collector(db, _answer)
+    patch_pool, patch_collector = _no_daemon_patches("tg_agent.cli.commands.collect", collector, pool)
+    with patch_pool, patch_collector:
+        from tg_agent.cli.commands.collect import collect_impl
+
+        with pytest.raises(typer.Exit) as excinfo:
+            asyncio.run(collect_impl("config.yaml", channel_id=-100425))
+        assert excinfo.value.exit_code == 1
+        assert "rerun the command to continue from the saved place" in capsys.readouterr().err
+
+        asyncio.run(collect_impl("config.yaml", channel_id=-100425))  # the rerun the advice names
+        history += _fresh(131)
+        asyncio.run(collect_impl("config.yaml", channel_id=-100425))
+
+    out = capsys.readouterr().out
+    assert "Collected 125 messages from channel -100425" in out
+    assert "Collected 1 messages from channel -100425" in out
+    assert _sent(bot) == [_one_match(-100425, 131)]
+    _ensure_db_open(db)
+    assert asyncio.run(_stored_message_ids(db, -100425)) == list(range(1, 132))
+    assert asyncio.run(_ledger(db, -100425)) == [131]
+
+
+# === the boundary is a date, and full runs are not first runs ===
+
+
+@pytest.mark.anyio
+async def test_a_post_brought_in_with_an_old_date_is_a_new_post_once_the_first_run_is_over(db):
+    """The boundary is a date, and a post brought into the channel from
+    elsewhere may carry one older than it. While the first run's archive is
+    being read that is the boundary's limit (issue #2164); once the channel's
+    first regular pass stored a post of its own, such a post is what it is — a
+    new post, notified like any other."""
+    await _seed_channel(db, -100426)
+    await db.repos.channels.set_channel_archive_until(-100426, datetime(2025, 1, 2, tzinfo=timezone.utc))
+    await db.update_channel_last_id(-100426, 100)
+    await _add_rule(db)
+    history = _fresh(101)
+    collector, _pool, bot, _requests = _notifying_collector(db, _above(history))
+
+    assert await collector.collect_single_channel(await _stored(db, -100426), force=True) == 1
+    history += _posts(102, 102) + _fresh(103)  # 102 is dated 2025: before the boundary
+
+    assert await collector.collect_single_channel(await _stored(db, -100426), force=True) == 2
+    assert _sent(bot) == [_one_match(-100426, 101), _many_matches(-100426, 2, 102)]
+    assert await _ledger(db, -100426) == [101, 102, 103]
+
+
+@pytest.mark.anyio
+async def test_a_cut_full_task_reads_to_its_own_mark_over_an_older_boundary(tmp_path, monkeypatch):
+    """A ``full`` task on a channel that still has the boundary of an earlier
+    initial collection. The task's mark is the later one: its continuation
+    reads up to it — a post after the channel's boundary but before the task's
+    mark is the task's archive — and the boundary is not where a ``full`` task
+    stops."""
+    monkeypatch.setattr(CollectionQueue, "RETRY_PASS_DELAY_SEC", 0.0)
+    db = await _queue_db(tmp_path)
+    queue: CollectionQueue | None = None
+    try:
+        stored = await _seed_channel(db, -100430)
+        await db.update_channel_last_id(-100430, 3)  # collected before; --full reads it all again
+        await db.repos.channels.set_channel_archive_until(-100430, datetime(2025, 1, 2, tzinfo=timezone.utc))
+        await _add_rule(db)
+        after_the_boundary = datetime.now(timezone.utc) - timedelta(hours=1)  # and before the task's mark
+
+        def _answer(min_id: int) -> AsyncIterator:
+            if min_id == 0:
+                return _SilentAfterStream(_posts(1, 5))
+            return AsyncIterMessages(_posts(6, 100) + _posts(101, 101, date=after_the_boundary))
+
+        collector, _pool, bot, requests = _notifying_collector(db, _answer)
+        queue = CollectionQueue(collector, db)
+        task_id = await queue.enqueue(stored, force=True, full=True)
+        assert task_id is not None
+
+        task = await _wait_task(db, task_id, settled=False)
+        assert task.status == CollectionTaskStatus.COMPLETED
+        assert task.messages_collected == 101
+        assert requests == [0, 5]
+        assert "archive_until" in cast("dict[str, Any]", task.payload)  # the task's own mark, as before
+        assert _sent(bot) == []
+        assert await _ledger(db, -100430) == []
+    finally:
+        if queue is not None:
+            await queue.shutdown()
+        await db.close()
+
+
+@pytest.mark.anyio
+async def test_a_full_run_reads_to_the_top_whatever_the_boundary_says(db):
+    """``full`` reads the channel's whole history, silently, as it always did:
+    the boundary of an initial collection is not where a full run stops. The
+    post after it is the next pass's, notified as always."""
+    await _seed_channel(db, -100427)
+    await db.update_channel_last_id(-100427, 100)
+    await db.repos.channels.set_channel_archive_until(-100427, datetime(2025, 1, 2, tzinfo=timezone.utc))
+    await _add_rule(db)
+    history = _posts(1, 100) + _fresh(101)
+    collector, _pool, bot, _requests = _notifying_collector(db, _above(history))
+
+    assert await collector.collect_single_channel(await _stored(db, -100427), force=True, full=True) == 101
+    history += _fresh(102)
+    assert await collector.collect_single_channel(await _stored(db, -100427), force=True) == 1
+
+    assert _sent(bot) == [_one_match(-100427, 102)]
+
+
+@pytest.mark.anyio
+async def test_a_full_run_on_a_never_collected_channel_is_its_initial_collection(db):
+    """A ``full`` run on a channel that was never collected before is that
+    channel's initial collection: the boundary is written for the passes that
+    follow. The run itself reads to the top silently, as a ``full`` run always
+    did, and does not stop at the boundary."""
+    stored = await _seed_channel(db, -100428)  # never collected
+    collector, _pool, bot, _requests = _notifying_collector(db, _above(_posts(1, 5)))
+
+    assert await collector.collect_single_channel(stored, force=True, full=True) == 5
+
+    assert (await _stored(db, -100428)).archive_until is not None
+    assert _sent(bot) == []
+
+
+@pytest.mark.anyio
+async def test_two_new_posts_after_a_full_first_run_are_two_notifications(tmp_path):
+    """#2159 on the ``full`` road: a ``full`` run is the initial collection of a
+    channel that was never collected, and its archive stays out of the rescan
+    as well. Two new posts after it, one per pass — two notifications, one for
+    each post; the ledger holds only them."""
+    db = await _queue_db(tmp_path)
+    try:
+        stored = await _seed_channel(db, -100431)
+        await _add_rule(db)
+        history = _posts(1, 200, date=datetime.now(timezone.utc) - timedelta(hours=1))
+        collector, _pool, bot, _requests = _notifying_collector(db, _above(history))
+
+        first = await collector.collect_single_channel(stored, force=True, full=True)
+        history += _fresh(201)
+        second = await collector.collect_single_channel(await _stored(db, -100431), force=True)
+        history += _fresh(202)
+        third = await collector.collect_single_channel(await _stored(db, -100431), force=True)
+
+        assert (first, second, third) == (200, 1, 1)
+        assert _sent(bot) == [_one_match(-100431, 201), _one_match(-100431, 202)]
+        assert await _ledger(db, -100431) == [201, 202]
+    finally:
+        await db.close()
+
+
+@pytest.mark.anyio
+async def test_a_task_marked_before_the_channel_had_a_boundary_begins_the_archive_at_its_mark(db):
+    """The one-time transition: a task marked under PR #2158, still waiting with
+    an empty cursor when this version arrives. Its continuation begins the
+    channel's archive at the task's own mark, not at the moment it runs — a post
+    published while the task waited is not archive, and the next pass notifies
+    for it."""
+    stored = await _seed_channel(db, -100433)
+    await _add_rule(db)
+    mark = datetime.now(timezone.utc) - timedelta(hours=1)
+    # 1–5: before the mark. 6: published while the task waited.
+    history = _posts(1, 5) + _posts(6, 6, date=mark + timedelta(minutes=1))
+    collector, _pool, bot, _requests = _notifying_collector(db, _above(history))
+
+    assert await collector.collect_single_channel(stored, force=True, archive_until=mark) == 5
+
+    assert (await _stored(db, -100433)).archive_until == mark
+    assert await collector.collect_single_channel(await _stored(db, -100433), force=True) == 1
+    assert _sent(bot) == [_one_match(-100433, 6)]
+    assert await _ledger(db, -100433) == [6]
