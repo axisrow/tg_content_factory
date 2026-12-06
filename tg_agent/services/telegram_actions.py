@@ -7,7 +7,7 @@ import logging
 import tempfile
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -211,6 +211,37 @@ class JoinDialogResult:
     # an outcome of the join, not a join yet (#2154).
     status: str = "joined"
     chat_id: int | None = None
+    # Why a record of the join could not be kept after Telegram answered (#2173).
+    # ``journal_error``: the join_log row — the limit's memory — was not written,
+    # so the limit does not count the join and `dialogs join-status` will not
+    # list it. ``cache_error``: the dialog cache was not cleared. None when kept.
+    journal_error: str | None = None
+    cache_error: str | None = None
+
+    def notes(self) -> list[str]:
+        """What the caller is told on top of the join's own line (#2173): a join
+        Telegram answered is reported as happened — never as a clean success with
+        its record missing, never as a failure a caller would run again."""
+        notes: list[str] = []
+        if self.journal_error is not None:
+            answered, again = (
+                ("acknowledged the join", "join")
+                if self.status == "joined"
+                else ("took the join request", "request")
+            )
+            notes.append(
+                f"Join journal not written, the record needs reconciliation: {self.journal_error}. "
+                f"Telegram {answered}, but the join limit does not count it and `dialogs join-status` "
+                f"will not list it. Do not send a second {again} to recover the record."
+            )
+        if self.cache_error is not None:
+            # No promise of the chat in `dialogs list`: a request that waits for an
+            # admin has not joined it.
+            notes.append(
+                f"Dialog cache not cleared after the join: {self.cache_error} — run "
+                f"`dialogs refresh --phone {self.phone}` before trusting `dialogs list`."
+            )
+        return notes
 
 
 @dataclass(frozen=True)
@@ -1408,6 +1439,10 @@ class TelegramActionService:
         The limit runs first: two joins in the last 24 h refuse the third before the
         pool is asked for a client. A join is journaled when Telegram answers it, so a
         gate-deferred call spends nothing. ``force`` skips the limit, never the journal.
+
+        Once Telegram answered, nothing raises: a journal row or a dialog cache the
+        database refused comes back on the result (:meth:`JoinDialogResult.notes`),
+        because the join happened and a caller told otherwise sends it again (#2173).
         """
         await self._refuse_over_the_limit(phone, force)
         invite_hash = self._extract_invite_hash(target)
@@ -1432,9 +1467,9 @@ class TelegramActionService:
                 status = "requested"
             result = JoinDialogResult(acquired_phone, str(target), bool(invite_hash), status, chat_id)
             # The journal first: the cache is a convenience, the row is the limit's memory.
-            await self._journal_join(result)
-            await self._invalidate_dialog_cache(acquired_phone)
-            return result
+            journal_error = await self._journal_join(result)
+            cache_error = await self._clear_dialog_cache(acquired_phone)
+            return replace(result, journal_error=journal_error, cache_error=cache_error)
 
     async def _refuse_over_the_limit(self, phone: str, force: bool) -> None:
         """The join limit (#2154): two joins in the window refuse the third, before Telegram."""
@@ -1445,14 +1480,32 @@ class TelegramActionService:
         if len(joins) >= JOIN_LIMIT:
             raise JoinLimitExceededError(phone, joins)
 
-    async def _journal_join(self, result: JoinDialogResult) -> None:
-        """One journal row per join Telegram answered; a row that cannot be written
-        never fails the join that already happened — it is logged."""
+    async def _journal_join(self, result: JoinDialogResult) -> str | None:
+        """One journal row per join Telegram answered. A row that cannot be written
+        never fails the join that already happened, and never passes as written:
+        the reason comes back on the result (#2173)."""
         if self._db is None:
-            return
+            return None
         try:
             await self._db.repos.join_log.record(
                 phone=result.phone, chat_id=result.chat_id, target=result.target, event=result.status
             )
-        except Exception:
-            logger.warning("join_log write failed for the %s join of %s", result.status, result.phone, exc_info=True)
+        except Exception as exc:
+            reason = error_text(exc)
+            # One line, no traceback: the caller gets the reason on the result, and
+            # the traceback this used to log was the only trace the CLI gave (#2173).
+            logger.warning("join_log write failed for the %s join of %s: %s", result.status, result.phone, reason)
+            return reason
+        return None
+
+    async def _clear_dialog_cache(self, phone: str) -> str | None:
+        """Invalidate the account's dialog cache after a join. A cache that could not
+        be cleared is logged and named, never raised over the join that happened
+        (#2173): a database that refused the journal row refuses this write too."""
+        try:
+            await self._invalidate_dialog_cache(phone)
+        except Exception as exc:
+            reason = error_text(exc)
+            logger.warning("dialog cache clear failed after the join of %s: %s", phone, reason)
+            return reason
+        return None

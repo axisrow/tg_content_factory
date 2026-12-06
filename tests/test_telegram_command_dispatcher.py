@@ -33,6 +33,7 @@ from tg_agent.models import (
 from tg_agent.paths import DATA_DIR_ENV
 from tg_agent.services import telegram_command_dispatcher as mod
 from tg_agent.services.dispatcher import dialogs_mixin
+from tg_agent.services.telegram_actions import JoinDialogResult
 from tg_agent.services.telegram_command_dispatcher import TelegramCommandDispatcher, TelegramCommandRetryLaterError
 from tg_agent.services.telegram_command_service import TelegramCommandService
 from tg_agent.telegram.backends import SchedulePublishedImmediatelyError
@@ -628,15 +629,30 @@ async def test_dialogs_join():
     pool = _mock_pool()
     db = _mock_db()
     d = _dispatcher(db=db, pool=pool)
-    result = SimpleNamespace(phone="+1", target="@chan", via_invite=False, status="requested", chat_id=-1001)
+    requested = JoinDialogResult("+1", "@chan", False, "requested", -1001)
+    # An acknowledged join whose journal row the database refused (#2173).
+    unjournaled = JoinDialogResult("+1", "@chan", False, "joined", -1001, journal_error="disk full")
     with patch.object(mod, "TelegramActionService") as svc_cls:
-        svc_cls.return_value.join_dialog = AsyncMock(return_value=result)
+        svc_cls.return_value.join_dialog = AsyncMock(side_effect=[requested, unjournaled])
         forced = await d._handle_dialogs_join({"phone": "+1", "target": "@chan", "force": True})
         plain = await d._handle_dialogs_join({"phone": "+1", "target": "@chan"})
     # One join funnel for the queue too (#2154): the journal is the dispatcher's, force comes from the payload.
     assert [call.args for call in svc_cls.call_args_list] == [(pool, db), (pool, db)]
     assert [call.kwargs["force"] for call in svc_cls.return_value.join_dialog.await_args_list] == [True, False]
-    assert forced == plain == {"phone": "+1", "target": "@chan", "via_invite": False, "status": "requested"}
+    assert forced == {"phone": "+1", "target": "@chan", "via_invite": False, "status": "requested"}
+    # The join happened, so the command succeeded — and its row says what the record
+    # lacks, in the key the queue status prints: a failed row would be run again.
+    assert plain == {
+        "phone": "+1",
+        "target": "@chan",
+        "via_invite": False,
+        "status": "joined",
+        "detail": (
+            "Join journal not written, the record needs reconciliation: disk full. "
+            "Telegram acknowledged the join, but the join limit does not count it and "
+            "`dialogs join-status` will not list it. Do not send a second join to recover the record."
+        ),
+    }
 
 
 async def test_dialogs_resolve():

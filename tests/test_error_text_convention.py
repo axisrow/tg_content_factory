@@ -11,8 +11,8 @@ those.
 
 A reason name is a reason keyword (``error=``, ``error_text=``,
 ``fallback_error=``, and the result fields ``unavailable=``/``username_error=``
-— #1982) or a dict-literal key of the same names (an event payload such as
-``{"error": str(exc)}`` — #1982).
+— #1982 — and ``journal_error=``/``cache_error=`` — #2173) or a dict-literal
+key of the same names (an event payload such as ``{"error": str(exc)}`` — #1982).
 
 Not seen, by design: a reason passed positionally (``update_item(id, FAILED,
 text, owner)`` — pass ``error=``), and a helper that takes the exception as a
@@ -36,7 +36,9 @@ import pytest
 from tg_agent.utils.errors import error_text
 
 _PACKAGE = pathlib.Path(__file__).resolve().parents[1] / "tg_agent"
-_REASON_KEYWORDS = {"error", "error_text", "fallback_error", "unavailable", "username_error"}
+_REASON_KEYWORDS = {
+    "error", "error_text", "fallback_error", "unavailable", "username_error", "journal_error", "cache_error",
+}
 
 
 def test_error_text_is_the_message():
@@ -161,6 +163,8 @@ _RED = {
     "dict-key-local": "error = str(exc)\nreport({'error': error})",
     "result-field": "return ReactionUsersResult([], unavailable=str(exc))",
     "result-field-local": "username_error = str(exc)\nreturn Result(username_error=username_error)",
+    "join-field": "return replace(result, journal_error=str(exc))",
+    "join-field-local": "cache_error = str(exc)\nreturn replace(result, cache_error=cache_error)",
 }
 
 
@@ -180,6 +184,7 @@ _GREEN = {
     "dict-key-helper": "report({'event': 'error', 'error': error_text(exc)})",
     "dict-key-other-value": "report({'status': 'error', 'error': 'gone'})",
     "result-field-helper": "return ReactionUsersResult([], unavailable=error_text(exc))",
+    "join-field-helper": "return replace(result, journal_error=error_text(exc))",
 }
 
 

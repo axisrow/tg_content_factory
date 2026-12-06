@@ -337,12 +337,15 @@ def register(db, client_pool, embedding_service, **kwargs):
                 target=target,
             )
             mode = "по invite-ссылке" if result.via_invite else "по публичному идентификатору"
+            # The line stays true to Telegram; what the join's record could not keep
+            # follows it (#2173) — an error here reads as a join to send again.
+            notes = "".join(f"\n⚠️ {note}" for note in result.notes())
             if result.status == "requested":
                 return _text_response(
                     f"Аккаунт {result.phone} подал заявку на вступление в {result.target} ({mode}) — "
-                    "ждёт одобрения администратора, это ещё не вступление."
+                    f"ждёт одобрения администратора, это ещё не вступление.{notes}"
                 )
-            return _text_response(f"Аккаунт {result.phone} подписан/вступил в {result.target} ({mode}).")
+            return _text_response(f"Аккаунт {result.phone} подписан/вступил в {result.target} ({mode}).{notes}")
         except JoinLimitExceededError as e:
             return _text_response(f"Лимит вступлений: {e}\nОбход — только решением владельца: dialogs join --force.")
         except TelegramActionClientUnavailableError:
