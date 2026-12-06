@@ -473,26 +473,31 @@ async def test_backfill_progress_line_counts_the_dialogs_own_new_messages(tmp_pa
 
 
 class _AlwaysRefuseGate(TelegramRateLimitGate):
-    """Гейт, всегда отказывающий: сервис гардится isinstance-ом (как в backends)."""
+    """Гейт, всегда отказывающий: сервис гардится isinstance-ом (как в backends).
+    `answers` — сколько ждать на каждой следующей пробе (последняя повторяется)."""
 
-    def __init__(self):
+    def __init__(self, *answers: float):
         super().__init__(time_func=lambda: 0.0)
+        self.answers = answers or (0.01,)
         self.calls = 0
 
     def try_acquire(self, phone: str, category: str, **kwargs) -> float:
+        answer = self.answers[min(self.calls, len(self.answers) - 1)]
         self.calls += 1
-        return 0.01
+        return answer
 
 
 async def test_backfill_gate_saturation_stops_before_reading(tmp_path, monkeypatch):
-    """Насыщенный гейт закрывает прогон до чтения истории; курсор не тронут."""
+    """Насыщенный гейт закрывает прогон до чтения истории; курсор не тронут.
+    Срок повтора — последняя проба гейта: этот отказ местного лимита идёт без
+    исключения, мимо describe_rpc_failure (#2058)."""
     db = await _make_db(tmp_path)
     try:
         client = _FakeRawClient()
         stub = _stub_history_since({42: [_FakeMessage(10)]})
         monkeypatch.setattr(dm_archive, "read_dialog_history_since", stub)
         pool = _FakePool(client, _FakeSnapshot([_dialog(42)]))
-        gate = _AlwaysRefuseGate()
+        gate = _AlwaysRefuseGate(0.01, 7.0)  # первая проба — подождать, вторая — срок
         pool._rate_limit_gate = gate
 
         stats = await backfill_account(pool, db, "+111", progress=False)
@@ -501,8 +506,10 @@ async def test_backfill_gate_saturation_stops_before_reading(tmp_path, monkeypat
         assert stats["incomplete"] is True  # CLI не напечатает «готово»
         assert gate.calls == 2  # выждал ожидание, второй отказ — стоп
         assert client.history_calls == []
-        assert len(stats["failed"]) == 1
-        assert "chat 42 (ЧАТ)" in stats["failed"][0]
+        assert stats["failed"] == [
+            "dm_archive: +111 chat 42 (ЧАТ): the history gate is saturated — stopped here, "
+            "this and the later dialogs were not read; retry in 7s"
+        ]
     finally:
         await db.close()
 

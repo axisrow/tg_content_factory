@@ -591,27 +591,44 @@ def test_cli_dialogs_export_history_rejects_bad_offset_date(tmp_path, cli_db, ca
     assert "offset-date" in err
 
 
-def test_cli_dialogs_archive_history_incomplete_gate(cli_db, capsys):
-    """Насыщенный гейт помечает прогон незавершённым — CLI не печатает «готово»
-    молча и не отвечает успехом (#2058)."""
-    pool = _mock_pool()
-    with (
-        patch(
-            "tg_agent.cli.commands.dialogs.backfill_account",
-            new_callable=AsyncMock,
-            return_value={"dialogs": 2, "archived": 1, "errors": 0, "incomplete": True},
-        ),
-    ):
-        with pytest.raises(typer.Exit) as excinfo:
-            _run(_ns(dialogs_action="archive-history", phone="+1234567890", chat_id=None), pool, cli_db)
+_ARCHIVE_RERUN_ADVICE = (
+    "ПРОГОН НЕ ЗАВЕРШЁН: архив неполный, причины — в stderr. "
+    "Запусти команду ещё раз — бэкфилл продолжится с курсоров архива."
+)
+
+
+def test_cli_dialogs_archive_history_a_stopped_run_fails_the_command(cli_db, capsys, monkeypatch):
+    """#2058: a run the history gate stopped read no dialog and errored none —
+    `errors=0` — and is still exit 1. The summary says `incomplete`, the stop is
+    one line on stderr with its retry deadline, the rerun advice is printed. The
+    real backfill, not a stats double."""
+    from tests.test_dm_archive import (
+        _AlwaysRefuseGate,
+        _dialog,
+        _FakeMessage,
+        _FakePool,
+        _FakeRawClient,
+        _FakeSnapshot,
+        _stub_history_since,
+    )
+    from tg_agent.telegram import dm_archive
+
+    monkeypatch.setattr(dm_archive, "read_dialog_history_since", _stub_history_since({42: [_FakeMessage(10)]}))
+    pool = _FakePool(_FakeRawClient(), _FakeSnapshot([_dialog(42)]))
+    pool._rate_limit_gate = _AlwaysRefuseGate(0.01, 7.0)
+    args = _ns(dialogs_action="archive-history", phone="+111", chat_id=None)
+
+    with pytest.raises(typer.Exit) as excinfo:
+        _run(args, pool, cli_db)
 
     assert excinfo.value.exit_code == 1
     captured = capsys.readouterr()
-    assert "errors=0 incomplete |" in captured.out
-    assert "НЕ ЗАВЕРШЁН" in captured.out
-    assert "продолжится с курсоров" in captured.out
-    # A stop that named no dialog still says something on stderr (#1968).
-    assert captured.err == "Archive incomplete: rerun the command.\n"
+    assert captured.err == (
+        "dm_archive: +111 chat 42 (ЧАТ): the history gate is saturated — stopped here, "
+        "this and the later dialogs were not read; retry in 7s\n"
+    )
+    assert "dialogs=1 archived_now=0 errors=0 incomplete | total incoming=0 outgoing=0" in captured.out
+    assert _ARCHIVE_RERUN_ADVICE in captured.out
 
 
 def _archive_history_behind_the_cli(monkeypatch, *, paused: bool):
@@ -668,8 +685,7 @@ def test_cli_dialogs_archive_history_a_refused_dialog_fails_the_command(cli_db, 
         "retry in 563s\n"
     )
     assert "archived_now=2 errors=1 incomplete | total incoming=2 outgoing=0" in captured.out
-    assert "НЕ ЗАВЕРШЁН" in captured.out
-    assert "продолжится с курсоров" in captured.out
+    assert _ARCHIVE_RERUN_ADVICE in captured.out
     assert "Traceback" not in captured.err + caplog.text
     assert reads == [0, 2]  # the first page stored, the second one refused
 
