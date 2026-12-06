@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
+from datetime import datetime
 from inspect import isawaitable
 from typing import TYPE_CHECKING
 
@@ -100,11 +101,18 @@ class StreamMixin:
         messages_batch: list[Message],
         flush_batch: Callable[[list[Message]], Awaitable[bool]],
         outcome: _StreamOutcome,
+        archive_until: datetime | None = None,
     ) -> None:
         """Stream messages from `entity` into `messages_batch`, flushing at the
         batch boundary via `flush_batch`. Mutates `messages_batch` in place and
         records abort flags on `outcome` so partial progress survives a FloodWait
-        or idle-timeout raised mid-stream (see _StreamOutcome)."""
+        or idle-timeout raised mid-stream (see _StreamOutcome).
+
+        With ``archive_until`` — the moment a task that began with an empty
+        cursor started (#2130) — the stream ends at the first post dated at or
+        after it: what was posted since the task began is not archive, and is
+        left to the next regular collection.
+        """
         # #2005: the sustained history hour delays, never skips. Wait BEFORE
         # the idle-timeout harness below starts — the idle timer caps the wait
         # for the next post, so a long gate wait inside the first __anext__
@@ -191,6 +199,8 @@ class StreamMixin:
                 msg = await _next_message()
 
                 message = build_message_from_telethon(msg, channel_id)
+                if archive_until is not None and message.date >= archive_until:
+                    break
                 messages_batch.append(message)
 
                 if (

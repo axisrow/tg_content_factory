@@ -590,7 +590,7 @@ class CollectionQueue:
                 continue
             if validated is None:
                 continue
-            channel = validated
+            channel, stored_payload = validated
 
             cancel_event = asyncio.Event()
             self._active_task_ids[task_id] = cancel_event
@@ -601,9 +601,13 @@ class CollectionQueue:
             saved_before = 0
             try:
                 saved_before = await self._saved_before(task_id, full)
-                await self._channels.update_collection_task(task_id, CollectionTaskStatus.RUNNING)
+                archive_until, payload = self._archive_until(channel, stored_payload, full=full)
+                await self._channels.update_collection_task(
+                    task_id, CollectionTaskStatus.RUNNING, payload=payload
+                )
                 collect_kwargs = self._build_collect_kwargs(
                     task_id, full=full, force=force, cancel_event=cancel_event, saved_before=saved_before,
+                    archive_until=archive_until,
                 )
                 count = await self._collector.collect_single_channel(channel, **collect_kwargs)
                 await self._handle_collection_completion(
@@ -649,12 +653,38 @@ class CollectionQueue:
         task = await self._channels.get_collection_task(task_id)
         return int(task.messages_collected or 0) if task is not None else 0
 
+    @staticmethod
+    def _archive_until(
+        channel: Channel, stored_payload: dict[str, Any], *, full: bool
+    ) -> tuple[datetime | None, dict[str, Any] | None]:
+        """Where the task's archive ends (#2130), and the payload to store when
+        the mark is new. ``stored_payload`` is the task row's, as read before
+        the dispatch.
+
+        A task that starts with an empty cursor reads the channel's archive and
+        notifies for none of it. Its first pass is silent by the cursor; a cut
+        one is continued from a cursor that already moved, so the moment the
+        task began lives on the row — stored before the first pass runs, read
+        before every later one.
+        """
+        payload = dict(stored_payload)
+        stored = payload.get("archive_until")
+        if stored is not None:
+            return datetime.fromisoformat(cast("str", stored)), None
+        if not (full or channel.last_collected_id == 0):
+            return None, None
+        began = datetime.now(timezone.utc)
+        payload["archive_until"] = began.isoformat()
+        return began, payload
+
     def _build_collect_kwargs(
         self, task_id: int, *, full: bool, force: bool, cancel_event: asyncio.Event, saved_before: int = 0,
+        archive_until: datetime | None = None,
     ) -> dict:
         """Build the kwargs for ``collect_single_channel``, including a progress
-        callback bound to ``task_id`` and a ``cancel_event`` only when the
-        collector's signature accepts one. Split out of ``_run_single_worker`` (#922).
+        callback bound to ``task_id``, the task's archive mark (#2130) and a
+        ``cancel_event``, the last two only when the collector's signature
+        accepts them. Split out of ``_run_single_worker`` (#922).
         The callback writes the task's count: ``saved_before`` plus this pass's.
         """
         async def _progress(count: int) -> None:
@@ -666,27 +696,33 @@ class CollectionQueue:
             "force": force,
         }
         try:
-            signature = inspect.signature(self._collector.collect_single_channel)
-            parameters = signature.parameters
+            parameters = inspect.signature(self._collector.collect_single_channel).parameters
             has_var_keyword = any(
                 parameter.kind == inspect.Parameter.VAR_KEYWORD
                 for parameter in parameters.values()
             )
             accepts_cancel_event = "cancel_event" in parameters or has_var_keyword
+            accepts_archive_until = "archive_until" in parameters or has_var_keyword
         except (TypeError, ValueError):
+            # Unintrospectable: a double, never the collector — it takes no mark.
             accepts_cancel_event = True
+            accepts_archive_until = False
         if accepts_cancel_event:
             collect_kwargs["cancel_event"] = cancel_event
+        if archive_until is not None and accepts_archive_until:
+            collect_kwargs["archive_until"] = archive_until
         return collect_kwargs
 
     async def _validate_task_pre_dispatch(
         self, task_id: int, channel: Channel, force: bool, full: bool
-    ) -> Channel | None:
+    ) -> tuple[Channel, dict[str, Any]] | None:
         """Run every pre-dispatch guard for a dequeued task.
 
-        Returns the channel to collect (refreshed from DB when applicable), or
-        ``None`` when the task must be skipped — in which case this method has
-        already marked the queue item done and cancelled/requeued as needed.
+        Returns the channel to collect (refreshed from DB when applicable)
+        together with the task row's stored payload — this is the read the
+        dispatch already makes of that row — or ``None`` when the task must be
+        skipped — in which case this method has already marked the queue item
+        done and cancelled/requeued as needed.
         Split out of ``_run_single_worker`` (#922).
         """
         task = await self._channels.get_collection_task(task_id)
@@ -756,7 +792,7 @@ class CollectionQueue:
             )
             self._queue.task_done()
             return None
-        return channel
+        return channel, dict(cast("dict[str, Any]", task.payload or {}))
 
     async def _handle_collection_completion(
         self, task_id: int, channel: Channel, count: int, *, cancel_event: asyncio.Event, force: bool,

@@ -461,10 +461,12 @@ class ChannelBundle(_ChannelOps, _CollectionTaskCreateOps, _CollectionTaskReadOp
         note: str | None = None,
         run_after: datetime | None = None,
         close_deferral: bool = False,
+        payload: dict[str, Any] | None = None,
     ) -> None:
         """Обновить статус задачи сбора и сопутствующие поля (счётчик, ошибка, заметка, run_after).
 
         ``close_deferral`` закрывает и то, что оставила открытой отложка: ``run_after`` и заметку (#2017).
+        ``payload`` заменяет нагрузку задачи (#2130: очередь хранит на ней метку первичного сбора).
         """
         await self.tasks.update_collection_task(
             task_id,
@@ -474,6 +476,7 @@ class ChannelBundle(_ChannelOps, _CollectionTaskCreateOps, _CollectionTaskReadOp
             note,
             run_after,
             close_deferral=close_deferral,
+            payload=payload,
         )
 
     async def reschedule_collection_task(
