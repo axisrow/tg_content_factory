@@ -29,6 +29,7 @@ from telethon_floodgate import (
 
 from tests.helpers import (
     AsyncIterMessages,
+    FakeCliTelethonClient,
     drain_loop,
     make_mock_message,
     make_mock_pool,
@@ -61,6 +62,9 @@ _TERMINAL = (
 )
 _SETTLE_SEC = 10.0
 _ACCOUNT = "+7000"
+# A full-length phone: its masked form in a note is the one the repo renders.
+_PAUSED_PHONE = "+70000000001"
+_PAUSED = "family: history, phone +70...0001"
 
 
 class _SilentAfterStream:
@@ -89,14 +93,15 @@ def _five_then_silence(min_id: int) -> _SilentAfterStream:
 
 
 def _stalling_collector(
-    db: Database, answer: Callable[[int], AsyncIterator], *, blocked: bool = False
+    db: Database, answer: Callable[[int], AsyncIterator], *, blocked: bool = False, account: str = _ACCOUNT
 ) -> tuple[Collector, MagicMock, list[int]]:
     """A real Collector over a client whose stream answers by ``min_id``.
 
     ``answer(min_id)`` is the stream one request reads. Returns the collector,
     its pool and the ``min_id`` of every stream request — the record of where
     each pass started. ``blocked`` opens the pool's history breaker for the
-    account first (#2004), so an idle reads as a blocked read.
+    account first (#2004), so an idle reads as a blocked read. ``account`` is
+    the phone the pool hands out.
     """
     requests: list[int] = []
 
@@ -110,19 +115,48 @@ def _stalling_collector(
     client = AsyncMock()
     client.get_entity = AsyncMock(return_value=SimpleNamespace())
     client.iter_messages = MagicMock(side_effect=_iter_messages)
-    pool = make_mock_pool(get_available_client=AsyncMock(return_value=(client, _ACCOUNT)))
-    pool.clients = {_ACCOUNT: client}
+    pool = make_mock_pool(get_available_client=AsyncMock(return_value=(client, account)))
+    pool.clients = {account: client}
     pool.disconnect_all = AsyncMock()
     if blocked:
         breaker = FloodCircuitBreaker()
         for _ in range(3):
-            breaker.record_flood("rpc:GetHistoryRequest", _ACCOUNT)
+            breaker.record_flood("rpc:GetHistoryRequest", account)
         pool._rate_limit_gate = TelegramRateLimitGate()
         pool._flood_breaker = breaker
     collector = Collector(
         pool, db, SchedulerConfig(delay_between_requests_sec=0, collection_stream_timeout_sec=0.05)
     )
     return collector, pool, requests
+
+
+def _refusing_collector(db: Database, phone: str, until: datetime) -> tuple[Collector, MagicMock]:
+    """A real Collector over a pool whose pick refuses its only account.
+
+    The refusal is the pick's own verdict (#1847): the account is blocked by
+    ``family: history`` until ``until`` — what the pool answers when the one
+    account's history reads are paused.
+    """
+    pool = make_mock_pool(get_available_client=AsyncMock(return_value=None))
+    pool.clients = {phone: AsyncMock()}
+    pool.disconnect_all = AsyncMock()
+    pool.get_stats_availability = AsyncMock(
+        return_value=SimpleNamespace(
+            state="all_flooded",
+            retry_after_sec=int((until - datetime.now(timezone.utc)).total_seconds()),
+            next_available_at_utc=until,
+            accounts=((phone, until, "family: history"),),
+        )
+    )
+    return Collector(pool, db, SchedulerConfig(delay_between_requests_sec=0)), pool
+
+
+async def _pause_history(db: Database, phone: str = _PAUSED_PHONE, *, minutes: int = 10) -> datetime:
+    """Telegram flood-waited the phone's history reads: the pool keeps that as a
+    family row (#1832), and every later history read of the phone waits for it."""
+    until = datetime.now(timezone.utc) + timedelta(minutes=minutes)
+    await db.repos.accounts.set_family_flood(phone, "history", until)
+    return until
 
 
 async def _seed_channel(db: Database, channel_id: int) -> Channel:
@@ -675,6 +709,76 @@ async def test_a_pass_the_worker_died_inside_is_counted_once(tmp_path):
         await db.close()
 
 
+# === a blocked read names its guard: the stored family pause (#2004) ===
+
+
+@pytest.mark.anyio
+async def test_stream_idle_under_a_stored_pause_names_the_pause(tmp_path):
+    """A read Telegram flood-waited is a family row in the store — neither a
+    gate window nor a breaker entry. An idle under it names the pause, the
+    account and when it opens on the task, and the retry waits for that
+    window (#2004). One account: nothing rotates the channel elsewhere."""
+    db = Database(str(tmp_path / "queue.db"))
+    await db.initialize()
+    queue: CollectionQueue | None = None
+    try:
+        stored = await _seed_channel(db, -100221)
+        until = await _pause_history(db)
+        collector, pool, _requests = _stalling_collector(db, _five_then_silence, account=_PAUSED_PHONE)
+        pool._db = db  # the collector asks the pool's store what holds the read
+        queue = CollectionQueue(collector, db)
+        task_id = await queue.enqueue(stored, force=True)
+        assert task_id is not None
+
+        task = await _wait_task(db, task_id, settled=True)
+
+        assert task.status == CollectionTaskStatus.PENDING
+        assert task.run_after is not None
+        assert task.run_after >= until + timedelta(seconds=GATE_RATE_LIMIT_RETRY_BUFFER_SEC - 1)
+        note = task.note or ""
+        assert "сохранено 5 сообщ." in note
+        assert "чтение было заблокировано: blocked by gate: flood wait on history, phone +70...0001" in note
+        assert f"window opens ~{until.isoformat()}" in note
+        assert _PAUSED_PHONE not in note
+    finally:
+        if queue is not None:
+            await queue.shutdown()
+        await db.close()
+
+
+@pytest.mark.anyio
+async def test_all_accounts_deferral_names_what_blocks_each_account(real_pool_harness_factory, db):
+    """One account, its history reads paused: the pick refuses it, and the
+    deferral on the task names the pause and the account — the pick's own
+    verdict (#1847), not only the window (#2004)."""
+    harness = real_pool_harness_factory()
+    harness.queue_cli_client(phone=_PAUSED_PHONE, client=FakeCliTelethonClient())
+    await harness.add_account(_PAUSED_PHONE, session_string="s1", is_primary=True)
+    await harness.initialize_connected_accounts()
+    until = await _pause_history(db)
+    collector = Collector(harness.pool, db, SchedulerConfig(delay_between_requests_sec=0))
+    queue: CollectionQueue | None = None
+    try:
+        stored = await _seed_channel(db, -100222)
+        queue = CollectionQueue(collector, db)
+        task_id = await queue.enqueue(stored, force=True)
+        assert task_id is not None
+
+        task = await _wait_task(db, task_id, settled=True)
+
+        assert task.status == CollectionTaskStatus.PENDING
+        assert task.run_after is not None
+        assert task.run_after >= until
+        note = task.note or ""
+        assert "все аккаунты во Flood Wait" in note
+        assert _PAUSED in note
+        assert f"window opens ~{until.isoformat()}" in note
+        assert _PAUSED_PHONE not in note
+    finally:
+        if queue is not None:
+            await queue.shutdown()
+
+
 # === channel collection in-process: the same truth without a daemon ===
 
 
@@ -796,6 +900,116 @@ def test_channel_collect_full_that_read_nothing_is_rerun_as_it_was(channel_cli, 
     assert "0 message(s) saved by this pass" in err
     assert "rerun the command (a --full run reads from the top)" in err
     assert "without --full" not in err
+
+
+# === a blocked read names its guard, in the same process too (#2004) ===
+
+
+def test_channel_collect_in_process_names_the_pause_that_blocked_the_read(channel_cli, capsys):
+    """The form of the 30.11 reopen, without a daemon: the idle timeout cuts a
+    read under a stored history pause. The stderr line and the task row name
+    the pause, the account and when it opens — a bare "stream idle" is never
+    the only symptom of a blocked account."""
+    db = channel_cli
+    pk = asyncio.run(db.add_channel(Channel(channel_id=5014, title="Paused")))
+    collector, pool, requests = _stalling_collector(
+        db, lambda min_id: _SilentAfterStream([]), account=_PAUSED_PHONE
+    )
+    pool._db = db  # the collector asks the pool's store what holds the read
+    until = asyncio.run(_pause_history(db))
+    patch_pool, patch_collector = _no_daemon_patches("tg_agent.cli.commands.channel", collector, pool)
+
+    with patch_pool, patch_collector:
+        from tg_agent.cli.commands.channel import run
+
+        with pytest.raises(typer.Exit) as excinfo:
+            run(ns(config="config.yaml", channel_action="collect", identifier=str(pk), full=False, wait=False))
+        assert excinfo.value.exit_code == 1
+
+    assert requests == [0]
+    err = capsys.readouterr().err
+    assert "was not read to the end" in err
+    assert "the read was blocked: blocked by gate: flood wait on history, phone +70...0001" in err
+    assert f"window opens ~{until.isoformat()}" in err
+    assert _PAUSED_PHONE not in err
+    _ensure_db_open(db)
+    tasks = asyncio.run(db.get_collection_tasks(limit=1))
+    assert tasks[0].status == CollectionTaskStatus.FAILED
+    error = tasks[0].error or ""
+    assert "the read was blocked: blocked by gate: flood wait on history, phone +70...0001" in error
+    assert f"window opens ~{until.isoformat()}" in error
+
+
+def test_collect_channel_id_in_process_names_the_pause_that_blocked_the_read(collect_cli, capsys):
+    """`collect --channel-id` without a daemon says the same on stderr."""
+    db = collect_cli
+    asyncio.run(db.add_channel(Channel(channel_id=5015, title="Paused Too")))
+    asyncio.run(db.update_channel_last_id(5015, 10))
+    collector, pool, requests = _stalling_collector(
+        db, lambda min_id: _SilentAfterStream([]), account=_PAUSED_PHONE
+    )
+    pool._db = db
+    until = asyncio.run(_pause_history(db))
+    patch_pool, patch_collector = _no_daemon_patches("tg_agent.cli.commands.collect", collector, pool)
+
+    with patch_pool, patch_collector:
+        from tg_agent.cli.commands.collect import collect_impl
+
+        with pytest.raises(typer.Exit) as excinfo:
+            asyncio.run(collect_impl("config.yaml", channel_id=5015, full=False))
+        assert excinfo.value.exit_code == 1
+
+    assert requests == [10]
+    err = capsys.readouterr().err
+    assert "was not read to the end" in err
+    assert "the read was blocked: blocked by gate: flood wait on history, phone +70...0001" in err
+    assert f"window opens ~{until.isoformat()}" in err
+
+
+def test_channel_collect_in_process_deferral_names_the_pause(channel_cli, capsys):
+    """Without a daemon the pick's refusal defers the task in this process: the
+    task row and the line name the pause and the account, not only the window."""
+    db = channel_cli
+    pk = asyncio.run(db.add_channel(Channel(channel_id=5016, title="Paused Pick")))
+    until = datetime.now(timezone.utc) + timedelta(minutes=10)
+    collector, pool = _refusing_collector(db, _PAUSED_PHONE, until)
+    patch_pool, patch_collector = _no_daemon_patches("tg_agent.cli.commands.channel", collector, pool)
+
+    with patch_pool, patch_collector:
+        from tg_agent.cli.commands.channel import run
+
+        run(ns(config="config.yaml", channel_action="collect", identifier=str(pk), full=False, wait=False))
+
+    out = capsys.readouterr().out
+    assert "Collection deferred" in out
+    assert _PAUSED in out
+    _ensure_db_open(db)
+    tasks = asyncio.run(db.get_collection_tasks(limit=1))
+    assert tasks[0].status == CollectionTaskStatus.PENDING
+    note = tasks[0].note or ""
+    assert "все аккаунты в Flood Wait" in note
+    assert _PAUSED in note
+    assert f"window opens ~{until.isoformat()}" in note
+    assert _PAUSED_PHONE not in note + out
+
+
+def test_collect_channel_id_in_process_deferral_names_the_pause(collect_cli, capsys):
+    """`collect --channel-id` without a daemon prints the same on stdout."""
+    db = collect_cli
+    asyncio.run(db.add_channel(Channel(channel_id=5017, title="Paused Pick Too")))
+    until = datetime.now(timezone.utc) + timedelta(minutes=10)
+    collector, pool = _refusing_collector(db, _PAUSED_PHONE, until)
+    patch_pool, patch_collector = _no_daemon_patches("tg_agent.cli.commands.collect", collector, pool)
+
+    with patch_pool, patch_collector:
+        from tg_agent.cli.commands.collect import collect_impl
+
+        asyncio.run(collect_impl("config.yaml", channel_id=5017, full=False))
+
+    out = capsys.readouterr().out
+    assert "All accounts are flood-waited" in out
+    assert _PAUSED in out
+    assert _PAUSED_PHONE not in out
 
 
 # === stats over all channels: a refusal of the project's own budget (#2062) ===
