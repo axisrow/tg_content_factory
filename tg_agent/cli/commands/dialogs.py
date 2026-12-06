@@ -38,7 +38,7 @@ from tg_agent.services.telegram_actions import (
     TelegramActionService,
 )
 from tg_agent.services.telegram_command_service import TelegramCommandService
-from tg_agent.telegram.dm_archive import backfill_account
+from tg_agent.telegram.dm_archive import NotPersonalDialogError, backfill_account
 from tg_agent.telegram.pool_dialogs import ForumTopicsError
 from tg_agent.telegram.reactions import (
     SUPPORTED_REACTION_EMOJIS_DISPLAY,
@@ -852,7 +852,12 @@ async def _dialogs_archive_history(args, db, pool) -> None:
             cli_error(
                 f"Invalid --chat-id: {args.chat_id!r} — expected a numeric Telegram chat id."
             )
-    stats = await backfill_account(pool, db, phone, chat_ids=chat_ids)
+    try:
+        stats = await backfill_account(pool, db, phone, chat_ids=chat_ids)
+    except NotPersonalDialogError as exc:
+        # Неверный запрос, а не прерванный прогон: повтор ничего не дочитает,
+        # поэтому без сводки и совета повтора — как у не-числового id (#2162).
+        cli_error(f"Invalid --chat-id: {error_text(exc)}; the option takes a user ID.")
     incoming, outgoing = await db.repos.dm_messages.count_by_direction(phone)
     # Недочитанный диалог или остановленный прогон оставляют архив неполным:
     # сводка говорит это прямо, причины уходят в stderr, код выхода — 1 (#2058).
@@ -1899,7 +1904,10 @@ def dialogs_archive_history(
     the summary says `incomplete`; each reason is one line on stderr — one per
     dialog not read to its end, one for a run the snapshot or the history gate
     stopped — and a refusal or a pause names its retry deadline. The saved
-    archive and cursors stay (#2058).
+    archive and cursors stay (#2058). `--chat-id` takes the user ID of a personal
+    dialog of the account: a group or a channel it is in, or an id absent from
+    its dialog list, is an invalid request — nothing is read, the reason is one
+    line on stderr, exit 1 (#2162).
     """
     _run_dialogs(ctx, "archive-history", phone=phone, chat_id=chat_id)
 

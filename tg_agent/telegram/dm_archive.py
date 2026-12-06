@@ -60,6 +60,15 @@ _GATE_HISTORY_CATEGORY = "history"
 _GATE_WAIT_ATTEMPTS = 2
 
 
+class NotPersonalDialogError(ValueError):
+    """Запрошенный id — не личный диалог аккаунта (#2162).
+
+    Группа или канал, в которых аккаунт состоит, либо id, которого нет в его
+    списке диалогов. Это неверный запрос, а не прерванный прогон: повтор команды
+    прочтёт то же самое, поэтому исключение, а не строка `failed` с `incomplete`.
+    """
+
+
 def _reason(exc: BaseException) -> str:
     """Одна строка причины чтения, которого не было.
 
@@ -94,6 +103,28 @@ async def _acquire_history_slot(pool: Any, phone: str) -> float:
     return max(retry_after, 0.0)
 
 
+def _refuse_not_personal(snapshot: list[dict[str, Any]], phone: str, chat_ids: set[int] | None) -> None:
+    """`chat_ids` называет только личные диалоги аккаунта (#2162).
+
+    Иначе сужение оставляло прогон пустым — «dialogs=0, errors=0», код 0 — и
+    запрошенный диалог не читался. Проверка идёт по свежему снимку, до первого
+    чтения: один неверный id делает неверным весь запрос.
+    """
+    if not chat_ids:
+        return
+    listed = {int(dialog["channel_id"]): dialog.get("channel_type") for dialog in snapshot}
+    for requested in sorted(chat_ids):
+        channel_type = listed.get(requested)
+        if channel_type in _BACKFILL_DM_TYPES:
+            continue
+        where = (
+            f"it is in the account's dialog list as a {channel_type}"
+            if channel_type
+            else "the id is not in the account's dialog list (a typo, another account's dialog or a deleted dialog)"
+        )
+        raise NotPersonalDialogError(f"{requested} — not a personal dialog of {phone}: {where}")
+
+
 async def backfill_account(
     pool: Any,
     db: Any,
@@ -108,7 +139,10 @@ async def backfill_account(
     `get_dialogs_for_phone(include_dm=True, mode="full", refresh=True)` —
     тот же движок, что у `dialogs refresh`: гейт на каждую страницу,
     дозагрузка с курсора, полный снапшот; проход заодно прогревает
-    entity-кэш сессии. `chat_ids` сужает прогон до конкретных диалогов.
+    entity-кэш сессии. `chat_ids` сужает прогон до конкретных диалогов —
+    только личных: id, которого нет в свежем снимке, либо группа или канал из
+    него, — неверный запрос, и прогон падает `NotPersonalDialogError` до
+    первого чтения (#2162).
     Прогресс печатается по диалогам (CLI-путь синхронный и долгий).
 
     Возвращает счётчики прогона. Недочитанность (#2058) — не лог, а строки
@@ -151,6 +185,7 @@ async def backfill_account(
         _fail(f"dm_archive: {phone}: the fresh dialog snapshot is partial: no history was read")
         return stats
 
+    _refuse_not_personal(snapshot, phone, chat_ids)
     dialogs = [
         dialog
         for dialog in snapshot
