@@ -72,21 +72,24 @@ def _reason(exc: BaseException) -> str:
     return unknown_tl_type_note(exc) or error_text(exc)
 
 
-async def _acquire_history_slot(pool: Any, phone: str) -> bool:
-    """Слот гейта `history`: ждать, а не отказывать (#1417); False — насыщен.
+async def _acquire_history_slot(pool: Any, phone: str) -> float:
+    """Слот гейта `history`: ждать, а не отказывать (#1417).
 
     Тот же паттерн, что у догона (`DmCatchupService._acquire_history_slot`).
+    0.0 — слот взят; иначе — сколько секунд гейт просил подождать на последней
+    пробе: насыщенный гейт останавливает прогон, и это срок его повтора (#2058).
     """
     gate = getattr(pool, "_rate_limit_gate", None)
     if not isinstance(gate, TelegramRateLimitGate):
-        return True  # фейки/незабинженный пул — гейтинг no-op, как в backends
-    for _ in range(_GATE_WAIT_ATTEMPTS):
-        retry_after = gate.try_acquire(phone, _GATE_HISTORY_CATEGORY)
+        return 0.0  # фейки/незабинженный пул — гейтинг no-op, как в backends
+    retry_after = gate.try_acquire(phone, _GATE_HISTORY_CATEGORY)
+    for _ in range(_GATE_WAIT_ATTEMPTS - 1):
         if retry_after <= 0:
-            return True
+            return 0.0
         logger.info("dm_archive: history-гейт %s на %.1fs; жду", phone, retry_after)
         await asyncio.sleep(retry_after)
-    return False
+        retry_after = gate.try_acquire(phone, _GATE_HISTORY_CATEGORY)
+    return max(retry_after, 0.0)
 
 
 async def backfill_account(
@@ -162,12 +165,14 @@ async def backfill_account(
         pages = 0
         archived_before = stats["archived"]
         while True:
-            if not await _acquire_history_slot(pool, phone):
+            wait_sec = await _acquire_history_slot(pool, phone)
+            if wait_sec:
                 # Гейт аккаунта насыщен: диалог остаётся на повторный прогон —
-                # курсор не двигался, возобновление вернётся ровно сюда.
+                # курсор не двигался, возобновление вернётся ровно сюда. Срок —
+                # последняя проба гейта: этот отказ идёт без исключения (#2058).
                 _fail(
                     f"dm_archive: {phone} chat {chat_id} ({name}): the history gate is saturated — "
-                    "stopped here, this and the later dialogs were not read"
+                    f"stopped here, this and the later dialogs were not read; retry in {int(wait_sec)}s"
                 )
                 return stats
             try:

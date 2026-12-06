@@ -859,9 +859,11 @@ async def _dialogs_archive_history(args, db, pool) -> None:
     if incomplete:
         print(
             "ПРОГОН НЕ ЗАВЕРШЁН: архив неполный, причины — в stderr. "
-            "Запуни команду ещё раз — бэкфилл продолжится с курсоров архива."
+            "Запусти команду ещё раз — бэкфилл продолжится с курсоров архива."
         )
-        cli_error("\n".join(stats.get("failed", [])) or "Archive incomplete: rerun the command.")
+        # `incomplete` ставит только `_fail` бэкфилла — и всегда вслед за строкой
+        # причины, так что строка здесь есть.
+        cli_error("\n".join(stats["failed"]))
 
 
 async def _dialogs_export_history(args, db, pool) -> None:
@@ -1887,8 +1889,10 @@ def dialogs_archive_history(
     Resumable: every run continues from where the previous one stopped reading,
     per chat. Next to a running daemon it reads on the daemon's connection
     (#1868). Exits 1 when a dialog was not read to its end or the run stopped:
-    the summary says `incomplete`, each reason and its retry deadline is one
-    line on stderr; the saved archive and cursors stay (#2058).
+    the summary says `incomplete`; each reason is one line on stderr — one per
+    dialog not read to its end, one for a run the snapshot or the history gate
+    stopped — and a refusal or a pause names its retry deadline. The saved
+    archive and cursors stay (#2058).
     """
     _run_dialogs(ctx, "archive-history", phone=phone, chat_id=chat_id)
 
