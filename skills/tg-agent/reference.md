@@ -173,6 +173,9 @@ filter analyze | apply | reset | precheck | suspects | toggle | flag | purge | p
   regular pass.
   A pass an exception ends — a dropped connection, a refused page — checked
   the posts it saved against the notification rules before it failed (#2159).
+  That check is a best effort (#2172): when it fails itself, the pass ends as
+  it would have — a regular pass is `completed` — the reason is in the worker
+  log, and the matches wait for the 24-hour rescan.
   A `--full` task a flood wait or the gate cuts short still reads from the top
   (#2055), so its last pass counts for the whole task. A task whose worker died
   inside a pass starts its count over at the next start.
