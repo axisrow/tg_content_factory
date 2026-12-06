@@ -468,20 +468,22 @@ def test_cli_dialogs_send_reply_to_and_comment_to_are_refused(cli_db, capsys):
 
 
 def test_cli_dialogs_archive_history_runs_backfill(cli_db, capsys):
-    """#1453: `dialogs archive-history` зовёт бэкфилл и печатает итог+разбивку."""
+    """#1453: `dialogs archive-history` зовёт бэкфилл и печатает итог+разбивку.
+    Дочитанный архив — код 0 (команда возвращается без `typer.Exit`)."""
     pool = _mock_pool()
     with (
         patch(
             "tg_agent.cli.commands.dialogs.backfill_account",
             new_callable=AsyncMock,
-            return_value={"dialogs": 2, "archived": 5, "errors": 1},
+            return_value={"dialogs": 2, "archived": 5, "errors": 0},
         ) as fake_backfill,
     ):
         _run(_ns(dialogs_action="archive-history", phone="+1234567890", chat_id=None), pool, cli_db)
 
     out = capsys.readouterr().out
     assert "archived_now=5" in out
-    assert "errors=1" in out
+    assert "errors=0" in out
+    assert "incomplete" not in out
     assert "incoming=0" in out  # пустой cli_db — счётчики из архива
     assert fake_backfill.await_args.args[2] == "+1234567890"
     assert fake_backfill.await_args.kwargs["chat_ids"] is None
@@ -587,7 +589,8 @@ def test_cli_dialogs_export_history_rejects_bad_offset_date(tmp_path, cli_db, ca
 
 
 def test_cli_dialogs_archive_history_incomplete_gate(cli_db, capsys):
-    """Насыщенный гейт помечает прогон незавершённым — CLI не печатает «готово» молча."""
+    """Насыщенный гейт помечает прогон незавершённым — CLI не печатает «готово»
+    молча и не отвечает успехом (#2058)."""
     pool = _mock_pool()
     with (
         patch(
@@ -596,11 +599,91 @@ def test_cli_dialogs_archive_history_incomplete_gate(cli_db, capsys):
             return_value={"dialogs": 2, "archived": 1, "errors": 0, "incomplete": True},
         ),
     ):
-        _run(_ns(dialogs_action="archive-history", phone="+1234567890", chat_id=None), pool, cli_db)
+        with pytest.raises(typer.Exit) as excinfo:
+            _run(_ns(dialogs_action="archive-history", phone="+1234567890", chat_id=None), pool, cli_db)
 
-    out = capsys.readouterr().out
-    assert "НЕ ЗАВЕРШЁН" in out
-    assert "продолжится с курсоров" in out
+    assert excinfo.value.exit_code == 1
+    captured = capsys.readouterr()
+    assert "errors=0 incomplete |" in captured.out
+    assert "НЕ ЗАВЕРШЁН" in captured.out
+    assert "продолжится с курсоров" in captured.out
+    # A stop that named no dialog still says something on stderr (#1968).
+    assert captured.err == "Archive incomplete: rerun the command.\n"
+
+
+def _archive_history_behind_the_cli(monkeypatch, *, paused: bool):
+    """The real backfill behind the CLI (#2058): one dialog of five messages,
+    read in pages of two. ``paused`` refuses the second page the way a `history`
+    pause does — at the dispatch guard, nothing sent, with a retry deadline.
+
+    Returns the CLI ``args``, the pool and the list of ``min_id`` of every read.
+    """
+    from telethon_floodgate import TelegramRpcDeferredError
+
+    from tests.test_dm_archive import (
+        _dialog,
+        _FakeMessage,
+        _FakePool,
+        _FakeRawClient,
+        _FakeSnapshot,
+        _stub_history_since,
+    )
+    from tg_agent.telegram import dm_archive
+
+    monkeypatch.setattr(dm_archive, "BACKFILL_PAGE_LIMIT", 2)
+    page = _stub_history_since({42: [_FakeMessage(n) for n in (1, 2, 3, 4, 5)]})
+    reads: list[int] = []
+
+    async def _read(cl, *, api_id, api_hash, peer, min_id=0, limit=500):
+        reads.append(min_id)
+        if paused and min_id == 2:
+            raise TelegramRpcDeferredError(
+                "+111", "history_since", 563.0, "GetHistoryRequest", budget="flood_backoff"
+            )
+        return await page(cl, api_id=api_id, api_hash=api_hash, peer=peer, min_id=min_id, limit=limit)
+
+    monkeypatch.setattr(dm_archive, "read_dialog_history_since", _read)
+    pool = _FakePool(_FakeRawClient(), _FakeSnapshot([_dialog(42)]))
+    args = _ns(dialogs_action="archive-history", phone="+111", chat_id=None)
+    return args, pool, reads
+
+
+def test_cli_dialogs_archive_history_a_refused_dialog_fails_the_command(cli_db, capsys, caplog, monkeypatch):
+    """#2058: a `history` pause stops a dialog after its first page. Exit 1 — the
+    reason and the retry deadline on stderr as one line, no traceback — and the
+    summary says the archive is incomplete."""
+    args, pool, reads = _archive_history_behind_the_cli(monkeypatch, paused=True)
+
+    with pytest.raises(typer.Exit) as excinfo:
+        _run(args, pool, cli_db)
+
+    assert excinfo.value.exit_code == 1
+    captured = capsys.readouterr()
+    assert captured.err == (
+        "dm_archive: +111 chat 42 (ЧАТ) was not read to the end: "
+        "local throttling by flood_backoff, rpc=GetHistoryRequest, not dispatched; "
+        "retry in 563s\n"
+    )
+    assert "archived_now=2 errors=1 incomplete | total incoming=2 outgoing=0" in captured.out
+    assert "НЕ ЗАВЕРШЁН" in captured.out
+    assert "продолжится с курсоров" in captured.out
+    assert "Traceback" not in captured.err + caplog.text
+    assert reads == [0, 2]  # the first page stored, the second one refused
+
+
+def test_cli_dialogs_archive_history_a_complete_run_exits_zero(cli_db, capsys, monkeypatch):
+    """#2058: every dialog read to its end is exit 0 — the command returns, the
+    summary carries no `incomplete`, nothing goes to stderr."""
+    args, pool, reads = _archive_history_behind_the_cli(monkeypatch, paused=False)
+
+    _run(args, pool, cli_db)
+
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert "archived_now=5 errors=0 | total incoming=5 outgoing=0" in captured.out
+    assert "incomplete" not in captured.out
+    assert "НЕ ЗАВЕРШЁН" not in captured.out
+    assert reads == [0, 2, 4]
 
 
 # ---------------------------------------------------------------------------

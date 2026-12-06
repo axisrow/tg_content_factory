@@ -21,6 +21,7 @@ from telethon_floodgate import (
     HandledFloodWaitError,
     TelegramRateLimitedError,
     TelegramRateLimitGate,
+    TelegramRpcDeferredError,
 )
 
 from tg_agent.models import DmMessage
@@ -39,6 +40,14 @@ def _flood_info(seconds: int) -> FloodWaitInfo:
         wait_seconds=seconds,
         next_available_at_utc=_utc(seconds=seconds),
         detail="тестовый флуд",
+    )
+
+
+def _history_paused() -> TelegramRpcDeferredError:
+    """The refusal a `history` family pause earns at the dispatch guard: nothing
+    was sent, the retry deadline is the pause (#2058 live triage)."""
+    return TelegramRpcDeferredError(
+        "+111", "history_since", 563.0, "GetHistoryRequest", budget="flood_backoff"
     )
 
 
@@ -98,6 +107,9 @@ class _FakePool:
         if self.snapshot_error is not None:
             raise self.snapshot_error
         return self.snapshot
+
+    async def disconnect_all(self) -> None:
+        return None
 
 
 class _FakeMessage:
@@ -317,11 +329,16 @@ async def test_backfill_flood_skips_dialog_continues(tmp_path, monkeypatch):
 
         assert stats["errors"] == 1
         assert stats["archived"] == 1
+        # The wait is the dialog's reason to show (#2058), deadline included.
+        assert stats["incomplete"] is True
+        assert len(stats["failed"]) == 1
+        assert "chat 42 (ЧАТ)" in stats["failed"][0]
+        assert "Telegram FloodWait; retry in 50000s" in stats["failed"][0]
     finally:
         await db.close()
 
 
-async def test_backfill_tl_type_error_skips_dialog_continues(tmp_path, monkeypatch):
+async def test_backfill_tl_type_error_skips_dialog_continues(tmp_path, monkeypatch, caplog):
     """TypeNotFoundError (TL-схема новее telethon — инцидент 07.10.26) на одном
     диалоге — пропуск диалога и счётчик ошибок, не падение всего бэкфилла
     (зеркало flood-теста: тот же класс, узкие except его не ловили).
@@ -345,6 +362,112 @@ async def test_backfill_tl_type_error_skips_dialog_continues(tmp_path, monkeypat
 
         assert stats["errors"] == 1
         assert stats["archived"] == 1  # диалог 43 дожил
+        assert stats["incomplete"] is True
+        # The constructor id is the reason, a line — not a traceback (#2058).
+        assert len(stats["failed"]) == 1
+        assert "chat 42 (ЧАТ)" in stats["failed"][0]
+        assert "constructor 0x01e4d6b4" in stats["failed"][0]
+        assert "Traceback" not in caplog.text
+    finally:
+        await db.close()
+
+
+async def test_backfill_a_local_refusal_names_its_deadline_without_a_traceback(tmp_path, monkeypatch, caplog):
+    """#2058: a `history` pause refuses the read at the dispatch guard. The reason
+    is returned as one curated line — the RPC, the fact that nothing was sent and
+    the retry deadline — instead of a traceback in the log."""
+    db = await _make_db(tmp_path)
+    try:
+        client = _FakeRawClient()
+        downstream = _stub_history_since({43: [_FakeMessage(20)]})
+
+        async def _paused_then_ok(cl, *, api_id, api_hash, peer, min_id=0, limit=500):
+            if peer == 42:
+                raise _history_paused()
+            return await downstream(
+                cl, api_id=api_id, api_hash=api_hash, peer=peer, min_id=min_id, limit=limit
+            )
+
+        monkeypatch.setattr(dm_archive, "read_dialog_history_since", _paused_then_ok)
+        pool = _FakePool(client, _FakeSnapshot([_dialog(42), _dialog(43)]))
+
+        stats = await backfill_account(pool, db, "+111", progress=False)
+
+        assert stats["errors"] == 1
+        assert stats["archived"] == 1  # диалог 43 дожил
+        assert stats["incomplete"] is True
+        assert stats["failed"] == [
+            "dm_archive: +111 chat 42 (ЧАТ) was not read to the end: "
+            "local throttling by flood_backoff, rpc=GetHistoryRequest, not dispatched; "
+            "retry in 563s"
+        ]
+        assert await db.repos.dm_messages.backfill_cursor("+111", 42) == 0  # nothing read, nothing skipped
+        assert "Traceback" not in caplog.text
+    finally:
+        await db.close()
+
+
+async def test_backfill_a_refusal_mid_dialog_keeps_the_cursor_at_what_was_stored(tmp_path, monkeypatch):
+    """#2058: a pause that stops a dialog after its first page is resumable, not a
+    loss. The cursor stays at the top of what was stored; the next run reads on
+    from it and ends complete."""
+    db = await _make_db(tmp_path)
+    try:
+        monkeypatch.setattr(dm_archive, "BACKFILL_PAGE_LIMIT", 2)
+        client = _FakeRawClient()
+        page = _stub_history_since({42: [_FakeMessage(n) for n in (1, 2, 3, 4, 5)]})
+        paused = True
+        reads: list[int] = []
+
+        async def _read(cl, *, api_id, api_hash, peer, min_id=0, limit=500):
+            reads.append(min_id)
+            if paused and min_id == 2:
+                raise _history_paused()
+            return await page(cl, api_id=api_id, api_hash=api_hash, peer=peer, min_id=min_id, limit=limit)
+
+        monkeypatch.setattr(dm_archive, "read_dialog_history_since", _read)
+        pool = _FakePool(client, _FakeSnapshot([_dialog(42)]))
+
+        stopped = await backfill_account(pool, db, "+111", progress=False)
+
+        assert stopped["incomplete"] is True
+        assert await db.repos.dm_messages.backfill_cursor("+111", 42) == 2  # the top of the stored page
+        assert await db.repos.dm_messages.count("+111") == 2
+
+        paused = False
+        resumed = await backfill_account(pool, db, "+111", progress=False)
+
+        # The stopped run asked for 0, then 2; the next one asks for 2 again —
+        # the saved cursor, not a place past the unread page — and goes on.
+        assert reads == [0, 2, 2, 4]
+        assert resumed["errors"] == 0
+        assert "incomplete" not in resumed
+        assert await db.repos.dm_messages.count("+111") == 5
+    finally:
+        await db.close()
+
+
+async def test_backfill_progress_line_counts_the_dialogs_own_new_messages(tmp_path, monkeypatch, capsys):
+    """#2058: the dialog line counted the whole run under the name «всего в архиве»
+    — next to a refused dialog it read «всего в архиве 0» above «total incoming=15
+    outgoing=5». It counts what this run added in this dialog; the lines sum to
+    the summary's archived_now."""
+    db = await _make_db(tmp_path)
+    try:
+        client = _FakeRawClient()
+        stub = _stub_history_since({
+            42: [_FakeMessage(10), _FakeMessage(11)],
+            43: [_FakeMessage(20), _FakeMessage(21), _FakeMessage(22)],
+        })
+        monkeypatch.setattr(dm_archive, "read_dialog_history_since", stub)
+        pool = _FakePool(client, _FakeSnapshot([_dialog(42), _dialog(43)]))
+
+        await backfill_account(pool, db, "+111")
+
+        out = capsys.readouterr().out
+        assert "chat 42 (ЧАТ): страниц 1, новых сообщений 2" in out
+        assert "chat 43 (ЧАТ): страниц 1, новых сообщений 3" in out
+        assert "всего в архиве" not in out
     finally:
         await db.close()
 
@@ -378,6 +501,8 @@ async def test_backfill_gate_saturation_stops_before_reading(tmp_path, monkeypat
         assert stats["incomplete"] is True  # CLI не напечатает «готово»
         assert gate.calls == 2  # выждал ожидание, второй отказ — стоп
         assert client.history_calls == []
+        assert len(stats["failed"]) == 1
+        assert "chat 42 (ЧАТ)" in stats["failed"][0]
     finally:
         await db.close()
 
@@ -406,9 +531,9 @@ async def test_backfill_snapshot_failure_stops_before_reading(tmp_path, monkeypa
     """
     db = await _make_db(tmp_path)
     try:
-        for error in (
-            HandledFloodWaitError(_flood_info(seconds=50000)),
-            TelegramRateLimitedError("+111", "dialogs_page", 5.0),
+        for error, reason in (
+            (HandledFloodWaitError(_flood_info(seconds=50000)), "Telegram FloodWait; retry in 50000s"),
+            (TelegramRateLimitedError("+111", "dialogs_page", 5.0), "refused by the local flood guard; retry in 5s"),
         ):
             client = _FakeRawClient()
             monkeypatch.setattr(
@@ -418,7 +543,14 @@ async def test_backfill_snapshot_failure_stops_before_reading(tmp_path, monkeypa
 
             stats = await backfill_account(pool, db, "+111", progress=False)
 
-            assert stats == {"dialogs": 0, "archived": 0, "errors": 0, "incomplete": True}
+            # A limit on the snapshot is the first case of #2058: the run said
+            # "not finished" and still answered success. The reason is returned.
+            assert stats["incomplete"] is True
+            assert (stats["dialogs"], stats["archived"], stats["errors"]) == (0, 0, 0)
+            assert len(stats["failed"]) == 1
+            assert stats["failed"][0].startswith(
+                f"dm_archive: +111: the fresh dialog snapshot was not taken: {reason}"
+            )
             assert client.history_calls == []
             assert await db.repos.dm_messages.count("+111") == 0
     finally:
@@ -440,7 +572,10 @@ async def test_backfill_snapshot_tl_type_error_stops_before_reading(tmp_path, mo
 
         stats = await backfill_account(pool, db, "+111", progress=False)
 
-        assert stats == {"dialogs": 0, "archived": 0, "errors": 0, "incomplete": True}
+        assert stats == {"dialogs": 0, "archived": 0, "errors": 0, "incomplete": True, "failed": [
+            "dm_archive: +111: the fresh dialog snapshot was not taken: "
+            "unknown Telegram TL type, waiting for Telethon update (constructor 0x01e4d6b4)"
+        ]}
         assert client.history_calls == []
     finally:
         await db.close()
@@ -458,7 +593,9 @@ async def test_backfill_partial_snapshot_stops_before_reading(tmp_path, monkeypa
 
         stats = await backfill_account(pool, db, "+111", progress=False)
 
-        assert stats == {"dialogs": 0, "archived": 0, "errors": 0, "incomplete": True}
+        assert stats == {"dialogs": 0, "archived": 0, "errors": 0, "incomplete": True, "failed": [
+            "dm_archive: +111: the fresh dialog snapshot is partial: no history was read"
+        ]}
         assert client.history_calls == []
     finally:
         await db.close()
