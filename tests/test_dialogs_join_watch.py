@@ -601,6 +601,17 @@ async def test_a_rejoin_after_an_approved_request_is_a_join(db):
 
 
 @pytest.mark.anyio
+async def test_a_second_request_of_the_same_chat_is_a_join(db):
+    """A request declined and asked again is the account asking twice: both are counted."""
+    await _seed(db, CLUB, "requested", _ago(hours=5))
+    await _seed(db, CLUB, "requested", _ago(hours=2))
+
+    rows = await db.repos.join_log.joins_since(PHONE, since=_ago(hours=24))
+
+    assert [row["event"] for row in rows] == ["requested", "requested"]
+
+
+@pytest.mark.anyio
 async def test_the_pairs_of_given_states_are_listed_alone(db):
     """Only a pair whose account is in the chat, or was last seen in it, is a member's:
     a request that still waits and an account that is out are not."""
