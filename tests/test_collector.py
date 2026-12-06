@@ -1600,6 +1600,49 @@ async def test_collect_channel_flushes_a_busy_batch_once_more_before_reporting_i
 
 
 @pytest.mark.anyio
+async def test_collect_channel_reads_on_once_the_busy_batch_is_stored(db):
+    """A history longer than the refused batch: the leftover flush stores that
+    batch, and the pass reads the rest from the cursor it moved (#2160). It
+    does not return the first batch as if the history ended there."""
+    ch = Channel(channel_id=-100236, title="Busy Mid-Stream", last_collected_id=5)
+    await db.add_channel(ch)
+    messages = [_make_mock_message(i, text=f"msg {i}") for i in range(6, 12)]
+    requests: list[int] = []
+
+    def _iter_messages(_entity, *, min_id=None, **_kwargs):
+        if min_id is None:
+            return _AsyncIterEmpty()
+        requests.append(min_id)
+        return _AsyncIterMessages([message for message in messages if message.id > min_id])
+
+    mock_client = AsyncMock()
+    mock_client.get_entity = AsyncMock(return_value=SimpleNamespace())
+    mock_client.iter_messages = MagicMock(side_effect=_iter_messages)
+    pool = make_mock_pool(get_available_client=AsyncMock(return_value=(mock_client, "+7000")))
+    collector = Collector(pool, db, SchedulerConfig(delay_between_requests_sec=0))
+    real_insert = db.insert_messages_batch
+    insert_calls = {"n": 0}
+
+    async def _busy_once(batch):
+        insert_calls["n"] += 1
+        if insert_calls["n"] == 1:
+            raise DatabaseBusyError("Database is busy. Retry the request in a few seconds.")
+        return await real_insert(batch)
+
+    db.insert_messages_batch = _busy_once
+
+    with patch("tg_agent.telegram.collector_mixins.stream.MESSAGE_FLUSH_BATCH_SIZE", 2):
+        count = await collector._collect_channel(ch)
+
+    assert count == 6
+    assert requests == [5, 7]  # the second read starts where the stored batch ended
+    assert insert_calls["n"] == 4  # A refused, A stored by the leftover flush, then B and C
+    updated = await db.get_channel_by_channel_id(ch.channel_id)
+    assert updated is not None
+    assert updated.last_collected_id == 11
+
+
+@pytest.mark.anyio
 async def test_collect_channel_counts_a_stored_batch_once_when_its_progress_write_fails(db):
     """A stored batch whose progress write failed is not flushed a second time
     when the pass ends: that flush would count the batch twice (#2149)."""
