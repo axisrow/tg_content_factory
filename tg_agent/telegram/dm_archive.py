@@ -75,9 +75,11 @@ def _reason(exc: BaseException) -> str:
 async def _acquire_history_slot(pool: Any, phone: str) -> float:
     """Слот гейта `history`: ждать, а не отказывать (#1417).
 
-    Тот же паттерн, что у догона (`DmCatchupService._acquire_history_slot`).
+    Идея та же, что у догона (`DmCatchupService._acquire_history_slot`), но
+    возврат другой: у догона bool и сон после последнего отказа, здесь последняя
+    проба не отлёживается — прогон всё равно останавливается на ней (#2058).
     0.0 — слот взят; иначе — сколько секунд гейт просил подождать на последней
-    пробе: насыщенный гейт останавливает прогон, и это срок его повтора (#2058).
+    пробе: насыщенный гейт останавливает прогон, и это срок его повтора.
     """
     gate = getattr(pool, "_rate_limit_gate", None)
     if not isinstance(gate, TelegramRateLimitGate):
