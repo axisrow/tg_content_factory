@@ -98,6 +98,7 @@ def _unwritten(
     *,
     unsaved: int = 0,
     cursor: int | None = None,
+    read_again: int = 0,
 ) -> None:
     """Keep the first write a pass could not make as its reason (#2149).
 
@@ -111,6 +112,7 @@ def _unwritten(
             collected=state.total_before + state.collected_count,
             cursor=cursor,
             cause=exc,
+            read_again=read_again,
         )
 
 
@@ -913,7 +915,12 @@ class CollectionMixin:
                 state.channel_id,
                 update_err,
             )
-            _unwritten(state, "cursor", update_err, cursor=state.persisted_max_msg_id)
+            # What this round stored sits above a cursor that did not move:
+            # the next pass reads and counts it again (#2170).
+            _unwritten(
+                state, "cursor", update_err, cursor=state.persisted_max_msg_id,
+                read_again=state.collected_count,
+            )
         await self._release_collection_client(
             state.phone,
             session,

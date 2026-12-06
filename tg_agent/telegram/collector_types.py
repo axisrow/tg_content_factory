@@ -168,7 +168,10 @@ class CollectionPersistenceError(Exception):
     could not be written); these three are not kept. The object carries
     ``collected`` — how many this pass stored before the failed write — and
     ``cause``, the database error, or ``None`` when the insert only left the
-    messages missing: it logs its own error and answers 0.
+    messages missing: it logs its own error and answers 0. ``read_again`` is
+    how many of ``collected`` the next pass reads once more: what the round
+    stored above a cursor the failed write left where it was (the ``cursor``
+    stage alone; 0 elsewhere). That part is no base for the retry's count.
     """
 
     def __init__(
@@ -179,6 +182,7 @@ class CollectionPersistenceError(Exception):
         collected: int = 0,
         cursor: int | None = None,
         cause: BaseException | None = None,
+        read_again: int = 0,
     ) -> None:
         if stage == "messages":
             failed = f"{unsaved} message(s) read by this pass were not stored"
@@ -198,6 +202,7 @@ class CollectionPersistenceError(Exception):
         super().__init__(f"Write failed: {failed}{rest}")
         self.collected = collected
         self.cause = cause
+        self.read_again = read_again
 
 
 class NoActiveCollectionClientsError(RuntimeError):
