@@ -280,6 +280,20 @@ def _hold_at_deferral(monkeypatch, queue: CollectionQueue, db: Database) -> None
     monkeypatch.setattr(db.repos.tasks, "reschedule_collection_task", _pausing)
 
 
+def _busy_progress(monkeypatch, db: Database, *, left: int) -> None:
+    """Make the task's progress write answer ``DatabaseBusyError`` ``left`` times."""
+    real = db.repos.tasks.update_collection_task_progress
+    state = {"left": left}
+
+    async def _locked_progress(task_id: int, messages_collected: int) -> None:
+        if state["left"] > 0:
+            state["left"] -= 1
+            raise DatabaseBusyError("Database is busy. Retry the request in a few seconds.")
+        return await real(task_id, messages_collected)
+
+    monkeypatch.setattr(db.repos.tasks, "update_collection_task_progress", _locked_progress)
+
+
 @pytest.mark.anyio
 async def test_a_busy_database_is_waited_for_not_failed(tmp_path, monkeypatch):
     """A locked database is not a verdict: the task is deferred with a note and
@@ -556,6 +570,62 @@ async def test_a_cursor_that_did_not_move_drops_only_what_sits_above_it(tmp_path
         assert task.messages_collected == 6
         assert requests == [0, 4, 4]  # the retry started where the cursor sits
         assert await _stored_message_ids(db, -100470) == list(range(1, 7))
+    finally:
+        if queue is not None:
+            await queue.shutdown()
+        await db.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("first", ["progress", "messages"])
+async def test_a_stuck_cursor_drops_the_count_whatever_write_is_the_reason(tmp_path, monkeypatch, first):
+    """One busy database refuses two writes of one pass: the first refusal is
+    the pass's reason (#2149), the second is the cursor's.
+
+    With the task's progress or a message batch refused first, the reason
+    names that write — and the cursor stayed all the same. What the round
+    stored is read and counted again by the retry, so it is no base,
+    whichever write the reason names."""
+    monkeypatch.setattr(CollectionQueue, "RETRY_PASS_DELAY_SEC", 0.3)
+    last, stored_before_the_retry = (67, 67) if first == "progress" else (6, 2)
+    if first == "messages":
+        monkeypatch.setattr("tg_agent.telegram.collector_mixins.stream.MESSAGE_FLUSH_BATCH_SIZE", 2)
+    db = Database(str(tmp_path / "queue.db"))
+    await db.initialize()
+    queue: CollectionQueue | None = None
+    try:
+        stored = await _seed_channel(db, -100472)
+        collector, _pool, requests = _stalling_collector(
+            db, lambda min_id: AsyncIterMessages(_posts(min_id + 1, last))
+        )
+        if first == "progress":
+            _busy_progress(monkeypatch, db, left=1)
+            _busy_cursor(monkeypatch, db, moving_to=67)
+            reason = "the task's progress could not be written"
+        else:
+            # The second batch, then its leftover flush: the cursor sits past the first.
+            _busy_database(monkeypatch, db, left=2, after=1)
+            _busy_cursor(monkeypatch, db, moving_to=2)
+            reason = "2 message(s) read by this pass were not stored"
+        queue = CollectionQueue(collector, db)
+        _hold_at_deferral(monkeypatch, queue, db)
+        task_id = await queue.enqueue(stored, force=True)
+        assert task_id is not None
+
+        waiting = await _wait_task(db, task_id, settled=True)
+
+        assert waiting.status == CollectionTaskStatus.PENDING  # a busy write is waited for
+        assert reason in (waiting.note or "")
+        assert waiting.messages_collected == 0  # the cursor sits where the round began
+        assert await _stored_message_ids(db, -100472) == list(range(1, stored_before_the_retry + 1))
+
+        queue.resume()
+        task = await _wait_task(db, task_id, settled=False)
+
+        assert task.status == CollectionTaskStatus.COMPLETED
+        assert task.messages_collected == last
+        assert requests == [0, 0]  # the retry started where the pass did
+        assert await _stored_message_ids(db, -100472) == list(range(1, last + 1))
     finally:
         if queue is not None:
             await queue.shutdown()
