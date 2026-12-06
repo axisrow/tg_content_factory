@@ -754,7 +754,8 @@ class CollectionMixin:
         ``False`` ends the stream. With ``state.persistence_error`` set, a write
         failed and the pass reports it (#2149): the batch is not stored whole,
         or — the batch emptied — stored, only its progress not written. Without
-        one, the run is stopping under a paused runtime and returns as before.
+        one, the run is stopping under a paused runtime and returns as before;
+        that batch is emptied too, being stored and counted (#2161).
         """
         if not batch:
             return True
@@ -822,6 +823,9 @@ class CollectionMixin:
                 _unwritten(state, "progress", exc)
                 return False
         if not await self._wait_if_live_runtime_paused(stop_event=state.cancel_event):
+            # The batch is stored and counted: the stream ends here, and the
+            # leftover flush must not count it a second time (#2161).
+            batch.clear()
             return False
         return True
 
