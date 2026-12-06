@@ -258,13 +258,16 @@ async def test_a_check_that_could_not_run_defers_the_task_with_its_reason(queue_
         if refusal == "busy":
             collector._pool.get_native_client_by_phone = AsyncMock(return_value=None)
         queue = _make_queue(collector, queue_db)
+        before = datetime.now(timezone.utc)
 
         task = await _pass(queue, channel, queue_db)
 
+        # Not the queue's own retry pass (30 s, three attempts, then FAILED): the request
+        # gate's deferral — five minutes, no budget spent, the note naming the request.
         assert (task.status, task.error) == ("pending", None)
-        assert task.run_after is not None
+        assert task.run_after is not None and task.run_after >= before + timedelta(minutes=5)
         expected = "client unavailable" if refusal == "busy" else "rpc refused"
-        assert expected in (task.note or "")
+        assert "заявку на вступление" in (task.note or "") and expected in (task.note or "")
         assert collector.calls == []
         assert [row["event"] for row in await _rows(queue_db)] == ["requested"]
     finally:
