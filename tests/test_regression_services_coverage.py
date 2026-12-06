@@ -462,13 +462,12 @@ class TestCollectionQueueExtraCoverage:
         except asyncio.CancelledError:
             pass
         await queue._cancel_delayed_requeues()
-        # Should have marked task as FAILED
+        # A retryable failure is deferred and never written FAILED (#2134): the
+        # task goes back to PENDING, the reason on the deferral's note.
         calls = channels.update_collection_task.call_args_list
-        assert any(
-            c.args[1] == CollectionTaskStatus.FAILED
-            for c in calls
-            if len(c.args) > 1
-        )
+        assert [c.args[1] for c in calls if len(c.args) > 1 and c.args[1] == CollectionTaskStatus.FAILED] == []
+        channels.reschedule_collection_task.assert_awaited_once()
+        assert channels.reschedule_collection_task.call_args.kwargs["note"] == "Retry pass 2/3: boom"
 
     async def test_requeue_startup_tasks_skips_none_channel_id(self):
         """Lines 225-227: skip task with channel_id=None."""

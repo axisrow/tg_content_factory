@@ -1429,11 +1429,11 @@ async def _wait_for_failed_pass_streak(
 ):
     """Wait until the in-memory failed-pass streak reaches ``expected`` (#1895).
 
-    Waiting on the DB status races the bookkeeping: the status flips to FAILED
-    on every retry pass while the streak is recorded only when a pass exhausts
-    RETRY_PASS_MAX_ATTEMPTS, and the clear-on-success pop trails the COMPLETED
-    status write by an await — the status-visible-then-assert order flaked with
-    a KeyError on CI. The streak itself is the observable under test.
+    Waiting on the DB status races the bookkeeping: the streak is recorded
+    only when a pass exhausts RETRY_PASS_MAX_ATTEMPTS — the one written FAILED
+    (#2134) — and the clear-on-success pop trails the COMPLETED status write by
+    an await; the status-visible-then-assert order flaked with a KeyError on
+    CI. The streak itself is the observable under test.
     """
     deadline = asyncio.get_event_loop().time() + timeout
     streak = queue._channel_failed_pass_counts.get(channel_pk, 0)
@@ -1459,9 +1459,9 @@ async def test_retry_pass_flaky_then_success_completes(tmp_path, monkeypatch):
         channel = (await db.get_channels(active_only=True))[0]
         task_id = await queue.enqueue(channel)
 
-        # The failed→requeued window is shorter than one poll tick at delay=0,
-        # so don't sample intermediate states: the completed status plus the
-        # attempt count prove the second pass ran.
+        # The PENDING window between the two passes is shorter than one poll
+        # tick at delay=0: the completed status plus the attempt count prove
+        # the second pass ran.
         await _wait_for_status(db, task_id, "completed")
 
         assert collector.calls.count(channel.channel_id) == 2
@@ -1612,9 +1612,9 @@ async def test_failed_passes_gate_blocks_enqueue_after_threshold(tmp_path, monke
         assert channel.id is not None
         for passes in range(1, CollectionQueue.FAILED_PASS_SKIP_THRESHOLD + 1):
             task_id = await queue.enqueue(channel)
-            # FAILED is written on every retry pass and the task goes back to PENDING
-            # between them: the pass is over — and the next task can be created —
-            # only once the channel's failed-pass streak has grown.
+            # The task stays PENDING between the passes of a retry and is written
+            # FAILED only at the end: the pass is over — and the next task can be
+            # created — only once the channel's failed-pass streak has grown.
             await _wait_for_failed_pass_streak(queue, channel.id, passes)
             assert (await _get_task(db, task_id)).status == "failed"
 
