@@ -36,6 +36,7 @@ from tests.test_interrupted_pass import (
 )
 from tg_agent.collection_queue import CollectionQueue
 from tg_agent.database import Database, DatabaseBusyError
+from tg_agent.live_runtime_pause import LiveRuntimePauseGate
 from tg_agent.models import Channel, CollectionTask, CollectionTaskStatus
 from tg_agent.telegram.collector import CollectionPersistenceError, Collector
 
@@ -515,6 +516,104 @@ async def test_a_flush_refused_twice_mid_stream_is_reported_and_waited_out(tmp_p
     finally:
         if queue is not None:
             await queue.shutdown()
+        await db.close()
+
+
+# === a stored batch is counted once, across a worker's stop too (#2161) ===
+
+
+async def _wait_for_count(db: Database, task_id: int, count: int) -> CollectionTask:
+    """The task once its count is ``count`` — or once it ended before that."""
+    deadline = asyncio.get_running_loop().time() + _SETTLE_SEC
+    while True:
+        task = await db.get_collection_task(task_id)
+        assert task is not None
+        if task.messages_collected == count or task.status in _TERMINAL:
+            return task
+        assert asyncio.get_running_loop().time() < deadline, f"task #{task_id} never counted {count}"
+        await asyncio.sleep(0.01)
+
+
+@pytest.mark.anyio
+async def test_a_run_stopped_on_a_paused_runtime_leaves_the_count_of_what_it_stored(tmp_path, monkeypatch):
+    """The worker stops while the runtime is paused, right after a batch was
+    stored (#2161).
+
+    The row keeps what is stored — not a second count of the same batch —
+    and the worker that starts next counts on from there."""
+    monkeypatch.setattr(CollectionQueue, "GRACEFUL_SHUTDOWN_TIMEOUT_SEC", 0.05)
+    monkeypatch.setattr("tg_agent.telegram.collector_mixins.stream.MESSAGE_FLUSH_BATCH_SIZE", 2)
+    db = Database(str(tmp_path / "queue.db"))
+    await db.initialize()
+    gate = LiveRuntimePauseGate()
+    first: CollectionQueue | None = None
+    second: CollectionQueue | None = None
+    agent_request = gate.agent_request()
+    held = False
+    try:
+        stored = await _seed_channel(db, -100467)
+        paused = asyncio.Event()
+
+        def _answer(min_id: int) -> AsyncIterator:
+            # Four posts, and not before the runtime is paused: the first
+            # batch is stored under the pause, and its flush waits on the gate.
+            if min_id == 0:
+                return _AfterSignal(paused, _posts(1, 4))
+            return AsyncIterMessages(_posts(min_id + 1, 4))
+
+        collector, _pool, requests = _stalling_collector(db, _answer, gate=gate, idle_timeout_sec=0)
+        first = CollectionQueue(collector, db, live_runtime_pause_gate=gate)
+        task_id = await first.enqueue(stored, force=True)
+        assert task_id is not None
+
+        # The pass has asked for its stream. An agent request pauses the
+        # runtime; the pass stores its first batch, and the flush waits on
+        # the gate.
+        await _wait_for_requests(db, task_id, requests, [0])
+        await agent_request.__aenter__()
+        held = True
+        paused.set()
+        running = await _wait_for_count(db, task_id, 2)
+
+        assert running.status == CollectionTaskStatus.RUNNING
+        assert running.messages_collected == 2
+
+        await first.shutdown()
+        first = None
+
+        # The stop reached the pass at the gate: the task goes back to
+        # pending with the count of what is stored.
+        waiting = await db.get_collection_task(task_id)
+        assert waiting is not None
+        assert waiting.status == CollectionTaskStatus.PENDING
+        assert waiting.messages_collected == 2
+        assert waiting.note == CollectionQueue.SHUTDOWN_REQUEUE_NOTE
+        assert await _stored_message_ids(db, -100467) == [1, 2]
+        stored_row = await db.get_channel_by_channel_id(-100467)
+        assert stored_row is not None
+        assert stored_row.last_collected_id == 2
+
+        # The next worker starts: it counts on from what is stored.
+        await agent_request.__aexit__(None, None, None)
+        held = False
+        collector, _pool, requests = _stalling_collector(db, _answer, gate=gate, idle_timeout_sec=0)
+        second = CollectionQueue(collector, db, live_runtime_pause_gate=gate)
+        await second.requeue_startup_tasks()
+
+        task = await _wait_task(db, task_id, settled=False)
+
+        assert task.status == CollectionTaskStatus.COMPLETED
+        assert task.messages_collected == 4
+        assert requests == [2]  # it started where the stopped run's batch ended
+        stored_ids = await _stored_message_ids(db, -100467)
+        assert stored_ids == [1, 2, 3, 4]
+        assert task.messages_collected == len(stored_ids)
+    finally:
+        if held:
+            await agent_request.__aexit__(None, None, None)
+        for queue in (first, second):
+            if queue is not None:
+                await queue.shutdown()
         await db.close()
 
 
