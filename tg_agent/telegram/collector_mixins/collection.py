@@ -118,15 +118,18 @@ def _unwritten(
 
 
 def _pass_end(failure: Exception | None, state: CollectionPassState) -> str:
-    """How a pass ended, for the log of its notification check (#2172) — in
-    the order ``_collect_channel`` hands the verdicts on."""
+    """What the pass hands on instead of the check's error (#2172) — in the
+    order ``_collect_channel`` raises its verdicts. A pass with no verdict
+    says that and no more: it may be complete, read on, rotate after a flood
+    wait or a schema drift, stop under a paused runtime or be cancelled — the
+    pass goes on, and the queue's own lines say which."""
     if failure is not None:
         return f"it failed with {type(failure).__name__}: {error_text(failure)}"
     if state.persistence_error is not None:
         return f"it could not write what it read: {state.persistence_error}"
     if state.stream_idle_timeout:
         return "the stream went silent before the end of the history"
-    return "it read to the end of the history"
+    return "it reports no failure"
 
 
 class CollectionMixin:
@@ -896,7 +899,7 @@ class CollectionMixin:
             await self._check_notification_queries(state.notification_messages)
         except Exception as exc:
             logger.error(
-                "Channel %d (%s): the notification check failed: %s. The pass stands as it ended: %s. "
+                "Channel %d (%s): the notification check failed: %s. The pass's own outcome stands: %s. "
                 "The matches of its %d message(s) wait for the 24-hour rescan",
                 state.channel_id,
                 state.channel_log_name,
