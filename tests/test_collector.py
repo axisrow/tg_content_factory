@@ -1660,6 +1660,20 @@ async def test_collect_channel_names_the_unstored_batch_over_a_later_failed_writ
     )
 
 
+def test_persistence_error_names_a_message_less_cause_by_its_class():
+    """The database's error reaches a task row inside the reason, never as an
+    empty bracket: an exception without a message is named by its class, and a
+    long one is capped (#1968, #2149)."""
+    quiet = CollectionPersistenceError(stage="cursor", collected=3, cursor=9, cause=RuntimeError())
+    assert str(quiet) == (
+        "Write failed: the channel's last_collected_id could not be moved to 9 (RuntimeError); "
+        "3 message(s) read by this pass are stored and will be read again"
+    )
+    loud = CollectionPersistenceError(stage="messages", collected=0, cause=RuntimeError("x" * 900))
+    assert "(" + "x" * 500 + ")" in str(loud)
+    assert "x" * 501 not in str(loud)
+
+
 @pytest.mark.anyio
 async def test_collect_channel_cancelled_run_answers_as_before_a_failed_write(db):
     """A cancelled run keeps its old answer even when a write failed: its

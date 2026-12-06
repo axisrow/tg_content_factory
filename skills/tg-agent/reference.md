@@ -145,10 +145,10 @@ filter analyze | apply | reset | precheck | suspects | toggle | flag | purge | p
   many messages were not stored and what became of the rest — and `--wait`
   exits 1 with it; without a daemon both commands exit 1 with it on stderr.
   The cursor never sits past a message that is not stored, so the next pass
-  reads that part again. A busy database (locked past SQLite's own wait) is
-  waited for instead: the task stays `pending` with `run_after` and a note
-  naming the refused write, and is read again from the cursor — up to three
-  passes, then `failed` with the reason.
+  reads that part again. On the daemon's queue a busy database (locked past
+  SQLite's own wait) is waited for instead: the task stays `pending` with
+  `run_after` and a note naming the refused write, and is read again from the
+  cursor — up to three passes, then `failed` with the reason.
   A task's `messages_collected` is what all its passes saved together, through
   every deferral alike (the idle timeout, a flood wait, the gate): the next pass
   adds to it, and `--wait` prints that sum. When the task ends `completed` or

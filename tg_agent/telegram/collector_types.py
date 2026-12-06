@@ -10,6 +10,7 @@ from datetime import datetime
 from telethon.errors import TypeNotFoundError
 
 from tg_agent.models import Channel, Message
+from tg_agent.utils.errors import error_text
 
 _UNKNOWN_TL_TYPE_NOTE = "unknown Telegram TL type, waiting for Telethon update"
 
@@ -155,12 +156,13 @@ class CollectionPersistenceError(Exception):
     everything. The channel's ``last_collected_id`` never sits past a message
     that is not stored: the next pass reads the unsaved part again.
 
-    ``stage`` names the write that failed — ``"messages"`` (read messages were
-    not stored whole), ``"progress"`` (the task's count) or ``"cursor"`` (the
-    channel's ``last_collected_id``). ``unsaved`` is how many read messages are
-    not stored, ``collected`` how many this pass stored before the failed
-    write, ``cursor`` the ``last_collected_id`` that could not be written.
-    ``cause`` is the database error, or ``None`` when the insert only left the
+    The reason is built from ``stage`` — the write that failed: ``"messages"``
+    (read messages were not stored whole), ``"progress"`` (the task's count) or
+    ``"cursor"`` (the channel's ``last_collected_id``) —, ``unsaved`` (how many
+    read messages are not stored) and ``cursor`` (the ``last_collected_id`` that
+    could not be written); these three are not kept. The object carries
+    ``collected`` — how many this pass stored before the failed write — and
+    ``cause``, the database error, or ``None`` when the insert only left the
     messages missing: it logs its own error and answers 0.
     """
 
@@ -185,7 +187,9 @@ class CollectionPersistenceError(Exception):
         else:
             raise ValueError(f"unknown persistence stage: {stage}")
         if cause is not None:
-            failed += f" ({cause})"
+            # The reason reaches a task row: a message-less error is named by
+            # its class and a long one is capped (#1968).
+            failed += f" ({error_text(cause)})"
         super().__init__(f"Write failed: {failed}{rest}")
         self.collected = collected
         self.cause = cause
