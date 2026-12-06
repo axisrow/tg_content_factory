@@ -170,6 +170,29 @@ async def test_publish_snapshots_accounts_status_carries_blocked_reads(caplog):
     assert any("+111" in r.getMessage() for r in caplog.records)
 
 
+async def test_publish_snapshots_accounts_status_carries_a_stored_family_pause(caplog, db):
+    """#2004: a read Telegram flood-waited is a family row in the store, not a
+    breaker entry. The snapshot shows it like one, read from the store on every
+    heartbeat — another process may have written it, so no cache would do."""
+    until = datetime.now(timezone.utc) + timedelta(minutes=10)
+    await db.repos.accounts.set_family_flood("+111", "history", until)
+    container = _make_container()
+    container.pool = SimpleNamespace(clients={"+111": object()}, _db=db)
+    with patch("tg_agent.runtime.worker.NotificationService") as mock_notif_svc, caplog.at_level(
+        logging.WARNING, logger="tg_agent.telegram.block_state"
+    ):
+        mock_notif_svc.return_value.get_status = AsyncMock(return_value=None)
+        await _publish_snapshots(container)
+
+    calls = container.db.repos.runtime_snapshots.upsert_snapshot.call_args_list
+    accounts_call = [c for c in calls if c[0][0].snapshot_type == "accounts_status"][0]
+    blocked_reads = accounts_call[0][0].payload["blocked_reads"]
+    assert set(blocked_reads) == {"+111"}
+    assert "flood wait on history" in blocked_reads["+111"]["reason"]
+    assert blocked_reads["+111"]["until"] == until.isoformat()
+    assert any("flood wait on history" in r.getMessage() for r in caplog.records)
+
+
 class _StubScheduler:
     """Scheduler double with real attribute semantics (no MagicMock leakage)."""
 

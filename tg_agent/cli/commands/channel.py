@@ -44,6 +44,7 @@ from tg_agent.services.collection_service import (
 )
 from tg_agent.services.telegram_command_service import TelegramCommandService
 from tg_agent.telegram.backends import adapt_transport_session
+from tg_agent.telegram.block_state import blocked_accounts_suffix
 from tg_agent.telegram.collector import (
     RESOLVE_USERNAME_BACKOFF_BUFFER_SEC,
     AllCollectionClientsFloodedError,
@@ -1655,15 +1656,19 @@ async def collect_impl(
             )
         except AllCollectionClientsFloodedError as exc:
             run_after = exc.next_available_at
+            # The window and what blocks each account — the pick's own verdict
+            # (#1847); the window alone named neither (#2004).
             note = (
                 "Отложено: все аккаунты в Flood Wait до "
                 f"{run_after.astimezone().isoformat()}"
+                f"{blocked_accounts_suffix(exc.accounts)}"
             )
             await db.reschedule_collection_task(task_id, run_after=run_after, note=note)
             print(
                 "Collection deferred: all accounts flood-waited until "
                 f"{run_after.astimezone().isoformat()} "
                 f"(retry in {exc.retry_after_sec}s)"
+                f"{blocked_accounts_suffix(exc.accounts)}"
             )
         except ChannelCollectionTerminalError as exc:
             await db.update_collection_task(task_id, CollectionTaskStatus.FAILED, error=error_text(exc))

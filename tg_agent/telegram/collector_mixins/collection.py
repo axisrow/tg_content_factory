@@ -965,7 +965,7 @@ class CollectionMixin:
                 state.flood_wait_sec = exc.info.wait_seconds
                 state.flood_wait_operation = state.flood_wait_operation or exc.info.operation
             except asyncio.TimeoutError:
-                blocked = blocked_read_note(self._pool, state.phone)
+                blocked = await blocked_read_note(self._pool, state.phone)
                 if blocked is not None:
                     # #2004: "stream idle, 0 messages" is never the only symptom
                     # of a blocked account — name the guard, the phone and the
@@ -1011,11 +1011,12 @@ class CollectionMixin:
                 # run returns as before — its caller owns the cancel.
                 if self._is_collection_cancelled(cancel_event):
                     return total_collected + state.collected_count
+                retry_at = await blocked_read_until(self._pool, state.phone) if state.blocked_note else None
                 raise CollectionStreamIdleError(
                     collected=total_collected + state.collected_count,
                     timeout_sec=self._config.collection_stream_timeout_sec,
                     blocked=state.blocked_note,
-                    retry_at=blocked_read_until(self._pool, state.phone) if state.blocked_note else None,
+                    retry_at=retry_at,
                 )
 
             if state.stop_due_to_persistence_error:

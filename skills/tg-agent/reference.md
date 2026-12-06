@@ -147,6 +147,16 @@ filter analyze | apply | reset | precheck | suspects | toggle | flag | purge | p
   A `--full` task a flood wait or the gate cuts short still reads from the top
   (#2055), so its last pass counts for the whole task. A task whose worker died
   inside a pass starts its count over at the next start.
+  A blocked read is never a bare "stream idle, 0 messages" (#2004). When a
+  local guard holds the request — the gate's history window, an open breaker,
+  or a stored pause of the account's `history` reads (a Telegram FloodWait the
+  pool keeps per family; `account flood-status` lists it) — the task row and
+  the stderr line carry `blocked by gate: <reason>, phone <short-id>, window
+  opens ~<time>`, and the retry waits for that window. A deferral because the
+  pick refused every account names what blocks each one in the same words.
+  The worker's `accounts_status` snapshot carries the blocks per phone in
+  `blocked_reads`. A read that stalls under a block is still one of the three
+  idle passes: the task ends `failed` with the reason of the last one (#2015).
 - `channel stats` — queue stats collection: one channel by identifier; `--all` refreshes
   channels whose stats are missing **or older than** `stats_all_skip_fresh_hours` (24h),
   oldest first, capped per run at `stats_all_max_channels_per_run` (10; `--max-channels N`

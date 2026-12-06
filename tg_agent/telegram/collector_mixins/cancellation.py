@@ -251,9 +251,13 @@ class CancellationMixin:
             and availability.retry_after_sec is not None
             and availability.next_available_at_utc is not None
         ):
+            # The per-account rows ride along (#1847): what blocks which
+            # account, for the deferral notes (#2004) — the pool's own raisers
+            # of this error carry them too.
             raise AllCollectionClientsFloodedError(
                 retry_after_sec=availability.retry_after_sec,
                 next_available_at=availability.next_available_at_utc,
+                accounts=getattr(availability, "accounts", None),
             )
         raise NoActiveCollectionClientsError("No active connected clients")
 

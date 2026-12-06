@@ -76,7 +76,8 @@ class CollectionPassState:
     stop_due_to_persistence_error: bool = False
     stream_idle_timeout: bool = False
     # Why the read was blocked, when the idle timeout fired under a gate
-    # window / breaker suspension (#2004) — carried to the task note.
+    # window, a breaker suspension or a stored family pause (#2004) — carried
+    # to the task note.
     blocked_note: str | None = None
     stream_outcome: _StreamOutcome = field(default_factory=_StreamOutcome)
 
@@ -184,7 +185,13 @@ class AllStatsClientsFloodedError(RuntimeError):
 
 
 class AllCollectionClientsFloodedError(RuntimeError):
-    """Raised when all active connected clients are in flood-wait."""
+    """Raised when all active connected clients are in flood-wait.
+
+    ``accounts`` keeps the per-account rows (phone, blocked_until, sources) of
+    the pick's own ruler (#1847) — what blocks which account until when. The
+    deferral notes name them; a window without its limiter and its account is
+    the bare "all accounts in Flood Wait" (#2004).
+    """
 
     def __init__(
         self,
@@ -199,3 +206,4 @@ class AllCollectionClientsFloodedError(RuntimeError):
         )
         self.retry_after_sec = retry_after_sec
         self.next_available_at = next_available_at
+        self.accounts: tuple[tuple[str, datetime, str], ...] = tuple(accounts or ())

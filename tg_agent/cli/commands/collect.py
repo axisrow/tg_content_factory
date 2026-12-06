@@ -18,6 +18,7 @@ from tg_agent.cli.commands.common import (
 from tg_agent.database.bundles import ChannelBundle
 from tg_agent.services.collection_service import CollectionService
 from tg_agent.services.task_enqueuer import TaskEnqueuer
+from tg_agent.telegram.block_state import blocked_accounts_suffix
 from tg_agent.telegram.collector import (
     AllCollectionClientsFloodedError,
     CollectionStreamIdleError,
@@ -135,7 +136,8 @@ async def collect_impl(
                 retry_at = exc.next_available_at.astimezone().isoformat()
                 print(
                     f"All accounts are flood-waited until {retry_at} "
-                    f"(retry in {exc.retry_after_sec}s); try again later."
+                    f"(retry in {exc.retry_after_sec}s)"
+                    f"{blocked_accounts_suffix(exc.accounts)}; try again later."
                 )
                 return
             except ChannelCollectionTerminalError as exc:
