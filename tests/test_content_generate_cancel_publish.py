@@ -118,6 +118,16 @@ def _context(db, pool) -> TaskHandlerContext:
     )
 
 
+async def _await_event(event: asyncio.Event, timeout: float, what: str) -> None:
+    """asyncio.timeout, not wait_for(event.wait): the 3.11 unreleased-waiter
+    hang class is banned by tests/test_asyncio_wait_conventions.py."""
+    try:
+        async with asyncio.timeout(timeout):
+            await event.wait()
+    except TimeoutError as exc:
+        raise AssertionError(f"{what} never fired within {timeout}s") from exc
+
+
 async def _setup_pipeline_and_task(db) -> tuple[int, int]:
     pipeline = ContentPipeline(
         name="cancel-race",
@@ -173,7 +183,7 @@ async def test_cancel_during_generation_prevents_publication(db):
         handler_done.set()
 
     driver = asyncio.create_task(_drive())
-    await asyncio.wait_for(gen.entered.wait(), CANCEL_WAIT_TIMEOUT_SEC)
+    await _await_event(gen.entered, CANCEL_WAIT_TIMEOUT_SEC, "generation gate entry")
     # Generation is held; nothing has been sent yet.
     assert pool.send_attempts == 0
 
@@ -182,7 +192,7 @@ async def test_cancel_during_generation_prevents_publication(db):
     assert pool.send_attempts == 0
 
     release.set()
-    await asyncio.wait_for(handler_done.wait(), HANDLER_TIMEOUT_SEC)
+    await _await_event(handler_done, HANDLER_TIMEOUT_SEC, "handler completion")
     await asyncio.wait_for(driver, HANDLER_TIMEOUT_SEC)
 
     assert gen.run_id is not None
@@ -217,9 +227,9 @@ async def test_no_cancel_publishes_exactly_once(db):
         handler_done.set()
 
     driver = asyncio.create_task(_drive())
-    await asyncio.wait_for(gen.entered.wait(), CANCEL_WAIT_TIMEOUT_SEC)
+    await _await_event(gen.entered, CANCEL_WAIT_TIMEOUT_SEC, "generation gate entry")
     release.set()
-    await asyncio.wait_for(handler_done.wait(), HANDLER_TIMEOUT_SEC)
+    await _await_event(handler_done, HANDLER_TIMEOUT_SEC, "handler completion")
     await asyncio.wait_for(driver, HANDLER_TIMEOUT_SEC)
 
     assert gen.run_id is not None
@@ -249,10 +259,10 @@ async def test_fresh_retry_after_cancellation_publishes_once(db):
         handler_done.set()
 
     driver = asyncio.create_task(_drive())
-    await asyncio.wait_for(gen.entered.wait(), CANCEL_WAIT_TIMEOUT_SEC)
+    await _await_event(gen.entered, CANCEL_WAIT_TIMEOUT_SEC, "generation gate entry")
     assert await db.repos.tasks.cancel_collection_task(task_id) is True
     release.set()
-    await asyncio.wait_for(handler_done.wait(), HANDLER_TIMEOUT_SEC)
+    await _await_event(handler_done, HANDLER_TIMEOUT_SEC, "handler completion")
     await asyncio.wait_for(driver, HANDLER_TIMEOUT_SEC)
     cancelled_run_id.append(gen.run_id)
 
