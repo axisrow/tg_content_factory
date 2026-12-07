@@ -184,14 +184,14 @@ async def test_the_first_alert_survives_a_quiet_restart(tmp_path, first_send):
         assert await _ledger(db) == []
 
         # The first fresh matching post; the send answers per the case.
+        # bot_api.texts records every attempt, refused ones included.
         history.append(make_mock_message(11, text=f"{_RULE} 11", date=datetime.now(timezone.utc)))
         with patch("tg_agent.telegram.notifier._send_via_bot_api", bot_api):
             assert await collector.collect_single_channel(await _stored(db), force=True) == 1
+        assert bot_api.texts == [_text_for(11)]
         if first_send == "bot-refused":
-            assert bot_api.texts == []
             assert await _ledger(db) == []
         else:
-            assert bot_api.texts == [_text_for(11)]
             assert await _ledger(db) == [11]
 
         # Access recovered; the worker restarts on the same DB — a fresh process
@@ -204,13 +204,18 @@ async def test_the_first_alert_survives_a_quiet_restart(tmp_path, first_send):
         collector, target_service = _collector(db, history)
         with patch("tg_agent.telegram.notifier._send_via_bot_api", bot_api):
             assert await collector.collect_single_channel(await _stored(db), force=True) == 0
-            # The first quiet pass delivered it once and recorded it.
-            assert bot_api.texts == [_text_for(11)]
+            # The first quiet pass: a refused alert is attempted again and now
+            # goes out; a delivered one (reply lost) is not repeated.
+            assert bot_api.texts == (
+                [_text_for(11), _text_for(11)] if first_send == "bot-refused" else [_text_for(11)]
+            )
             assert await _ledger(db) == [11]
             # A second quiet pass must not repeat the delivery.
             assert await collector.collect_single_channel(await _stored(db), force=True) == 0
 
-        assert bot_api.texts == [_text_for(11)]
+        assert bot_api.texts == (
+            [_text_for(11), _text_for(11)] if first_send == "bot-refused" else [_text_for(11)]
+        )
         # The Bot API fast path served every send: no Telegram client was ever used.
         target_service.use_client.assert_not_called()
     finally:

@@ -1703,6 +1703,10 @@ class CollectionMixin:
             channel_ids = {m.channel_id for m in messages if m.channel_id is not None}
             channel_ids.update(backlog_channel_ids or [])
             get_recent = getattr(getattr(repos, "messages", None), "get_recent_for_channels", None)
+            # #2159: what was posted before a channel's initial collection began
+            # is archive its first run stored without a ledger row — no rescan
+            # re-presents it.
+            boundaries = {c.channel_id: c.archive_until for c in channels if getattr(c, "archive_until", None)}
             # Only replay the 24h backlog once the ledger already has rows for these channels.
             # On the very first pass after the table is created the ledger is empty, and the
             # backlog would otherwise re-present every already-delivered match as un-notified,
@@ -1717,16 +1721,21 @@ class CollectionMixin:
                 except Exception:
                     logger.warning("notification ledger has_any check failed", exc_info=True)
                     ledger_seeded = False
+            # #2192: an empty ledger is not "nothing to retry" when every involved
+            # channel wrote its archive boundary at its initial collection: the
+            # boundary keeps the archive out of the rescan (#2159), so a match
+            # above it without a ledger row is a refused delivery — exactly what
+            # the rescan retries (#2025). A channel with neither rows nor a
+            # boundary keeps the gate closed: its 24h window may hold pre-ledger
+            # deliveries.
+            if not ledger_seeded and channel_ids and channel_ids <= boundaries.keys():
+                ledger_seeded = True
             if ledger_seeded and channel_ids and callable(get_recent):
                 try:
                     backlog = await cast("Any", get_recent(list(channel_ids), NOTIFICATION_BACKLOG_LOOKBACK_HOURS))
                 except Exception:
                     logger.warning("notification backlog rescan failed", exc_info=True)
                     backlog = []
-                # #2159: what was posted before a channel's initial collection
-                # began is archive its first run stored without a ledger row —
-                # no rescan re-presents it.
-                boundaries = {c.channel_id: c.archive_until for c in channels if getattr(c, "archive_until", None)}
                 seen = {(m.channel_id, m.message_id) for m in candidates}
                 for m in backlog:
                     key = (m.channel_id, m.message_id)

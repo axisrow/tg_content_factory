@@ -71,3 +71,20 @@ class NotifiedMessagesRepository:
             "INSERT OR IGNORE INTO notified_messages (query_id, channel_id, message_id) VALUES (?, ?, ?)",
             [(query_id, channel_id, mid) for mid in message_ids],
         )
+
+    async def unrecord(self, query_id: int, channel_id: int, message_ids: list[int]) -> None:
+        """Убрать резерв леджера (#2199): строка пишется до отправки, и отправка,
+        отказанная или не состоявшаяся, обязана вернуть строки — иначе тихий
+        проход не повторит алерт (#2025). Пустой список — no-op.
+        """
+        if not message_ids:
+            return
+        assert self._database is not None, "NotifiedMessagesRepository.unrecord requires a Database"
+        placeholders = ",".join("?" * len(message_ids))
+        await self._database.execute_write(
+            f"""
+            DELETE FROM notified_messages
+            WHERE query_id = ? AND channel_id = ? AND message_id IN ({placeholders})
+            """,
+            (query_id, channel_id, *message_ids),
+        )

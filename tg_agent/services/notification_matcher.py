@@ -37,6 +37,8 @@ class NotifiedStore(Protocol):
 
     async def record(self, query_id: int, channel_id: int, message_ids: list[int]) -> None: ...
 
+    async def unrecord(self, query_id: int, channel_id: int, message_ids: list[int]) -> None: ...
+
 
 def message_matches_query(sq: SearchQuery, msg: Message, channels: list[Channel] | None = None) -> bool:
     """True if *msg* matches notification query *sq*.
@@ -135,10 +137,13 @@ class NotificationMatcher:
     ) -> dict[int, int]:
         """Match messages against queries and notify. Returns {sq_id: notified_count}.
 
-        Only matches not already recorded in the dedup store fire, and a query is
-        recorded as notified solely after its notification is sent successfully —
-        so a transient send failure leaves the matches eligible for retry on the
-        next pass (the collector re-presents recent messages via a backlog scan).
+        Only matches not already recorded in the dedup store fire. The ledger
+        rows are written before the send (#2199): a delivery whose ledger write
+        failed used to leave no row behind, and the next pass's rescan delivered
+        the same alert again. A send that is refused or raises releases the
+        reservation, so the matches stay eligible for retry on the next pass
+        (the collector re-presents recent messages via a backlog scan); a failed
+        reservation sends nothing and raises — the caller logs it.
         """
         if not messages or not queries:
             return {}
@@ -172,11 +177,16 @@ class NotificationMatcher:
             else:
                 text = f"Query '{qm.name}' matched {count} times. First:\n{preview}\n{link}"
 
-            sent = await self._notifier.notify(text)
+            reserved = await self._reserve(sq_id, fresh)
+            try:
+                sent = await self._notifier.notify(text)
+            except Exception:
+                await self._release(sq_id, reserved)
+                raise
             if sent:
                 result[sq_id] = count
-                await self._record(sq_id, fresh)
             else:
+                await self._release(sq_id, reserved)
                 logger.warning(
                     "Notification send failed for query id=%s (%d matches); will retry next pass",
                     sq_id,
@@ -184,6 +194,50 @@ class NotificationMatcher:
                 )
 
         return result
+
+    async def _reserve(self: "NotificationMatcher", sq_id: int, messages: list[Message]) -> list[tuple[int, list[int]]]:
+        """Write the ledger rows before the send (#2199).
+
+        Returns the (channel_id, message_ids) groups written. A write that
+        fails releases the groups already written — nothing was sent, and a
+        half-written reservation would silence those alerts — and re-raises.
+        """
+        if self._notified_store is None:
+            return []
+        by_channel: dict[int, list[int]] = {}
+        for m in messages:
+            by_channel.setdefault(m.channel_id, []).append(m.message_id)
+        written: list[tuple[int, list[int]]] = []
+        try:
+            for channel_id, ids in by_channel.items():
+                await self._notified_store.record(sq_id, channel_id, ids)
+                written.append((channel_id, ids))
+        except Exception:
+            await self._release(sq_id, written)
+            raise
+        return written
+
+    async def _release(self: "NotificationMatcher", sq_id: int, written: list[tuple[int, list[int]]]) -> None:
+        """Remove reservation rows whose send did not happen or was refused —
+        the matches stay eligible for the retry (#2025, #2199).
+
+        A row that cannot be removed is logged loudly: left in, it silences
+        the alert's retry. Never raises over the outcome it describes.
+        """
+        if self._notified_store is None:
+            return
+        for channel_id, ids in written:
+            try:
+                await self._notified_store.unrecord(sq_id, channel_id, ids)
+            except Exception:
+                logger.error(
+                    "Notification ledger release failed for query id=%s channel %s (%d matches): "
+                    "the retry may be suppressed",
+                    sq_id,
+                    channel_id,
+                    len(ids),
+                    exc_info=True,
+                )
 
     async def _filter_fresh(self, sq_id: int, messages: list[Message]) -> list[Message]:
         if self._notified_store is None:
@@ -198,15 +252,6 @@ class NotificationMatcher:
             )
             keep_keys.update((channel_id, mid) for mid in new_ids)
         return [m for m in messages if (m.channel_id, m.message_id) in keep_keys]
-
-    async def _record(self, sq_id: int, messages: list[Message]) -> None:
-        if self._notified_store is None:
-            return
-        by_channel: dict[int, list[int]] = {}
-        for m in messages:
-            by_channel.setdefault(m.channel_id, []).append(m.message_id)
-        for channel_id, ids in by_channel.items():
-            await self._notified_store.record(sq_id, channel_id, ids)
 
 
 def _make_message_link(msg: Message) -> str:
