@@ -1,0 +1,281 @@
+"""Regression for issue #2043: a CONTENT_GENERATE task cancelled while its
+generation is still held must not start a new automatic publication when the
+generation resumes.
+
+Deterministic behavioral scenario on test doubles + a disposable SQLite
+database (the ``db`` fixture). The scheduler's task-cancel DB flip is applied
+through the same repository call the CLI command makes
+(``cancel_collection_task``); generation is held behind an asyncio.Event by a
+double standing in for ContentGenerationService, mirroring a stalled provider.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from tests.test_publish_service import PHONE, FakeClientPool
+from tg_agent.models import (
+    CollectionTaskStatus,
+    CollectionTaskType,
+    ContentGenerateTaskPayload,
+    ContentPipeline,
+    PipelinePublishMode,
+    PipelineTarget,
+)
+from tg_agent.services.task_handlers import ContentTaskHandler, TaskHandlerContext
+
+CANCEL_WAIT_TIMEOUT_SEC = 5.0
+HANDLER_TIMEOUT_SEC = 10.0
+
+
+class _GatedGenerationService:
+    """Test double: a generation whose provider response is held on an event.
+
+    Mirrors the real lifecycle up to the boundary under test: the run row is
+    created before the provider answers, saved and AUTO-approved only after the
+    response resumes.
+    """
+
+    def __init__(self, db, release: asyncio.Event) -> None:
+        self._db = db
+        self.release = release
+        self.entered = asyncio.Event()
+        self.run_id: int | None = None
+
+    async def generate(self, pipeline, model=None, **kwargs):
+        runs = self._db.repos.generation_runs
+        run_id = await runs.create_run(pipeline.id, "offline prompt")
+        await runs.set_status(run_id, "running")
+        self.run_id = run_id
+        self.entered.set()
+        await self.release.wait()
+        await runs.save_result(
+            run_id, "offline publication", {"effective_publish_mode": "auto"}
+        )
+        await runs.set_moderation_status(
+            run_id, "approved", origin="auto", actor="pipeline"
+        )
+        run = await runs.get(run_id)
+        assert run is not None
+        return run
+
+
+class _InstantGenerationService:
+    """Test double: generation completes at once (the fresh-retry control)."""
+
+    def __init__(self, db) -> None:
+        self._db = db
+
+    async def generate(self, pipeline, model=None, **kwargs):
+        runs = self._db.repos.generation_runs
+        run_id = await runs.create_run(pipeline.id, "offline prompt")
+        await runs.save_result(
+            run_id, "retry publication", {"effective_publish_mode": "auto"}
+        )
+        await runs.set_moderation_status(
+            run_id, "approved", origin="auto", actor="pipeline"
+        )
+        run = await runs.get(run_id)
+        assert run is not None
+        return run
+
+
+class _CountingPool(FakeClientPool):
+    """FakeClientPool that counts publish attempts reaching for a client.
+
+    The resolver answers a real InputPeer so the sent-messages registry rows
+    (accounting only) stay clean instead of logging cast warnings.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(should_succeed=True)
+        self.send_attempts = 0
+
+    async def get_client_by_phone(self, phone, *, wait_for_flood=False):
+        self.send_attempts += 1
+        return await super().get_client_by_phone(phone, wait_for_flood=wait_for_flood)
+
+    async def resolve_dialog_entity(self, session, phone, dialog_id, dialog_type) -> Any:
+        from telethon import types
+
+        return types.InputPeerUser(dialog_id, 1)
+
+
+def _context(db, pool) -> TaskHandlerContext:
+    from tg_agent.database.bundles import PipelineBundle
+
+    return TaskHandlerContext(
+        collector=MagicMock(),
+        channel_bundle=MagicMock(),
+        tasks=db.repos.tasks,
+        stop_event=asyncio.Event(),
+        search_engine=MagicMock(),
+        pipeline_bundle=PipelineBundle.from_database(db),
+        db=db,
+        client_pool=pool,
+    )
+
+
+async def _setup_pipeline_and_task(db) -> tuple[int, int]:
+    pipeline = ContentPipeline(
+        name="cancel-race",
+        prompt_template="p",
+        publish_mode=PipelinePublishMode.AUTO,
+        generate_interval_minutes=60,
+        ab_num_variants=1,
+    )
+    pipeline_id = await db.repos.content_pipelines.add(
+        pipeline,
+        [],
+        [PipelineTarget(pipeline_id=0, phone=PHONE, dialog_id=42, dialog_type="user")],
+    )
+    task_id = await db.repos.tasks.create_generic_task_if_inactive(
+        CollectionTaskType.CONTENT_GENERATE,
+        payload=ContentGenerateTaskPayload(pipeline_id=pipeline_id),
+    )
+    await db.repos.tasks.update_collection_task(task_id, CollectionTaskStatus.RUNNING)
+    return pipeline_id, task_id
+
+
+async def _run_generate_handler(db, pool, task_id, gen_double) -> None:
+    task = await db.repos.tasks.get_collection_task(task_id)
+    assert task is not None
+    handler = ContentTaskHandler(_context(db, pool))
+    with patch(
+        "tg_agent.services.task_handlers.content.build_content_generation_service",
+        AsyncMock(return_value=gen_double),
+    ):
+        await asyncio.wait_for(
+            handler.handle_content_generate(task), HANDLER_TIMEOUT_SEC
+        )
+
+
+async def _published_state(db, run_id: int) -> tuple[object, list[str] | None]:
+    run = await db.repos.generation_runs.get(run_id)
+    assert run is not None
+    targets = (run.metadata or {}).get("published_targets")
+    return run.published_at, targets
+
+
+async def test_cancel_during_generation_prevents_publication(db):
+    """#2043: cancel confirmed before transmission → no publish after resume."""
+    pool = _CountingPool()
+    release = asyncio.Event()
+    gen = _GatedGenerationService(db, release)
+    _pipeline_id, task_id = await _setup_pipeline_and_task(db)
+
+    handler_done = asyncio.Event()
+
+    async def _drive() -> None:
+        await _run_generate_handler(db, pool, task_id, gen)
+        handler_done.set()
+
+    driver = asyncio.create_task(_drive())
+    await asyncio.wait_for(gen.entered.wait(), CANCEL_WAIT_TIMEOUT_SEC)
+    # Generation is held; nothing has been sent yet.
+    assert pool.send_attempts == 0
+
+    cancelled = await db.repos.tasks.cancel_collection_task(task_id)
+    assert cancelled is True, "cancel must be accepted before any publication"
+    assert pool.send_attempts == 0
+
+    release.set()
+    await asyncio.wait_for(handler_done.wait(), HANDLER_TIMEOUT_SEC)
+    await asyncio.wait_for(driver, HANDLER_TIMEOUT_SEC)
+
+    assert gen.run_id is not None
+    published_at, published_targets = await _published_state(db, gen.run_id)
+    # Zero send attempts, no published output/target for the cancelled task.
+    assert pool.send_attempts == 0
+    assert published_at is None
+    assert not published_targets
+
+    task_row = await db.repos.tasks.get_collection_task(task_id)
+    assert task_row is not None
+    assert task_row.status == CollectionTaskStatus.CANCELLED
+    # Generation itself did finish and was saved+approved; only the
+    # publication is withheld.
+    run = await db.repos.generation_runs.get(gen.run_id)
+    assert run is not None
+    assert run.status == "completed"
+    assert run.moderation_status == "approved"
+
+
+async def test_no_cancel_publishes_exactly_once(db):
+    """Control: the same flow without cancellation delivers one publication."""
+    pool = _CountingPool()
+    release = asyncio.Event()
+    gen = _GatedGenerationService(db, release)
+    _pipeline_id, task_id = await _setup_pipeline_and_task(db)
+
+    handler_done = asyncio.Event()
+
+    async def _drive() -> None:
+        await _run_generate_handler(db, pool, task_id, gen)
+        handler_done.set()
+
+    driver = asyncio.create_task(_drive())
+    await asyncio.wait_for(gen.entered.wait(), CANCEL_WAIT_TIMEOUT_SEC)
+    release.set()
+    await asyncio.wait_for(handler_done.wait(), HANDLER_TIMEOUT_SEC)
+    await asyncio.wait_for(driver, HANDLER_TIMEOUT_SEC)
+
+    assert gen.run_id is not None
+    published_at, published_targets = await _published_state(db, gen.run_id)
+    assert pool.send_attempts == 1
+    assert published_at is not None
+    assert published_targets == [f"{PHONE}:42"]
+
+    task_row = await db.repos.tasks.get_collection_task(task_id)
+    assert task_row is not None
+    assert task_row.status == CollectionTaskStatus.COMPLETED
+
+
+async def test_fresh_retry_after_cancellation_publishes_once(db):
+    """A freshly requested retry after the cancellation delivers exactly one
+    post — the cancelled task contributes zero sends, nothing is duplicated."""
+    pool = _CountingPool()
+    release = asyncio.Event()
+    gen = _GatedGenerationService(db, release)
+    pipeline_id, task_id = await _setup_pipeline_and_task(db)
+    cancelled_run_id: list[int | None] = []
+
+    handler_done = asyncio.Event()
+
+    async def _drive() -> None:
+        await _run_generate_handler(db, pool, task_id, gen)
+        handler_done.set()
+
+    driver = asyncio.create_task(_drive())
+    await asyncio.wait_for(gen.entered.wait(), CANCEL_WAIT_TIMEOUT_SEC)
+    assert await db.repos.tasks.cancel_collection_task(task_id) is True
+    release.set()
+    await asyncio.wait_for(handler_done.wait(), HANDLER_TIMEOUT_SEC)
+    await asyncio.wait_for(driver, HANDLER_TIMEOUT_SEC)
+    cancelled_run_id.append(gen.run_id)
+
+    # Fresh retry: a new CONTENT_GENERATE task for the same pipeline (dedup
+    # admits it — the cancelled row is not active) with instant generation.
+    retry_task_id = await db.repos.tasks.create_generic_task_if_inactive(
+        CollectionTaskType.CONTENT_GENERATE,
+        payload=ContentGenerateTaskPayload(pipeline_id=pipeline_id),
+    )
+    assert retry_task_id is not None
+    assert retry_task_id != task_id
+    await db.repos.tasks.update_collection_task(retry_task_id, CollectionTaskStatus.RUNNING)
+    await _run_generate_handler(db, pool, retry_task_id, _InstantGenerationService(db))
+
+    assert pool.send_attempts == 1
+    assert cancelled_run_id[0] is not None
+    cancelled_at, cancelled_targets = await _published_state(db, cancelled_run_id[0])
+    assert cancelled_at is None and not cancelled_targets
+
+    runs = await db.repos.generation_runs.list_by_pipeline(pipeline_id)
+    published = [r for r in runs if r.published_at is not None]
+    assert len(published) == 1, "exactly one published record in total"
+
+    retry_row = await db.repos.tasks.get_collection_task(retry_task_id)
+    assert retry_row is not None
+    assert retry_row.status == CollectionTaskStatus.COMPLETED

@@ -76,6 +76,23 @@ class ContentTaskHandler:
                 else pipeline.publish_mode.value
             )
             if effective_mode == PipelinePublishMode.AUTO.value and run is not None:
+                # Issue #2043: the task may have been cancelled while the
+                # generation ran — the DB status flip is the only cancellation
+                # signal this handler sees (no in-flight cancel event reaches
+                # generic tasks). A cancellation confirmed before transmission
+                # starts must prevent a new automatic publication: re-read the
+                # row and stop before the irreversible send. A CANCELLED row is
+                # terminal for status writes too (#633), so without this gate
+                # only the row would stay honest while the post went out.
+                fresh_task = await ctx.tasks.get_collection_task(task.id)
+                if fresh_task is not None and fresh_task.status == CollectionTaskStatus.CANCELLED:
+                    logger.info(
+                        "Task %d was cancelled during generation; "
+                        "auto-publish of run id=%s is skipped",
+                        task.id,
+                        run.id,
+                    )
+                    return
                 publish_svc = PublishService(db, ctx.client_pool)
                 try:
                     results = await publish_svc.publish_run(run, pipeline)
