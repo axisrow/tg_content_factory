@@ -25,6 +25,9 @@ from tg_agent.services.task_handlers import ContentTaskHandler, TaskHandlerConte
 def _context() -> TaskHandlerContext:
     tasks = MagicMock()
     tasks.update_collection_task = AsyncMock()
+    # The #2043 cancellation gate re-reads the task row before publishing;
+    # None reads as "no row, therefore not cancelled".
+    tasks.get_collection_task = AsyncMock(return_value=None)
     return TaskHandlerContext(
         collector=MagicMock(),
         channel_bundle=MagicMock(),

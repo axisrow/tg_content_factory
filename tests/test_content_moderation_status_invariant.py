@@ -50,6 +50,9 @@ def _make_context(db) -> TaskHandlerContext:
     """
     tasks = MagicMock()
     tasks.update_collection_task = AsyncMock()
+    # The #2043 cancellation gate re-reads the task row before publishing;
+    # None reads as "no row, therefore not cancelled".
+    tasks.get_collection_task = AsyncMock(return_value=None)
     # A real RAG generate() awaits search_engine.has_semantic_index()/search_*;
     # stub them so the legacy (non-graph) path runs without a live index.
     search_engine = MagicMock()
