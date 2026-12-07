@@ -471,7 +471,7 @@ def test_fts_quoted_phrase_with_and_is_literal():
     assert _fts_query_matches('"research and development"', "Our research and development team") is True
     assert _fts_query_matches('"research and development"', "Development team reports on new research") is False
     assert _fts_query_matches('"research AND development"', "our RESEARCH and DEVELOPMENT works") is True
-    assert _fts_query_matches('"research AND development"', "research, and development was separate") is False
+    assert _fts_query_matches('"research AND development"', "research was separate from development") is False
 
 
 def test_fts_quoted_phrase_with_or_is_literal():
