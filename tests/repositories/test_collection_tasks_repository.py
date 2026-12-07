@@ -375,6 +375,21 @@ async def test_get_active_collection_tasks_excludes_other_types(collection_tasks
     assert len(tasks) == 1  # Only the channel_collect task
 
 
+async def test_fetch_channel_task_status_pairs_see_the_channel_under_later_rows(collection_tasks_repo):
+    """The channel's own rows, newest first — whatever other channels and task
+    types wrote after them (#2171)."""
+    channel_id = 12345
+    first = await collection_tasks_repo.create_collection_task(channel_id, "Test")
+    for other in range(60):
+        await collection_tasks_repo.create_collection_task(90000 + other, "Other")
+    last = await collection_tasks_repo.create_collection_task(channel_id, "Test")
+    await collection_tasks_repo.create_stats_task(StatsAllTaskPayload(channel_ids=[channel_id]))
+
+    pairs = await collection_tasks_repo.fetch_channel_task_status_pairs(channel_id)
+
+    assert pairs == [(last, "pending"), (first, "pending")]
+
+
 # get_channel_ids_with_active_tasks tests
 
 

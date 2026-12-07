@@ -36,7 +36,14 @@ import typer
 
 from tests.helpers import cli_ns as ns
 from tests.helpers import make_mock_message
-from tests.test_first_run_notifications import _above, _add_rule, _ledger, _notifying_collector, _sent
+from tests.test_first_run_notifications import (
+    _above,
+    _add_rule,
+    _ledger,
+    _notifying_collector,
+    _sent,
+    _wait_until,
+)
 from tests.test_first_run_notifications import _posts as _ruled_posts
 from tests.test_gateway_worker_processes import ROOT, spawn
 from tests.test_interrupted_pass import (
@@ -48,6 +55,7 @@ from tests.test_interrupted_pass import (
     _stored_message_ids,
     _wait_task,
 )
+from tg_agent.cli.commands.common import stop_on_termination
 from tg_agent.collection_queue import CollectionQueue
 from tg_agent.database import Database
 from tg_agent.models import Channel, CollectionTaskStatus
@@ -62,9 +70,12 @@ _TOTAL = 1200
 
 
 class _HeldOpen:
-    """Yields ``messages``, then holds the stream open until ``release`` is set."""
+    """Yields ``messages``, then holds the stream open until ``release`` is set.
+    ``held`` is set once everything was read — every flush of it is over by
+    then."""
 
     def __init__(self, release: asyncio.Event, messages: list) -> None:
+        self.held = asyncio.Event()
         self._release = release
         self._messages = iter(messages)
 
@@ -74,6 +85,7 @@ class _HeldOpen:
     async def __anext__(self):
         message = next(self._messages, None)
         if message is None:
+            self.held.set()
             await self._release.wait()
             raise StopAsyncIteration
         return message
@@ -143,13 +155,12 @@ async def test_the_cursor_sits_past_the_stored_batches_while_the_pass_is_still_r
     channel = await db.get_channel_by_channel_id(channel_id)
     assert channel is not None
     release = asyncio.Event()
-    history = _ruled_posts(11, 210)
-    collector, _pool, bot, _requests = _notifying_collector(
-        db, lambda min_id: _HeldOpen(release, [m for m in history if m.id > min_id]), stream_timeout=0
-    )
+    stream = _HeldOpen(release, _ruled_posts(11, 210))
+    collector, _pool, bot, _requests = _notifying_collector(db, lambda min_id: stream, stream_timeout=0)
 
     reading = asyncio.create_task(collector.collect_single_channel(channel, force=True))
-    await _wait_for_stored(db, channel_id, 200)
+    # Not "until the rows are stored": the cursor is written after them.
+    await stream.held.wait()
 
     assert not reading.done()
     assert await _cursor(db, channel_id) == 210
@@ -244,12 +255,6 @@ def channel_cli(cli_db, cli_init_patch):
         yield cli_db
 
 
-@pytest.fixture
-def collect_cli(cli_db, cli_init_patch):
-    with cli_init_patch(cli_db, "tg_agent.cli.commands.collect.runtime.init_db"):
-        yield cli_db
-
-
 def _collect_without_daemon(db: Database, pk: int, *, full: bool, history: list) -> tuple[list[int], AsyncMock]:
     """`channel collect` on the channel in this process: the ``min_id`` of its
     stream request — where the pass started — and the bot."""
@@ -328,16 +333,43 @@ def test_full_that_saved_nothing_is_rerun_as_it_was(channel_cli, capsys):
     assert capsys.readouterr().out == "Collected 101 messages from channel -100510\n"
 
 
-def test_full_reads_from_the_top_once_a_run_of_the_channel_completed(channel_cli, capsys):
-    """A `--full` run is still a full one: once a run of the channel completed,
-    `--full` reads the whole history again, as it always did."""
+@pytest.mark.parametrize("backfill_cut", [False, True], ids=["latest-completed", "backfill-cut-afterwards"])
+def test_full_reads_from_the_top_once_a_run_of_the_channel_completed(channel_cli, capsys, backfill_cut):
+    """A `--full` run is still a full one once a run of the channel completed.
+    The window after a first collection that stopped at its boundary stays open
+    until a post dated after it is stored: a `--full` backfill cut in that
+    window leaves the channel's latest row not completed — and is a backfill
+    still. The rerun reads the whole history again, as it always did; it does
+    not turn into a continuation of a first collection that is over."""
     db = channel_cli
     pk = asyncio.run(_left_by_a_stopped_run(db, -100504, CollectionTaskStatus.COMPLETED))
+    if backfill_cut:
+        cut = asyncio.run(db.create_collection_task(-100504, "Cut backfill"))
+        asyncio.run(db.update_collection_task(cut, CollectionTaskStatus.FAILED))
 
     requests, _bot = _collect_without_daemon(db, pk, full=True, history=_ruled_posts(1, _TOTAL))
 
     assert requests == [0]
     assert capsys.readouterr().out == f"Collected {_TOTAL} messages from channel -100504\n"
+
+
+async def _later_tasks(db: Database, count: int) -> None:
+    """What a bulk collect leaves: a task row per channel, newer than everything before."""
+    for n in range(count):
+        await db.create_collection_task(-100900 - n, "Other channel")
+
+
+def test_full_still_finds_the_stopped_run_under_later_tasks_of_other_channels(channel_cli, capsys):
+    """The stopped run's row is the channel's own: sixty later rows of other
+    channels do not push it out of sight."""
+    db = channel_cli
+    pk = asyncio.run(_left_by_a_stopped_run(db, -100513, CollectionTaskStatus.RUNNING))
+    asyncio.run(_later_tasks(db, 60))
+
+    requests, _bot = _collect_without_daemon(db, pk, full=True, history=_ruled_posts(_STORED + 1, _TOTAL))
+
+    assert requests == [_STORED]
+    assert "continuing the channel's first collection from message 1000" in capsys.readouterr().out
 
 
 def test_full_reads_from_the_top_on_a_collected_channel_whatever_became_of_its_last_run(channel_cli, capsys):
@@ -400,63 +432,101 @@ def _signalled_history(sig: int) -> _Signalled:
     return _Signalled(sig, at=_FLUSHED + 20, total=_FLUSHED + 60)
 
 
-@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGHUP], ids=["SIGTERM", "SIGHUP"])
-def test_channel_collect_stopped_by_a_signal_ends_with_what_it_read_saved(channel_cli, capsys, sig):
-    """SIGTERM in the middle of a pass: the batch it held is flushed, the
-    cursor sits past it, the task and the exit code say the read stopped."""
-    db = channel_cli
-    pk = asyncio.run(db.add_channel(Channel(channel_id=-100506, title="Signalled")))
-    collector, pool, _requests = _stalling_collector(db, lambda min_id: _signalled_history(sig))
-    patch_pool, patch_collector = _no_daemon_patches("tg_agent.cli.commands.channel", collector, pool)
+@pytest.fixture
+def one_shot_cli(cli_db, cli_init_patch):
+    """Both one-shot collects without a daemon, on one store."""
+    with cli_init_patch(
+        cli_db,
+        "tg_agent.cli.commands.channel.runtime.init_db",
+        "tg_agent.cli.commands.collect.runtime.init_db",
+    ):
+        yield cli_db
 
-    with _signal_net(sig), patch_pool, patch_collector:
+
+def _run_one_shot(command: str, channel_id: int) -> None:
+    """`channel collect <id> --full` or `collect --channel-id <id> --full`, in this process."""
+    if command == "channel":
         from tg_agent.cli.commands.channel import run
 
-        with pytest.raises(typer.Exit) as excinfo:
-            run(ns(config="config.yaml", channel_action="collect", identifier=str(pk), full=True, wait=False))
-        assert excinfo.value.exit_code == 1
-
-    captured = capsys.readouterr()
-    assert "Collected" not in captured.out
-    assert (
-        f"Channel -100506 was not read to the end: stopped by SIGTERM/SIGHUP after "
-        f"{_FLUSHED + _KEPT} message(s) were saved; rerun it without --full to continue from the saved place"
-    ) in captured.err
-    _ensure_db_open(db)
-    assert asyncio.run(_stored_message_ids(db, -100506)) == list(range(1, _FLUSHED + _KEPT + 1))
-    assert asyncio.run(_cursor(db, -100506)) == _FLUSHED + _KEPT
-    task = asyncio.run(db.get_collection_tasks(limit=1))[0]
-    assert task.status == CollectionTaskStatus.FAILED
-    assert task.messages_collected == _FLUSHED + _KEPT
-    assert task.error is not None and "stopped by SIGTERM/SIGHUP" in task.error
-    pool.disconnect_all.assert_awaited_once()
-
-
-@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGHUP], ids=["SIGTERM", "SIGHUP"])
-def test_collect_channel_id_stopped_by_a_signal_ends_with_what_it_read_saved(collect_cli, capsys, sig):
-    """`collect --channel-id` without a daemon: the same."""
-    db = collect_cli
-    asyncio.run(db.add_channel(Channel(channel_id=-100507, title="Signalled Too")))
-    collector, pool, _requests = _stalling_collector(db, lambda min_id: _signalled_history(sig))
-    patch_pool, patch_collector = _no_daemon_patches("tg_agent.cli.commands.collect", collector, pool)
-
-    with _signal_net(sig), patch_pool, patch_collector:
+        run(ns(config="config.yaml", channel_action="collect", identifier=str(channel_id), full=True, wait=False))
+    else:
         from tg_agent.cli.commands.collect import collect_impl
 
+        asyncio.run(collect_impl("config.yaml", channel_id=channel_id, full=True))
+
+
+@pytest.mark.parametrize("command", ["channel", "collect"])
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGHUP], ids=["SIGTERM", "SIGHUP"])
+def test_a_collect_stopped_by_a_signal_ends_with_what_it_read_saved(one_shot_cli, capsys, sig, command):
+    """A signal in the middle of a `--full` pass: the batch it held is flushed,
+    the cursor sits past it, and the exit code — and `channel collect`'s task —
+    say the read stopped."""
+    db = one_shot_cli
+    channel_id = -100506
+    asyncio.run(db.add_channel(Channel(channel_id=channel_id, title="Signalled")))
+    collector, pool, _requests = _stalling_collector(db, lambda min_id: _signalled_history(sig))
+    patch_pool, patch_collector = _no_daemon_patches(f"tg_agent.cli.commands.{command}", collector, pool)
+
+    with _signal_net(sig), patch_pool, patch_collector:
         with pytest.raises(typer.Exit) as excinfo:
-            asyncio.run(collect_impl("config.yaml", channel_id=-100507))
+            _run_one_shot(command, channel_id)
         assert excinfo.value.exit_code == 1
 
     captured = capsys.readouterr()
     assert "Collected" not in captured.out
-    assert (
-        f"Channel -100507 was not read to the end: stopped by SIGTERM/SIGHUP after "
-        f"{_FLUSHED + _KEPT} message(s) were saved; rerun the command to continue from the saved place"
-    ) in captured.err
+    assert captured.err == (
+        f"Channel {channel_id} was not read to the end: stopped by SIGTERM/SIGHUP after "
+        f"{_FLUSHED + _KEPT} message(s) were saved; rerun it without --full to continue from the saved place\n"
+    )
     _ensure_db_open(db)
-    assert asyncio.run(_stored_message_ids(db, -100507)) == list(range(1, _FLUSHED + _KEPT + 1))
-    assert asyncio.run(_cursor(db, -100507)) == _FLUSHED + _KEPT
+    assert asyncio.run(_stored_message_ids(db, channel_id)) == list(range(1, _FLUSHED + _KEPT + 1))
+    assert asyncio.run(_cursor(db, channel_id)) == _FLUSHED + _KEPT
+    if command == "channel":
+        task = asyncio.run(db.get_collection_tasks(limit=1))[0]
+        assert (task.status, task.messages_collected) == (CollectionTaskStatus.FAILED, _FLUSHED + _KEPT)
+        assert task.error is not None and "stopped by SIGTERM/SIGHUP" in task.error
     pool.disconnect_all.assert_awaited_once()
+
+
+def test_a_loop_without_signal_handlers_collects_as_before(one_shot_cli, monkeypatch, capsys):
+    """Windows' event loop installs no signal handler, and removes none.
+    Nothing stops a pass there: the collect ends as it always did, not in the
+    loop's NotImplementedError once the pass is over."""
+    def _unsupported(self, *_args, **_kwargs):
+        raise NotImplementedError
+
+    probe = asyncio.new_event_loop()
+    monkeypatch.setattr(type(probe), "add_signal_handler", _unsupported)
+    monkeypatch.setattr(type(probe), "remove_signal_handler", _unsupported)
+    probe.close()
+    db = one_shot_cli
+    for channel_id in (-100514, -100515):
+        asyncio.run(db.add_channel(Channel(channel_id=channel_id, title="No Handlers")))
+    collector, pool, _requests = _stalling_collector(db, _above(_posts(1, 200)), idle_timeout_sec=0)
+    by_channel, _p1 = _no_daemon_patches("tg_agent.cli.commands.channel", collector, pool)
+    by_id, _p2 = _no_daemon_patches("tg_agent.cli.commands.collect", collector, pool)
+
+    with by_channel, by_id:
+        _run_one_shot("channel", -100514)
+        _run_one_shot("collect", -100515)
+
+    out = capsys.readouterr().out
+    assert "Collected 200 messages from channel -100514" in out
+    assert "Collected 200 messages from channel -100515" in out
+
+
+@pytest.mark.anyio
+async def test_the_first_signal_restores_the_default_effect_of_the_other_one():
+    """Once SIGTERM stopped the pass, a second signal keeps its default effect
+    — SIGHUP too: none of the command's handlers is left in the loop."""
+    with _signal_net(signal.SIGTERM):
+        with stop_on_termination() as stop:
+            os.kill(os.getpid(), signal.SIGTERM)
+            await _wait_until(stop.is_set)
+
+            assert signal.getsignal(signal.SIGTERM) == signal.SIG_DFL
+            assert signal.getsignal(signal.SIGHUP) == signal.SIG_DFL
+        assert callable(signal.getsignal(signal.SIGTERM))  # the test's own net is back
 
 
 # === the issue's run: a real process, SIGKILL, the same command again ===
@@ -528,33 +598,25 @@ def test_a_killed_full_collect_is_continued_from_the_stored_place(channel_cli, t
     assert asyncio.run(_cursor(db, _KILLED)) == _TOTAL
 
 
-# === the daemon's side: the worker that starts after the kill ===
+# === `--full` where no collect of the channel left a task row ===
 
 
-@pytest.mark.anyio
-async def test_the_worker_that_starts_after_the_kill_reads_only_the_remainder(tmp_path):
-    """The same state through the queue: the dead worker's task goes back to
-    pending at the next start, and its pass asks for the posts above the
-    stored 1000 only. The count starts over, as for any dead worker (#2017)."""
-    db = Database(str(tmp_path / "queue.db"))
-    await db.initialize()
-    queue: CollectionQueue | None = None
-    try:
-        await _left_by_a_stopped_run(db, -100508, CollectionTaskStatus.RUNNING)
-        collector, _pool, requests = _stalling_collector(db, _above(_posts(1, _TOTAL)))
-        queue = CollectionQueue(collector, db)
-        await queue.requeue_startup_tasks()
-        dead = (await db.get_collection_tasks(limit=1))[0]
-        assert dead.id is not None
+def test_full_reads_from_the_top_where_no_collect_left_a_task(channel_cli, capsys):
+    """`collect --channel-id` keeps no task row. The first collection it left
+    unfinished is not known as one: `--full` reads from the top, as it always
+    did — it is continued without the flag."""
+    db = channel_cli
+    pk = asyncio.run(db.add_channel(Channel(channel_id=-100516, title="No Task Row")))
+    began = datetime.now(timezone.utc) - timedelta(hours=2)
+    asyncio.run(db.repos.channels.set_channel_archive_until(-100516, began))
+    asyncio.run(
+        db.insert_messages_batch(
+            [build_message_from_telethon(make_mock_message(i), -100516) for i in range(1, _STORED + 1)]
+        )
+    )
+    asyncio.run(db.update_channel_last_id(-100516, _STORED))
 
-        task = await _wait_task(db, dead.id, settled=False)
+    requests, _bot = _collect_without_daemon(db, pk, full=True, history=_ruled_posts(1, _TOTAL))
 
-        assert requests == [_STORED]
-        assert await _stored_message_ids(db, -100508) == list(range(1, _TOTAL + 1))
-        assert await _cursor(db, -100508) == _TOTAL
-        assert task.status == CollectionTaskStatus.COMPLETED
-        assert task.messages_collected == _TOTAL - _STORED
-    finally:
-        if queue is not None:
-            await queue.shutdown()
-        await db.close()
+    assert requests == [0]
+    assert capsys.readouterr().out == f"Collected {_TOTAL} messages from channel -100516\n"

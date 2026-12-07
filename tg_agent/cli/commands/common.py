@@ -269,27 +269,34 @@ def stop_on_termination() -> Iterator[asyncio.Event]:
     killing it (#2171).
 
     The event is set by the first signal: a pass given it as its
-    ``cancel_event`` ends as a stopped one, and what it read is saved. A second
-    signal keeps its default effect. Where no handler can be installed — not
-    the main thread — the event is never set and the signals act as before.
+    ``cancel_event`` ends as a stopped one, and what it read is saved. From
+    then on a second signal — this one or the other — keeps its default
+    effect. Where no handler can be installed — not the main thread, or a
+    loop without signal handlers — the event is never set, the signals act as
+    before, and nothing is removed that was not installed.
     """
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     previous = {sig: signal.getsignal(sig) for sig in _TERMINATION_SIGNALS}
+    installed: list[int] = []
 
-    def _stop(sig: int) -> None:
-        signal.signal(sig, signal.SIG_DFL)
+    def _stop() -> None:
+        for held in installed:
+            signal.signal(held, signal.SIG_DFL)
         stop.set()
 
     try:
         for sig in _TERMINATION_SIGNALS:
             try:
-                loop.add_signal_handler(sig, _stop, sig)
+                loop.add_signal_handler(sig, _stop)
             except (NotImplementedError, RuntimeError, ValueError):
                 continue
+            installed.append(sig)
         yield stop
     finally:
-        for sig in _TERMINATION_SIGNALS:
+        # Only what was installed: a loop without signal handlers refuses
+        # the removal as it refused the installation.
+        for sig in installed:
             if loop.remove_signal_handler(sig):
                 signal.signal(sig, previous[sig])
 

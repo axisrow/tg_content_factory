@@ -151,10 +151,11 @@ filter analyze | apply | reset | precheck | suspects | toggle | flag | purge | p
   what the killed pass had not flushed is read again and nothing is stored
   twice. Without a daemon `channel collect --full` continues a first collection
   an earlier run left unfinished — no stored post is dated at or after the
-  channel's archive boundary, and the channel's latest task did not complete —
+  channel's archive boundary, and no collect of the channel has completed yet —
   from the stored cursor, silently, up to the moment it starts, and says so on
-  stdout. A channel whose latest run completed is read from the top, as
-  `--full` always read it. `collect --channel-id --full` keeps no task row and
+  stdout. Once a collect of the channel completed, `--full` reads from the top,
+  as `--full` always read it — a backfill of its own that was cut short
+  included. `collect --channel-id --full` keeps no task row and
   reads from the top: continue its interrupted run without the flag. An
   incremental pass is not checkpointed — its posts are matched against the
   notification rules when it ends, and a dead pass is read again — and the

@@ -578,6 +578,15 @@ class CollectionTasksRepository:
         rows = await cur.fetchall()
         return [self._to_task(r) for r in rows]
 
+    async def fetch_channel_task_status_pairs(self, channel_id: int) -> list[tuple[int, str]]:
+        """``(id, status)`` задач сбора одного канала, новые первыми — все его
+        строки, а не окно последних задач проекта (#2171)."""
+        cur = await self._db.execute(
+            "SELECT id, status FROM collection_tasks WHERE task_type = ? AND channel_id = ? ORDER BY id DESC",
+            (CollectionTaskType.CHANNEL_COLLECT.value, channel_id),
+        )
+        return [(int(row["id"]), str(row["status"])) for row in await cur.fetchall()]
+
     async def get_collection_tasks_for_jobs_page(
         self,
         *,

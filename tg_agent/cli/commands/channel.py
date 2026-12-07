@@ -30,7 +30,7 @@ from tg_agent.cli.commands.common import (
 from tg_agent.collection_queue import TERMINAL_CODE_MISMATCH, TERMINAL_USERNAME_CODES
 from tg_agent.database.bundles import ChannelBundle
 from tg_agent.filters.probe import ProbeMessage, probe_channel_snapshots
-from tg_agent.models import Channel, CollectionTask, CollectionTaskStatus, StatsAllTaskPayload
+from tg_agent.models import Channel, CollectionTaskStatus, StatsAllTaskPayload
 from tg_agent.parsers import deduplicate_identifiers, parse_file, parse_identifiers
 from tg_agent.services.account_service import resolve_default_phone
 from tg_agent.services.channel_onboarding import (
@@ -1626,7 +1626,7 @@ async def collect_impl(
         await db.update_collection_task(task_id, CollectionTaskStatus.RUNNING)
         if stopped is not None:
             print(
-                f"Task #{stopped.id} did not complete: continuing the channel's first collection "
+                f"Task #{stopped} did not complete: continuing the channel's first collection "
                 f"from message {ch.last_collected_id}"
             )
         collector = Collector(pool, db, config.scheduler)
@@ -1737,13 +1737,15 @@ async def collect_impl(
         await db.close()
 
 
-async def _unfinished_first_collection(db, channel: Channel) -> CollectionTask | None:
+async def _unfinished_first_collection(db, channel: Channel) -> int | None:
     """The task of a run that left the channel's first collection unfinished (#2171).
 
     ``--full`` reads from the top — unless this answers with the channel's
     latest task: no stored post is dated at or after the channel's archive
-    boundary (the collection has not reached it), and that task did not
-    complete. The run is continued from the stored cursor instead, and what it
+    boundary (the collection has not reached it), and no collect of the
+    channel has completed yet. A `--full` backfill cut short on a channel
+    whose first collection is over is a backfill still, whatever its own row
+    says. The run is continued from the stored cursor instead, and what it
     reads is archive still: it notifies for none of it.
     """
     if channel.last_collected_id == 0 or channel.archive_until is None:
@@ -1753,11 +1755,12 @@ async def _unfinished_first_collection(db, channel: Channel) -> CollectionTask |
     )
     if reached:
         return None
-    tasks = await db.get_collection_tasks(limit=50)
-    latest = next((task for task in tasks if task.channel_id == channel.channel_id), None)
-    if latest is None or latest.status == CollectionTaskStatus.COMPLETED:
+    # The channel's own rows, all of them: a bulk collect writes newer rows
+    # for other channels.
+    runs = await db.repos.tasks.fetch_channel_task_status_pairs(channel.channel_id)
+    if not runs or any(status == CollectionTaskStatus.COMPLETED for _task_id, status in runs):
         return None
-    return latest
+    return runs[0][0]
 
 
 async def stamp_terminal_verdict(db, channel, exc: ChannelCollectionTerminalError) -> None:
