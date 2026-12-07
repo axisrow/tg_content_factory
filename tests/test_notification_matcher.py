@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock
@@ -575,6 +576,72 @@ async def test_a_send_that_raises_releases_the_reservation():
         await matcher.match_and_notify([make_message("hello world", message_id=10)], [make_query("world")])
 
     assert store.recorded == set()
+
+
+@pytest.mark.anyio
+async def test_a_cancelled_send_releases_the_reservation_and_raises(caplog):
+    """`Notifier.notify()` re-raises `asyncio.CancelledError` (a BaseException,
+    invisible to `except Exception`): a cancelled send must release the
+    reservation and say so — a kept row would silence an alert that never went
+    out, and the queue worker's task.cancel() lands exactly here."""
+    notifier = AsyncMock()
+    notifier.notify = AsyncMock(side_effect=asyncio.CancelledError)
+    store = _FakeNotifiedStore()
+    matcher = NotificationMatcher(notifier, notified_store=store)
+
+    with pytest.raises(asyncio.CancelledError), caplog.at_level("ERROR"):
+        await matcher.match_and_notify([make_message("hello world", message_id=10)], [make_query("world")])
+
+    assert store.recorded == set()
+    assert any("cancelled" in r.message for r in caplog.records)
+
+
+@pytest.mark.anyio
+async def test_a_cancelled_reservation_releases_what_it_wrote():
+    """A cancellation mid-reserve must not leave the groups already written:
+    those posts would be treated as delivered by the next rescan."""
+    notifier = AsyncMock()
+    store = _FakeNotifiedStore()
+
+    async def _half_cancelled_record(query_id, channel_id, message_ids):
+        if channel_id == 2:
+            raise asyncio.CancelledError
+        for mid in message_ids:
+            store.recorded.add((query_id, channel_id, mid))
+
+    store.record = _half_cancelled_record
+    matcher = NotificationMatcher(notifier, notified_store=store)
+    messages = [
+        make_message("hello one", channel_id=1, message_id=1),
+        make_message("hello two", channel_id=2, message_id=2),
+    ]
+
+    with pytest.raises(asyncio.CancelledError):
+        await matcher.match_and_notify(messages, [make_query("hello")])
+
+    notifier.notify.assert_not_called()
+    assert store.recorded == set()
+
+
+@pytest.mark.anyio
+async def test_a_failed_release_is_logged_and_does_not_mask_the_outcome(caplog):
+    """An `unrecord` that refuses must not mask the send's outcome: the
+    refusal is answered, the release failure is logged loudly."""
+    notifier = AsyncMock()
+    notifier.notify = AsyncMock(return_value=False)
+    store = _FakeNotifiedStore()
+
+    async def _broken_unrecord(query_id, channel_id, message_ids):
+        raise RuntimeError("database is busy")
+
+    store.unrecord = _broken_unrecord
+    matcher = NotificationMatcher(notifier, notified_store=store)
+
+    result = await matcher.match_and_notify([make_message("hello world", message_id=10)], [make_query("world")])
+
+    assert result == {}
+    assert (1, make_message("x").channel_id, 10) in store.recorded  # release failed: the row stays
+    assert any("release failed" in r.message for r in caplog.records)
 
 
 @pytest.mark.anyio

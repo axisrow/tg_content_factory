@@ -151,7 +151,7 @@ async def test_a_quiet_pass_retries_the_refused_notification(tmp_path):
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("first_send", ["bot-refused", "reply-lost"])
+@pytest.mark.parametrize("first_send", ["bot-refused", "delivered"])
 async def test_the_first_alert_survives_a_quiet_restart(tmp_path, first_send):
     """#2192: a fresh channel's first refused alert is retried by the quiet pass.
 
@@ -161,7 +161,8 @@ async def test_the_first_alert_survives_a_quiet_restart(tmp_path, first_send):
     to unlock it and waited for an unrelated post until it aged out. A channel
     whose initial collection wrote its archive boundary is safe to rescan: the
     boundary keeps the archive silent (#2159), and every match above it was
-    collected under ledger-aware code.
+    collected under ledger-aware code. The `delivered` control (the lost-reply
+    shape is covered in test_notifier_delivery_paths) must never repeat.
     """
     db = Database(str(tmp_path / "fresh.db"))
     await db.initialize()
@@ -205,7 +206,7 @@ async def test_the_first_alert_survives_a_quiet_restart(tmp_path, first_send):
         with patch("tg_agent.telegram.notifier._send_via_bot_api", bot_api):
             assert await collector.collect_single_channel(await _stored(db), force=True) == 0
             # The first quiet pass: a refused alert is attempted again and now
-            # goes out; a delivered one (reply lost) is not repeated.
+            # goes out; a delivered one is not repeated.
             assert bot_api.texts == (
                 [_text_for(11), _text_for(11)] if first_send == "bot-refused" else [_text_for(11)]
             )

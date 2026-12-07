@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from dataclasses import dataclass, field
@@ -180,6 +181,18 @@ class NotificationMatcher:
             reserved = await self._reserve(sq_id, fresh)
             try:
                 sent = await self._notifier.notify(text)
+            except asyncio.CancelledError:
+                # The send may already be on its way to Telegram (#1239's window):
+                # release the reservation so the alert is not silenced forever,
+                # say so loudly, and let the cancellation through.
+                await self._release(sq_id, reserved)
+                logger.error(
+                    "Notification send cancelled for query id=%s (%d matches): delivery unconfirmed, "
+                    "the reservation was released and the pass repeats it",
+                    sq_id,
+                    count,
+                )
+                raise
             except Exception:
                 await self._release(sq_id, reserved)
                 raise
@@ -212,6 +225,15 @@ class NotificationMatcher:
             for channel_id, ids in by_channel.items():
                 await self._notified_store.record(sq_id, channel_id, ids)
                 written.append((channel_id, ids))
+        except asyncio.CancelledError:
+            await self._release(sq_id, written)
+            logger.error(
+                "Notification ledger reservation cancelled for query id=%s: %d group(s) released, "
+                "nothing was sent",
+                sq_id,
+                len(written),
+            )
+            raise
         except Exception:
             await self._release(sq_id, written)
             raise
