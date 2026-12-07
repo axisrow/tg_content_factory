@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 from typing import Any, Literal
 
 from tg_agent.database.repositories.join_log import MEMBER_EVENTS, JoinLogRepository
-from tg_agent.parsers import marked_channel_id
+from tg_agent.parsers import bare_channel_id, marked_channel_id
 from tg_agent.services.telegram_actions import (
     LEFT,
     MEMBER,
@@ -244,11 +244,7 @@ async def follow_join_request(
         repo, phone=phone, chat_id=chat_id, target=request.get("target"),
         event="joined", at=datetime.now(timezone.utc), approves_request=request["id"],
     )
-    remember = getattr(pool, "remember_channel_phone", None)
-    if callable(remember):
-        result = remember(channel_id, phone)
-        if inspect.isawaitable(result):
-            await result
+    await _remember_reader(pool, channel_id, phone)
     # No window here: the approval is noticed minutes after it happened, and the
     # challenge — if any — came and went with it. Only the standing is journaled.
     await _journal_standing(repo, phone=phone, chat_id=chat_id, membership=membership)
@@ -269,15 +265,14 @@ async def refresh_join_status(
     that is out ``kicked``. A pair in ``challenge`` whose account is still a member
     keeps it: the human check is not ours to confirm. A request still waiting is
     left to the queue; one the queue never looked at — another account of the chat
-    is a member — is journaled ``joined`` once its account is in. A basic group has
-    no standing to ask and is left alone.
+    is a member — is journaled as the queue would have, ``joined`` with the request
+    it completes and the requester remembered. A row that names no chat (a request
+    by an invite link) and a basic group are left alone: the first has nothing that
+    could update it, the second no standing to ask.
     """
     unchecked: list[tuple[dict, str]] = []
     for row in await repo.latest_per_chat(phone=phone, limit=limit, events=(*MEMBER_EVENTS, "requested")):
         phone_of, chat_id = row["phone"], row["chat_id"]
-        if chat_id is None:
-            unchecked.append((row, "the journal row names no chat"))
-            continue
         if not is_channel_peer_id(chat_id):
             continue
         if phone_of not in getattr(pool, "clients", {}):
@@ -287,17 +282,45 @@ async def refresh_join_status(
         if membership is None:
             unchecked.append((row, error or "standing not checked"))
             continue
-        for event in _refreshed_events(row["event"], membership):
-            # A mute under a pending challenge keeps what needs the human check on its row.
-            challenge = {"bot_username": row["bot_username"], "delay_sec": row["delay_sec"]}
-            refused = await _journal(
-                repo, phone=phone_of, chat_id=chat_id, event=event,
-                **(challenge if row["event"] == "challenge" else {}),
-                **({"approves_request": row["id"]} if row["event"] == "requested" else {}),
-            )
-            if refused:
-                unchecked.append((row, _refusal(event, refused)[0]))
+        problem = await _journal_refreshed(repo, pool, row, membership)
+        if problem is not None:
+            unchecked.append((row, problem))
     return unchecked
+
+
+async def _journal_refreshed(repo: JoinLogRepository, pool: Any, row: dict, membership: Standing) -> str | None:
+    """The rows a re-check adds to one pair, or the problem of a row the database refused
+    (#2173).
+
+    An approved request gets what the queue writes: the row names the request it
+    completes and carries what the join was asked by, and the requester is remembered
+    as an account that can read the chat. A mute under a pending challenge keeps the
+    bot and the delay on its own row.
+    """
+    phone_of, chat_id = row["phone"], row["chat_id"]
+    requested = row["event"] == "requested"
+    for event in _refreshed_events(row["event"], membership):
+        challenge = {"bot_username": row["bot_username"], "delay_sec": row["delay_sec"]}
+        refused = await _journal(
+            repo, phone=phone_of, chat_id=chat_id, event=event,
+            **(challenge if row["event"] == "challenge" else {}),
+            **({"approves_request": row["id"], "target": row["target"]} if requested else {}),
+        )
+        if refused:
+            return _refusal(event, refused)[0]
+        if requested:
+            await _remember_reader(pool, bare_channel_id(chat_id), phone_of)
+    return None
+
+
+async def _remember_reader(pool: Any, channel_id: int, phone: str) -> None:
+    """Remember the account as one that can read the chat (``remember_channel_phone``):
+    the pick follows it for a chat without a @username."""
+    remember = getattr(pool, "remember_channel_phone", None)
+    if callable(remember):
+        result = remember(channel_id, phone)
+        if inspect.isawaitable(result):
+            await result
 
 
 async def _journal_standing(
