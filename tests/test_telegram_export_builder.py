@@ -307,6 +307,79 @@ async def test_write_export_failure_keeps_previous_tree(tmp_path):
     assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == previous
 
 
+# ── a page a directory blocks fails the export before it touches anything (#2197) ──
+
+
+async def test_write_export_blocked_page_fails_and_keeps_the_previous_export_byte_for_byte(tmp_path):
+    """#2197: a directory named like one of the new pages makes the commit raise
+    before the first rename — the previous export stays exactly as it was."""
+    import errno
+
+    await TelegramExportBuilder().write_export(tmp_path, _channel(), [_msg(1)], fmt="both")
+    previous = {p.name: (p.read_bytes() if p.is_file() else "<dir>") for p in tmp_path.iterdir()}
+    (tmp_path / "messages2.html").mkdir()
+
+    with pytest.raises(OSError, match="messages2.html"):
+        await TelegramExportBuilder().write_export(
+            tmp_path, _channel(title="Rewritten"), [_msg(1), _msg(2)], fmt="both", page_size=1
+        )
+
+    assert {p.name: (p.read_bytes() if p.is_file() else "<dir>") for p in tmp_path.iterdir()} == previous
+    assert (tmp_path / "messages2.html").is_dir()  # the blocker is named, never destroyed
+
+
+async def test_write_export_retry_after_clearing_the_block_publishes_a_consistent_set(tmp_path):
+    await TelegramExportBuilder().write_export(tmp_path, _channel(), [_msg(1)], fmt="both")
+    (tmp_path / "messages2.html").mkdir()
+
+    with pytest.raises(OSError, match="messages2.html"):
+        await TelegramExportBuilder().write_export(
+            tmp_path, _channel(title="Rewritten"), [_msg(1), _msg(2)], fmt="both", page_size=1
+        )
+    # the failed attempt cost the previous export nothing
+    assert json.loads((tmp_path / RESULT_JSON_NAME).read_text(encoding="utf-8"))["name"] == "Test Channel"
+
+    # An ordinary retry with a usable destination publishes one consistent set.
+    import shutil as _shutil
+
+    _shutil.rmtree(tmp_path / "messages2.html")
+    await TelegramExportBuilder().write_export(
+        tmp_path, _channel(title="Rewritten"), [_msg(1), _msg(2)], fmt="both", page_size=1
+    )
+    names = {p.name for p in tmp_path.iterdir()}
+    assert names == {RESULT_JSON_NAME, "messages.html", "messages2.html", MANIFEST_JSON_NAME}
+    for name in (RESULT_JSON_NAME, MANIFEST_JSON_NAME):
+        assert json.loads((tmp_path / name).read_text(encoding="utf-8"))["name"] == "Rewritten"
+
+
+async def test_write_export_a_rename_that_fails_mid_commit_restores_the_previous_tree(tmp_path, monkeypatch):
+    """#2197: whatever makes one rename of the commit fail, every earlier rename
+    is undone — the directory holds the previous export byte for byte, with no
+    ``.old`` remainders and no staged leftovers."""
+    import errno
+
+    await TelegramExportBuilder().write_export(tmp_path, _channel(), [_msg(1), _msg(2)], fmt="both", page_size=1)
+    previous = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+    real_replace = os.replace
+    landed = {"n": 0}
+
+    def flaky_replace(src, dst):
+        target = Path(dst)
+        if target.parent == tmp_path and not target.name.endswith(".old"):
+            landed["n"] += 1
+            if landed["n"] == 2:  # the second file of the set is already in place — then it breaks
+                raise OSError(errno.EIO, "rename failed mid-commit")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", flaky_replace)
+    with pytest.raises(OSError, match="rename failed mid-commit"):
+        await TelegramExportBuilder().write_export(
+            tmp_path, _channel(title="Rewritten"), [_msg(1), _msg(2)], fmt="both", page_size=1
+        )
+
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == previous
+
+
 # ── two exports into one directory publish one after the other (#2092) ──────
 
 
