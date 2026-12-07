@@ -952,6 +952,67 @@ async def test_delete_messages_with_a_skipped_resolve_journals_nothing(db):
     assert rows == []
 
 
+def _client_with_messages(entity, peer_of_message):
+    """A client whose conversation ``entity`` yields the messages ``peer_of_message``
+    maps id → peer (``None`` names a message that is not in this conversation)."""
+    client = AsyncMock()
+    client.get_entity = AsyncMock(return_value=entity)
+    client.get_input_entity = AsyncMock(return_value=entity)
+
+    async def _iter(conversation, ids=None, **_kwargs):
+        for message_id in ids or []:
+            peer = peer_of_message(message_id)
+            if peer is not None:
+                yield SimpleNamespace(id=message_id, peer_id=peer)
+
+    client.iter_messages = _iter
+    client.delete_messages = AsyncMock()
+    return client
+
+
+@pytest.mark.anyio
+async def test_delete_messages_refuses_a_message_of_another_conversation(db):
+    """(#2195) A private-chat delete names no chat: Telegram takes the id from the
+    message itself, so an id of another conversation of this account deletes that
+    one. The command reads the messages first and refuses before anything is
+    deleted — even when only one of the requested ids is foreign."""
+    from telethon import types
+
+    from tg_agent.services.telegram_actions import TelegramActionForeignMessageError
+
+    mine, other = types.PeerUser(user_id=101), types.PeerUser(user_id=202)
+    client = _client_with_messages(mine, {10: mine, 11: other}.get)
+
+    with pytest.raises(TelegramActionForeignMessageError) as refused:
+        await TelegramActionService(_pool_with_client(client), db=db).delete_messages(
+            phone="+1", chat_id="@a", message_ids=[10, 11]
+        )
+
+    assert "11" in str(refused.value) and "@a" in str(refused.value)
+    client.delete_messages.assert_not_awaited()
+    rows = await db.execute_fetchall("SELECT message_id FROM observed_deletions")
+    assert rows == []
+
+
+@pytest.mark.anyio
+async def test_delete_messages_of_a_verified_conversation_still_deletes(db):
+    """(#2195) A message the read places in this conversation is deleted as
+    before — the guard adds the check, not a second path."""
+    from telethon import types
+
+    mine = types.PeerUser(user_id=101)
+    client = _client_with_messages(mine, {10: mine}.get)
+
+    result = await TelegramActionService(_pool_with_client(client), db=db).delete_messages(
+        phone="+1", chat_id="@a", message_ids=[10]
+    )
+
+    assert result.count == 1
+    client.delete_messages.assert_awaited_once_with(mine, [10])
+    rows = await db.execute_fetchall("SELECT message_id FROM observed_deletions")
+    assert [tuple(row) for row in rows] == [(10,)]
+
+
 @pytest.mark.anyio
 async def test_delete_messages_journal_failure_never_breaks_the_delete():
     from telethon import types
