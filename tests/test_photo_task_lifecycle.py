@@ -280,8 +280,13 @@ async def test_cancel_of_a_row_that_says_no_schedule_time_is_not_confirmed():
 
     svc = PhotoTaskService(bundle, publish)
 
-    assert await svc.cancel_item(5) is False
+    result = await svc.cancel_item_result(5)
 
+    assert (result.cancelled, result.uncertain) == (False, True)
+    # The reason says what is known — no time on the row — not that the time came.
+    assert result.reason is not None
+    assert result.reason.startswith("Telegram answered when the row says no schedule time,")
+    assert "had passed" not in result.reason
     bundle.cancel_item.assert_not_awaited()  # not CANCELLED
     bundle.update_item.assert_awaited_once()  # the reason is on the row
 
@@ -839,6 +844,9 @@ async def test_batch_cancel_past_the_schedule_time_is_uncertain(
     assert row.status is PhotoBatchStatus.SCHEDULED  # neither cancelled nor completed
     assert row.telegram_message_ids == [501]
     assert row.error is not None and "uncertain" in row.error
+    assert due.isoformat() in row.error  # the time to check the chat against
+    # The request is a delete: what it never takes down is a published message.
+    assert "no published message was deleted" in row.error
     assert "retried" not in row.error  # another cancel tells nothing more
     assert batch.status is PhotoBatchStatus.SCHEDULED
     client.invoke.assert_awaited_once()  # the one request: nothing was retried

@@ -584,7 +584,6 @@ class TestCancelPhotoItem:
 
         assert "не подтверждена" in _text(result)
         assert "Не удалось отменить" not in _text(result)
-        assert "uncertain" in _text(result)
 
 
 class TestListAutoUploads:

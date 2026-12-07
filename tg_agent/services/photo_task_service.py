@@ -39,13 +39,12 @@ _UNSPOKEN_REASON = " The answer says nothing about scheduled message(s) {}."
 
 #: Why a bare removal is no confirmation once the schedule time is at hand
 #: (#2076): Telegram gives the same answer for a post that went out and for
-#: one that was cancelled.
+#: one that was cancelled. ``why`` says what puts the time at hand here.
 _UNCERTAIN_REASON = (
-    "The schedule time ({due}) was less than {margin}s away or had passed when Telegram "
-    "answered, and the answer names no published message. It is the same for a photo that "
-    "went out and for one that was cancelled, so whether the post is out is uncertain. "
-    "Check the chat before scheduling these files again: nothing was deleted or sent again, "
-    "and another cancel tells nothing more."
+    "Telegram answered when {why}, and the answer names no published message. It is the "
+    "same for a photo that went out and for one that was cancelled, so whether the post is "
+    "out is uncertain. Check the chat before scheduling these files again: no published "
+    "message was deleted, nothing was sent again, and another cancel tells nothing more."
 )
 
 #: Why an item left SCHEDULED can be cancelled again.
@@ -641,12 +640,14 @@ class PhotoTaskService:
             # chat (#2076). Only an answer with room to go before the time says
             # the post is not out; a post the answer names was read above.
             if item.schedule_at is None or schedule_time_reached(item.schedule_at):
-                due = item.schedule_at.isoformat() if item.schedule_at else "unknown"
-                return await self._keep_scheduled(
-                    item,
-                    _UNCERTAIN_REASON.format(due=due, margin=CANCEL_CONFIRM_LEAD_SEC),
-                    uncertain=True,
+                # What puts the time at hand: the schedule time, or a row that says none.
+                why = (
+                    f"the schedule time ({item.schedule_at.isoformat()}) was less "
+                    f"than {CANCEL_CONFIRM_LEAD_SEC}s away or had passed"
+                    if item.schedule_at
+                    else "the row says no schedule time"
                 )
+                return await self._keep_scheduled(item, _UNCERTAIN_REASON.format(why=why), uncertain=True)
             if unaccounted:
                 return await self._keep_scheduled(
                     item,
