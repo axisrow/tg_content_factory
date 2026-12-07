@@ -1,6 +1,7 @@
-"""Regression for issue #2043: a CONTENT_GENERATE task cancelled while its
-generation is still held must not start a new automatic publication when the
-generation resumes.
+"""Regressions for #2043 and #2194: a CONTENT_GENERATE task cancelled while
+its generation is still held must not start a new automatic publication when
+the generation resumes — and its saved draft must stay unpublishable, so the
+separate queued batch publisher (CONTENT_PUBLISH) never delivers it either.
 
 Deterministic behavioral scenario on test doubles + a disposable SQLite
 database (the ``db`` fixture). The scheduler's task-cancel DB flip is applied
@@ -21,6 +22,7 @@ from tg_agent.models import (
     CollectionTaskType,
     ContentGenerateTaskPayload,
     ContentPipeline,
+    ContentPublishTaskPayload,
     PipelinePublishMode,
     PipelineTarget,
 )
@@ -205,12 +207,16 @@ async def test_cancel_during_generation_prevents_publication(db):
     task_row = await db.repos.tasks.get_collection_task(task_id)
     assert task_row is not None
     assert task_row.status == CollectionTaskStatus.CANCELLED
-    # Generation itself did finish and was saved+approved; only the
-    # publication is withheld.
+    # Generation itself did finish and was saved; only the publication is
+    # withheld. Since #2194 the cancellation also withdraws the draft from the
+    # publish-eligible state, so no later batch publisher can deliver it.
     run = await db.repos.generation_runs.get(gen.run_id)
     assert run is not None
     assert run.status == "completed"
-    assert run.moderation_status == "approved"
+    assert run.moderation_status == "rejected"
+    # The withdrawal is the operator's decision (provenance #1315): a human
+    # origin no automatic re-approval may override.
+    assert run.moderation_origin == "human"
 
 
 async def test_no_cancel_publishes_exactly_once(db):
@@ -289,3 +295,66 @@ async def test_fresh_retry_after_cancellation_publishes_once(db):
     retry_row = await db.repos.tasks.get_collection_task(retry_task_id)
     assert retry_row is not None
     assert retry_row.status == CollectionTaskStatus.COMPLETED
+
+
+async def test_batch_publication_does_not_send_an_auto_run_cancelled_during_generation(db):
+    """#2194: a queued CONTENT_PUBLISH batch must not deliver the draft of a
+    generation whose task was cancelled — while an independently approved
+    control draft on the same pipeline is still sent, exactly once."""
+    pool = _CountingPool()
+    release = asyncio.Event()
+    gen = _GatedGenerationService(db, release)
+    pipeline_id, task_id = await _setup_pipeline_and_task(db)
+
+    handler_done = asyncio.Event()
+
+    async def _drive() -> None:
+        await _run_generate_handler(db, pool, task_id, gen)
+        handler_done.set()
+
+    driver = asyncio.create_task(_drive())
+    await _await_event(gen.entered, CANCEL_WAIT_TIMEOUT_SEC, "generation gate entry")
+    assert await db.repos.tasks.cancel_collection_task(task_id) is True
+    release.set()
+    await _await_event(handler_done, HANDLER_TIMEOUT_SEC, "handler completion")
+    await asyncio.wait_for(driver, HANDLER_TIMEOUT_SEC)
+    cancelled_run_id = gen.run_id
+    assert cancelled_run_id is not None
+
+    # Independent control draft on the same pipeline, approved without the
+    # cancelled task (a human approval, as the moderation CLI does).
+    runs = db.repos.generation_runs
+    control_run_id = await runs.create_run(pipeline_id, "offline prompt")
+    await runs.save_result(
+        control_run_id, "retry publication", {"effective_publish_mode": "auto"}
+    )
+    await runs.set_moderation_status(control_run_id, "approved", origin="human", actor="test")
+
+    publish_task_id = await db.repos.tasks.create_generic_task_if_inactive(
+        CollectionTaskType.CONTENT_PUBLISH,
+        payload=ContentPublishTaskPayload(pipeline_id=pipeline_id),
+    )
+    assert publish_task_id is not None
+    publish_task = await db.repos.tasks.get_collection_task(publish_task_id)
+    assert publish_task is not None
+    await ContentTaskHandler(_context(db, pool)).handle_content_publish(publish_task)
+
+    # Only the control reached a client, exactly once.
+    assert pool.send_attempts == 1
+    cancelled_at, cancelled_targets = await _published_state(db, cancelled_run_id)
+    assert cancelled_at is None
+    assert not cancelled_targets
+    control_at, control_targets = await _published_state(db, control_run_id)
+    assert control_at is not None
+    assert control_targets == [f"{PHONE}:42"]
+
+    # The cancelled generation's output stays saved...
+    cancelled_run = await runs.get(cancelled_run_id)
+    assert cancelled_run is not None
+    assert cancelled_run.generated_text == "offline publication"
+    # ...but it is no longer publish-eligible, so no later batch pass picks it.
+    assert cancelled_run.moderation_status == "rejected"
+
+    publish_row = await db.repos.tasks.get_collection_task(publish_task_id)
+    assert publish_row is not None
+    assert publish_row.status == CollectionTaskStatus.COMPLETED
