@@ -923,14 +923,21 @@ class CollectionMixin:
         is logged with what ended the pass and never raised in its place: the
         queue reads the pass's own verdict. What it did not check waits for
         the 24-hour rescan. ``failure`` is the exception that ended the pass.
+
+        A quiet pass runs the check too (#2025): with no new posts it carries
+        no matches of its own, but the rescan over this channel is what
+        retries a send an earlier pass's Bot API refused — on a quiet channel
+        nothing else ever would.
         """
         await self._maybe_enqueue_auto_translate()
-        if not state.should_notify or not state.notification_messages:
+        if not state.should_notify:
             return
         for message in state.notification_messages:
             message.channel_username = channel_username
         try:
-            await self._check_notification_queries(state.notification_messages)
+            await self._check_notification_queries(
+                state.notification_messages, backlog_channel_ids=[state.channel_id]
+            )
         except Exception as exc:
             logger.error(
                 "Channel %d (%s): the notification check failed: %s. The pass's own outcome stands: %s. "
@@ -1656,8 +1663,15 @@ class CollectionMixin:
         except Exception:
             logger.warning("auto-translate enqueue failed", exc_info=True)
 
-    async def _check_notification_queries(self: "Collector", messages: list[Message]) -> None:
-        """Check messages against active notification queries and send batched notifications."""
+    async def _check_notification_queries(
+        self: "Collector", messages: list[Message], backlog_channel_ids: list[int] | None = None
+    ) -> None:
+        """Check messages against active notification queries and send batched notifications.
+
+        ``backlog_channel_ids`` names channels whose 24-hour backlog is
+        re-presented even when ``messages`` is empty — the quiet pass of a
+        channel whose refused send only the rescan can retry (#2025).
+        """
         if not self._notifier:
             return
 
@@ -1687,6 +1701,7 @@ class CollectionMixin:
         candidates = list(messages)
         if notified_store is not None:
             channel_ids = {m.channel_id for m in messages if m.channel_id is not None}
+            channel_ids.update(backlog_channel_ids or [])
             get_recent = getattr(getattr(repos, "messages", None), "get_recent_for_channels", None)
             # Only replay the 24h backlog once the ledger already has rows for these channels.
             # On the very first pass after the table is created the ledger is empty, and the
