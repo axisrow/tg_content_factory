@@ -461,6 +461,33 @@ def test_fts_prefix_star_matches_token_prefix():
     assert _fts_query_matches("cat", "category list") is False
 
 
+def test_fts_quoted_phrase_with_and_is_literal():
+    """Regression #2200: `and` inside a quoted phrase is a phrase token, not an operator.
+
+    SQLite FTS5 parses `"research and development"` as one contiguous phrase;
+    the old matcher split on AND before it looked at quotes, degrading the phrase
+    to bare terms — the notification then fired for reordered words the saved
+    search never returns."""
+    assert _fts_query_matches('"research and development"', "Our research and development team") is True
+    assert _fts_query_matches('"research and development"', "Development team reports on new research") is False
+    assert _fts_query_matches('"research AND development"', "our RESEARCH and DEVELOPMENT works") is True
+    assert _fts_query_matches('"research AND development"', "research, and development was separate") is False
+
+
+def test_fts_quoted_phrase_with_or_is_literal():
+    """Regression #2200: `or` inside a quoted phrase must not become an OR operator."""
+    assert _fts_query_matches('"rock or roll"', "it was rock or roll music") is True
+    assert _fts_query_matches('"rock or roll"', "rock music and later roll") is False
+
+
+def test_fts_boolean_operators_outside_quotes_keep_working():
+    """Boolean AND/OR outside quoted phrases keep their existing behaviour (#2200)."""
+    assert _fts_query_matches('"apple banana" AND cherry', "apple banana cherry pie") is True
+    assert _fts_query_matches('"apple banana" AND cherry', "apple banana split") is False
+    assert _fts_query_matches('"rock and roll" OR jazz', "smooth jazz evening") is True
+    assert _fts_query_matches('"rock and roll" OR jazz', "only rock here") is False
+
+
 # === audit #838/1 dedup + retry, #836/12 display name ===
 
 
