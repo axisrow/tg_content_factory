@@ -994,20 +994,21 @@ async def test_delete_messages_refuses_a_message_of_another_conversation(db):
 @pytest.mark.anyio
 async def test_delete_messages_of_a_verified_conversation_still_deletes(db):
     """(#2195) A message the read places in this conversation is deleted as
-    before — the guard adds the check, not a second path."""
+    before — the guard adds the check, not a second path. A peer the transport
+    does not describe is skipped, not judged foreign."""
     from telethon import types
 
     mine = types.PeerUser(user_id=101)
-    client = _client_with_messages(mine, {10: mine}.get)
+    client = _client_with_messages(mine, {10: mine, 11: object()}.get)
 
     result = await TelegramActionService(_pool_with_client(client), db=db).delete_messages(
-        phone="+1", chat_id="@a", message_ids=[10]
+        phone="+1", chat_id="@a", message_ids=[10, 11]
     )
 
-    assert result.count == 1
-    client.delete_messages.assert_awaited_once_with(mine, [10])
+    assert result.count == 2
+    client.delete_messages.assert_awaited_once_with(mine, [10, 11])
     rows = await db.execute_fetchall("SELECT message_id FROM observed_deletions")
-    assert [tuple(row) for row in rows] == [(10,)]
+    assert [tuple(row) for row in rows] == [(10,), (11,)]
 
 
 @pytest.mark.anyio
