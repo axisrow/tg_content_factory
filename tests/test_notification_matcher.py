@@ -488,6 +488,27 @@ def test_fts_boolean_operators_outside_quotes_keep_working():
     assert _fts_query_matches('"rock and roll" OR jazz', "only rock here") is False
 
 
+def test_fts_alternative_of_two_quoted_phrases_is_implicit_and():
+    """Regression (2200 review): an alternative of several quoted phrases is
+    implicit-AND of phrases, not one long token run.
+
+    FTS5 parses `"rock and roll" "hall of fame"` as two phrases; matching them
+    as one consecutive 6-token run silently dropped matches where the phrases
+    sit apart in the text. Same for operator-less phrases ("new york"
+    "real estate")."""
+    assert _fts_query_matches('"rock and roll" "hall of fame"', "rock and roll museum and the hall of fame") is True
+    assert _fts_query_matches('"rock and roll" "hall of fame"', "rock and roll museum opened downtown") is False
+    assert _fts_query_matches('"new york" "real estate"', "real estate prices in new york") is True
+    assert _fts_query_matches('"new york" "real estate"', "new york apartments only") is False
+
+
+def test_fts_alternative_phrase_with_bare_term_is_implicit_and():
+    """A quoted phrase plus bare terms in one alternative: phrase adjacency and
+    the bare term are required together (FTS5 implicit AND)."""
+    assert _fts_query_matches('"hall of fame" basketball', "basketball hall of fame inducted") is True
+    assert _fts_query_matches('"hall of fame" basketball', "hall of fame tennis open") is False
+
+
 # === audit #838/1 dedup + retry, #836/12 display name ===
 
 
