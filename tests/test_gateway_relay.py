@@ -962,14 +962,16 @@ async def test_a_pass_killed_after_archiving_keeps_its_boundary_for_the_restart(
         await db.close()
 
 
-async def test_an_unreadable_recovery_state_is_started_over(gateway, db, monkeypatch):
+@pytest.mark.parametrize("state", ["{not json", '{"floor": 1, "seen_until": [], "newest": null}'],
+                         ids=["broken-json", "seen-until-not-an-object"])
+async def test_an_unreadable_recovery_state_is_started_over(gateway, db, monkeypatch, state):
     """The stored inputs are written atomically and only ever by the consumer; a row
-    that cannot be parsed is no recovery to continue — fresh inputs are taken instead
-    of failing every poll on it."""
+    that cannot be parsed — and one whose shape does not survive the restore — is no
+    recovery to continue: fresh inputs are taken instead of failing every poll on it."""
     monkeypatch.setattr(event_consumer, "read_dialog_history_since", _reads_nothing)
     await _expire_the_event_cursor(gateway)
     await _archive(db, 1)
-    await db.set_setting("gateway_recovery", "{not json")
+    await db.set_setting("gateway_recovery", state)
     consumer = GatewayEventConsumer(_RecoveryPool(raw_client="relayed-client"), db,
                                     TelegramGatewayClient(await gateway.connect(TOKEN_A)))
 
