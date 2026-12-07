@@ -872,14 +872,24 @@ class CollectionTasksRepository:
         The count starts over (#2017): a worker that died inside a pass left the
         messages it flushed stored, but the channel's cursor moves only when a
         pass ends, so the next pass reads them again — what the dead pass
-        counted is no base for it.
+        counted is no base for it. A task with a saved place (#2055) keeps the
+        count that place covers: its next pass reads on from there and counts
+        only what sits above it, so the posts below the place — what the
+        task's ended passes saved — stay the base.
         """
         assert self._database is not None, (
             "CollectionTasksRepository.reset_orphaned_running_tasks requires a Database reference"
         )
         cur = await self._database.execute_write(
             "UPDATE collection_tasks "
-            "SET status = ?, started_at = NULL, completed_at = NULL, error = NULL, messages_collected = 0 "
+            "SET status = ?, started_at = NULL, completed_at = NULL, error = NULL, "
+            "messages_collected = CASE "
+            "WHEN COALESCE(CAST(json_extract(payload, '$.resume_from') AS INTEGER), 0) > 0 THEN ("
+            "  SELECT COUNT(*) FROM messages "
+            "  WHERE messages.channel_id = collection_tasks.channel_id "
+            "  AND messages.message_id <= CAST(json_extract(payload, '$.resume_from') AS INTEGER)"
+            ") "
+            "ELSE 0 END "
             "WHERE task_type = ? AND status = ?",
             (
                 CollectionTaskStatus.PENDING.value,

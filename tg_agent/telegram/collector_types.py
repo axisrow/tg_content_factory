@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import datetime
+from typing import Any, cast
 
 from telethon.errors import TypeNotFoundError
 
@@ -92,6 +93,53 @@ class CollectionPassState:
 
     def __post_init__(self) -> None:
         self.persisted_max_msg_id = self.min_id
+
+
+@dataclass(slots=True)
+class CollectionRun:
+    """Where the passes of one collection run continue (#2055).
+
+    A ``full`` read starts at the bottom while the channel row's cursor may sit
+    at the top, and the cursor only moves forward: the row never says how far
+    such a read got. The run does — ``saved_at`` is the id the last pass's
+    stored messages end with, where the next one starts. Only a run that keeps
+    its own place has it: a ``full`` read, or one continued from a saved place
+    (``own_place``). Every other run continues from the row's cursor, as before.
+    """
+
+    own_place: bool = False
+    saved_at: int | None = None
+
+    def saved(self, state: CollectionPassState) -> None:
+        """A pass of the run is over: remember where its stored messages end."""
+        if self.own_place:
+            self.saved_at = state.persisted_max_msg_id
+
+    def resume(self, channel: Channel) -> Channel:
+        """The channel the next pass starts from after one was cut short: the
+        row as re-read, at the place the cut pass stored — not at the row's
+        cursor, which may sit above it. No place yet — the row's own cursor."""
+        if not self.own_place or self.saved_at is None:
+            return channel
+        return channel.model_copy(update={"last_collected_id": self.saved_at})
+
+    def report(self, exc: Exception) -> None:
+        """The run ended with ``exc``: tell its task where the next pass starts
+        (``cut_pass_place`` reads it). Nothing saved — nothing to say."""
+        if self.own_place and self.saved_at:
+            cast(Any, exc).collection_resume_from = self.saved_at
+
+
+#: The run of a pass that starts from the channel row's cursor: it keeps no place of its own.
+ROW_CURSOR_RUN = CollectionRun()
+
+
+def cut_pass_place(exc: BaseException) -> int | None:
+    """Where the cut pass of a run saved, as :meth:`CollectionRun.report` left it
+    on the exception that ended the run, or ``None`` when it said nothing. Only
+    an id above zero is read — the attribute is set on exceptions of any class."""
+    saved_at = getattr(exc, "collection_resume_from", None)
+    return saved_at if isinstance(saved_at, int) and saved_at > 0 else None
 
 
 def _format_channel_log_name(channel: Channel) -> str:

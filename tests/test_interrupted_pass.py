@@ -500,6 +500,207 @@ async def test_full_read_cut_by_a_schema_drift_rotation_continues_from_what_it_s
 
 
 @pytest.mark.anyio
+async def test_a_continued_read_cut_again_updates_its_place(tmp_path, monkeypatch):
+    """The second cut of a continued read moves the place again.
+
+    The first cut put ``resume_from`` on the row, and its retry went back
+    incremental. Cut again, the deferral must carry the newer place: the
+    stale one has the retry reread the posts between the two places and
+    count them twice."""
+    monkeypatch.setattr(CollectionQueue, "RETRY_PASS_DELAY_SEC", 0.0)
+    db = Database(str(tmp_path / "queue.db"))
+    await db.initialize()
+    queue: CollectionQueue | None = None
+    try:
+        await _seed_channel(db, -100234)
+        await db.update_channel_last_id(-100234, 10)  # collected up to here; the store was purged since
+        stored = await db.get_channel_by_channel_id(-100234)
+        assert stored is not None
+
+        def _answer(min_id: int) -> AsyncIterator:
+            if min_id == 0:
+                return _SilentAfterStream(_posts(1, 5))
+            if min_id == 5:
+                return _SilentAfterStream(_posts(6, 12))
+            return _history_above(min_id, 14)
+
+        collector, _pool, requests = _stalling_collector(db, _answer)
+        queue = CollectionQueue(collector, db)
+        task_id = await queue.enqueue(stored, force=True, full=True)
+        assert task_id is not None
+
+        task = await _wait_task(db, task_id, settled=False)
+
+        assert requests == [0, 5, 12]  # every cut moved the place
+        assert task.status == CollectionTaskStatus.COMPLETED
+        assert task.messages_collected == 14
+        assert cast("dict[str, Any]", task.payload or {}).get("resume_from") == 12
+        assert await _stored_message_ids(db, -100234) == list(range(1, 15))
+    finally:
+        if queue is not None:
+            await queue.shutdown()
+        await db.close()
+
+
+@pytest.mark.anyio
+async def test_full_read_cut_by_a_connection_error_reads_on_from_what_it_stored(tmp_path, monkeypatch):
+    """A transport cut is a cut like a flood: the reconnect retry reads on
+    from the saved place, not from the top."""
+    monkeypatch.setattr(CollectionQueue, "RETRY_PASS_DELAY_SEC", 0.0)
+    db = Database(str(tmp_path / "queue.db"))
+    await db.initialize()
+    queue: CollectionQueue | None = None
+    try:
+        await _seed_channel(db, -100235)
+        await db.update_channel_last_id(-100235, 10)  # collected up to here; the store was purged since
+        stored = await db.get_channel_by_channel_id(-100235)
+        assert stored is not None
+
+        def _answer(min_id: int) -> AsyncIterator:
+            if len(requests) == 1:
+                return _CutByLimit(_posts(1, 100), ConnectionError("socket dropped"))
+            return _history_above(min_id)
+
+        collector, pool, requests = _stalling_collector(db, _answer)
+        pool.reconnect_phone = AsyncMock(return_value=True)
+        queue = CollectionQueue(collector, db)
+        task_id = await queue.enqueue(stored, force=True, full=True)
+        assert task_id is not None
+
+        task = await _wait_task(db, task_id, settled=False)
+
+        assert requests == [0, 100]  # the saved place, not the top
+        assert task.status == CollectionTaskStatus.COMPLETED
+        assert task.messages_collected == 127
+        assert await _stored_message_ids(db, -100235) == list(range(1, 128))
+    finally:
+        if queue is not None:
+            await queue.shutdown()
+        await db.close()
+
+
+@pytest.mark.anyio
+async def test_an_orphaned_continued_task_keeps_the_count_of_its_saved_place(tmp_path):
+    """A worker that died inside a continued pass leaves the base of the
+    task's ended passes, not zero: the retry counts on from the posts its
+    saved place covers — 100 + 27, not 27 (#2017, #2055)."""
+    db = Database(str(tmp_path / "queue.db"))
+    await db.initialize()
+    first: CollectionQueue | None = None
+    second: CollectionQueue | None = None
+    try:
+        stored = await _seed_channel(db, -100236)
+
+        def _answer(min_id: int) -> AsyncIterator:
+            if len(requests) == 1:
+                return _CutByLimit(_posts(1, 100), FloodWaitError(request=None, capture=600))
+            return _history_above(min_id)
+
+        collector, pool, requests = _stalling_collector(db, _answer)
+        client = pool.clients[_ACCOUNT]
+        pool.get_available_client = AsyncMock(side_effect=[(client, _ACCOUNT), None])
+        until = datetime.now(timezone.utc) + timedelta(seconds=600)
+        pool.get_stats_availability = AsyncMock(
+            return_value=SimpleNamespace(
+                state="all_flooded",
+                retry_after_sec=600,
+                next_available_at_utc=until,
+                accounts=((_ACCOUNT, until, "family: history"),),
+            )
+        )
+        first = CollectionQueue(collector, db)
+        task_id = await first.enqueue(stored, force=True, full=True)
+        assert task_id is not None
+
+        waiting = await _wait_task(db, task_id, settled=True)
+
+        assert waiting.status == CollectionTaskStatus.PENDING
+        assert waiting.messages_collected == 100
+        assert cast("dict[str, Any]", waiting.payload or {}).get("resume_from") == 100
+        await first.shutdown()
+        first = None
+
+        # The next worker picked the task up and died inside its continued
+        # pass: the row was RUNNING with a count a dead pass wrote.
+        await db.repos.tasks.update_collection_task(task_id, CollectionTaskStatus.RUNNING)
+        await db.repos.tasks.update_collection_task_progress(task_id, 120)
+        assert await db.repos.tasks.reset_orphaned_running_tasks() == 1
+        orphan = await db.get_collection_task(task_id)
+        assert orphan is not None
+        assert orphan.status == CollectionTaskStatus.PENDING
+        # The posts the saved place covers, not the dead pass's 120: the retry
+        # reads on from the place and counts only what is above it.
+        assert orphan.messages_collected == 100
+
+        await db.repos.tasks.reschedule_collection_task(
+            task_id, run_after=datetime.now(timezone.utc) - timedelta(seconds=1)
+        )
+        collector, _pool, requests = _stalling_collector(db, _history_above)
+        second = CollectionQueue(collector, db)
+        await second.requeue_startup_tasks()
+
+        task = await _wait_task(db, task_id, settled=False)
+
+        assert requests == [100]
+        assert task.status == CollectionTaskStatus.COMPLETED
+        assert task.messages_collected == 127
+        assert await _stored_message_ids(db, -100236) == list(range(1, 128))
+    finally:
+        for queue in (first, second):
+            if queue is not None:
+                await queue.shutdown()
+        await db.close()
+
+
+@pytest.mark.anyio
+async def test_a_continued_pass_whose_cursor_write_refused_keeps_its_count(tmp_path, monkeypatch):
+    """The retry of a continued pass rereads nothing: the count its saved
+    place covers stays the base even when the cursor write refused — the
+    retry reads on from the place, above what it stored (#2170, #2055)."""
+    from tests.test_unwritten_pass import _busy_cursor, _hold_at_deferral
+
+    monkeypatch.setattr(CollectionQueue, "RETRY_PASS_DELAY_SEC", 0.3)
+    db = Database(str(tmp_path / "queue.db"))
+    await db.initialize()
+    queue: CollectionQueue | None = None
+    try:
+        await _seed_channel(db, -100237)
+        await db.update_channel_last_id(-100237, 10)  # collected up to here; the store was purged since
+        stored = await db.get_channel_by_channel_id(-100237)
+        assert stored is not None
+
+        def _answer(min_id: int) -> AsyncIterator:
+            return AsyncIterMessages(_posts(min_id + 1, 8))
+
+        collector, _pool, requests = _stalling_collector(db, _answer)
+        _busy_cursor(monkeypatch, db, moving_to=8)  # the first pass's cursor write
+        queue = CollectionQueue(collector, db)
+        _hold_at_deferral(monkeypatch, queue, db)
+        task_id = await queue.enqueue(stored, force=True, full=True)
+        assert task_id is not None
+
+        waiting = await _wait_task(db, task_id, settled=True)
+
+        assert waiting.status == CollectionTaskStatus.PENDING
+        assert "could not be moved to 8" in (waiting.note or "")
+        # The eight posts are the base: the retry continues above them.
+        assert waiting.messages_collected == 8
+        assert await _stored_message_ids(db, -100237) == list(range(1, 9))
+
+        queue.resume()
+        task = await _wait_task(db, task_id, settled=False)
+
+        assert task.status == CollectionTaskStatus.COMPLETED
+        assert requests == [0, 8]
+        assert task.messages_collected == 8
+        assert await _stored_message_ids(db, -100237) == list(range(1, 9))
+    finally:
+        if queue is not None:
+            await queue.shutdown()
+        await db.close()
+
+
+@pytest.mark.anyio
 async def test_stream_idle_gives_up_after_the_retry_budget(tmp_path, monkeypatch):
     """Three idle passes end the task failed with the reason — never completed,
     and no fourth pass is scheduled."""
