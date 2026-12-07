@@ -903,7 +903,6 @@ async def test_delete_messages_in_saved_messages_journals_the_deletion(db):
     """Saved Messages reports a deletion only in the answer to the request — the
     gateway's update loop never sees it. The deleting process writes the row
     itself, in the shape ``messages wait`` reads for a registered send."""
-    from telethon import types
 
     client = _client_deleting_self([9, 10])
 
@@ -944,7 +943,6 @@ async def test_delete_messages_in_a_channel_journals_the_marked_chat(db):
 
 @pytest.mark.anyio
 async def test_a_failed_delete_journals_nothing(db):
-    from telethon import types
 
     client = _client_deleting_self([9])
     client.delete_messages = AsyncMock(side_effect=RuntimeError("boom"))
@@ -1100,7 +1098,6 @@ async def test_delete_messages_with_an_unjudgeable_conversation_or_peer_still_de
 
 @pytest.mark.anyio
 async def test_delete_messages_journal_failure_never_breaks_the_delete():
-    from telethon import types
 
     client = _client_deleting_self([9])
 
