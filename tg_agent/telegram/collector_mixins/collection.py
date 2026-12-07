@@ -65,6 +65,7 @@ from tg_agent.telegram.collector_types import (
 )
 from tg_agent.telegram.flood_scope import COLLECTION_ALLOWED_FAMILIES, LOOKUP_FAMILIES
 from tg_agent.utils.datetime import normalize_utc
+from tg_agent.utils.errors import error_text
 from tg_agent.utils.safe_logging import mask_phone
 
 if TYPE_CHECKING:
@@ -98,11 +99,12 @@ def _unwritten(
     *,
     unsaved: int = 0,
     cursor: int | None = None,
-) -> None:
+) -> CollectionPersistenceError:
     """Keep the first write a pass could not make as its reason (#2149).
 
     What the pass stored before it is read off the state, so the reason says
     where the cursor sits. A later failure of the same pass stays in the log.
+    Answers the reason kept — the first one, should a later write fail too.
     """
     if state.persistence_error is None:
         state.persistence_error = CollectionPersistenceError(
@@ -112,6 +114,22 @@ def _unwritten(
             cursor=cursor,
             cause=exc,
         )
+    return state.persistence_error
+
+
+def _pass_end(failure: Exception | None, state: CollectionPassState) -> str:
+    """What the pass hands on instead of the check's error (#2172) — in the
+    order ``_collect_channel`` raises its verdicts. A pass with no verdict
+    says that and no more: it may be complete, read on, rotate after a flood
+    wait or a schema drift, stop under a paused runtime or be cancelled — the
+    pass goes on, and the queue's own lines say which."""
+    if failure is not None:
+        return f"it failed with {type(failure).__name__}: {error_text(failure)}"
+    if state.persistence_error is not None:
+        return f"it could not write what it read: {state.persistence_error}"
+    if state.stream_idle_timeout:
+        return "the stream went silent before the end of the history"
+    return "it reports no failure"
 
 
 class CollectionMixin:
@@ -861,15 +879,35 @@ class CollectionMixin:
         return True
 
     async def _notify_collection_pass(
-        self: "Collector", state: CollectionPassState, channel_username: str | None
+        self: "Collector", state: CollectionPassState, channel_username: str | None, *,
+        failure: Exception | None,
     ) -> None:
-        """Check persisted notifications after finalization; translate on every pass."""
+        """Check persisted notifications after finalization; translate on every pass.
+
+        The check is a best effort (#2172). It runs before the pass hands on
+        its verdict, so a failure of its own — the rules could not be read —
+        is logged with what ended the pass and never raised in its place: the
+        queue reads the pass's own verdict. What it did not check waits for
+        the 24-hour rescan. ``failure`` is the exception that ended the pass.
+        """
         await self._maybe_enqueue_auto_translate()
         if not state.should_notify or not state.notification_messages:
             return
         for message in state.notification_messages:
             message.channel_username = channel_username
-        await self._check_notification_queries(state.notification_messages)
+        try:
+            await self._check_notification_queries(state.notification_messages)
+        except Exception as exc:
+            logger.error(
+                "Channel %d (%s): the notification check failed: %s. The pass's own outcome stands: %s. "
+                "The matches of its %d message(s) wait for the 24-hour rescan",
+                state.channel_id,
+                state.channel_log_name,
+                error_text(exc),
+                _pass_end(failure, state),
+                len(state.notification_messages),
+                exc_info=True,
+            )
         state.notification_messages = []
 
     async def _finalize_collection_pass(
@@ -913,7 +951,12 @@ class CollectionMixin:
                 state.channel_id,
                 update_err,
             )
-            _unwritten(state, "cursor", update_err, cursor=state.persisted_max_msg_id)
+            # The cursor stayed where the round began, so what the round stored
+            # is read and counted again by the next pass: it is no base for the
+            # retry's count, whichever write is the pass's reason (#2170).
+            _unwritten(state, "cursor", update_err, cursor=state.persisted_max_msg_id).read_again = (
+                state.collected_count
+            )
         await self._release_collection_client(
             state.phone,
             session,
@@ -1127,7 +1170,7 @@ class CollectionMixin:
             # and exactly-once across every exit path below: stop/idle return
             # (#1127/#1168), FloodWait rotation/return (#1169), normal completion,
             # and a pass an exception ended (#2159).
-            await self._notify_collection_pass(state, channel.username)
+            await self._notify_collection_pass(state, channel.username, failure=failure)
 
             if failure is not None:
                 # What the pass saved is stored and the cursor sits past it: no

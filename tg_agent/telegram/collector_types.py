@@ -169,6 +169,12 @@ class CollectionPersistenceError(Exception):
     ``collected`` — how many this pass stored before the failed write — and
     ``cause``, the database error, or ``None`` when the insert only left the
     messages missing: it logs its own error and answers 0.
+
+    ``read_again`` is how many of ``collected`` the next pass reads once more.
+    The pass sets it when the cursor write of its round failed, whichever
+    write is kept as the reason — an earlier refusal included: the cursor
+    stayed where the round began, below what the round stored, and that part
+    is no base for the retry's count (#2170).
     """
 
     def __init__(
@@ -198,6 +204,7 @@ class CollectionPersistenceError(Exception):
         super().__init__(f"Write failed: {failed}{rest}")
         self.collected = collected
         self.cause = cause
+        self.read_again = 0  # the pass sets it when its cursor write failed
 
 
 class NoActiveCollectionClientsError(RuntimeError):

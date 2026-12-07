@@ -155,7 +155,9 @@ filter analyze | apply | reset | precheck | suspects | toggle | flag | purge | p
   refused too (#2160).
   A task's `messages_collected` is what all its passes saved together, through
   every deferral alike (the idle timeout, a flood wait, the gate): the next pass
-  adds to it, and `--wait` prints that sum. When the task ends `completed` or
+  adds to it, and `--wait` prints that sum. A deferral after a cursor write the
+  busy database refused keeps only what the cursor sits past: the retry reads
+  the rest again and counts it once (#2170). When the task ends `completed` or
   `failed`, its `run_after` and the deferral note are cleared — a finished task
   continues nowhere; a cancelled task keeps them (#2017).
   An initial collection — one that starts with an empty cursor — notifies
@@ -171,6 +173,9 @@ filter analyze | apply | reset | precheck | suspects | toggle | flag | purge | p
   regular pass.
   A pass an exception ends — a dropped connection, a refused page — checked
   the posts it saved against the notification rules before it failed (#2159).
+  That check is a best effort (#2172): when it fails itself, the pass ends as
+  it would have — a regular pass is `completed` — the reason is in the worker
+  log, and the matches wait for the 24-hour rescan.
   A `--full` task a flood wait or the gate cuts short still reads from the top
   (#2055), so its last pass counts for the whole task. A task whose worker died
   inside a pass starts its count over at the next start.

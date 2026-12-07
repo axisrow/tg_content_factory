@@ -1223,6 +1223,10 @@ class CollectionQueue:
         what the pass did store. No retry pass, and no #1895 pause: a database
         that refuses a write is not the channel's fault, and it does not come
         right in thirty seconds.
+
+        A cursor that did not move is the one deferral that drops a count:
+        the retry reads what the pass stored above it again and counts that
+        part once more, so only what the cursor sits past is a base (#2170).
         """
         # What the task saved: the earlier passes plus this one (#2017).
         saved = saved_before + exc.collected
@@ -1241,7 +1245,7 @@ class CollectionQueue:
             )
             await self._defer_collection_task(
                 task_id, channel, force=force, full=full, run_after=run_after, note=note,
-                messages_collected=saved,
+                messages_collected=saved - exc.read_again,
             )
             logger.info(
                 "Rescheduled collection task %d for channel %d until %s: the database is "
