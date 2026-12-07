@@ -475,6 +475,10 @@ class _FakeNotifiedStore:
         for mid in message_ids:
             self.recorded.add((query_id, channel_id, mid))
 
+    async def unrecord(self, query_id, channel_id, message_ids):
+        for mid in message_ids:
+            self.recorded.discard((query_id, channel_id, mid))
+
     async def has_any(self, channel_ids):
         cids = set(channel_ids)
         return any(cid in cids for (_q, cid, _m) in self.recorded)
@@ -530,6 +534,71 @@ async def test_notification_uses_query_name_not_raw_query():
     sent_text = notifier.notify.await_args.args[0]
     assert "Лиды на продажу" in sent_text
     assert "прода(ю|жа)" not in sent_text
+
+
+# === the ledger row is a reservation written before the send (#2199) ===
+
+
+@pytest.mark.anyio
+async def test_ledger_write_failure_skips_the_send_and_raises():
+    """#2199: a failed ledger write sends nothing and surfaces — it is never
+    swallowed behind a confirmed delivery."""
+    notifier = AsyncMock()
+    store = _FakeNotifiedStore()
+
+    async def _broken_record(query_id, channel_id, message_ids):
+        raise RuntimeError("database is busy")
+
+    store.record = _broken_record
+    matcher = NotificationMatcher(notifier, notified_store=store)
+
+    with pytest.raises(RuntimeError, match="database is busy"):
+        await matcher.match_and_notify([make_message("hello world", message_id=10)], [make_query("world")])
+
+    notifier.notify.assert_not_called()
+    assert store.recorded == set()
+
+
+@pytest.mark.anyio
+async def test_a_send_that_raises_releases_the_reservation():
+    """A send that raises (not merely refuses) must leave no reservation
+    behind — a kept row would silence the retry."""
+    notifier = AsyncMock()
+    notifier.notify = AsyncMock(side_effect=RuntimeError("transport gone"))
+    store = _FakeNotifiedStore()
+    matcher = NotificationMatcher(notifier, notified_store=store)
+
+    with pytest.raises(RuntimeError, match="transport gone"):
+        await matcher.match_and_notify([make_message("hello world", message_id=10)], [make_query("world")])
+
+    assert store.recorded == set()
+
+
+@pytest.mark.anyio
+async def test_a_partial_ledger_write_releases_what_it_wrote():
+    """A multi-channel reservation that fails halfway releases the groups
+    already written — a half-written reservation would silence those alerts."""
+    notifier = AsyncMock()
+    store = _FakeNotifiedStore()
+
+    async def _half_broken_record(query_id, channel_id, message_ids):
+        if channel_id == 2:
+            raise RuntimeError("database is busy")
+        for mid in message_ids:
+            store.recorded.add((query_id, channel_id, mid))
+
+    store.record = _half_broken_record
+    matcher = NotificationMatcher(notifier, notified_store=store)
+    messages = [
+        make_message("hello one", channel_id=1, message_id=1),
+        make_message("hello two", channel_id=2, message_id=2),
+    ]
+
+    with pytest.raises(RuntimeError, match="database is busy"):
+        await matcher.match_and_notify(messages, [make_query("hello")])
+
+    notifier.notify.assert_not_called()
+    assert store.recorded == set()
 
 
 # === audit #838/3: dry-run uses production predicate, not FTS ===

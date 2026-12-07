@@ -129,6 +129,29 @@ async def test_notified_messages_filter_and_record(tmp_path):
 
 
 @pytest.mark.anyio
+async def test_notified_messages_unrecord_releases_reservation(tmp_path):
+    """unrecord removes a reservation (#2199): the row is written before the
+    send, so a refused send must return it — otherwise the quiet pass never
+    retries the alert (#2025)."""
+    db = Database(str(tmp_path / "test.db"))
+    await db.initialize()
+    try:
+        repo = db.repos.notified_messages
+        await repo.record(1, 100, [1, 2])
+        assert await repo.filter_unnotified(1, 100, [1, 2, 3]) == {3}
+
+        await repo.unrecord(1, 100, [1])
+        assert await repo.filter_unnotified(1, 100, [1, 2, 3]) == {1, 3}
+
+        # Removing absent rows and an empty list are no-ops.
+        await repo.unrecord(1, 100, [1])
+        await repo.unrecord(1, 100, [])
+        assert await repo.filter_unnotified(1, 100, [1, 2, 3]) == {1, 3}
+    finally:
+        await db.close()
+
+
+@pytest.mark.anyio
 async def test_update_command_terminal_preserves_prior_result_payload(tmp_path):
     """A terminal update without a fresh result_payload must keep earlier
     diagnostics (e.g. flood-wait context) instead of wiping them (audit #835/15)."""
