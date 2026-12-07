@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import signal
 import sys
-from collections.abc import Coroutine
+from collections.abc import Coroutine, Iterator
+from contextlib import contextmanager
 from enum import Enum
 from typing import Any, NoReturn, TypeVar
 
@@ -218,19 +220,85 @@ def cli_error(message: str, *, code: int = 1) -> NoReturn:
 
 
 def interrupted_collect_advice(*, full: bool, collected: int) -> str:
-    """What to do after a read the stream idle timeout cut short (#2015).
+    """What to do after a read was stopped before its end (#2015, #2171).
 
     What the pass read is saved and the cursor sits past it, so a rerun
-    continues from there — unless it is a ``full`` one: ``full`` reads from
-    the top. A ``full`` run that saved something is therefore continued
-    without the flag; one that saved nothing moved no cursor and is rerun as
-    it was.
+    continues from there. A ``full`` run that saved something is continued
+    without the flag: ``full`` reads from the top. One that saved nothing moved
+    no cursor and is rerun as it was.
     """
     if not full:
         return "rerun the command to continue from the saved place"
     if collected:
-        return "rerun it without --full to continue from the saved place (a --full rerun reads from the top)"
+        return "rerun it without --full to continue from the saved place"
     return "rerun the command (a --full run reads from the top)"
+
+
+class CollectStoppedError(Exception):
+    """SIGTERM/SIGHUP stopped a collect this process runs before its end (#2171).
+
+    ``collected`` is what the pass saved: stored, with the channel's cursor
+    past it. The tail was not read.
+    """
+
+    def __init__(self, collected: int) -> None:
+        super().__init__("stopped by SIGTERM/SIGHUP")
+        self.collected = collected
+
+
+def stopped_collect_error(channel_id: int, *, full: bool, collected: int) -> str:
+    """The reason — on stderr and on the task — of a collect a signal stopped (#2171).
+
+    What the pass read is saved and the cursor sits past it, as after a cut
+    read (#2015).
+    """
+    return (
+        f"Channel {channel_id} was not read to the end: stopped by SIGTERM/SIGHUP after "
+        f"{collected} message(s) were saved; {interrupted_collect_advice(full=full, collected=collected)}"
+    )
+
+
+_TERMINATION_SIGNALS = tuple(
+    sig for sig in (signal.SIGTERM, getattr(signal, "SIGHUP", None)) if sig is not None
+)
+
+
+@contextmanager
+def stop_on_termination() -> Iterator[asyncio.Event]:
+    """SIGTERM and SIGHUP stop a collection this process runs instead of
+    killing it (#2171).
+
+    The event is set by the first signal: a pass given it as its
+    ``cancel_event`` ends as a stopped one, and what it read is saved. From
+    then on a second signal — this one or the other — keeps its default
+    effect. Where no handler can be installed — not the main thread, or a
+    loop without signal handlers — the event is never set, the signals act as
+    before, and nothing is removed that was not installed.
+    """
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    previous = {sig: signal.getsignal(sig) for sig in _TERMINATION_SIGNALS}
+    installed: list[int] = []
+
+    def _stop() -> None:
+        for held in installed:
+            signal.signal(held, signal.SIG_DFL)
+        stop.set()
+
+    try:
+        for sig in _TERMINATION_SIGNALS:
+            try:
+                loop.add_signal_handler(sig, _stop)
+            except (NotImplementedError, RuntimeError, ValueError):
+                continue
+            installed.append(sig)
+        yield stop
+    finally:
+        # Only what was installed: a loop without signal handlers refuses
+        # the removal as it refused the installation.
+        for sig in installed:
+            if loop.remove_signal_handler(sig):
+                signal.signal(sig, previous[sig])
 
 
 def split_ids(values) -> list[str]:
