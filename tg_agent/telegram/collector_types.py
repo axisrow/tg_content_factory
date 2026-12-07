@@ -174,9 +174,11 @@ class CollectionStreamIdleError(Exception):
     """A collection pass the stream idle timeout cut short (#2015).
 
     Raised after the pass flushed what it read: those messages are stored and
-    the channel's ``last_collected_id`` sits past them, so nothing read is lost
-    — what remains is the tail the silent stream never delivered. A task that
-    owns such a pass is not complete; it continues from the saved cursor.
+    the pass's place sits past them, so nothing read is lost — what remains is
+    the tail the silent stream never delivered. A task that owns such a pass is
+    not complete; it continues from that place — the channel row's cursor
+    where it could follow it, the payload's ``resume_from`` where it could not
+    (#2055).
 
     ``collected`` is how many messages this pass saved, ``timeout_sec`` the
     idle cap that fired, ``blocked`` the guard that held the read (#2004) or

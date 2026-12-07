@@ -138,8 +138,9 @@ filter analyze | apply | reset | precheck | suspects | toggle | flag | purge | p
   task stays `pending` with `run_after` and a note naming the timeout, the count
   that pass saved and the retry; the same task continues from the saved place,
   up to three passes, and then ends `failed` with the reason. A `full` task that
-  saved something continues from the saved cursor; one that saved nothing stays
-  `full` and reads from the top.
+  saved something continues from the place its passes stored — on a channel
+  collected before, the row's cursor sits above the read and cannot follow
+  (#2055); one that saved nothing stays `full` and reads from the top.
   A collect this process runs that SIGTERM or SIGHUP stops is the same kind of
   incomplete read (#2171): the batch the pass held is flushed, the cursor sits
   past it, both commands exit 1 with the reason and the advice, and `channel
@@ -198,9 +199,10 @@ filter analyze | apply | reset | precheck | suspects | toggle | flag | purge | p
   That check is a best effort (#2172): when it fails itself, the pass ends as
   it would have — a regular pass is `completed` — the reason is in the worker
   log, and the matches wait for the 24-hour rescan.
-  A `--full` task a flood wait or the gate cuts short still reads from the top
-  (#2055), so its last pass counts for the whole task. A task whose worker died
-  inside a pass starts its count over at the next start.
+  A `--full` task a flood wait or the gate cuts short continues from the place
+  its passes stored, never from the top (#2055); its count is the sum of its
+  passes. A task whose worker died inside a pass starts its count over — a
+  continued task at the count its saved place covers.
   A blocked read is never a bare "stream idle, 0 messages" (#2004). When a
   local guard holds the request — the gate's history window, an open breaker,
   or a stored pause of the account's `history` reads (a Telegram FloodWait the

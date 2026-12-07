@@ -1298,13 +1298,15 @@ class CollectionQueue:
     ) -> CollectionFailureOutcome:
         """Continue a pass the stream idle timeout cut short (#2015).
 
-        What the pass read is saved and the cursor sits past it, so the retry
-        starts there, never from the top: a ``full`` task that saved something
-        goes back to the queue incremental. One that saved nothing moved no
-        cursor and stays ``full``. Bounded like the retry pass — after
-        ``RETRY_PASS_MAX_ATTEMPTS`` idle passes the task ends FAILED with the
-        reason. Under a blocked read the retry waits for the guard's window —
-        the later of it and the plain retry delay (#2004).
+        What the pass read is saved and the pass's place sits past it, so the
+        retry starts there, never from the top: a ``full`` task that saved
+        something goes back to the queue incremental. One that saved nothing
+        moved no cursor and stays ``full``. On a channel the cursor could not
+        follow — collected before, a ``full`` read below its cursor — the
+        place rides on the payload (#2055). Bounded like the retry pass —
+        after ``RETRY_PASS_MAX_ATTEMPTS`` idle passes the task ends FAILED
+        with the reason. Under a blocked read the retry waits for the guard's
+        window — the later of it and the plain retry delay (#2004).
         """
         # The task's count, in the row now and if the task ends here: what the
         # earlier passes saved plus this pass (#2017).
@@ -1347,10 +1349,10 @@ class CollectionQueue:
             note = f"{note}; чтение было заблокировано: {exc.blocked}"
         task = await self._channels.get_collection_task(task_id)
         payload = dict(cast("dict[str, Any]", (task.payload if task else None) or {}))
-        # A ``full`` task continues from the cursor only once the cut pass moved
-        # it. With nothing saved the cursor stayed where it was, and an
-        # incremental retry would never read the history below it — the task
-        # stays ``full`` and reads from the top, as it was asked to.
+        # A ``full`` task goes back incremental only once the cut pass saved
+        # something. With nothing saved neither cursor nor payload place moved,
+        # and an incremental retry would never read the history below them —
+        # the task stays ``full`` and reads from the top, as it was asked to.
         if exc.collected:
             payload["full"] = False
         await self._defer_collection_task(

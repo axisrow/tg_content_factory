@@ -40,6 +40,20 @@ from tg_agent.utils.json import safe_json_dumps, safe_json_loads_dict
 
 _ALLOWED_PAYLOAD_FILTER_KEYS = frozenset({"sq_id", "pipeline_id"})
 
+#: The count a task's saved place covers (#2055) — the stored posts at or below
+#: its ``resume_from``. Both PENDING-writers of a task with a place reset the
+#: count to this: the pass they interrupt is read again from the place, so what
+#: it counted is no base (#2017). What the ``ELSE`` branch keeps is each
+#: writer's own call.
+_PLACE_COVERED_COUNT_SQL = (
+    "messages_collected = CASE "
+    "WHEN COALESCE(CAST(json_extract(payload, '$.resume_from') AS INTEGER), 0) > 0 THEN ("
+    "  SELECT COUNT(*) FROM messages "
+    "  WHERE messages.channel_id = collection_tasks.channel_id "
+    "  AND messages.message_id <= CAST(json_extract(payload, '$.resume_from') AS INTEGER)"
+    ")"
+)
+
 
 class QueueSnapshot(NamedTuple):
     """Срез очереди одного task_type для `scheduler queue-status` (прогресс + ETA)."""
@@ -519,7 +533,14 @@ class CollectionTasksRepository:
         *,
         note: str | None = None,
     ) -> None:
-        """Сбросить задачу в PENDING немедленно, очистив отметки выполнения; CANCELLED не трогается."""
+        """Сбросить задачу в PENDING немедленно, очистив отметки выполнения; CANCELLED не трогается.
+
+        Задача с сохранённым местом (#2055) оставляет счёт, который место
+        покрывает: остановленный проход дописал в счёт свои батчи, а повтор
+        читает от места снова — тот же двойной счёт, что у погибшего
+        воркера (#2017). Задача без места держит свой счёт: её повтор читает
+        выше курсора, который остановленный проход подвинул.
+        """
         assert self._database is not None, (
             "CollectionTasksRepository.reset_collection_task_to_pending requires a Database reference"
         )
@@ -529,6 +550,7 @@ class CollectionTasksRepository:
             "completed_at = NULL",
             "last_progress_at = NULL",
             "error = NULL",
+            _PLACE_COVERED_COUNT_SQL + " ELSE messages_collected END",
         ]
         params: list[Any] = [CollectionTaskStatus.PENDING.value]
         if note is not None:
@@ -883,13 +905,8 @@ class CollectionTasksRepository:
         cur = await self._database.execute_write(
             "UPDATE collection_tasks "
             "SET status = ?, started_at = NULL, completed_at = NULL, error = NULL, "
-            "messages_collected = CASE "
-            "WHEN COALESCE(CAST(json_extract(payload, '$.resume_from') AS INTEGER), 0) > 0 THEN ("
-            "  SELECT COUNT(*) FROM messages "
-            "  WHERE messages.channel_id = collection_tasks.channel_id "
-            "  AND messages.message_id <= CAST(json_extract(payload, '$.resume_from') AS INTEGER)"
-            ") "
-            "ELSE 0 END "
+            + _PLACE_COVERED_COUNT_SQL
+            + " ELSE 0 END "
             "WHERE task_type = ? AND status = ?",
             (
                 CollectionTaskStatus.PENDING.value,

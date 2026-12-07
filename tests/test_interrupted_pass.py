@@ -653,6 +653,80 @@ async def test_an_orphaned_continued_task_keeps_the_count_of_its_saved_place(tmp
 
 
 @pytest.mark.anyio
+async def test_a_shutdown_reset_of_a_continued_task_keeps_the_count_of_its_place(tmp_path):
+    """A continued pass the worker itself stopped (a graceful shutdown sends
+    the task back to pending) leaves the base of the task's ended passes, not
+    the stopped pass's count: the retry reads the stopped pass's posts again,
+    so counting them twice is the death-of-a-worker double the orphan reset
+    guards against (#2055)."""
+    db = Database(str(tmp_path / "queue.db"))
+    await db.initialize()
+    first: CollectionQueue | None = None
+    second: CollectionQueue | None = None
+    try:
+        stored = await _seed_channel(db, -100238)
+
+        def _answer(min_id: int) -> AsyncIterator:
+            if len(requests) == 1:
+                return _CutByLimit(_posts(1, 100), FloodWaitError(request=None, capture=600))
+            return _history_above(min_id)
+
+        collector, pool, requests = _stalling_collector(db, _answer)
+        client = pool.clients[_ACCOUNT]
+        pool.get_available_client = AsyncMock(side_effect=[(client, _ACCOUNT), None])
+        until = datetime.now(timezone.utc) + timedelta(seconds=600)
+        pool.get_stats_availability = AsyncMock(
+            return_value=SimpleNamespace(
+                state="all_flooded",
+                retry_after_sec=600,
+                next_available_at_utc=until,
+                accounts=((_ACCOUNT, until, "family: history"),),
+            )
+        )
+        first = CollectionQueue(collector, db)
+        task_id = await first.enqueue(stored, force=True, full=True)
+        assert task_id is not None
+
+        waiting = await _wait_task(db, task_id, settled=True)
+
+        assert waiting.status == CollectionTaskStatus.PENDING
+        assert waiting.messages_collected == 100
+        await first.shutdown()
+        first = None
+
+        # The next worker picked the task up, and the operator stopped it
+        # mid-pass: the row was RUNNING with the count the stopped pass had
+        # written above the place.
+        await db.repos.tasks.update_collection_task(task_id, CollectionTaskStatus.RUNNING)
+        await db.repos.tasks.update_collection_task_progress(task_id, 120)
+        await db.repos.tasks.reset_collection_task_to_pending(task_id, note="stopped for shutdown")
+
+        stopped = await db.get_collection_task(task_id)
+        assert stopped is not None
+        assert stopped.status == CollectionTaskStatus.PENDING
+        assert stopped.messages_collected == 100  # the place's posts, not the stopped pass's 120
+
+        await db.repos.tasks.reschedule_collection_task(
+            task_id, run_after=datetime.now(timezone.utc) - timedelta(seconds=1)
+        )
+        collector, _pool, requests = _stalling_collector(db, _history_above)
+        second = CollectionQueue(collector, db)
+        await second.requeue_startup_tasks()
+
+        task = await _wait_task(db, task_id, settled=False)
+
+        assert requests == [100]
+        assert task.status == CollectionTaskStatus.COMPLETED
+        assert task.messages_collected == 127
+        assert await _stored_message_ids(db, -100238) == list(range(1, 128))
+    finally:
+        for queue in (first, second):
+            if queue is not None:
+                await queue.shutdown()
+        await db.close()
+
+
+@pytest.mark.anyio
 async def test_a_continued_pass_whose_cursor_write_refused_keeps_its_count(tmp_path, monkeypatch):
     """The retry of a continued pass rereads nothing: the count its saved
     place covers stays the base even when the cursor write refused — the
