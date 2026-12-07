@@ -44,7 +44,7 @@ from tg_agent.telegram.transcription import (
     marked_chat_id,
     transcribe_cached,
 )
-from tg_agent.telegram.utils import marked_peer_id
+from tg_agent.telegram.utils import is_channel_peer_id, marked_peer_id
 from tg_agent.utils.errors import error_text
 from tg_agent.utils.introspection import explicit_pool_method
 from tg_agent.utils.sanitize import sanitize_user_content
@@ -940,7 +940,8 @@ class TelegramActionService:
                 else chat_id
             )
             ids = [int(value) for value in message_ids]
-            await self._refuse_foreign_messages(client, entity, chat_id, ids)
+            if resolve_entity:
+                await self._refuse_foreign_messages(client, entity, chat_id, ids)
             await client.delete_messages(entity, ids)
             # In Saved Messages and private chats the deletion travels only in
             # this request's answer — no update reaches the gateway's capture —
@@ -954,40 +955,43 @@ class TelegramActionService:
             return CountActionResult(phone=acquired_phone, count=len(ids))
 
     async def _refuse_foreign_messages(self, client, entity: Any, chat_id: Any, ids: list[int]) -> None:
-        """Every requested id must name a message of this conversation (#2195).
+        """Every requested id must be vouched for by this conversation (#2195).
 
         A private-chat delete carries no chat id — Telegram takes it from the
         message itself, so a wrong id deletes in the message's own conversation,
-        not the one the caller named. The messages are read first; one whose
-        peer is not this conversation refuses the whole command before anything
-        is deleted. An id that names no message here is left to Telegram (it
-        deletes nothing), and a conversation that cannot be judged deletes as
+        not the one the caller named. The messages are read back in the
+        conversation first; an id the read does not answer — a message of
+        another conversation (Telethon's own read yields ``None`` for one) or a
+        message that no longer exists, which a peer-less delete could hit just
+        as blindly — refuses the whole command before anything is deleted, as
+        does a message whose peer names another conversation. A channel-scoped
+        delete cannot miss (``channels.deleteMessages`` carries the channel)
+        and is not verified; a conversation that cannot be judged deletes as
         before — best effort like ``_marked_id``, an unjudgeable target never
         breaks the delete."""
         if not ids:
             return
-        found: dict[int, Any] = {}
-        async for message in client.iter_messages(entity, ids=ids):
-            if message is not None:
-                found[int(message.id)] = message
-        if not found:
-            return
         target = await self._conversation_id(client, entity)
-        if target is None:
+        if target is None or is_channel_peer_id(target):
             return
-        foreign = []
-        for message_id, message in found.items():
+        found: set[int] = set()
+        foreign: list[int] = []
+        async for message in client.iter_messages(entity, ids=ids):
+            if message is None:
+                continue
+            message_id = int(message.id)
+            found.add(message_id)
             peer = getattr(message, "peer_id", None)
             if peer is None:
                 continue
             try:
-                foreign_id = marked_peer_id(peer)
+                if marked_peer_id(peer) != target:
+                    foreign.append(message_id)
             except Exception:
                 continue  # a peer the transport does not describe — Telegram decides
-            if foreign_id != target:
-                foreign.append(message_id)
-        if foreign:
-            raise TelegramActionForeignMessageError(chat_id, foreign)
+        unverified = [value for value in ids if value not in found] + sorted(foreign)
+        if unverified:
+            raise TelegramActionForeignMessageError(chat_id, unverified)
 
     @staticmethod
     async def _conversation_id(client, entity: Any) -> int | None:

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -912,6 +913,13 @@ async def test_delete_success():
     pool = AsyncMock()
     pool.get_available_client = AsyncMock(return_value=(session, "p"))
     pool.release_client = AsyncMock()
+    # The production shape of a message lookup (#2195): a plain call returning
+    # an async iterator whose every id belongs to this conversation.
+    async def _iter_messages(conversation, ids=None, **_kwargs):
+        for _message_id in ids or ():
+            yield SimpleNamespace(id=_message_id, peer_id=conversation)
+
+    session.iter_messages = _iter_messages
     await DeleteMessageHandler().execute({}, ctx, {"client_pool": pool})
     session.delete_messages.assert_awaited_once_with(-500, [22])
 

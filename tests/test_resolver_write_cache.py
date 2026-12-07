@@ -22,6 +22,7 @@ from telethon.tl.functions.messages import (
     EditMessageRequest,
     ForwardMessagesRequest,
     GetHistoryRequest,
+    GetMessagesRequest,
     ReadHistoryRequest,
     SendMessageRequest,
     SendReactionRequest,
@@ -130,6 +131,15 @@ def make_recording_client(*, seeded=(), resolve_username_to=None):
             return tl_messages.Messages(
                 messages=[_message(5)], chats=[], users=[], topics=[]
             )
+        if isinstance(request, GetMessagesRequest):
+            # The #2195 delete guard reads the requested ids back in the
+            # conversation before the delete itself. Telethon hands the ids to
+            # the request wrapped in InputMessageID: unwrap them — the world's
+            # one user owns every message here.
+            return tl_messages.Messages(
+                messages=[_message(getattr(item, "id", item)) for item in request.id],
+                chats=[], users=[], topics=[]
+            )
         return None
 
     # The dispatch gate inspects sender.send's Future (MTProto contract);
@@ -180,7 +190,9 @@ ACTIONS = {
         lambda a, p, r: a.edit_message(phone=p, chat_id=r, message_id=5, text="edited"),
     ),
     "delete_messages": (
-        "DeleteMessagesRequest",
+        # The delete alone reads its ids back first — the #2195 guard rides
+        # with the write: two requests, still zero resolve RPCs.
+        ["GetMessagesRequest", "DeleteMessagesRequest"],
         lambda a, p, r: a.delete_messages(phone=p, chat_id=r, message_ids=[5]),
     ),
     "forward_messages": (
@@ -232,7 +244,8 @@ async def test_write_action_by_username_is_cache_first(real_pool_harness_factory
     assert "ResolveUsernameRequest" not in names
     assert "GetDialogsRequest" not in names
     assert "GetChannelsRequest" not in names
-    assert names == [expected_name]
+    expected = expected_name if isinstance(expected_name, list) else [expected_name]
+    assert names == expected
 
 
 @pytest.mark.anyio

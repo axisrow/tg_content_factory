@@ -296,6 +296,13 @@ class TestMyTelegramActions:
         pool = _make_pool_with_clients()
         mock_client = AsyncMock()
         pool.get_native_client_by_phone = AsyncMock(return_value=(mock_client, "+1111"))
+        # The production shape of a message lookup (#2195): a plain call returning
+        # an async iterator whose every id belongs to this conversation.
+        async def _iter_messages(conversation, ids=None, **_kwargs):
+            for _message_id in ids or ():
+                yield SimpleNamespace(id=_message_id, peer_id=conversation)
+
+        mock_client.iter_messages = _iter_messages
         self._run_action(
             "delete-message", pool=pool,
             extra_args={"chat_id": "@ch", "message_ids": ["1,2,3"]},

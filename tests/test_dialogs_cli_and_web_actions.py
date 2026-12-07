@@ -72,6 +72,13 @@ _FAKE_DIALOGS = [
 def _mock_pool(*, clients=None, native_result=None, get_forum_topics=None):
     """Build a mock ClientPool with common defaults."""
     mock_client = AsyncMock()
+    # The production shape of a message lookup (#2195): a plain call returning
+    # an async iterator whose every id belongs to this conversation.
+    async def _iter_messages(conversation, ids=None, **_kwargs):
+        for _message_id in ids or ():
+            yield SimpleNamespace(id=_message_id, peer_id=conversation)
+
+    mock_client.iter_messages = _iter_messages
     pool = MagicMock()
     pool.clients = clients if clients is not None else {_PHONE: mock_client}
     pool.get_native_client_by_phone = AsyncMock(

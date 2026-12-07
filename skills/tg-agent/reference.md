@@ -336,11 +336,12 @@ search-query list | get | add | edit | delete | toggle | run | stats
   `dialogs delete-message` is journaled at once for the deleting account
   (#1950) — in Saved Messages and private chats Telegram reports it only in
   the request's own answer, which the gateway's update loop never sees. Every
-  requested id is first read back and must belong to the named conversation:
-  a message of another conversation of the account refuses the whole command
-  before anything is deleted (#2195 — a private-chat delete carries no chat
-  id, so a wrong id would delete that message's own). The store prunes
-  deletions after 7 days.
+  requested id is first read back and must be vouched for by the named
+  conversation: an id of another conversation — and an id the conversation
+  does not answer, which a peer-less delete would hit just as blindly —
+  refuses the whole command before anything is deleted (#2195). A
+  channel-scoped delete carries the channel and is not verified. The store
+  prunes deletions after 7 days.
 - **Incoming long-poll (`messages wait --chat …`, #1871):** one blocking call
   instead of a `messages read --live` polling loop — send X, then wait for the
   peer's reply. `--chat` takes a chat id / `@username` / phone, or `any` for

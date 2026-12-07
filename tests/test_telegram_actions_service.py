@@ -872,8 +872,30 @@ async def test_forward_messages_records_the_landing_peer_of_the_delivered_messag
 
 
 def _client_deleting_in(entity):
-    """A client deleting in ``entity`` — a conversation nothing was said about."""
-    return _client_with_messages(entity, {}.get)
+    """A client deleting in ``entity`` — the conversation answers every id as
+    its own (#2195)."""
+    client = AsyncMock()
+    client.get_entity = AsyncMock(return_value=entity)
+    client.get_input_entity = AsyncMock(return_value=entity)
+
+    async def _iter_messages(conversation, ids=None, **_kwargs):
+        for message_id in ids or ():
+            yield SimpleNamespace(id=message_id, peer_id=conversation)
+
+    client.iter_messages = _iter_messages
+    client.delete_messages = AsyncMock()
+    return client
+
+
+def _client_deleting_self(ids, self_id=101):
+    """A Saved Messages client: the guard judges the conversation by the
+    account's own id, and the conversation holds exactly ``ids``."""
+    from telethon import types
+
+    self_peer = types.PeerUser(user_id=self_id)
+    client = _client_with_messages(types.InputPeerSelf(), {value: self_peer for value in ids}.get)
+    client.get_me = AsyncMock(return_value=SimpleNamespace(id=self_id))
+    return client
 
 
 @pytest.mark.anyio
@@ -883,7 +905,7 @@ async def test_delete_messages_in_saved_messages_journals_the_deletion(db):
     itself, in the shape ``messages wait`` reads for a registered send."""
     from telethon import types
 
-    client = _client_deleting_in(types.InputPeerSelf())
+    client = _client_deleting_self([9, 10])
 
     result = await TelegramActionService(_pool_with_client(client), db=db).delete_messages(
         phone="+1", chat_id="me", message_ids=[9, 10]
@@ -901,25 +923,30 @@ async def test_delete_messages_in_saved_messages_journals_the_deletion(db):
 @pytest.mark.anyio
 async def test_delete_messages_in_a_channel_journals_the_marked_chat(db):
     """A channel deletion is also pushed as an update: both reports name one
-    row, and the store's unique index keeps it single."""
+    row, and the store's unique index keeps it single. The delete itself is
+    channel-scoped (#2195): the guard does not verify channel ids, an id the
+    channel no longer answers deletes as before."""
     from telethon import types
 
-    client = _client_deleting_in(types.PeerChannel(channel_id=555))
+    channel = types.PeerChannel(channel_id=555)
+    client = _client_with_messages(channel, {777: channel}.get)
     await TelegramActionService(_pool_with_client(client), db=db).delete_messages(
-        phone="+1", chat_id="@chat", message_ids=[777]
+        phone="+1", chat_id="@chat", message_ids=[777, 888]
     )
 
     added_by_the_update = await db.repos.observed_deletions.record_many("+1", -1000000000555, [777])
     rows = await db.execute_fetchall("SELECT phone, chat_id, message_id FROM observed_deletions")
     assert added_by_the_update == 0
-    assert [tuple(row) for row in rows] == [("+1", -1000000000555, 777)]
+    assert [tuple(row) for row in rows] == [
+        ("+1", -1000000000555, 777), ("+1", -1000000000555, 888)
+    ]
 
 
 @pytest.mark.anyio
 async def test_a_failed_delete_journals_nothing(db):
     from telethon import types
 
-    client = _client_deleting_in(types.InputPeerSelf())
+    client = _client_deleting_self([9])
     client.delete_messages = AsyncMock(side_effect=RuntimeError("boom"))
 
     with pytest.raises(RuntimeError, match="boom"):
@@ -947,6 +974,23 @@ async def test_delete_messages_with_a_skipped_resolve_journals_nothing(db):
     client.delete_messages.assert_awaited_once_with(555, [7])
     rows = await db.execute_fetchall("SELECT message_id FROM observed_deletions")
     assert rows == []
+
+
+@pytest.mark.anyio
+async def test_delete_messages_with_a_skipped_resolve_is_not_verified(db):
+    """(#2195) A caller that skips the resolve may hand a bare id that is an
+    unmarked channel (#1946) — the guard judges only what it resolved and
+    keeps the legacy behavior for the skipped path."""
+    from telethon import types
+
+    client = _client_with_messages(555, {7: types.PeerChannel(channel_id=555)}.get)
+
+    result = await TelegramActionService(_pool_with_client(client), db=db).delete_messages(
+        phone="+1", chat_id=555, message_ids=[7], resolve_entity=False
+    )
+
+    assert result.count == 1
+    client.delete_messages.assert_awaited_once_with(555, [7])
 
 
 def _client_with_messages(entity, peer_of_message):
@@ -989,6 +1033,27 @@ async def test_delete_messages_refuses_a_message_of_another_conversation(db):
     client.delete_messages.assert_not_awaited()
     rows = await db.execute_fetchall("SELECT message_id FROM observed_deletions")
     assert rows == []
+
+
+@pytest.mark.anyio
+async def test_delete_messages_refuses_an_id_the_conversation_does_not_answer(db):
+    """(#2195) Telethon's own read yields ``None`` for an id that belongs to
+    another conversation and for a deleted one alike; a peer-less delete hits
+    either blindly — an id the conversation does not vouch for is refused."""
+    from telethon import types
+
+    from tg_agent.services.telegram_actions import TelegramActionForeignMessageError
+
+    mine = types.PeerUser(user_id=101)
+    client = _client_with_messages(mine, {10: mine}.get)
+
+    with pytest.raises(TelegramActionForeignMessageError) as refused:
+        await TelegramActionService(_pool_with_client(client), db=db).delete_messages(
+            phone="+1", chat_id="@a", message_ids=[10, 99]
+        )
+
+    assert "99" in str(refused.value)
+    client.delete_messages.assert_not_awaited()
 
 
 @pytest.mark.anyio
@@ -1037,7 +1102,7 @@ async def test_delete_messages_with_an_unjudgeable_conversation_or_peer_still_de
 async def test_delete_messages_journal_failure_never_breaks_the_delete():
     from telethon import types
 
-    client = _client_deleting_in(types.InputPeerSelf())
+    client = _client_deleting_self([9])
 
     class _BrokenDb:
         repos = SimpleNamespace(
