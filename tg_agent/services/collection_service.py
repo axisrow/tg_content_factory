@@ -132,7 +132,10 @@ class CollectionService:
             if _terminal_defer_active(channel, terminal_defer_days, now):
                 skipped_terminal_count += 1
                 continue
-            created = await self._enqueue_channel(channel, force=True, full=False)
+            # Ordinary: no ``force``. The flag is the operator's per-channel
+            # override, and one persisted here outlived the enqueue — the worker
+            # read a channel the operator had filtered while the task waited (#2184).
+            created = await self._enqueue_channel(channel, full=False)
             if created:
                 queued_count += 1
             else:
