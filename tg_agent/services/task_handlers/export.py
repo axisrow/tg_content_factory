@@ -9,7 +9,11 @@ web inline path does.
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import shutil
+import tempfile
+from pathlib import Path
 
 from tg_agent.models import CollectionTask, CollectionTaskStatus, CollectionTaskType, ExportTaskPayload
 from tg_agent.services.export_service import (
@@ -71,25 +75,42 @@ class ExportTaskHandler:
             target = payload.out_dir or str(default_export_dir(payload.channel_id))
             page_size = await resolve_html_page_size(ctx.db)
 
-            resolver = offline_media_resolver
-            media_note = "media not requested"
-            if payload.with_media:
-                resolver, media_note = await self._build_media_resolver(task.id, channel, messages, payload, target)
+            # Media downloads and the text files stage inside a private directory
+            # of the output one; nothing of this export touches the live tree
+            # until the one commit at the end (#2196, #2197). A cancelled or
+            # failed run only ever removes the staging directory.
+            staging: Path | None = None
+            try:
+                resolver = offline_media_resolver
+                media_note = "media not requested"
+                if payload.with_media:
+                    target_dir = Path(target)
+                    await asyncio.to_thread(target_dir.mkdir, parents=True, exist_ok=True)
+                    staging = Path(
+                        await asyncio.to_thread(tempfile.mkdtemp, dir=target_dir, prefix=".export-staging-")
+                    )
+                    resolver, media_note = await self._build_media_resolver(
+                        task.id, channel, messages, payload, str(staging)
+                    )
 
-            if await self._is_cancelled(task.id):
-                # A confirmed cancel is final (#2038): nothing is published over
-                # it, and the row stays as the cancel wrote it.
-                logger.info("EXPORT task %s cancelled; export not published", task.id)
-                return
-            summary = await TelegramExportBuilder().write_export(
-                target,
-                channel,
-                messages,
-                fmt=payload.fmt,
-                media_resolver=resolver,
-                page_size=page_size,
-                truncated=truncated,
-            )
+                if await self._is_cancelled(task.id):
+                    # A confirmed cancel is final (#2038): nothing is published over
+                    # it, and the row stays as the cancel wrote it.
+                    logger.info("EXPORT task %s cancelled; export not published", task.id)
+                    return
+                summary = await TelegramExportBuilder().write_export(
+                    target,
+                    channel,
+                    messages,
+                    fmt=payload.fmt,
+                    media_resolver=resolver,
+                    page_size=page_size,
+                    truncated=truncated,
+                    staging=staging,
+                )
+            finally:
+                if staging is not None:
+                    await asyncio.to_thread(shutil.rmtree, staging, True)
             await ctx.tasks.update_collection_task_progress(task.id, summary.message_count)
             note = (
                 f"Exported {summary.message_count} msgs to {summary.out_dir} "

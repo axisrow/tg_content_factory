@@ -17,6 +17,8 @@ import asyncio
 import html
 import json
 import re
+import shutil
+import tempfile
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -24,7 +26,7 @@ from pathlib import Path
 
 from tg_agent.models import Channel, Message
 from tg_agent.telegram.reactions import parse_reactions_json
-from tg_agent.utils.files import replace_files
+from tg_agent.utils.files import publish_tree, replace_files
 
 # Exact Telegram Desktop placeholder strings for media that is not on disk. The
 # issue (#834) requires these so JSON/HTML stay readable and never break on
@@ -321,6 +323,7 @@ class TelegramExportBuilder:
         media_resolver: MediaResolver = offline_media_resolver,
         page_size: int = DEFAULT_HTML_PAGE_SIZE,
         truncated: bool = False,
+        staging: str | Path | None = None,
     ) -> ExportSummary:
         out = Path(out_dir)
         await asyncio.to_thread(out.mkdir, parents=True, exist_ok=True)
@@ -353,16 +356,28 @@ class TelegramExportBuilder:
             "media_skipped": summary.media_skipped,
             "skipped_files": summary.skipped,
         }
-        # The whole tree lands as one step (#2018, #2019, #2026): a write that fails
-        # part-way leaves the previous export as it was, and once this one is in
-        # place the files of an earlier export are gone. Media folders are not this
-        # builder's and stay.
-        summary.files = await asyncio.to_thread(
-            replace_files,
-            out,
-            self._export_files(channel, messages, artifacts, fmt, page_size, manifest),
-            stale=is_export_file,
+        # The whole tree lands as one step (#2018, #2019, #2026, #2196, #2197).
+        # Nothing of this export is ever written into the live directory: the
+        # text files and any media the caller staged are rendered into a
+        # staging directory first — *staging*, when the caller (the media
+        # download loop) already made one, a private one inside *out* when not
+        # — and one commit moves the tree into place, guarded destinations
+        # first, so a failure or a cancel leaves the previous export exactly
+        # as it was. The files of an earlier export that this one does not
+        # carry are gone once it is in place; foreign files and media folders
+        # this run did not write stay.
+        work = Path(staging) if staging is not None else Path(
+            await asyncio.to_thread(tempfile.mkdtemp, dir=out, prefix=".export-staging-")
         )
+        try:
+            summary.files = await asyncio.to_thread(
+                replace_files,
+                work,
+                self._export_files(channel, messages, artifacts, fmt, page_size, manifest),
+            )
+            await asyncio.to_thread(publish_tree, work, out, stale=is_export_file)
+        finally:
+            await asyncio.to_thread(shutil.rmtree, work, True)
         return summary
 
     def _export_files(

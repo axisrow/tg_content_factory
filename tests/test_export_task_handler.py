@@ -415,19 +415,23 @@ async def test_a_cancelled_export_preserves_another_projects_completed_export(db
     exactly as that second export published them."""
     await _seed_photos(db, 920, count=1)  # export A — the cancelled one
     await _seed_photos(db, 921, count=1)  # export B — another project, completes
-    downloads = [b"export A picture", b"export B picture"]
     task_a = await _make_task(db, ExportTaskPayload(channel_id=920, with_media=True, out_dir=str(tmp_path)))
 
     async def cancel_a() -> None:
         await db.repos.tasks.cancel_collection_task(task_a.id)
 
     await ExportTaskHandler(
-        _context(db, client_pool=_media_pool(_same_name_media_client(downloads, on_first_download=cancel_a)))
+        _context(
+            db,
+            client_pool=_media_pool(_same_name_media_client([b"export A picture"], on_first_download=cancel_a)),
+        )
     ).handle(task_a)
     assert (await _export_task(db, task_a.id)).status == CollectionTaskStatus.CANCELLED
 
     task_b = await _make_task(db, ExportTaskPayload(channel_id=921, with_media=True, out_dir=str(tmp_path)))
-    await ExportTaskHandler(_context(db, client_pool=_media_pool(_same_name_media_client(downloads)))).handle(task_b)
+    await ExportTaskHandler(
+        _context(db, client_pool=_media_pool(_same_name_media_client([b"export B picture"])))
+    ).handle(task_b)
     assert (await _export_task(db, task_b.id)).status == CollectionTaskStatus.COMPLETED
 
     # B's tree alone: its JSON and the attachment carrying B's bytes.
@@ -445,14 +449,17 @@ async def test_the_last_committed_export_leaves_a_self_consistent_tree(db, tmp_p
     of the published tree resolves to another export's download."""
     await _seed_photos(db, 930, count=1)  # export B — completes first
     await _seed_photos(db, 931, count=1)  # export A — commits after it
-    downloads = [b"export B picture", b"export A picture"]
 
     task_b = await _make_task(db, ExportTaskPayload(channel_id=930, with_media=True, out_dir=str(tmp_path)))
-    await ExportTaskHandler(_context(db, client_pool=_media_pool(_same_name_media_client(downloads)))).handle(task_b)
+    await ExportTaskHandler(
+        _context(db, client_pool=_media_pool(_same_name_media_client([b"export B picture"])))
+    ).handle(task_b)
     assert (await _export_task(db, task_b.id)).status == CollectionTaskStatus.COMPLETED
 
     task_a = await _make_task(db, ExportTaskPayload(channel_id=931, with_media=True, out_dir=str(tmp_path)))
-    await ExportTaskHandler(_context(db, client_pool=_media_pool(_same_name_media_client(downloads)))).handle(task_a)
+    await ExportTaskHandler(
+        _context(db, client_pool=_media_pool(_same_name_media_client([b"export A picture"])))
+    ).handle(task_a)
     assert (await _export_task(db, task_a.id)).status == CollectionTaskStatus.COMPLETED
 
     data = json.loads((tmp_path / "result.json").read_text(encoding="utf-8"))

@@ -313,11 +313,10 @@ async def test_write_export_failure_keeps_previous_tree(tmp_path):
 async def test_write_export_blocked_page_fails_and_keeps_the_previous_export_byte_for_byte(tmp_path):
     """#2197: a directory named like one of the new pages makes the commit raise
     before the first rename — the previous export stays exactly as it was."""
-    import errno
 
     await TelegramExportBuilder().write_export(tmp_path, _channel(), [_msg(1)], fmt="both")
-    previous = {p.name: (p.read_bytes() if p.is_file() else "<dir>") for p in tmp_path.iterdir()}
     (tmp_path / "messages2.html").mkdir()
+    previous = {p.name: (p.read_bytes() if p.is_file() else "<dir>") for p in tmp_path.iterdir()}
 
     with pytest.raises(OSError, match="messages2.html"):
         await TelegramExportBuilder().write_export(
@@ -326,6 +325,29 @@ async def test_write_export_blocked_page_fails_and_keeps_the_previous_export_byt
 
     assert {p.name: (p.read_bytes() if p.is_file() else "<dir>") for p in tmp_path.iterdir()} == previous
     assert (tmp_path / "messages2.html").is_dir()  # the blocker is named, never destroyed
+
+
+async def test_write_export_a_blocked_page_refuses_before_the_first_rename(tmp_path, monkeypatch):
+    """The refusal is a guard, not a half-commit that is rolled back: not one
+    rename of the commit runs when a destination is blocked."""
+    calls: list[Path] = []
+    real_replace = os.replace
+
+    def recording_replace(src, dst):
+        if Path(dst).parent == tmp_path:
+            calls.append(Path(dst))
+        return real_replace(src, dst)
+
+    await TelegramExportBuilder().write_export(tmp_path, _channel(), [_msg(1)], fmt="both")
+    (tmp_path / "messages2.html").mkdir()
+
+    monkeypatch.setattr(os, "replace", recording_replace)
+    with pytest.raises(OSError, match="messages2.html"):
+        await TelegramExportBuilder().write_export(
+            tmp_path, _channel(title="Rewritten"), [_msg(1), _msg(2)], fmt="both", page_size=1
+        )
+
+    assert calls == []
 
 
 async def test_write_export_retry_after_clearing_the_block_publishes_a_consistent_set(tmp_path):
@@ -380,6 +402,42 @@ async def test_write_export_a_rename_that_fails_mid_commit_restores_the_previous
     assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == previous
 
 
+# ── the tree commit: guards and stale cleanup cover media paths too (#2197) ──
+
+
+def test_publish_tree_refuses_when_a_media_subdir_is_blocked(tmp_path):
+    """A file sitting where a media directory must land refuses the whole
+    commit before any rename (#2197) — the blocker is left alone."""
+    from tg_agent.utils.files import publish_tree
+
+    staging = tmp_path / "staging"
+    (staging / "photos").mkdir(parents=True)
+    (staging / "photos" / "p.jpg").write_bytes(b"pic")
+    (tmp_path / "photos").write_text("not a directory")
+
+    with pytest.raises(OSError, match="not a directory"):
+        publish_tree(staging, tmp_path, stale=is_export_file)
+
+    assert (tmp_path / "photos").read_text() == "not a directory"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["photos", "staging"]
+
+
+def test_publish_tree_stale_cleanup_ignores_media_names(tmp_path):
+    """A media file called result.json must not shield the stale top-level
+    result.json of an earlier export from the #2019 cleanup."""
+    from tg_agent.utils.files import publish_tree
+
+    (tmp_path / "result.json").write_text("old export")
+    staging = tmp_path / "staging"
+    (staging / "photos").mkdir(parents=True)
+    (staging / "photos" / "result.json").write_bytes(b"a document called so")
+
+    publish_tree(staging, tmp_path, stale=is_export_file)
+
+    assert not (tmp_path / "result.json").exists()  # still cleaned
+    assert (tmp_path / "photos" / "result.json").read_bytes() == b"a document called so"
+
+
 # ── two exports into one directory publish one after the other (#2092) ──────
 
 
@@ -408,6 +466,9 @@ def test_overlapping_exports_into_one_directory_publish_one_after_the_other(tmp_
 
     def recording_replace(temporary, target):
         me = threading.get_ident()
+        target = Path(target)
+        if target.parent != tmp_path:
+            return replace(temporary, target)  # a render inside a staging directory, not the commit
         events.append((me, target.name))
         renames[me] = renames.get(me, 0) + 1
         if me == events[0][0] and renames[me] == 2:  # result.json and the first page are in place
@@ -445,7 +506,10 @@ def test_overlapping_exports_into_one_directory_publish_one_after_the_other(tmp_
     assert failures == [] and not any(thread.is_alive() for thread in threads)
     assert any(owner != first_thread for owner, _ in events), "the second publisher never reached the publication"
     order = ["first" if owner == first_thread else "second" for owner, what in events if what != "lock"]
-    assert order == ["first"] * 5 + ["second"] * 4
+    # The first set renames straight in (the directory was empty); the second
+    # renames the four files it replaces aside before its own four land. None
+    # of one publisher's renames interleave with the other's.
+    assert order == ["first"] * 5 + ["second"] * 8
 
     # The tree a reader sees is the second export alone.
     assert sorted(p.name for p in tmp_path.iterdir()) == [
