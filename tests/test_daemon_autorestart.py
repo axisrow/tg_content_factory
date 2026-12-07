@@ -169,6 +169,37 @@ def test_main_restarts_once_detached_when_all_gates_hold(monkeypatch, tmp_path):
     assert kwargs["start_new_session"] is True  # detached: the hook process may exit first
     assert kwargs["cwd"] == tmp_path
     assert kwargs["stdin"] == subprocess.DEVNULL
+    # The child never takes the project from its cwd (#1959): the checkout's
+    # root is named in its environment.
+    from tg_agent.paths import ROOT_ENV
+
+    assert kwargs["env"][ROOT_ENV] == str(tmp_path)
+
+
+def test_managed_daemon_with_root_options_is_recognized(monkeypatch, tmp_path):
+    """#1959 review: a daemon started with --config/--root stays managed."""
+    for ps_output in (
+        "python -m tg_agent.main --root /srv/agent worker",
+        "python -m tg_agent.main --config prod.yaml restart",
+        "tg-agent --root=/srv/agent worker",
+        "tg-agent --config=prod.yaml worker",
+    ):
+        fake = _hook_env(monkeypatch, tmp_path, managed=True, clean=True)
+        fake.ps_output = ps_output
+        daemon_autorestart.main()
+        assert len(fake.popen_calls) == 1, ps_output
+
+
+def test_unmanaged_root_option_lookalikes_are_refused(monkeypatch, tmp_path):
+    for ps_output in (
+        "python -m tg_agent.main --root worker",  # option without a value
+        "python -m tg_agent.main --root stop",
+        "python -m tg_agent.main --root /x --unknown worker",
+    ):
+        fake = _hook_env(monkeypatch, tmp_path, managed=True, clean=True)
+        fake.ps_output = ps_output
+        daemon_autorestart.main()
+        assert fake.popen_calls == [], ps_output
 
 
 def test_main_no_restart_for_foreign_process(monkeypatch, tmp_path):

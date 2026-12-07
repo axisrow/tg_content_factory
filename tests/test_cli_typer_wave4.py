@@ -22,6 +22,7 @@ nested paths*.
 
 from __future__ import annotations
 
+import os
 from dataclasses import is_dataclass
 from unittest.mock import MagicMock, patch
 
@@ -682,6 +683,7 @@ def test_pipeline_bulk_approve_variadic_positional():
 
 def test_pipeline_export_force():
     mock = MagicMock()
+    expected_output = os.path.abspath("out.json")  # pre-chdir invocation dir (#1959)
     with (
         patch("tg_agent.cli.typer_commands.pipeline_cmd._dispatch", mock),
         patch("tg_agent.cli.typer_commands.run_async"),
@@ -689,7 +691,7 @@ def test_pipeline_export_force():
         result = runner.invoke(app, ["pipeline", "export", "5", "--force", "-o", "out.json"])
     assert result.exit_code == 0
     ns = _pipeline_request_of(mock)
-    assert ns.force is True and ns.output == "out.json"
+    assert ns.force is True and ns.output == expected_output
 
 
 # --- nested: pipeline filter / node / edge (depth-2) ----------------------- #

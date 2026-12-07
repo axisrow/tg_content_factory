@@ -83,6 +83,8 @@ def test_cli_and_worker_keep_send_pause_across_two_gateway_restarts(tmp_path):
         "TG_API_ID": "12345",
         "TG_API_HASH": "offline-api-hash",
         "SESSION_ENCRYPTION_KEY": "offline-test-key",
+        # #1959: the CLI never takes the project from its cwd — name the root.
+        "TG_AGENT_ROOT": str(project),
     }
     processes = []
     transport_log = shared / "transport.jsonl"

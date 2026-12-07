@@ -26,6 +26,7 @@ from tg_agent.cli import runtime
 from tg_agent.cli.commands.common import (
     PhotoMode,
     apply_startup,
+    caller_path,
     cli_error,
     run_async,
 )
@@ -653,6 +654,7 @@ def photo_loader_send(
     caption: str | None = typer.Option(None, "--caption", help="Caption"),
 ) -> None:
     """Send photos now."""
+    files = [caller_path(f) for f in files]  # caller-relative, pre-chdir (#1959)
     apply_startup(ctx)
     run_async(
         send_impl(
@@ -672,6 +674,7 @@ def photo_loader_schedule_send(
     caption: str | None = typer.Option(None, "--caption", help="Caption"),
 ) -> None:
     """Schedule photo send via Telegram."""
+    files = [caller_path(f) for f in files]  # caller-relative, pre-chdir (#1959)
     apply_startup(ctx)
     run_async(
         schedule_send_impl(
@@ -695,6 +698,7 @@ def photo_loader_batch_create(
     caption: str | None = typer.Option(None, "--caption", help="Default caption"),
 ) -> None:
     """Create delayed batch from manifest."""
+    manifest = caller_path(manifest)  # caller-relative, pre-chdir (#1959)
     apply_startup(ctx)
     run_async(
         batch_create_impl(
@@ -757,6 +761,7 @@ def photo_loader_auto_create(
     caption: str | None = typer.Option(None, "--caption", help="Caption"),
 ) -> None:
     """Create auto-upload job."""
+    folder = caller_path(folder)  # caller-relative, pre-chdir (#1959)
     apply_startup(ctx)
     run_async(
         auto_create_impl(
@@ -790,6 +795,8 @@ def photo_loader_auto_update(
     paused: bool = typer.Option(False, "--paused", help="Pause job"),
 ) -> None:
     """Update auto-upload job."""
+    if folder is not None:
+        folder = caller_path(folder)  # caller-relative, pre-chdir (#1959)
     apply_startup(ctx)
     run_async(
         auto_update_impl(

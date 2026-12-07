@@ -18,7 +18,11 @@ tg-agent --version
 ```
 
 - If missing: `pip install tg-agent`, then the user must provide Telegram API credentials
-  (`TG_API_ID`, `TG_API_HASH` from my.telegram.org) in `.env` in the working directory.
+  (`TG_API_ID`, `TG_API_HASH` from my.telegram.org) in `.env` at the project root — the CLI
+  never takes the project from the working directory (#1959): name the root via
+  `--root`/`TG_AGENT_ROOT` (a fresh project: create the directory, export the variable, put
+  `.env` there), or `~/.tg-agent` is used once it holds `config.yaml`; without a root every
+  command exits 1 with a one-line cause.
   Set a private `SESSION_ENCRYPTION_KEY` there before adding/importing accounts; retain it
   to decrypt stored sessions. Generate one with `python -c "import secrets; print(secrets.token_urlsafe(32))"`.
   The key is required for account writes; sessions are never stored in plaintext.

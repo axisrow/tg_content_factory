@@ -84,13 +84,17 @@ def test_two_cli_workers_share_gateway_and_keep_project_databases(tmp_path, filt
             (project / "config.yaml").write_text("database:\n  path: project.db\n")
             asyncio.run(seed(project / "project.db", account=index == 0, cursor=5 if index else 0,
                              filtered=index == 0 and filtered_a))
+            # #1959: the CLI never takes the project from its cwd — each
+            # subprocess names its own project root.
+            project_env = {**env, "TG_AGENT_ROOT": str(project)}
             enabled = subprocess.run([sys.executable, "-m", "tg_agent.main", "global", "enable", "--account",
-                                      "+10000000000"], cwd=project, env=env, capture_output=True, text=True, timeout=30)
+                                      "+10000000000"], cwd=project, env=project_env, capture_output=True,
+                                     text=True, timeout=30)
             assert enabled.returncode == 0, enabled.stdout + enabled.stderr
             assert "Project database: project.db" in enabled.stdout
             log = (project / "worker.log").open("wb")
             handles.append(log)
-            worker = spawn([sys.executable, "-m", "tg_agent.main", "worker"], project, env, log)
+            worker = spawn([sys.executable, "-m", "tg_agent.main", "worker"], project, project_env, log)
             processes.append(worker)
             projects.append((project, worker))
         deadline = time.monotonic() + 60
@@ -116,13 +120,15 @@ def test_two_cli_workers_share_gateway_and_keep_project_databases(tmp_path, filt
             assert rows(project / "project.db", "SELECT session_string FROM accounts") == [("",)]
         assert len(json.loads((shared / "test-connections.json").read_text())) == 1
         assert not (shared / "test-unknown.json").exists(), (shared / "test-unknown.json").read_text()
-        stopped = subprocess.run([sys.executable, "-m", "tg_agent.main", "stop"], cwd=projects[0][0], env=env,
+        stopped = subprocess.run([sys.executable, "-m", "tg_agent.main", "stop"], cwd=projects[0][0],
+                                 env={**env, "TG_AGENT_ROOT": str(projects[0][0])},
                                  capture_output=True, text=True, timeout=20)
         assert stopped.returncode == 0, stopped.stdout + stopped.stderr
         assert projects[1][1].poll() is None
         assert gateway.poll() is None
         delivered = subprocess.run([sys.executable, "-m", "tg_agent.main", "dialogs", "send", "123",
-            "project B still sends", "--phone", "+10000000000", "--yes"], cwd=projects[1][0], env=env,
+            "project B still sends", "--phone", "+10000000000", "--yes"], cwd=projects[1][0],
+            env={**env, "TG_AGENT_ROOT": str(projects[1][0])},
             capture_output=True, text=True, timeout=30)
         assert delivered.returncode == 0, delivered.stdout + delivered.stderr
         deadline = time.monotonic() + 20

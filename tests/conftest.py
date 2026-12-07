@@ -37,24 +37,19 @@ os.environ.setdefault("TG_AGENT_SECRET_STORE", "off")
 _REPO_HOST_MARKER = Path(__file__).resolve().parent.parent / ".tg-agent-global"
 
 
-@pytest.fixture(scope="session")
-def cli_root_dir(tmp_path_factory):
-    """Session-wide #1959 project root for CLI invocations made by tests.
+@pytest.fixture(autouse=True)
+def _pin_cli_root(tmp_path, monkeypatch):
+    """Hermetic per-test #1959 project root for CLI invocations.
 
     ``apply_startup`` resolves the project root from ``--config`` /
     ``--root`` / ``TG_AGENT_ROOT`` / ``~/.tg-agent`` — never the invocation
-    directory. Tests that invoke the production app without naming a root
-    must not depend on the host machine's ``~/.tg-agent``: this session root
-    stands in, and ``apply_startup``'s ``chdir`` into it is undone by
-    ``_restore_cwd_after_cli`` so one command cannot drift the whole suite.
+    directory. Tests that invoke the CLI without naming a root must not
+    depend on the host machine's ``~/.tg-agent`` — and must not share one
+    root-wide ``data/`` database between tests: the root is this test's
+    ``tmp_path``, so every default-rooted invocation lands in test-private
+    state. Resolution tests delenv to exercise the real fallbacks.
     """
-    return tmp_path_factory.mktemp("cli-root")
-
-
-@pytest.fixture(autouse=True)
-def _pin_cli_root(cli_root_dir, monkeypatch):
-    """Hermetic #1959 root for every test; resolution tests delenv to opt out."""
-    monkeypatch.setenv("TG_AGENT_ROOT", str(cli_root_dir))
+    monkeypatch.setenv("TG_AGENT_ROOT", str(tmp_path))
     monkeypatch.delenv("TG_CONFIG_PATH", raising=False)
     yield
 

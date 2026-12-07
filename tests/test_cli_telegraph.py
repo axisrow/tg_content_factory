@@ -61,7 +61,9 @@ class _FakeSession:
 
 
 def _isolate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Isolated project dir: cwd, named root (#1959), own config and database."""
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("TG_AGENT_ROOT", str(tmp_path))
     (tmp_path / "config.yaml").write_text(
         "database:\n"
         f"  path: {tmp_path / 'local.db'}\n"

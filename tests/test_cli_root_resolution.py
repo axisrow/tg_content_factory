@@ -177,6 +177,41 @@ class TestOverrides:
         assert _setting(db_a) == "via-config"
         assert _setting(db_b) is None
 
+    def test_relative_config_with_dir_component_loads_named_config(self, monkeypatch, tmp_path):
+        """Review #2202: `--config conf/prod.yaml` from the project dir must load
+        THAT file — the resolved absolute path is written back to ctx.obj.config
+        before the chdir, so it cannot re-resolve against the root."""
+        proj_a, _ = _make_project(tmp_path, "proj_a")
+        (proj_a / "conf").mkdir()
+        named_db = proj_a / "named.db"
+        named_db.touch()
+        (proj_a / "conf" / "prod.yaml").write_text(f"database:\n  path: {named_db}\n", encoding="utf-8")
+        monkeypatch.chdir(proj_a)
+
+        result = _invoke("--config", "conf/prod.yaml", "settings", "set", PROBE_KEY, "named")
+        assert result.exit_code == 0, result.output
+        assert _setting(named_db) == "named"
+        # The named config's project is proj_a, not proj_a/conf: no invented data tree.
+        assert not (proj_a / "conf" / "data").exists()
+
+
+# --------------------------------------------------------------------------- #
+# User-supplied file paths stay caller-relative across the chdir (#1959 review)
+# --------------------------------------------------------------------------- #
+
+
+class TestCallerRelativePathOptions:
+    def test_export_output_lands_in_invocation_dir_not_root(self, monkeypatch, tmp_path):
+        proj_a, _ = _make_project(tmp_path, "proj_a")
+        neutral = tmp_path / "neutral"
+        neutral.mkdir()
+        monkeypatch.chdir(neutral)
+
+        result = _invoke("--root", str(proj_a), "export", "csv", "-o", "out.csv")
+        assert result.exit_code == 0, result.output
+        assert (neutral / "out.csv").exists()
+        assert not (proj_a / "out.csv").exists()
+
 
 # --------------------------------------------------------------------------- #
 # The well-known user root

@@ -5,7 +5,7 @@ from pathlib import Path
 
 import typer
 
-from tg_agent.cli.commands.common import apply_startup, cli_error, run_async
+from tg_agent.cli.commands.common import apply_startup, caller_path, cli_error, run_async
 from tg_agent.config import global_marker_path, global_store_root
 
 # gateway.catalog/gateway.runtime are imported lazily in their call sites:
@@ -74,6 +74,7 @@ def accounts_delete(ctx: typer.Context, phone: str, shared: bool = typer.Option(
 def accounts_import(ctx: typer.Context, phone: str, session_file: Path = typer.Option(..., "--session-file"),
                     shared: bool = typer.Option(False, "--shared")):
     require_shared(shared)
+    session_file = Path(caller_path(str(session_file)))  # caller-relative, pre-chdir (#1959)
     apply_startup(ctx)
     session = session_file.read_text().strip()
     run_async(administer("accounts.import", {"phone": phone, "session": session}))
@@ -91,6 +92,7 @@ def accounts_export(ctx: typer.Context, phone: str, shared: bool = typer.Option(
 def accounts_replace(ctx: typer.Context, phone: str, session_file: Path = typer.Option(..., "--session-file"),
                      shared: bool = typer.Option(False, "--shared")):
     require_shared(shared)
+    session_file = Path(caller_path(str(session_file)))  # caller-relative, pre-chdir (#1959)
     apply_startup(ctx)
     run_async(administer("accounts.import", {"phone": phone, "session": session_file.read_text().strip(),
                                              "replace": True}))

@@ -6,7 +6,7 @@ from pathlib import Path
 
 import typer
 
-from tg_agent.cli.commands.common import apply_startup, cli_error, run_async
+from tg_agent.cli.commands.common import apply_startup, caller_path, cli_error, run_async
 from tg_agent.config import (
     global_marker_path,
     load_config,
@@ -135,6 +135,7 @@ def global_migrate(
     """Migrate legacy shared content into an independent project database."""
     from tg_agent.gateway.enrollment import migrate_project
 
+    project_db = Path(caller_path(str(project_db)))  # caller-relative, pre-chdir (#1959)
     apply_startup(ctx)
     run_async(migrate_project(ctx.obj.config, project_db, accounts))
     print(f"Project migrated: {project_db}")

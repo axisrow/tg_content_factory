@@ -1,5 +1,8 @@
 FROM python:3.12-slim
 WORKDIR /app
+# The project root is resolved deterministically, never from the cwd (#1959);
+# this image's project is the image filesystem /app (config.yaml mounted there).
+ENV TG_AGENT_ROOT=/app
 
 # Node.js 22 + Claude Code CLI
 ARG TARGETARCH

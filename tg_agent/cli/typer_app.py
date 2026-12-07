@@ -45,6 +45,7 @@ from tg_agent import __version__
 from tg_agent.cli.dotenv import load_cli_dotenv
 from tg_agent.cli.runtime import ensure_data_dirs, setup_logging
 from tg_agent.paths import DEFAULT_CONFIG_NAME, ROOT_ENV, CliRootNotFoundError, resolve_cli_root
+from tg_agent.utils.errors import error_text
 
 _T = TypeVar("_T")
 
@@ -137,7 +138,7 @@ def apply_startup(ctx: typer.Context, *, rotate_log: bool = False) -> None:
             root=state.root,
         )
     except CliRootNotFoundError as exc:
-        raise click.ClickException(str(exc)) from None
+        raise click.ClickException(error_text(exc)) from None
 
     # A deliberate relative --config names a file next to the CALLER — resolve
     # it against the invocation directory before the chdir. The default name
@@ -147,6 +148,11 @@ def apply_startup(ctx: typer.Context, *, rotate_log: bool = False) -> None:
         if not config_path.is_absolute():
             config_path = Path.cwd() / config_path
         config_path = config_path.resolve()
+        # Every command consumes ctx.obj.config against the (new) cwd, so a
+        # relative explicit path must carry its resolved absolute form: after
+        # the chdir "conf/prod.yaml" would re-resolve against the root and
+        # silently load defaults instead of the named file.
+        state.config = str(config_path)
     else:
         config_path = root / DEFAULT_CONFIG
 

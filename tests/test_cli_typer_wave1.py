@@ -19,6 +19,7 @@ the wiring from CLI tokens to the body is what is under test.
 
 from __future__ import annotations
 
+import os
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -49,10 +50,12 @@ def test_serve_threads_web_pass_and_no_worker():
 
 
 def test_serve_honours_global_config_option():
+    # A deliberate relative --config threads its resolved absolute form (#1959):
+    # startup chdirs to the project root, so the raw value would re-resolve there.
     with patch("tg_agent.cli.typer_commands.serve_cmd.serve_web") as mock_serve:
         result = runner.invoke(app, ["--config", "prod.yaml", "serve"])
     assert result.exit_code == 0
-    mock_serve.assert_called_once_with("prod.yaml", web_pass=None, no_worker=False)
+    mock_serve.assert_called_once_with(os.path.abspath("prod.yaml"), web_pass=None, no_worker=False)
 
 
 def test_worker_delegates():

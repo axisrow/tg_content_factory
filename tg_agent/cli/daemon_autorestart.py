@@ -61,6 +61,8 @@ def _is_managed_daemon(pid: int) -> bool:
 
     Mirrors ``process_control.is_expected_server_process`` — guards against a
     recycled PID before we send signals / restart over an unrelated process.
+    Global root options (``--config``/``--root`` with their values) may sit
+    between the module and the daemon command (#1959).
     """
     try:
         result = subprocess.run(
@@ -75,13 +77,24 @@ def _is_managed_daemon(pid: int) -> bool:
     if result.returncode != 0:
         return False
     tokens = result.stdout.split()
-    for index, token in enumerate(tokens[:-2]):
-        if token == "-m" and tokens[index + 1] == "tg_agent.main" and tokens[index + 2] in {
-            "restart",
-            "worker",
-            "serve",
-        }:
-            return True
+
+    def _rest_is_daemon(rest: list[str]) -> bool:
+        while rest and rest[0] in ("--config", "--root"):
+            if len(rest) < 2:
+                return False  # option without a value: never a daemon
+            rest = rest[2:]
+        while rest and rest[0].startswith(("--config=", "--root=")):
+            rest = rest[1:]
+        return bool(rest) and rest[0] in {"restart", "worker", "serve"}
+
+    # Console-script form: `<...>/tg-agent [--root ...] worker` (basename match,
+    # as process_control.is_expected_server_process does).
+    if tokens and Path(tokens[0]).name == "tg-agent":
+        return _rest_is_daemon(tokens[1:])
+    for index, token in enumerate(tokens[:-1]):
+        if token != "-m" or tokens[index + 1] != "tg_agent.main":
+            continue
+        return _rest_is_daemon(tokens[index + 2:])
     return False
 
 
@@ -110,12 +123,20 @@ def daemon_pid(pid_file: Path) -> int | None:
 
 def restart(repo_root: Path) -> None:
     """Detach a ``tg_agent.main restart`` so the hook process can exit immediately."""
+    import os
+
+    from tg_agent.paths import ROOT_ENV
+
     with open(repo_root / "data" / "daemon_auto_restart.log", "ab") as log:
         # Popen dups the fd into the child; the parent's copy must be closed
         # (a leaked handle trips ResourceWarning under filterwarnings=error).
+        # The child never takes the project from its cwd (#1959): name the
+        # checkout's root explicitly, or it fails with `no tg-agent root`
+        # (or, worse, restarts the well-known ~/.tg-agent project instead).
         subprocess.Popen(
             [sys.executable, "-m", "tg_agent.main", "restart"],
             cwd=repo_root,
+            env={**os.environ, ROOT_ENV: str(repo_root)},
             stdout=log,
             stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL,

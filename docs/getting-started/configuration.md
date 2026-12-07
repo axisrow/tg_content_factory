@@ -84,6 +84,15 @@ database:
 
 ## Первый запуск
 
+Корень проекта (#1959) CLI берёт не из каталога запуска: явный `--config` (его
+каталог), иначе `--root`/`TG_AGENT_ROOT`, иначе `~/.tg-agent` с `config.yaml`,
+иначе — отказ с одной строкой. Экспортируйте `TG_AGENT_ROOT` в профиль/юнит
+демона или передавайте `--root`:
+
+```bash
+export TG_AGENT_ROOT=~/tg-agent-factory
+```
+
 ```bash
 # Авторизовать аккаунт (интерактивно: телефон + код входа — вводит человек)
 python -m tg_agent.main account add

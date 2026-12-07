@@ -159,7 +159,7 @@ class TestStartupSideEffects:
         assert exported == os.path.abspath("myconf.yaml")
         assert exported.endswith("myconf.yaml")
 
-    def test_default_config_is_config_yaml(self, monkeypatch, cli_root_dir):
+    def test_default_config_is_config_yaml(self, monkeypatch, tmp_path):
         """Without --config the default name resolves under the root (#1959)."""
         assert DEFAULT_CONFIG == "config.yaml"
         monkeypatch.delenv("TG_CONFIG_PATH", raising=False)
@@ -172,7 +172,7 @@ class TestStartupSideEffects:
 
         assert result.exit_code == 0
         exported = os.environ["TG_CONFIG_PATH"]
-        assert exported == str(cli_root_dir / DEFAULT_CONFIG)
+        assert exported == str(tmp_path / DEFAULT_CONFIG)
 
     def test_explicit_root_wins_and_is_exported(self, monkeypatch, tmp_path):
         """--root names the project root: chdir + TG_AGENT_ROOT export (#1959)."""

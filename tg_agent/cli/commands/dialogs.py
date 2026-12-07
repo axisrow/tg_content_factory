@@ -18,6 +18,7 @@ from tg_agent.cli.commands.common import (
     _NEG_ID_POSITIONAL,
     OutputFormat,
     apply_startup,
+    caller_path,
     cli_error,
     parse_bool,
     positive_id,
@@ -2025,6 +2026,7 @@ def dialogs_download_media(
     output_dir: str = typer.Option(".", "--output-dir", help="Directory to save file (default: current dir)"),
 ) -> None:
     """Download media from a message."""
+    output_dir = caller_path(output_dir)  # caller-relative, pre-chdir (#1959)
     _run_dialogs(ctx, "download-media", chat_id=chat_id, message_id=message_id, phone=phone, output_dir=output_dir)
 
 
@@ -2107,6 +2109,7 @@ def dialogs_export_history(
     Next to a running daemon it reads on the daemon's connection (#1868);
     otherwise it connects the account itself.
     """
+    output = caller_path(output)  # caller-relative, pre-chdir (#1959); the resume state lives there too
     _run_dialogs(
         ctx, "export-history", chat_ids=chat_ids, output=output, phone=phone,
         limit=limit, offset_date=offset_date, resume=resume,

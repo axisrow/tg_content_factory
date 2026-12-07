@@ -151,6 +151,30 @@ def apply_startup(ctx: typer.Context) -> None:
     active(ctx)
 
 
+def caller_path(value: str) -> str:
+    """Anchor a user-supplied relative path to the invocation directory (#1959).
+
+    ``apply_startup`` chdirs the process into the project root, so a path
+    option that stays relative would silently re-base onto the root — reading
+    ``./a.jpg`` or ``--source list.txt`` from the wrong place. Call this on
+    the raw option value BEFORE ``apply_startup``: at that point the process
+    cwd is still the caller's directory, so ``photo-loader send --files
+    ./a.jpg``, ``channel import --source list.txt``, ``export json -o
+    out.json``, ``telegraph create --file f.md``, ``gateway account import
+    --session-file s.txt``, ``global migrate --project-db db.sqlite``,
+    ``dialogs download-media --output-dir`` / ``export-history --output`` and
+    the ``pipeline add --json-file`` / ``pipeline export --output`` /
+    ``pipeline import FILE`` paths keep meaning "next to the caller", exactly
+    as the pre-#1959 CLI behaved from its invocation directory.
+    """
+    from pathlib import Path
+
+    path = Path(value).expanduser()
+    if path.is_absolute():
+        return str(path)
+    return str(path.resolve())
+
+
 def sync_prompt(text: str) -> str:
     """Read one line from stdin for a [y/N]-style confirmation gate.
 
