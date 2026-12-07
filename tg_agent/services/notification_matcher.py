@@ -222,15 +222,26 @@ def _make_message_link(msg: Message) -> str:
 _FTS_TOKEN_RE = re.compile(r"\w+", re.UNICODE)
 
 
-def _contains_consecutive(tokens: list[str], phrase: list[str]) -> bool:
-    """True if ``phrase`` appears as a run of consecutive entries in ``tokens``."""
+def _contains_consecutive(
+    tokens: list[str], phrase: list[str], prefix_last: bool = False
+) -> bool:
+    """True if ``phrase`` appears as a run of consecutive entries in ``tokens``.
+
+    With ``prefix_last`` the final phrase entry matches as a token prefix —
+    FTS5's quoted-prefix form ``"one tw"*`` (2200 review round 2)."""
     n, m = len(tokens), len(phrase)
     if m == 0 or m > n:
         return False
-    return any(tokens[i : i + m] == phrase for i in range(n - m + 1))
+    for i in range(n - m + 1):
+        if tokens[i : i + m - 1] == phrase[:-1] and (
+            tokens[i + m - 1] == phrase[-1]
+            or (prefix_last and tokens[i + m - 1].startswith(phrase[-1]))
+        ):
+            return True
+    return False
 
 
-_FTS_ALT_SEGMENT_RE = re.compile(r'"([^"]*)"|([^"]+)')
+_FTS_ALT_SEGMENT_RE = re.compile(r'"([^"]*)"(\*)?|([^"]+)')
 
 
 def _fts_alt_matches(alt: str, tokens: list[str], token_set: frozenset[str]) -> bool:
@@ -252,10 +263,10 @@ def _fts_alt_matches(alt: str, tokens: list[str], token_set: frozenset[str]) -> 
             if not phrase:
                 continue
             saw_requirement = True
-            if not _contains_consecutive(tokens, phrase):
+            if not _contains_consecutive(tokens, phrase, prefix_last=bool(segment.group(2))):
                 return False
             continue
-        for raw in segment.group(2).split():
+        for raw in segment.group(3).split():
             is_prefix = raw.endswith("*")
             words = _FTS_TOKEN_RE.findall(raw.lower())
             if not words:
