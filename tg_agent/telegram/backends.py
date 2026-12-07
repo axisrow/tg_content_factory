@@ -374,6 +374,27 @@ def published_at_once(result: Any) -> list[int]:
     return [update.message.id for update in updates if isinstance(update, _PUBLISHED_UPDATES)]
 
 
+# A cancel is confirmed by the clock as well as by the answer (#2076).
+#
+# Telegram answers ``messages.deleteScheduledMessages`` with the bare removal
+# of the scheduled id both for a cancel that happened and for a post that went
+# out before the request: seen live 7 and 12 seconds past the schedule time,
+# with the photo in the chat. Past the time the answer alone says nothing, and
+# the local clock is what is left.
+
+#: How long before a schedule's time the answer to its cancel must come for a
+#: bare removal to confirm it. The slack is for the local clock against
+#: Telegram's and for the fraction of a second Telegram drops off a schedule
+#: date: the post can be out while less than this is left on the local clock.
+CANCEL_CONFIRM_LEAD_SEC = 10
+
+
+def schedule_time_reached(schedule_date: Any) -> bool:
+    """Whether a schedule's time is reached by the local clock: less than
+    ``CANCEL_CONFIRM_LEAD_SEC`` away, or past."""
+    return _unix(schedule_date) - _now() < CANCEL_CONFIRM_LEAD_SEC
+
+
 class _ScheduleDispatch:
     """Stands in for the client while its ``send_file`` schedules.
 

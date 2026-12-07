@@ -567,6 +567,24 @@ class TestCancelPhotoItem:
         assert "Не удалось отменить" in _text(result)
         assert "it is not scheduled or queued" in _text(result)
 
+    @pytest.mark.anyio
+    async def test_uncertain_cancel_is_not_a_failed_cancel(self, mock_db):
+        photo_task_svc, auto_upload_svc = _make_photo_services()
+        mock_pool, _ = _make_mock_pool()
+        # Past the schedule time the answer does not say whether the photo went
+        # out (#2076): the agent is told that — not that the cancel failed, as
+        # if another attempt could settle it.
+        photo_task_svc.cancel_item_result = AsyncMock(
+            return_value=CancelItemResult(False, "whether the post is out is uncertain", uncertain=True)
+        )
+
+        with _photo_ctx(photo_task_svc, auto_upload_svc):
+            handlers = _get_tool_handlers(mock_db, client_pool=mock_pool)
+            result = await handlers["cancel_photo_item"]({"item_id": 5, "confirm": True})
+
+        assert "не подтверждена" in _text(result)
+        assert "Не удалось отменить" not in _text(result)
+
 
 class TestListAutoUploads:
     @pytest.mark.anyio

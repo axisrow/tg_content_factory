@@ -536,13 +536,19 @@ search-query list | get | add | edit | delete | toggle | run | stats
   are in `messages sent`, and the command exits 1 naming them — they are not
   to be scheduled again, and only deleting them takes the post back.
   A cancel that did not happen fails as well (#2076): `photo-loader batch-cancel`
-  exits 1 when the schedule time had passed and the post is already out (the
-  item is then `completed` with the ids of the published messages — nothing is
+  exits 1 when the schedule time had passed and Telegram's answer names the
+  published messages (the item is then `completed` with their ids — nothing is
   deleted), or when Telegram did not confirm the scheduled message is gone (the
   unschedule request failed, or its answer says nothing: the item stays
-  `scheduled`, the cancel can be retried). `Cancelled` on stdout means Telegram
-  confirmed every scheduled message is gone; a reason the row keeps — a photo
-  of the item that is already out (#2077) — is repeated on stderr.
+  `scheduled`, the cancel can be retried). Past the schedule time — and in the
+  ten seconds before it — a bare removal is no confirmation either: Telegram
+  answers a post that went out the same way as a cancel that happened (seen
+  live), so the command prints `cancel uncertain` and exits 1, the item stays
+  `scheduled` with the reason, and whether the post is out is for a read of
+  the chat to say. Another cancel tells nothing more, and the files are not
+  sent again. `Cancelled` on stdout means every scheduled message is confirmed
+  gone with its time still to come; a reason the row keeps — a photo of the
+  item that is already out (#2077) — is repeated on stderr.
   The destructive `filter` commands check the whole request first: a pk or a
   channel id the store does not hold, or a `--pks` token that is not a number,
   exits 1 before any prompt or deletion, and a channel that failed on the

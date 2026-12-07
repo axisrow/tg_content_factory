@@ -174,7 +174,9 @@ class PhotoPublishService:
 
         The return value is Telegram's own account of the request, and only it
         decides whether anything was cancelled: a request that raised nothing
-        says the server took it, not that the post is gone (#2076).
+        says the server took it, not that the post is gone (#2076). Past the
+        schedule time even its account is not enough — the same one comes for
+        a cancel and for a post that went out — and the caller reads the clock.
         """
         if not message_ids:
             return ScheduledDeletion([], {})
