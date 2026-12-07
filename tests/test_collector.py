@@ -2970,14 +2970,15 @@ async def test_enqueue_all_channels_uses_incremental_queue_tasks(db):
     assert result.queued_count == 1
 
     task = (await db.get_collection_tasks(limit=1))[0]
-    assert task.payload == {"force": True, "full": False}
+    # Incremental, and an ordinary task: the bulk enqueue persists no force (#2184).
+    assert task.payload == {"full": False}
 
     await queue._run_worker()
 
     collector.collect_single_channel.assert_awaited_once()
     assert collector.collect_single_channel.await_args is not None
     _, kwargs = collector.collect_single_channel.await_args
-    assert kwargs["force"] is True
+    assert kwargs["force"] is False
     assert kwargs["full"] is False
     assert kwargs["progress_callback"] is not None
 
