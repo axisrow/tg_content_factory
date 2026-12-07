@@ -29,6 +29,7 @@ from tg_agent.models import PhotoAutoUploadJob, PhotoBatch, PhotoBatchItem, Phot
 from tg_agent.services.photo_auto_upload_service import PhotoAutoUploadService
 from tg_agent.services.photo_publish_service import PhotoPublishService
 from tg_agent.services.photo_task_service import PhotoTarget, PhotoTaskService
+from tg_agent.telegram import backends
 from tg_agent.telegram.backends import ScheduledDeletion
 
 _NOW = datetime.now(timezone.utc)
@@ -171,6 +172,7 @@ async def test_cancel_scheduled_item_unschedules_on_telegram():
     item = SimpleNamespace(
         id=5,
         status=PhotoBatchStatus.SCHEDULED,
+        schedule_at=_NOW + timedelta(hours=1),
         telegram_message_ids=[101, 102],
         phone="+7",
         target_dialog_id=-100,
@@ -230,6 +232,7 @@ async def test_cancel_scheduled_item_not_marked_when_unschedule_fails():
     item = SimpleNamespace(
         id=5,
         status=PhotoBatchStatus.SCHEDULED,
+        schedule_at=_NOW + timedelta(hours=1),
         telegram_message_ids=[101, 102],
         phone="+7",
         target_dialog_id=-100,
@@ -251,6 +254,36 @@ async def test_cancel_scheduled_item_not_marked_when_unschedule_fails():
     bundle.cancel_item.assert_not_awaited()  # item NOT marked CANCELLED
     bundle.update_item.assert_awaited_once()  # error recorded
     assert "unschedule failed" in bundle.update_item.await_args.kwargs["error"]
+
+
+@pytest.mark.anyio
+async def test_cancel_of_a_row_that_says_no_schedule_time_is_not_confirmed():
+    """#2076: a SCHEDULED row with no schedule time on it. Nothing says the
+    time has not come, so the bare removal of its id is no confirmation."""
+    item = SimpleNamespace(
+        id=5,
+        status=PhotoBatchStatus.SCHEDULED,
+        schedule_at=None,
+        telegram_message_ids=[101],
+        phone="+7",
+        target_dialog_id=-100,
+        target_type="channel",
+        batch_id=None,
+        error=None,
+    )
+    bundle = MagicMock()
+    bundle.get_item = AsyncMock(return_value=item)
+    bundle.cancel_item = AsyncMock(return_value=True)
+    bundle.update_item = AsyncMock()
+    publish = MagicMock()
+    publish.unschedule = AsyncMock(return_value=ScheduledDeletion([101], {}))
+
+    svc = PhotoTaskService(bundle, publish)
+
+    assert await svc.cancel_item(5) is False
+
+    bundle.cancel_item.assert_not_awaited()  # not CANCELLED
+    bundle.update_item.assert_awaited_once()  # the reason is on the row
 
 
 # ── 835#4: per-file progress callback ─────────────────────────────────────────
@@ -605,8 +638,9 @@ async def test_cancel_item_answers_false_when_the_post_went_out(db, tmp_path, re
 async def test_batch_cancel_is_confirmed_by_the_answer(
     db, tmp_path, real_pool_harness_factory, capsys, answer
 ):
-    """Control: the answer names the scheduled id and nothing that went out —
-    the one case that prints Cancelled."""
+    """Control, the cancel before the time: an hour to go, and the answer names
+    the scheduled id and nothing that went out — the one case that prints
+    Cancelled."""
     service, client, item_id = await _scheduled_photo(real_pool_harness_factory, db, tmp_path, answer=answer)
 
     assert await _cancel_from_cli(service, item_id) == 0
@@ -760,6 +794,129 @@ async def test_batch_cancel_confirmed_on_retry_clears_the_earlier_reason(
     assert row.status is PhotoBatchStatus.CANCELLED
     assert row.error is None
     assert batch.status is PhotoBatchStatus.CANCELLED
+
+
+# ── #2076, live on 2026-12-07: past the schedule time the answer is the same ──
+#
+# The photo went out at its schedule time, and the cancel sent 7 s and 12 s
+# later was answered with the bare removal of its scheduled id — the answer a
+# real cancel gets. The item and its batch read `cancelled` with the post in
+# the chat. From then on only the clock tells the two apart.
+
+
+def _bare_removal(*ids: int):
+    """Telegram's answer to a scheduled id it took out of the schedule — and,
+    past the schedule time, to one that went out before the request."""
+    return types.UpdateDeleteScheduledMessages(peer=_PEER, messages=list(ids), sent_messages=[])
+
+
+async def _due_time(db, item_id: int) -> datetime:
+    """The schedule time of the item as the store holds it."""
+    due = (await _stored(db, item_id))[0].schedule_at
+    assert due is not None
+    return due
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("answer", _both_boxes(_bare_removal(501)))
+async def test_batch_cancel_past_the_schedule_time_is_uncertain(
+    db, tmp_path, real_pool_harness_factory, capsys, answer
+):
+    """#2076, seen live on 2026-12-07: seven seconds past the schedule time,
+    the post out, the answer the bare removal of its id — `Cancelled`, exit 0
+    and an item read `cancelled` while the photo was in the chat. Past the time
+    that answer is the one a real cancel gets: it confirms nothing."""
+    service, client, item_id = await _scheduled_photo(real_pool_harness_factory, db, tmp_path, answer=answer)
+    due = await _due_time(db, item_id)
+
+    with patch.object(backends, "_now", return_value=due.timestamp() + 7):
+        assert await _cancel_from_cli(service, item_id) == 1
+
+    captured = capsys.readouterr()
+    assert "Cancelled" not in captured.out
+    assert "cancel uncertain" in captured.err
+    row, batch = await _stored(db, item_id)
+    assert row.status is PhotoBatchStatus.SCHEDULED  # neither cancelled nor completed
+    assert row.telegram_message_ids == [501]
+    assert row.error is not None and "uncertain" in row.error
+    assert "retried" not in row.error  # another cancel tells nothing more
+    assert batch.status is PhotoBatchStatus.SCHEDULED
+    client.invoke.assert_awaited_once()  # the one request: nothing was retried
+    client.delete_messages.assert_not_awaited()  # what may be out is left alone
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("seconds_to_go", "exit_code", "status"),
+    [
+        pytest.param(30, 0, PhotoBatchStatus.CANCELLED, id="thirty-seconds-to-go"),
+        pytest.param(9, 1, PhotoBatchStatus.SCHEDULED, id="nine-seconds-to-go"),
+    ],
+)
+async def test_a_bare_removal_confirms_only_with_room_before_the_schedule_time(
+    db, tmp_path, real_pool_harness_factory, capsys, seconds_to_go, exit_code, status
+):
+    """#2076: the clock draws the line. Thirty seconds before the schedule time
+    the post cannot be out, and the bare removal is its confirmed cancel; nine
+    seconds before it is too close for the local clock to vouch, and the same
+    answer is uncertain as it is past the time."""
+    answer = types.UpdateShort(update=_bare_removal(501), date=_ANSWER_DATE)
+    service, _client, item_id = await _scheduled_photo(real_pool_harness_factory, db, tmp_path, answer=answer)
+    due = await _due_time(db, item_id)
+
+    with patch.object(backends, "_now", return_value=due.timestamp() - seconds_to_go):
+        assert await _cancel_from_cli(service, item_id) == exit_code
+
+    assert ("Cancelled" in capsys.readouterr().out) is (exit_code == 0)
+    row, batch = await _stored(db, item_id)
+    assert row.status is status
+    assert batch.status is status
+
+
+@pytest.mark.anyio
+async def test_a_post_the_answer_names_past_the_schedule_time_is_not_uncertain(
+    db, tmp_path, real_pool_harness_factory
+):
+    """#2076: past the time, an answer that names the post is the one thing
+    that is known. It is read before the clock: the item takes its post and is
+    not left uncertain."""
+    answer = types.UpdateShort(update=_flush({501: 901}), date=_ANSWER_DATE)
+    service, _client, item_id = await _scheduled_photo(real_pool_harness_factory, db, tmp_path, answer=answer)
+    due = await _due_time(db, item_id)
+
+    with patch.object(backends, "_now", return_value=due.timestamp() + 7):
+        result = await service.cancel_item_result(item_id)
+
+    assert (result.cancelled, result.uncertain) == (False, False)
+    row, batch = await _stored(db, item_id)
+    assert row.status is PhotoBatchStatus.COMPLETED
+    assert row.telegram_message_ids == [901]
+    assert batch.status is PhotoBatchStatus.COMPLETED
+
+
+@pytest.mark.anyio
+async def test_nothing_confirms_or_resends_an_item_left_uncertain(db, tmp_path, real_pool_harness_factory):
+    """#2076: the row still reads ``scheduled``, so a caller runs the cancel
+    again, and the time is past. The answer is the same, the due queue has
+    nothing of the item, and the photo is not published a second time."""
+    answer = types.UpdateShort(update=_bare_removal(501), date=_ANSWER_DATE)
+    service, client, item_id = await _scheduled_photo(real_pool_harness_factory, db, tmp_path, answer=answer)
+    due = await _due_time(db, item_id)
+
+    with patch.object(backends, "_now", return_value=due.timestamp() + 20):
+        first = await service.cancel_item_result(item_id)
+        # A row left ``scheduled`` is no due work: the claim finds nothing to send.
+        assert await service.run_due(item_id=item_id) == 0
+        again = await service.cancel_item_result(item_id)
+
+    assert first.uncertain and again.uncertain
+    assert again.reason == first.reason  # the same line, not one more per attempt
+    row, batch = await _stored(db, item_id)
+    assert row.status is PhotoBatchStatus.SCHEDULED
+    assert row.telegram_message_ids == [501]
+    assert row.error == first.reason
+    assert batch.status is PhotoBatchStatus.SCHEDULED
+    client.delete_messages.assert_not_awaited()
 
 
 # ── #2054: a flood on one send does not consume the items behind it ───────────
