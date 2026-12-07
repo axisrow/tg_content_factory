@@ -19,7 +19,11 @@ from telethon.errors import (
     MessageNotModifiedError,
     UserNotParticipantError,
 )
-from telethon.tl.types import ChannelParticipantBanned, ChannelParticipantLeft
+from telethon.tl.types import (
+    ChannelParticipantBanned,
+    ChannelParticipantLeft,
+    InputPeerSelf,
+)
 from telethon_floodgate import (
     HandledFloodWaitError,
     TelegramRpcDeferredError,
@@ -112,6 +116,12 @@ class TelegramActionPathEscapeError(TelegramActionError):
 JOIN_LIMIT = 2
 JOIN_LIMIT_WINDOW = timedelta(hours=24)
 
+# A reserved slot is the join between the limit's check and Telegram's answer
+# (#2198): its row keeps the slot taken while the join is in flight. A join
+# that never comes back — its process died mid-call — frees the slot when the
+# reservation is no longer fresh.
+JOIN_RESERVATION_TTL = timedelta(minutes=15)
+
 
 class JoinLimitExceededError(TelegramActionError):
     """The account already made its joins in the window; nothing was sent to Telegram."""
@@ -128,6 +138,17 @@ class JoinLimitExceededError(TelegramActionError):
         super().__init__("\n".join(lines))
         self.phone = phone
         self.joins = joins
+
+
+class TelegramActionForeignMessageError(TelegramActionError):
+    """(#2195) A requested message belongs to another conversation of this
+    account; nothing was deleted."""
+
+    def __init__(self, chat_id: Any, foreign: list[int]) -> None:
+        ids = ", ".join(str(value) for value in sorted(foreign))
+        super().__init__(f"Message id(s) {ids} are not in chat {chat_id}; nothing was deleted.")
+        self.chat_id = chat_id
+        self.foreign_ids = sorted(foreign)
 
 
 # An account's standing in a chat, as one ``channels.getParticipant`` answers it (#2154).
@@ -919,6 +940,7 @@ class TelegramActionService:
                 else chat_id
             )
             ids = [int(value) for value in message_ids]
+            await self._refuse_foreign_messages(client, entity, chat_id, ids)
             await client.delete_messages(entity, ids)
             # In Saved Messages and private chats the deletion travels only in
             # this request's answer — no update reaches the gateway's capture —
@@ -930,6 +952,54 @@ class TelegramActionService:
                     self._db, phone=acquired_phone, entity=entity, message_ids=ids
                 )
             return CountActionResult(phone=acquired_phone, count=len(ids))
+
+    async def _refuse_foreign_messages(self, client, entity: Any, chat_id: Any, ids: list[int]) -> None:
+        """Every requested id must name a message of this conversation (#2195).
+
+        A private-chat delete carries no chat id — Telegram takes it from the
+        message itself, so a wrong id deletes in the message's own conversation,
+        not the one the caller named. The messages are read first; one whose
+        peer is not this conversation refuses the whole command before anything
+        is deleted. An id that names no message here is left to Telegram (it
+        deletes nothing), and a conversation that cannot be judged deletes as
+        before — best effort like ``_marked_id``, an unjudgeable target never
+        breaks the delete."""
+        if not ids:
+            return
+        found: dict[int, Any] = {}
+        async for message in client.iter_messages(entity, ids=ids):
+            if message is not None:
+                found[int(message.id)] = message
+        if not found:
+            return
+        target = await self._conversation_id(client, entity)
+        if target is None:
+            return
+        foreign = []
+        for message_id, message in found.items():
+            peer = getattr(message, "peer_id", None)
+            if peer is None:
+                continue
+            try:
+                foreign_id = marked_peer_id(peer)
+            except Exception:
+                continue  # a peer the transport does not describe — Telegram decides
+            if foreign_id != target:
+                foreign.append(message_id)
+        if foreign:
+            raise TelegramActionForeignMessageError(chat_id, foreign)
+
+    @staticmethod
+    async def _conversation_id(client, entity: Any) -> int | None:
+        """The marked id of the conversation ``entity`` names, or ``None`` when
+        it cannot be judged (#2195)."""
+        try:
+            if isinstance(entity, InputPeerSelf):
+                me = await client.get_me()
+                return int(me.id)
+            return marked_peer_id(entity)
+        except Exception:
+            return None
 
     async def forward_messages(
         self,
@@ -1478,49 +1548,97 @@ class TelegramActionService:
     ) -> JoinDialogResult:
         """Join a chat — the one funnel of the CLI, the queue and the agent tool (#2154).
 
-        The limit runs first: two joins in the last 24 h refuse the third before the
-        pool is asked for a client. A join is journaled when Telegram answers it, so a
-        gate-deferred call spends nothing. ``force`` skips the limit, never the journal.
+        The limit runs first, and its check and the slot's reservation are one
+        write (#2198): two joins racing on the account cannot both take the last
+        slot, and a join in flight holds its slot until Telegram answers or
+        refuses it. A join is journaled when Telegram answers it, so a
+        gate-deferred call spends nothing. ``force`` skips the limit, never the
+        journal.
 
         Once Telegram answered, nothing raises: a journal row or a dialog cache the
         database refused comes back on the result (:meth:`JoinDialogResult.notes`),
         because the join happened and a caller told otherwise sends it again (#2173).
         """
-        await self._refuse_over_the_limit(phone, force)
-        invite_hash = self._extract_invite_hash(target)
-        async with self._client(phone=phone, native=True) as (client, acquired_phone):
-            status, chat_id = "joined", None
-            try:
-                if invite_hash:
-                    import_chat_invite = self._require_explicit_operation(client, "import_chat_invite")
-                    updates = await import_chat_invite(invite_hash)
-                    chats = getattr(updates, "chats", None) or []
-                    chat_id = _marked_id(chats[0]) if chats else None
-                else:
-                    target = self._normalize_public_join_target(target)
-                    entity = await self._resolve_entity(client, phone=acquired_phone, identifier=target)
-                    # Read off the peer before the join: a request that waits for an admin names its chat too.
-                    chat_id = _marked_id(entity)
-                    join_channel = self._require_explicit_operation(client, "join_channel")
-                    await join_channel(entity)
-            except InviteRequestSentError:
-                # Telegram took the request; the membership waits for an admin. By an
-                # invite link the answer names no chat: the row keeps no id until then.
-                status = "requested"
-            result = JoinDialogResult(acquired_phone, str(target), bool(invite_hash), status, chat_id)
-            # The journal first: the cache is a convenience, the row is the limit's memory.
-            journal_error = await self._journal_join(result)
-            cache_error = await self._clear_dialog_cache(acquired_phone)
-            return replace(result, journal_error=journal_error, cache_error=cache_error)
+        reservation = await self._reserve_join_slot(phone, target=target, force=force)
+        try:
+            invite_hash = self._extract_invite_hash(target)
+            async with self._client(phone=phone, native=True) as (client, acquired_phone):
+                status, chat_id = "joined", None
+                try:
+                    if invite_hash:
+                        import_chat_invite = self._require_explicit_operation(client, "import_chat_invite")
+                        updates = await import_chat_invite(invite_hash)
+                        chats = getattr(updates, "chats", None) or []
+                        chat_id = _marked_id(chats[0]) if chats else None
+                    else:
+                        target = self._normalize_public_join_target(target)
+                        entity = await self._resolve_entity(client, phone=acquired_phone, identifier=target)
+                        # Read off the peer before the join: a request that waits for an admin names its chat too.
+                        chat_id = _marked_id(entity)
+                        join_channel = self._require_explicit_operation(client, "join_channel")
+                        await join_channel(entity)
+                except InviteRequestSentError:
+                    # Telegram took the request; the membership waits for an admin. By an
+                    # invite link the answer names no chat: the row keeps no id until then.
+                    status = "requested"
+                result = JoinDialogResult(acquired_phone, str(target), bool(invite_hash), status, chat_id)
+                # The journal first: the cache is a convenience, the row is the limit's memory.
+                journal_error = await self._journal_join(result)
+                cache_error = await self._clear_dialog_cache(acquired_phone)
+                # The real row stands in the journal now (or its refusal is on the
+                # result): the reservation's job is done either way.
+                await self._release_reservation(reservation)
+                return replace(result, journal_error=journal_error, cache_error=cache_error)
+        except BaseException:
+            # Nothing happened: the slot goes back before the refusal travels on.
+            await self._release_reservation(reservation)
+            raise
 
-    async def _refuse_over_the_limit(self, phone: str, force: bool) -> None:
-        """The join limit (#2154): two joins in the window refuse the third, before Telegram."""
+    async def _reserve_join_slot(self, phone: str, *, target: Any, force: bool) -> int | None:
+        """The join limit (#2154) under concurrency (#2198): the check and the
+        slot's reservation are one write, so two racing joins cannot both take
+        the last slot. Returns the reservation's row id, or ``None`` when no
+        slot was taken — no db handle, ``force``, or a database that refused
+        the reserve: that one is no refusal of the join, which then runs as the
+        read-only check of yesterday, unprotected by a reservation (#2173 keeps
+        a join alive on a broken store). An over-the-limit account raises."""
         if self._db is None or force:
-            return
-        since = datetime.now(timezone.utc) - JOIN_LIMIT_WINDOW
-        joins = await self._db.repos.join_log.joins_since(phone, since=since)
-        if len(joins) >= JOIN_LIMIT:
+            return None
+        now = datetime.now(timezone.utc)
+        try:
+            reserved = await self._db.repos.join_log.reserve_slot(
+                phone,
+                target=str(target),
+                since=now - JOIN_LIMIT_WINDOW,
+                limit=JOIN_LIMIT,
+                now=now,
+                ttl=JOIN_RESERVATION_TTL,
+            )
+        except Exception as exc:
+            # A reserve the database refused is no refusal of the join (#2173):
+            # the check falls back to the read-only one of yesterday — the join
+            # runs unprotected by a reservation, but still under the limit.
+            logger.warning("join slot reserve failed for %s: %s", phone, error_text(exc))
+            joins = await self._db.repos.join_log.joins_since(phone, since=now - JOIN_LIMIT_WINDOW)
+            if len(joins) >= JOIN_LIMIT:
+                raise JoinLimitExceededError(phone, joins) from exc
+            return None
+        if reserved is None:
+            joins = await self._db.repos.join_log.joins_since(phone, since=now - JOIN_LIMIT_WINDOW)
             raise JoinLimitExceededError(phone, joins)
+        return reserved
+
+    async def _release_reservation(self, reservation: int | None) -> None:
+        """Drop the slot's reservation of a join that did not happen, or whose
+        real journal row now stands in its place. A release the database
+        refuses leaves the row behind: it goes stale within
+        ``JOIN_RESERVATION_TTL`` and never fails the join whose slot it held."""
+        if not reservation or self._db is None:
+            return
+        try:
+            await self._db.repos.join_log.release_reservation(reservation)
+        except Exception as exc:
+            logger.warning("join slot release failed for row %s: %s", reservation, error_text(exc))
 
     async def _journal_join(self, result: JoinDialogResult) -> str | None:
         """One journal row per join Telegram answered. A row that cannot be written

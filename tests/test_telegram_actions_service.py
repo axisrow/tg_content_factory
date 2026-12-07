@@ -872,11 +872,8 @@ async def test_forward_messages_records_the_landing_peer_of_the_delivered_messag
 
 
 def _client_deleting_in(entity):
-    client = AsyncMock()
-    client.get_entity = AsyncMock(return_value=entity)
-    client.get_input_entity = AsyncMock(return_value=entity)
-    client.delete_messages = AsyncMock()
-    return client
+    """A client deleting in ``entity`` — a conversation nothing was said about."""
+    return _client_with_messages(entity, {}.get)
 
 
 @pytest.mark.anyio
@@ -981,14 +978,14 @@ async def test_delete_messages_refuses_a_message_of_another_conversation(db):
     from tg_agent.services.telegram_actions import TelegramActionForeignMessageError
 
     mine, other = types.PeerUser(user_id=101), types.PeerUser(user_id=202)
-    client = _client_with_messages(mine, {10: mine, 11: other}.get)
+    client = _client_with_messages(mine, {10: mine, 11: other, 12: other}.get)
 
     with pytest.raises(TelegramActionForeignMessageError) as refused:
         await TelegramActionService(_pool_with_client(client), db=db).delete_messages(
-            phone="+1", chat_id="@a", message_ids=[10, 11]
+            phone="+1", chat_id="@a", message_ids=[10, 11, 12]
         )
 
-    assert "11" in str(refused.value) and "@a" in str(refused.value)
+    assert "11, 12" in str(refused.value) and "@a" in str(refused.value)
     client.delete_messages.assert_not_awaited()
     rows = await db.execute_fetchall("SELECT message_id FROM observed_deletions")
     assert rows == []
@@ -1011,6 +1008,28 @@ async def test_delete_messages_of_a_verified_conversation_still_deletes(db):
     client.delete_messages.assert_awaited_once_with(mine, [10])
     rows = await db.execute_fetchall("SELECT message_id FROM observed_deletions")
     assert [tuple(row) for row in rows] == [(10,)]
+
+
+@pytest.mark.anyio
+async def test_delete_messages_with_an_unjudgeable_conversation_or_peer_still_deletes(db):
+    """(#2195) Best effort like ``_marked_id``: a conversation the read cannot
+    judge (Saved Messages whose own id is unavailable) and a peer the transport
+    does not describe delete as before — an unjudgeable target never breaks the
+    delete, Telegram decides."""
+    from telethon import types
+
+    self_peer = types.PeerUser(user_id=101)
+    client = _client_with_messages(types.InputPeerSelf(), {10: self_peer, 11: object()}.get)
+    client.get_me = AsyncMock(side_effect=RuntimeError("self id unavailable"))
+
+    result = await TelegramActionService(_pool_with_client(client), db=db).delete_messages(
+        phone="+1", chat_id="me", message_ids=[10, 11]
+    )
+
+    assert result.count == 2
+    client.delete_messages.assert_awaited_once()
+    rows = await db.execute_fetchall("SELECT message_id FROM observed_deletions")
+    assert [tuple(row) for row in rows] == [(10,), (11,)]
 
 
 @pytest.mark.anyio

@@ -468,14 +468,46 @@ async def test_a_fresh_reservation_of_a_join_in_flight_counts_as_a_join(db):
 @pytest.mark.anyio
 async def test_a_stale_reservation_burns_no_slot(db):
     """(#2198) A join whose process died mid-call does not hold the slot forever:
-    past the reservation's freshness the slot is free again."""
+    past the reservation's freshness (15 minutes) the slot is free again."""
     await _record(db, PHONE, CLUB, "joined", _ago(hours=2))
-    await _record(db, PHONE, None, "reserved", _ago(minutes=20), target="@dead")
+    await _record(db, PHONE, None, "reserved", _ago(minutes=15, seconds=1), target="@dead")
     transport = _Transport()
 
     result = await TelegramActionService(_pool(transport), db).join_dialog(phone=PHONE, target="@third")
 
     assert (result.status, transport.join_calls) == ("joined", 1)
+
+
+@pytest.mark.anyio
+async def test_an_approval_is_one_join_for_the_reserved_limit_too(db):
+    """(#2198) The reserve counts joins the way ``joins_since`` does: the ``joined``
+    row that completes the account's own ``requested`` row spends nothing again
+    (`approves_request`), so the limit still has one slot for the next join."""
+    requested_id = await db.repos.join_log.record(
+        phone=PHONE, chat_id=_mark(CLUB), target="@club", event="requested", at=_ago(hours=3)
+    )
+    await db.repos.join_log.record(
+        phone=PHONE, chat_id=_mark(CLUB), target="@club", event="joined", at=_ago(hours=2),
+        approves_request=requested_id,
+    )
+    transport = _Transport()
+
+    result = await TelegramActionService(_pool(transport), db).join_dialog(phone=PHONE, target="@third")
+
+    assert (result.status, transport.join_calls) == ("joined", 1)
+
+
+@pytest.mark.anyio
+async def test_a_release_drops_only_its_own_reservation(db):
+    """(#2198) ``release_reservation`` deletes its one row: another account's
+    reservation — or a real join's row — survives it."""
+    await _record(db, OTHER, None, "reserved", _ago(minutes=1), target="@other")
+    transport = _Transport()
+
+    await TelegramActionService(_pool(transport), db).join_dialog(phone=PHONE, target="@third")
+
+    rows = await db.execute_fetchall("SELECT phone FROM join_log WHERE event = 'reserved'")
+    assert [tuple(row) for row in rows] == [(OTHER,)]
 
 
 @pytest.mark.anyio
