@@ -510,6 +510,18 @@ def test_fts_alternative_phrase_with_bare_term_is_implicit_and():
     assert _fts_query_matches('"hall of fame" basketball', "hall of fame tennis open") is False
 
 
+def test_fts_quoted_prefix_star():
+    """Regression (2200 review round 2): `"app"*` is FTS5's quoted-prefix — a
+    phrase whose LAST token matches as a prefix. The segment parser dropped the
+    star after the closing quote and matched the phrase exactly, silently
+    losing real matches. A star INSIDE the quotes stays an exact token."""
+    assert _fts_query_matches('"app"*', "an apple a day") is True
+    assert _fts_query_matches('"app"*', "a cat") is False
+    assert _fts_query_matches('"one tw"*', "one two three") is True
+    assert _fts_query_matches('"one tw"*', "one three") is False
+    assert _fts_query_matches('"app*"', "an apple a day") is False
+
+
 # === audit #838/1 dedup + retry, #836/12 display name ===
 
 
