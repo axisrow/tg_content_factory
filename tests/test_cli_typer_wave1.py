@@ -36,14 +36,22 @@ runner = CliRunner()
 
 
 def test_serve_delegates_with_defaults():
-    with patch("tg_agent.cli.typer_commands.serve_cmd.serve_web") as mock_serve:
+    # _load_web_surface is mocked too: the runner may lack tg-webui, and serve
+    # refuses before dispatch in that case (core-wheel smoke contract).
+    with (
+        patch("tg_agent.cli.typer_commands.serve_cmd.serve_web") as mock_serve,
+        patch("tg_agent.cli.typer_commands.serve_cmd._load_web_surface"),
+    ):
         result = runner.invoke(app, ["serve"])
     assert result.exit_code == 0
     mock_serve.assert_called_once_with("config.yaml", web_pass=None, no_worker=False)
 
 
 def test_serve_threads_web_pass_and_no_worker():
-    with patch("tg_agent.cli.typer_commands.serve_cmd.serve_web") as mock_serve:
+    with (
+        patch("tg_agent.cli.typer_commands.serve_cmd.serve_web") as mock_serve,
+        patch("tg_agent.cli.typer_commands.serve_cmd._load_web_surface"),
+    ):
         result = runner.invoke(app, ["serve", "--web-pass", "s3cret", "--no-worker"])
     assert result.exit_code == 0
     mock_serve.assert_called_once_with("config.yaml", web_pass="s3cret", no_worker=True)
@@ -52,7 +60,10 @@ def test_serve_threads_web_pass_and_no_worker():
 def test_serve_honours_global_config_option():
     # A deliberate relative --config threads its resolved absolute form (#1959):
     # startup chdirs to the project root, so the raw value would re-resolve there.
-    with patch("tg_agent.cli.typer_commands.serve_cmd.serve_web") as mock_serve:
+    with (
+        patch("tg_agent.cli.typer_commands.serve_cmd.serve_web") as mock_serve,
+        patch("tg_agent.cli.typer_commands.serve_cmd._load_web_surface"),
+    ):
         result = runner.invoke(app, ["--config", "prod.yaml", "serve"])
     assert result.exit_code == 0
     mock_serve.assert_called_once_with(os.path.abspath("prod.yaml"), web_pass=None, no_worker=False)
