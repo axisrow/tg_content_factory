@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from datetime import datetime, timezone
 from unittest.mock import AsyncMock
 
 import pytest
@@ -28,7 +29,7 @@ def make_message(
         message_id=message_id,
         text=text,
         channel_username=channel_username,
-        date="2024-01-01T00:00:00",
+        date=datetime(2024, 1, 1, tzinfo=timezone.utc),
     )
 
 
@@ -49,6 +50,7 @@ def make_query(
         exclude_patterns=exclude_patterns,
         max_length=max_length,
         chat_filter=chat_filter,
+        interval_minutes=60,
     )
 
 
@@ -320,7 +322,8 @@ async def test_match_and_notify_message_no_text():
     notifier = AsyncMock()
     matcher = NotificationMatcher(notifier)
 
-    messages = [make_message("valid text"), Message(channel_id=-100, message_id=1, text=None, date="2024")]
+    no_text = Message(channel_id=-100, message_id=1, text=None, date=datetime(2024, 1, 1, tzinfo=timezone.utc))
+    messages = [make_message("valid text"), no_text]
     queries = [make_query("valid")]
 
     result = await matcher.match_and_notify(messages, queries)
@@ -526,7 +529,7 @@ async def test_failed_send_is_not_recorded_and_retries():
 async def test_notification_uses_query_name_not_raw_query():
     notifier = AsyncMock()
     matcher = NotificationMatcher(notifier)
-    sq = SearchQuery(id=1, query="прода(ю|жа)", name="Лиды на продажу", is_regex=True)
+    sq = SearchQuery(id=1, query="прода(ю|жа)", name="Лиды на продажу", is_regex=True, interval_minutes=60)
     messages = [make_message("продаю квартиру")]
 
     await matcher.match_and_notify(messages, [sq])
@@ -611,7 +614,7 @@ def test_dry_run_matches_regex_query():
         make_message("продаю квартиру срочно", message_id=1),
         make_message("просто текст", message_id=2),
     ]
-    regex_q = SearchQuery(id=1, query="прода(ю|жа)", is_regex=True)
+    regex_q = SearchQuery(id=1, query="прода(ю|жа)", is_regex=True, interval_minutes=60)
     matched, total = dry_run_matches(msgs, regex_q)
     assert total == 1
     assert matched[0].message_id == 1
@@ -625,7 +628,7 @@ def test_dry_run_matches_partial_substring():
         make_message("самолёт", message_id=2),
     ]
     # "теплох" is a partial substring (not a whole FTS token) — must still match.
-    partial_q = SearchQuery(id=2, query="теплох")
+    partial_q = SearchQuery(id=2, query="теплох", interval_minutes=60)
     matched, total = dry_run_matches(msgs, partial_q)
     assert total == 1
     assert matched[0].message_id == 1
