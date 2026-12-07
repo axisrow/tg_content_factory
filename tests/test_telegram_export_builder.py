@@ -556,14 +556,27 @@ async def test_a_publisher_that_cannot_get_the_directory_in_time_refuses_and_lea
 
 def test_one_file_is_published_without_the_directory_lock(tmp_path, monkeypatch):
     """A single rename is atomic by itself: ``export json --output`` and an
-    export-history checkpoint never open or wait for their directory."""
+    export-history checkpoint never open or wait for their directory, and one
+    file over an existing one is exactly one rename into place — no aside
+    window in which the path is missing (#2073, review on #2206)."""
     from tg_agent.utils import files
 
     def refuse(_directory):
         raise AssertionError("one file must not take the directory lock")
 
     monkeypatch.setattr(files, "_one_publisher", refuse, raising=False)
+    renames: list[Path] = []
+    real_replace = os.replace
+
+    def counting_replace(src, dst):
+        renames.append(Path(dst))
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", counting_replace)
     assert replace_files(tmp_path, [("data.json", "{}")]) == ["data.json"]
     assert (tmp_path / "data.json").read_text(encoding="utf-8") == "{}"
+    assert [p.name for p in renames] == ["data.json"]
+    renames.clear()
     assert replace_files(tmp_path, [("data.json", "[]")]) == ["data.json"]  # over itself too
     assert (tmp_path / "data.json").read_text(encoding="utf-8") == "[]"
+    assert [p.name for p in renames] == ["data.json"]  # still exactly one rename

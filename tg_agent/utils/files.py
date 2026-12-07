@@ -90,14 +90,17 @@ def commit_files(
     """Move *staged* — ``(source, target)`` pairs, both inside *directory*'s
     filesystem — into *directory* as one step (#2197).
 
-    Nothing of the old content moves until every destination is guarded; then
-    the present files are renamed aside, the set is renamed into place, and
-    only after that are the asides deleted. A rename that fails mid-set puts
-    every aside back, so the directory holds exactly what it held before.
-    One publisher at a time holds the directory while it commits, so the
-    files of two sets never interleave (#2092). *stale* names the files an
-    earlier set left at the top level; those this set does not contain are
-    removed once it is in place (#2019).
+    A single file publishes in one atomic rename — it lands or raises with
+    the target untouched, nothing to roll back; that step stays one
+    ``os.replace`` for the checkpoint and one-file publishers (#2073). A set
+    of several files guards every destination first, renames the present
+    files aside, renames the set into place, and only after that deletes
+    the asides. A rename that fails mid-set puts every aside back, so the
+    directory holds exactly what it held before. One publisher at a time
+    holds the directory while it commits, so the files of two sets never
+    interleave (#2092). *stale* names the files an earlier set left at the
+    top level; those this set does not contain are removed once it is in
+    place (#2019).
 
     Returns the top-level names written, in the order they were given.
     """
@@ -106,11 +109,14 @@ def commit_files(
         asides: list[tuple[Path, Path]] = []
         landed: list[Path] = []
         try:
-            for _, target in staged:
-                if target.exists():
-                    aside = target.with_name(f"{target.name}.{uuid4().hex}.old")
-                    os.replace(target, aside)
-                    asides.append((target, aside))
+            if len(staged) > 1:
+                # The aside dance is the set's rollback; a one-file set has
+                # none to do — see the docstring.
+                for _, target in staged:
+                    if target.exists():
+                        aside = target.with_name(f"{target.name}.{uuid4().hex}.old")
+                        os.replace(target, aside)
+                        asides.append((target, aside))
             for source, target in staged:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 os.replace(source, target)
