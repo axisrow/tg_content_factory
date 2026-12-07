@@ -35,7 +35,10 @@ tg-agent --version
   re-logging in. Only accounts are shared: the project database stays project-local (#1724,
   global auth never implies a global DB). Legacy plain-path `.tg-agent-global` markers are
   inert; replace one with `enable`, check with `global status`.
-- `.env` from the current directory is picked up automatically.
+- `.env` is picked up from the project root, which the CLI resolves deterministically and
+  never from the current directory (#1959): a deliberate `--config` makes its directory the
+  root; otherwise `--root`/`TG_AGENT_ROOT` names it; otherwise `~/.tg-agent` when configured.
+  Without a root the command fails with a one-line cause instead of inventing state.
 - If Telegram connections time out (MTProto IPs blocked on this network), set
   `TG_PROXY=socks5://user:pass@host:port` (no-auth `socks5://host:port`, or
   `http://host:port`) in `.env`. Unset/empty = direct connection.

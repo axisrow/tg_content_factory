@@ -42,8 +42,13 @@ SOURCE_ROOT = Path(__file__).resolve().parent.parent
 
 
 def _chdir_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Isolated project directory: own config.yaml, cwd, store root, clean env."""
+    """Isolated project directory: own config.yaml, cwd, store root, clean env.
+
+    Since #1959 the CLI never treats the invocation directory as the project:
+    the tests name the root the same way an operator now does (TG_AGENT_ROOT).
+    """
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("TG_AGENT_ROOT", str(tmp_path))
     (tmp_path / "config.yaml").write_text(
         "database:\n  path: local.db\n", encoding="utf-8"
     )

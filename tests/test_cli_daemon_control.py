@@ -26,10 +26,15 @@ FAKE_IDENTITY = "fake-start-identity-123"
 
 
 def _project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Isolated project directory: own config.yaml, cwd."""
+    """Isolated project directory: own config.yaml, cwd, named root (#1959).
+
+    Since #1959 the CLI never treats the invocation directory as the project:
+    tests name the root the same way an operator now does (TG_AGENT_ROOT).
+    """
     project = tmp_path / "project"
     project.mkdir()
     monkeypatch.chdir(project)
+    monkeypatch.setenv("TG_AGENT_ROOT", str(project))
     (project / "config.yaml").write_text(
         "database:\n  path: data/tg_search.db\n", encoding="utf-8"
     )

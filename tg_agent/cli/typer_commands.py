@@ -157,6 +157,11 @@ def serve(
     ),
 ) -> None:
     """Start web server."""
+    # The optional-package check precedes the root resolution: a core-only
+    # install must get the tg-webui install hint (exit 1) no matter where it
+    # runs and whether a project root exists (#1959; the core-wheel smoke
+    # pins this from a bare directory).
+    serve_cmd._load_web_surface()
     apply_startup(ctx, rotate_log=True)
     serve_cmd.serve_web(ctx.obj.config, web_pass=web_pass, no_worker=no_worker)
 

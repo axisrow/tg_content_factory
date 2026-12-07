@@ -35,18 +35,21 @@ import asyncio
 import os
 from collections.abc import Coroutine
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, TypeVar
 
+import click
 import typer
 
 from tg_agent import __version__
 from tg_agent.cli.dotenv import load_cli_dotenv
 from tg_agent.cli.runtime import ensure_data_dirs, setup_logging
+from tg_agent.paths import DEFAULT_CONFIG_NAME, ROOT_ENV, CliRootNotFoundError, resolve_cli_root
 
 _T = TypeVar("_T")
 
 #: Default config path for the ``--config`` global option (see ``main_callback``).
-DEFAULT_CONFIG = "config.yaml"
+DEFAULT_CONFIG = DEFAULT_CONFIG_NAME
 
 app = typer.Typer(
     no_args_is_help=True,
@@ -60,12 +63,17 @@ class CliState:
     """Per-invocation CLI state carried on ``ctx.obj``.
 
     ``config`` is the raw ``--config`` value (not the abspath) so commands can
-    pass it through to ``apply_startup`` exactly as ``main()`` does. ``started``
+    pass it through to ``apply_startup`` exactly as ``main()`` does.
+    ``config_explicit`` distinguishes a deliberate ``--config`` (its directory
+    becomes the project root) from the default name, which routes through the
+    root resolution instead of the invocation directory (#1959). ``started``
     makes ``apply_startup`` idempotent — a second call within the same process
     is a no-op, so chained internal command calls don't re-run logging setup.
     """
 
     config: str = DEFAULT_CONFIG
+    config_explicit: bool = False
+    root: str | None = None
     started: bool = False
 
 
@@ -91,10 +99,20 @@ def run_async(coro: Coroutine[Any, Any, _T]) -> _T:
 def apply_startup(ctx: typer.Context, *, rotate_log: bool = False) -> None:
     """Run the global startup side effects, ported 1:1 from ``main()``.
 
-    Reproduces ``tg_agent/cli/main.py::main()`` lines 37–48: export the resolved
-    config path as ``TG_CONFIG_PATH`` (abspath, so spawned subprocesses such as
-    plugins inherit the right config / DB), load the ``.env`` next to the
-    config, set up logging and ensure the data directories exist.
+    Establishes the deterministic project root first (#1959): explicit
+    ``--config``, then ``--root``/``TG_AGENT_ROOT``, then the well-known
+    ``~/.tg-agent`` — never the invocation directory. The process then
+    ``chdir``s to that root, so every cwd-relative resolution downstream (the
+    default ``config.yaml``, ``data/``, the relative ``database.path``, PID
+    files, the global-store marker) lands in the root no matter where the CLI
+    was launched from. Without a root the CLI fails with a one-line cause
+    before anything is written.
+
+    Then, as before: export the resolved config path as ``TG_CONFIG_PATH``
+    (abspath, so spawned subprocesses such as plugins inherit the right
+    config / DB), export the resolved root as ``TG_AGENT_ROOT`` for the same
+    reason, load the ``.env`` next to the config, set up logging and ensure
+    the data directories exist.
 
     ``rotate_log`` marks the long-lived processes (``worker``/``serve``) that
     own ``app.log`` and may rotate it; every other process appends without
@@ -113,13 +131,33 @@ def apply_startup(ctx: typer.Context, *, rotate_log: bool = False) -> None:
         return
     state.started = True
 
-    # Export the resolved config path so spawned subprocesses inherit it: a
-    # child learns a non-default `--config /srv/prod.yaml` only this way
-    # (AppConfig doesn't carry its source). abspath so a differing subprocess
-    # CWD still resolves it.
-    os.environ["TG_CONFIG_PATH"] = os.path.abspath(state.config)
+    try:
+        root = resolve_cli_root(
+            config=state.config if state.config_explicit else None,
+            root=state.root,
+        )
+    except CliRootNotFoundError as exc:
+        raise click.ClickException(str(exc)) from None
 
-    load_cli_dotenv(state.config)
+    # A deliberate relative --config names a file next to the CALLER — resolve
+    # it against the invocation directory before the chdir. The default name
+    # belongs to the root: <root>/config.yaml.
+    if state.config_explicit:
+        config_path = Path(state.config).expanduser()
+        if not config_path.is_absolute():
+            config_path = Path.cwd() / config_path
+        config_path = config_path.resolve()
+    else:
+        config_path = root / DEFAULT_CONFIG
+
+    os.chdir(root)
+    # Export both so spawned subprocesses inherit the same deterministic
+    # project (AppConfig doesn't carry its source; a child learns a
+    # non-default root/config only this way).
+    os.environ[ROOT_ENV] = str(root)
+    os.environ["TG_CONFIG_PATH"] = str(config_path)
+
+    load_cli_dotenv(str(config_path))
     setup_logging(rotate=rotate_log)
     ensure_data_dirs()
 
@@ -140,10 +178,22 @@ def _version_callback(value: bool) -> None:
 @app.callback()
 def main_callback(
     ctx: typer.Context,
-    config: str = typer.Option(
-        DEFAULT_CONFIG,
+    config: str | None = typer.Option(
+        None,
         "--config",
-        help="Path to config file",
+        help=(
+            "Deliberate config override; its directory becomes the project root. "
+            "Without it the root comes from --root/TG_AGENT_ROOT, then ~/.tg-agent "
+            "(when it holds config.yaml) — never the invocation directory (#1959)."
+        ),
+    ),
+    root: str | None = typer.Option(
+        None,
+        "--root",
+        help=(
+            "Project root directory holding config.yaml/.env. "
+            "TG_AGENT_ROOT sets the same thing; ~/.tg-agent is the default when configured."
+        ),
     ),
     version: bool = typer.Option(
         False,
@@ -155,12 +205,15 @@ def main_callback(
 ) -> None:
     """Record global options on ``ctx.obj``; run no side effects here.
 
-    The callback only resolves ``--config`` (and lets the eager
-    ``--version`` callback handle versioning). The actual startup work is
-    deferred to ``apply_startup``, invoked by each command — see that function
-    and the module docstring for why the side effects must not live here (a
-    ``subcommand --help`` request still executes this callback body, but must
-    not touch the env / filesystem, to stay argparse-identical).
+    The callback only records ``--config`` / ``--root`` (and lets the eager
+    ``--version`` callback handle versioning). The actual startup work —
+    including the #1959 root resolution — is deferred to ``apply_startup``,
+    invoked by each command — see that function and the module docstring for
+    why the side effects must not live here (a ``subcommand --help`` request
+    still executes this callback body, but must not touch the env /
+    filesystem, to stay argparse-identical).
     """
     state = ctx.ensure_object(CliState)
-    state.config = config
+    state.config = config if config is not None else DEFAULT_CONFIG
+    state.config_explicit = config is not None
+    state.root = root

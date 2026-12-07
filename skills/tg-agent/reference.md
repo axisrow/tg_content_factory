@@ -1,10 +1,15 @@
 # tg-agent CLI reference
 
-Global form: `tg-agent [--config CONFIG] <group> <command> [args]`.
+Global form: `tg-agent [--config CONFIG] [--root DIR] <group> <command> [args]`.
 Every group and command has `--help`. Where a `--format text|json|csv` flag exists, prefer
-`json` when you need to parse output. Config comes from `config.yaml` + `.env` in the working
-directory (auto-loaded). `TG_PROXY=socks5://user:pass@host:port` (or `http://...`) routes all
-Telegram traffic through that proxy when MTProto is blocked; unset = direct.
+`json` when you need to parse output. The project root is resolved deterministically (#1959),
+never from the current directory: a deliberate `--config` makes its directory the root;
+otherwise `--root` / `TG_AGENT_ROOT` names it; otherwise `~/.tg-agent` when it holds
+`config.yaml`; otherwise the command fails with a one-line cause and writes nothing. From the
+root come `config.yaml`, `.env`, the database, `data/` and the PID files — the same target no
+matter which directory the command was launched from. `TG_PROXY=socks5://user:pass@host:port`
+(or `http://...`) routes all Telegram traffic through that proxy when MTProto is blocked;
+unset = direct.
 `TG_CATCH_UP_INTERVAL=<seconds>` (min 30; unset/0 = off) makes the worker daemon re-poll missed
 updates every N seconds after connection gaps, instead of relying on reconnect-time catch-up.
 

@@ -244,15 +244,16 @@ def is_expected_server_process(pid: int) -> bool:
     elif executable != "tg-agent":
         return False
 
-    # --config consumes its value even if that value happens to be "worker".
-    # Fail closed on unknown root options; eager help/version never run a daemon.
+    # --config / --root consume their values even if that value happens to be
+    # "worker". Fail closed on unknown root options; eager help/version never
+    # run a daemon.
     while tokens:
         option = tokens.pop(0)
-        if option == "--config":
+        if option in ("--config", "--root"):
             if not tokens:
                 return False
             tokens.pop(0)
-        elif option.startswith("--config="):
+        elif option.startswith(("--config=", "--root=")):
             continue
         elif option == "--":
             return bool(tokens) and tokens[0] in _DAEMON_COMMANDS

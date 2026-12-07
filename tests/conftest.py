@@ -37,6 +37,40 @@ os.environ.setdefault("TG_AGENT_SECRET_STORE", "off")
 _REPO_HOST_MARKER = Path(__file__).resolve().parent.parent / ".tg-agent-global"
 
 
+@pytest.fixture(scope="session")
+def cli_root_dir(tmp_path_factory):
+    """Session-wide #1959 project root for CLI invocations made by tests.
+
+    ``apply_startup`` resolves the project root from ``--config`` /
+    ``--root`` / ``TG_AGENT_ROOT`` / ``~/.tg-agent`` — never the invocation
+    directory. Tests that invoke the production app without naming a root
+    must not depend on the host machine's ``~/.tg-agent``: this session root
+    stands in, and ``apply_startup``'s ``chdir`` into it is undone by
+    ``_restore_cwd_after_cli`` so one command cannot drift the whole suite.
+    """
+    return tmp_path_factory.mktemp("cli-root")
+
+
+@pytest.fixture(autouse=True)
+def _pin_cli_root(cli_root_dir, monkeypatch):
+    """Hermetic #1959 root for every test; resolution tests delenv to opt out."""
+    monkeypatch.setenv("TG_AGENT_ROOT", str(cli_root_dir))
+    monkeypatch.delenv("TG_CONFIG_PATH", raising=False)
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _restore_cwd_after_cli():
+    """Undo any ``os.chdir`` a CLI startup performed inside the test (#1959).
+
+    ``apply_startup`` chdirs to the resolved project root; in the pytest
+    process that must not leak into the next test.
+    """
+    cwd = os.getcwd()
+    yield
+    os.chdir(cwd)
+
+
 @pytest.fixture(autouse=True)
 def _hide_host_gateway_binding(monkeypatch):
     from tg_agent.gateway.project import read_binding as _real_read_binding

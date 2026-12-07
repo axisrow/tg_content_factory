@@ -27,7 +27,14 @@ DAEMON_COMMANDS = [
         "python -W ignore -X utf8 -m tg_agent.main",
         "python -Xdev -Wignore -uB /venv/bin/tg-agent",
     )
-    for options in ("", "--config prod.yaml ", "--config=prod.yaml ", "--config 'my config.yaml' ")
+    for options in (
+        "",
+        "--config prod.yaml ",
+        "--config=prod.yaml ",
+        "--config 'my config.yaml' ",
+        "--root /srv/agent ",
+        "--root=/srv/agent ",
+    )
     for command, suffix in (("worker", ""), ("restart", ""), ("serve", " --no-worker"))
 ]
 
@@ -48,6 +55,8 @@ class TestDaemonDetection(unittest.TestCase):
             "python -m tg_agent.main stop",
             "python -m tg_agent.main --config worker",
             "tg-agent --config restart stop",
+            "tg-agent --root",
+            "tg-agent --root restart stop",
             "tg-agent dialogs send worker",
             "tg-agent --version worker",
             "tg-agent --unknown worker",
