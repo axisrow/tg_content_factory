@@ -235,8 +235,8 @@ def _pool(transport, *, client=None, relay=None, phones=(PHONE, OTHER), db=None)
 async def _rows(db, phone=PHONE) -> list[dict]:
     """The account's journal rows, oldest first."""
     cur = await db.repos.join_log._db.execute(
-        "SELECT event, chat_id, bot_username, delay_sec, watched_sec, message_id, text FROM join_log"
-        " WHERE phone = ? ORDER BY id",
+        "SELECT id, event, chat_id, target, bot_username, delay_sec, watched_sec, message_id, text,"
+        " approves_request FROM join_log WHERE phone = ? ORDER BY id",
         (phone,),
     )
     return [dict(row) for row in await cur.fetchall()]
@@ -265,8 +265,8 @@ def _run(cli_env, transport, *argv, script=(), relay=None):
         return CliRunner().invoke(app, ["dialogs", "join", *argv]), transport
 
 
-def _status(cli_env, *argv, transport=None, phones=(PHONE, OTHER)):
-    """``dialogs join-status …``; a pool stands behind ``--refresh`` only."""
+def _status(cli_env, *argv, transport=None, phones=(PHONE, OTHER), pools=None):
+    """``dialogs join-status …``; a pool stands behind ``--refresh`` only (``pools`` takes it)."""
     pool = _pool(transport or _Transport(), phones=phones)
 
     async def _init_pool(config, db, **_kwargs):
@@ -278,6 +278,8 @@ def _status(cli_env, *argv, transport=None, phones=(PHONE, OTHER)):
         "tg_agent.cli.commands.dialogs.runtime.init_pool", side_effect=_init_pool
     ) as init_pool:
         result = CliRunner().invoke(app, ["dialogs", "join-status", *argv])
+    if pools is not None:
+        pools.append(pool)
     return result, init_pool
 
 
@@ -1020,7 +1022,7 @@ def test_refresh_re_checks_each_joined_chat_once_and_journals_what_changed(cli_e
     _seeded(
         cli_env,
         (WAITS, "requested", _stamp(6)),
-        (NEWS2, "requested", _stamp(14)),  # approved since, where the queue never looked
+        (NEWS2, "requested", {**_stamp(14), "target": "@news2"}),  # approved since, where the queue never looked
         (CLUB, "joined", _stamp(7)),  # never checked: a member
         (NEWS, "clean", _stamp(8)),  # muted since
         (CLOSED, "restricted", _stamp(9)),  # out since
@@ -1029,8 +1031,9 @@ def test_refresh_re_checks_each_joined_chat_once_and_journals_what_changed(cli_e
         (LIFTED, "restricted", _stamp(12)),  # a member again
         (PENDING, "challenge", {**_stamp(13), "bot_username": "@keeper_bot", "delay_sec": 3.0}),  # still a member
     )
+    pools: list = []
 
-    result, init_pool = _status(cli_env, "--refresh", "--format", "json", transport=transport)
+    result, init_pool = _status(cli_env, "--refresh", "--format", "json", transport=transport, pools=pools)
 
     assert result.exit_code == 0, result.output
     init_pool.assert_called_once()
@@ -1060,6 +1063,28 @@ def test_refresh_re_checks_each_joined_chat_once_and_journals_what_changed(cli_e
     # A mute under a pending challenge keeps what needs the human check on its row.
     restricted = next(row for row in rows if row["chat_id"] == _mark(FORUM) and row["event"] == "restricted")
     assert (restricted["bot_username"], restricted["delay_sec"]) == ("@keeper_bot", 2.0)
+    # The approval the refresh journaled is the queue's: it names the request, carries
+    # what the join was asked by, and the requester is remembered as the reading account.
+    request, approval = [row for row in rows if row["chat_id"] == _mark(NEWS2)]
+    assert (approval["approves_request"], approval["target"]) == (request["id"], "@news2")
+    pools[0].remember_channel_phone.assert_awaited_once_with(NEWS2, PHONE)
+
+
+def test_refresh_leaves_an_invite_link_request_alone(cli_env):
+    """A request sent through an invite link names no chat in the journal: there is nothing
+    to ask and nothing that updates the row — it must not fail every refresh, forever."""
+    asyncio.run(
+        cli_env.repos.join_log.record(
+            phone=PHONE, chat_id=None, event="requested", at=T1, target="https://t.me/+AAAAExampleHash"
+        )
+    )
+    transport = _Transport()
+
+    result, _ = _status(cli_env, "--refresh", transport=transport)
+
+    assert result.exit_code == 0, result.output
+    assert transport.status_requests == []
+    assert [(row["event"], row["chat_id"]) for row in _journaled(cli_env)] == [("requested", None)]
 
 
 def test_refresh_leaves_a_basic_group_alone(cli_env):
