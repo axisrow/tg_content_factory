@@ -13,7 +13,11 @@ from telethon_floodgate import TelegramRateLimitedError
 from tg_agent.database.bundles import PhotoLoaderBundle
 from tg_agent.models import PhotoBatch, PhotoBatchItem, PhotoBatchStatus, PhotoSendMode
 from tg_agent.services.photo_publish_service import PhotoPublishService
-from tg_agent.telegram.backends import SchedulePublishedImmediatelyError
+from tg_agent.telegram.backends import (
+    CANCEL_CONFIRM_LEAD_SEC,
+    SchedulePublishedImmediatelyError,
+    schedule_time_reached,
+)
 from tg_agent.telegram.rpc_guard import describe_rpc_failure
 from tg_agent.utils.datetime import parse_required_schedule_datetime
 from tg_agent.utils.errors import error_text
@@ -32,6 +36,17 @@ _PUBLISHED_REASON = (
 #: Added when the answer reports a post and says nothing about other scheduled
 #: ids of the same item.
 _UNSPOKEN_REASON = " The answer says nothing about scheduled message(s) {}."
+
+#: Why a bare removal is no confirmation once the schedule time is at hand
+#: (#2076): Telegram gives the same answer for a post that went out and for
+#: one that was cancelled.
+_UNCERTAIN_REASON = (
+    "The schedule time ({due}) was less than {margin}s away or had passed when Telegram "
+    "answered, and the answer names no published message. It is the same for a photo that "
+    "went out and for one that was cancelled, so whether the post is out is uncertain. "
+    "Check the chat before scheduling these files again: nothing was deleted or sent again, "
+    "and another cancel tells nothing more."
+)
 
 #: Why an item left SCHEDULED can be cancelled again.
 _RETRY_HINT = " The item keeps its scheduled state and cancel handle; the cancel can be retried."
@@ -63,10 +78,15 @@ class CancelItemResult:
     """How a cancel ended. ``cancelled`` only when every scheduled message of
     the item is confirmed gone. Unless it is, ``reason`` says what happened
     instead; when it is and the row keeps an earlier reason — it can name
-    photos that are already out — ``reason`` carries that."""
+    photos that are already out — ``reason`` carries that.
+
+    ``uncertain``: the schedule time was at hand, and the answer does not say
+    whether the post went out (#2076). That is neither a cancel that happened
+    nor one that failed — another attempt tells nothing more."""
 
     cancelled: bool
     reason: str | None = None
+    uncertain: bool = False
 
 
 class PhotoTaskService:
@@ -616,6 +636,17 @@ class PhotoTaskService:
                 if item.batch_id:
                     await self._sync_batch_status(item.batch_id, last_run_at=now)
                 return CancelItemResult(False, reason)
+            # Past the schedule time the same answer comes for a post that went
+            # out and for one that was cancelled — seen live, the photo in the
+            # chat (#2076). Only an answer with room to go before the time says
+            # the post is not out; a post the answer names was read above.
+            if item.schedule_at is None or schedule_time_reached(item.schedule_at):
+                due = item.schedule_at.isoformat() if item.schedule_at else "unknown"
+                return await self._keep_scheduled(
+                    item,
+                    _UNCERTAIN_REASON.format(due=due, margin=CANCEL_CONFIRM_LEAD_SEC),
+                    uncertain=True,
+                )
             if unaccounted:
                 return await self._keep_scheduled(
                     item,
@@ -636,16 +667,26 @@ class PhotoTaskService:
             await self._sync_batch_status(item.batch_id, last_run_at=datetime.now(timezone.utc))
         return CancelItemResult(True, reason or None)
 
-    async def _keep_scheduled(self, item: PhotoBatchItem, reason: str) -> CancelItemResult:
+    async def _keep_scheduled(
+        self, item: PhotoBatchItem, reason: str, *, uncertain: bool = False
+    ) -> CancelItemResult:
         """A SCHEDULED item that was not cancelled keeps its ids as the cancel
         handle, and ``reason`` goes on its row as the line to read last — under
         the lines already there and in place of an earlier retry hint, since
-        what is already there may name photos that are out."""
+        what is already there may name photos that are out. A line already
+        there is not repeated.
+
+        ``uncertain``: the schedule time came, so another cancel tells nothing
+        more — the row gets no retry hint, and the answer says so instead."""
         kept, _had_retry_hint = _without_retry_hint(item.error)
-        reason = "\n".join([*kept, " ".join(reason.split()) + "." + _RETRY_HINT])
+        line = " ".join(reason.split()) + "."
+        if not uncertain:
+            line += _RETRY_HINT
+        kept = [old for old in kept if old != line]
+        reason = "\n".join([*kept, line])
         assert item.id is not None
         await self._bundle.update_item(item.id, error=reason)
-        return CancelItemResult(False, reason)
+        return CancelItemResult(False, reason, uncertain=uncertain)
 
     async def recover_running(self) -> int:
         """Worker start: interrupted items are due again, and the files a dead

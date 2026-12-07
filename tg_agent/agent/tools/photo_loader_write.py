@@ -173,6 +173,11 @@ def register_send_tools(db: Any, ctx: Any, client_pool: Any) -> list[Any]:
             if result.cancelled:
                 note = f" {result.reason}" if result.reason else ""
                 return _text_response(f"Фото item_id={item_id} отменено.{note}")
+            if result.uncertain:
+                # Past the schedule time the answer does not say whether the
+                # photo went out (#2076): not a cancel that failed — one that
+                # another attempt could settle.
+                return _text_response(f"Отмена item_id={item_id} не подтверждена: исход неизвестен. {result.reason}")
             return _text_response(f"Не удалось отменить item_id={item_id}: {result.reason}")
         except Exception as exc:
             return _text_response(f"Ошибка отмены фото: {exc}")

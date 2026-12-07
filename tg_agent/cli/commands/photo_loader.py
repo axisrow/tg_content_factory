@@ -350,6 +350,10 @@ async def batch_cancel_impl(config_path: str, *, item_id: int) -> None:
     """Cancel a photo batch item."""
     async def _body(s: _Services) -> None:
         result = await s.tasks.cancel_item_result(item_id)
+        if result.uncertain:
+            # Past the schedule time Telegram answers a post that went out as
+            # it answers a cancel that happened (#2076): neither is known.
+            cli_error(f"Photo batch item #{item_id} cancel uncertain: {result.reason}")
         if not result.cancelled:
             # A request Telegram took is not a cancel that happened: the post
             # may be out already, and the reason says which (#2076).
@@ -735,7 +739,8 @@ def photo_loader_batch_cancel(
     """Cancel a photo batch item.
 
     Prints Cancelled only when Telegram confirms every scheduled message is
-    gone; exit 1 with the reason otherwise.
+    gone; exit 1 with the reason otherwise — near or past the schedule time a
+    bare answer confirms nothing (`cancel uncertain`).
     """
     apply_startup(ctx)
     run_async(batch_cancel_impl(ctx.obj.config, item_id=item_id))
