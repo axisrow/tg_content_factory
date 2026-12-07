@@ -459,7 +459,7 @@ def test_overlapping_exports_into_one_directory_publish_one_after_the_other(tmp_
     one publisher must be done before the other's begin."""
     fcntl = pytest.importorskip("fcntl")
     events: list[tuple[int, str]] = []  # (thread, "lock" or the target name), in call order
-    renames: dict[int, int] = {}
+    commit_renames: dict[int, int] = {}  # commit-rename count per thread; one publisher commits in one thread
     failures: list[BaseException] = []
     paused, go_on = threading.Event(), threading.Event()
     replace, flock = os.replace, fcntl.flock
@@ -469,9 +469,14 @@ def test_overlapping_exports_into_one_directory_publish_one_after_the_other(tmp_
         target = Path(target)
         if target.parent != tmp_path:
             return replace(temporary, target)  # a render inside a staging directory, not the commit
+        commit_renames[me] = commit_renames.get(me, 0) + 1
         events.append((me, target.name))
-        renames[me] = renames.get(me, 0) + 1
-        if me == events[0][0] and renames[me] == 2:  # result.json and the first page are in place
+        if len(commit_renames) == 1 and commit_renames[me] == 2:
+            # The first publisher's second rename — only one thread has committed
+            # so far, the second one has not started. The publisher's render and
+            # its commit may run in different executor threads, so the publisher
+            # is told by "whose commit renames exist at all", not by one pinned
+            # ident.
             paused.set()
             assert go_on.wait(10), "the first publisher was never let go on"
         replace(temporary, target)
@@ -495,7 +500,7 @@ def test_overlapping_exports_into_one_directory_publish_one_after_the_other(tmp_
     threads[1].start()
     # The second publisher has its set on disk and reaches the publication: it
     # renames at once, or asks for the lock and waits.
-    first_thread = events[0][0]
+    first_thread = next(iter(commit_renames))  # the thread that committed first is the first publisher
     deadline = time.monotonic() + 10
     while not any(owner != first_thread for owner, _ in events) and time.monotonic() < deadline:
         time.sleep(0.001)
