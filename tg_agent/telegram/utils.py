@@ -4,7 +4,17 @@ from typing import Any
 
 from tg_agent.utils.datetime import normalize_utc
 
-__all__ = ["chat_id_and_type", "marked_peer_id", "normalize_utc"]
+__all__ = ["chat_id_and_type", "is_channel_peer_id", "marked_peer_id", "normalize_utc"]
+
+
+def is_channel_peer_id(chat_id: int | None) -> bool:
+    """Whether a marked chat id names a channel or a supergroup.
+
+    That is the ``-100…`` form (``-(1e12 + bare id)``); a basic group's id carries no
+    marker and a user's is positive. The ``channels.*`` requests — ``getParticipant``
+    among them — serve channels and supergroups alone (#2154).
+    """
+    return chat_id is not None and chat_id <= -1_000_000_000_000
 
 
 def chat_id_and_type(entity: Any) -> tuple[int | None, str]:
@@ -26,9 +36,7 @@ def chat_id_and_type(entity: Any) -> tuple[int | None, str]:
     marked = int(utils.get_peer_id(entity))
     if marked >= 0:
         return None, "dm"
-    # The marked channel form is -(1e12 + bare id); same marker magnitude as
-    # parsers._MTPROTO_CHANNEL_MARKER, but that constant is bare-id semantics.
-    if marked <= -1_000_000_000_000:
+    if is_channel_peer_id(marked):
         return marked, "channel"
     return None, "group"
 

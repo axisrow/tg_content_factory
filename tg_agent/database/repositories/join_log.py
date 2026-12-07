@@ -21,6 +21,11 @@ if TYPE_CHECKING:
 #: The events that reached Telegram — what the join limit counts.
 JOIN_EVENTS = ("joined", "requested")
 
+#: The events of a pair whose account is in the chat, or was last seen in it — what
+#: ``dialogs join-status --refresh`` re-checks (#2154). A request that still waits and
+#: an account that is out are not members.
+MEMBER_EVENTS = ("joined", "clean", "challenge", "restricted")
+
 
 class JoinLogRepository:
     """Record join events; answer what an account joined and when."""
@@ -47,42 +52,83 @@ class JoinLogRepository:
         watched_sec: float | None = None,
         message_id: int | None = None,
         text: str | None = None,
+        approves_request: int | None = None,
     ) -> int:
-        """One event row — ``at`` defaults to now; ``target`` is what the join was asked by."""
+        """One event row — ``at`` defaults to now; ``target`` is what the join was asked by;
+        ``approves_request`` marks the row as the approval of that ``requested`` row."""
         assert self._database is not None, "JoinLogRepository.record requires a Database reference"
         cur = await self._database.execute_write(
             "INSERT INTO join_log"
-            "(phone, chat_id, target, event, at, bot_username, delay_sec, watched_sec, message_id, text)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "(phone, chat_id, target, event, at, bot_username, delay_sec, watched_sec, message_id, text,"
+            " approves_request)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (phone, chat_id, target, event, utc_isoformat(at or datetime.now(timezone.utc)),
-             bot_username, delay_sec, watched_sec, message_id, text),
+             bot_username, delay_sec, watched_sec, message_id, text, approves_request),
         )
         return int(cur.lastrowid or 0)
 
     async def joins_since(self, phone: str, *, since: datetime) -> list[dict]:
-        """The account's ``joined``/``requested`` rows at or after ``since``, oldest first."""
+        """The account's joins at or after ``since``, oldest first — one row per join.
+
+        A join is its ``requested`` or its ``joined`` row. The ``joined`` row that
+        completes the account's own request of the same chat — an admin approved it
+        (#2154) — is that request's outcome, not a second join: the limit does not
+        count it, and an approval a day late spends nothing. The row says so itself
+        (``approves_request``): a join of the account's own after a declined request is
+        a join like any other.
+        """
         marks = ", ".join("?" for _ in JOIN_EVENTS)
         cur = await self._db.execute(
-            f"SELECT id, phone, chat_id, target, event, at FROM join_log"
-            f" WHERE phone = ? AND at >= ? AND event IN ({marks}) ORDER BY at, id",
+            f"SELECT p.id, p.phone, p.chat_id, p.target, p.event, p.at FROM join_log p"
+            f" WHERE p.phone = ? AND p.at >= ? AND p.event IN ({marks}) AND p.approves_request IS NULL"
+            " ORDER BY p.at, p.id",
             (phone, utc_isoformat(since), *JOIN_EVENTS),
         )
         return [dict(row) for row in await cur.fetchall()]
 
-    async def latest_per_chat(self, *, phone: str | None = None, limit: int = 200) -> list[dict]:
+    async def latest_per_chat(
+        self, *, phone: str | None = None, limit: int = 200, events: tuple[str, ...] | None = None
+    ) -> list[dict]:
         """The latest row of each (account, chat) pair, newest first: the pairs' statuses.
+        ``events`` keeps only the pairs whose status is one of them.
 
         A row that names no chat (a request by an invite link) is a pair of its own:
         its key is the row id behind a text prefix, which no chat id can equal.
         """
+        where = ""
+        args: tuple = (phone, phone)
+        if events:
+            where = f" AND j.event IN ({', '.join('?' for _ in events)})"
+            args += tuple(events)
         cur = await self._db.execute(
             "SELECT j.* FROM join_log j JOIN ("
             " SELECT phone, COALESCE(chat_id, 'row:' || id) AS chat, MAX(id) AS id FROM join_log"
             " WHERE (? IS NULL OR phone = ?) GROUP BY phone, chat"
-            ") last ON last.id = j.id ORDER BY j.at DESC, j.id DESC LIMIT ?",
-            (phone, phone, limit),
+            f") last ON last.id = j.id{where} ORDER BY j.at DESC, j.id DESC LIMIT ?",
+            (*args, limit),
         )
         return [dict(row) for row in await cur.fetchall()]
+
+    async def latest_request(self, chat_id: int) -> dict | None:
+        """The newest pair whose status is still a ``requested`` join of the chat (a marked
+        ``-100…`` id) — the request the collection queue waits for (#2154) — or ``None``.
+
+        ``None`` too once any account of the chat is a member: the chat is read then,
+        and another account's waiting request does not stop it.
+        """
+        member_marks = ", ".join("?" for _ in MEMBER_EVENTS)
+        cur = await self._db.execute(
+            "SELECT j.* FROM join_log j JOIN ("
+            " SELECT phone, MAX(id) AS id FROM join_log WHERE chat_id = ? GROUP BY phone"
+            ") last ON last.id = j.id WHERE j.event = 'requested'"
+            " AND NOT EXISTS (SELECT 1 FROM join_log m JOIN ("
+            " SELECT phone, MAX(id) AS id FROM join_log WHERE chat_id = ? GROUP BY phone"
+            f") mine ON mine.id = m.id WHERE m.event IN ({member_marks}))"
+            " ORDER BY j.id DESC LIMIT 1",
+            (chat_id, chat_id, *MEMBER_EVENTS),
+        )
+        row = await cur.fetchone()
+        return dict(row) if row is not None else None
 
     async def describe(self, rows: list[dict]) -> None:
         """Name the chats of :meth:`latest_per_chat` rows in place: ``username``, ``title``.

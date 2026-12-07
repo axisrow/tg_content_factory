@@ -54,7 +54,15 @@ _RPC_OPERATION_TAGS: dict[str, str] = {
     # ("rpc_default" — floodgate normalizes its own "default" rows to this
     # registered boundary tag).
     "GetDiscussionMessageRequest": "rpc_default",
+    # One member's standing in a chat (#2154): the same read as the registered
+    # GetParticipantsRequest, one member instead of a page.
+    "GetParticipantRequest": "rpc_default",
 }
+
+#: Read RPCs the installed floodgate does not list as read-only (``rpc_gate._READ_ONLY_NAMES``).
+#: Their FloodWait is scoped to the family by this guard alone — never the account-wide
+#: pause. Drop a name here once a floodgate release lists it (premium search: #2101).
+_UNLISTED_READ_RPCS = PREMIUM_SEARCH_RPCS | {"GetParticipantRequest"}
 
 #: The policy every owned guard runs: floodgate's table plus the gap rows.
 GAP_RPC_POLICY = RpcDispatchPolicy(operations={**_RPC_OPERATION_TAGS, **DEFAULT_RPC_OPERATIONS})
@@ -238,7 +246,7 @@ def _family(member: RpcDispatchAdmission) -> str:
 
 def _family_scoped(member: RpcDispatchAdmission) -> bool:
     """True when this member's FloodWait pauses its family alone, never the account."""
-    return member.read_only or member.rpc in PREMIUM_SEARCH_RPCS
+    return member.read_only or member.rpc in _UNLISTED_READ_RPCS
 
 
 class OwnedRpcGuard:

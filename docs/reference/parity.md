@@ -229,7 +229,7 @@
 | Сохранить черновик | `dialogs draft-save` | — | `save_draft` |
 | Список черновиков | `dialogs draft-list` | — | `get_drafts` |
 | Наши отправки со ссылками (реестр отправок) | `dialogs sent-list` | — | — |
-| Журнал вступлений: последнее событие пары «аккаунт × чат» | `dialogs join-status` | — | — |
+| Журнал вступлений: последнее событие пары «аккаунт × чат»; `--refresh` перепроверяет вступившие чаты в Telegram | `dialogs join-status [--refresh]` | — | — |
 | Удалить | `dialogs delete-message` | `POST /dialogs/delete-message` | `delete_message` |
 | Закрепить | `dialogs pin-message` | `POST /dialogs/pin-message` | `pin_message` |
 | Открепить | `dialogs unpin-message` | `POST /dialogs/unpin-message` | `unpin_message` |

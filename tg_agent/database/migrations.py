@@ -256,6 +256,12 @@ SCHEMA_REPAIR_COLUMNS: Mapping[str, ColumnSpec] = {
         "claim_pid": "claim_pid INTEGER",
         "claim_start_identity": "claim_start_identity TEXT",
     },
+    # The join journal (#2154): on the `joined` row the collection queue writes for
+    # an approved request — the id of that `requested` row. The limit does not count
+    # that row again; NULL on every other row, and on a journal kept before the column.
+    "join_log": {
+        "approves_request": "approves_request INTEGER",
+    },
 }
 
 

@@ -127,6 +127,8 @@ _GATE_OPERATION_CATEGORIES: dict[str, str] = {
     "telegram_stream_download": "default",
     "telegram_upload_file": "default",
     "telegram_get_participants": "default",
+    # One member's standing in a chat (#2154): the participants read's own bucket.
+    "telegram_get_participant": "default",
     "telegram_stream_participants": "default",
     "telegram_get_admin_log": "default",
     "telegram_stream_admin_log": "default",
@@ -1408,6 +1410,21 @@ class TelegramTransportSession:
             **kwargs,
         )
         return await self._run("telegram_get_participants", awaitable)
+
+    async def get_participant(self, entity: Any) -> Any:
+        """One ``channels.getParticipant`` (#2154): the account's own standing in the
+        channel or supergroup ``entity`` (TL: the participant is an input peer).
+
+        Telethon resolves both arguments on the call, on a relayed client too: the
+        channel becomes an ``InputChannel`` and ``InputPeerSelf`` stands for the account.
+        """
+        from telethon.tl.functions.channels import GetParticipantRequest
+        from telethon.tl.types import InputPeerSelf
+
+        return await self._run(
+            "telegram_get_participant",
+            self._client(GetParticipantRequest(channel=entity, participant=InputPeerSelf())),
+        )
 
     def _collect_with_page_gate(
         self,

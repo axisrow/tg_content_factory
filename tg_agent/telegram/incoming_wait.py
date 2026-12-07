@@ -19,6 +19,11 @@ Two producers feed the same collector:
 
 The ``--timeout`` deadline applies to the *first* matching message; the settle
 tail after it may run past the deadline by design — that is the debounce.
+
+The join watch of ``dialogs join`` (#2154) reuses both producers for a window of
+its own: :func:`chat_events` is the subscription, and :func:`collect_window`
+keeps every arrival until the window closes — there the first message must not
+end the wait, an anti-bot's challenge follows other messages into the chat.
 """
 
 from __future__ import annotations
@@ -26,8 +31,10 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -36,6 +43,11 @@ DEFAULT_SETTLE_MS = 6000
 DEFAULT_WAIT_TIMEOUT_SEC = 60
 
 PUSH_KIND = "wait.message"
+
+#: The fields the join watch reads (#2154). They ride a push only when the subscriber
+#: asked for them (``watch_fields``): a CLI on an older build builds its record from the
+#: first seven keys and has no place for these.
+WATCH_FIELDS = ("sender_id", "is_bot", "has_buttons", "mentioned")
 
 #: How much longer than the waiting CLI's own deadline the session owner keeps
 #: a relayed wait alive (#1981): a push still has to reach the CLI. The CLI's
@@ -58,17 +70,30 @@ class NormalizedIncoming:
     sender_name: str | None
     text: str | None
     date: str | None
+    # What the join watch reads to tell an anti-bot's challenge (#2154). They
+    # came after this record's first users: a session owner on an older build
+    # pushes without them, and the defaults keep such a record loadable.
+    sender_id: int | None = None
+    #: ``None`` when the update named no author entity to tell a bot by.
+    is_bot: bool | None = None
+    #: Always a bool on this build — ``None`` marks a record of an older owner.
+    has_buttons: bool | None = None
+    #: Telegram's own "this message mentions the account that received it".
+    mentioned: bool | None = None
 
-    def as_item(self) -> dict:
-        return {
-            "phone": self.phone,
-            "chat_id": self.chat_id,
-            "chat_title": self.chat_title,
-            "message_id": self.message_id,
-            "sender_name": self.sender_name,
-            "text": self.text,
-            "date": self.date,
-        }
+    @property
+    def blind(self) -> bool:
+        """A session owner that predates the watch fields sent this record: it cannot
+        say whether the author is a bot. Never read it as "not a bot" (#2154)."""
+        return self.has_buttons is None
+
+    def as_item(self, *, watch_fields: bool = False) -> dict:
+        """The push record: the first seven keys, plus :data:`WATCH_FIELDS` when asked."""
+        item = asdict(self)
+        if not watch_fields:
+            for field in WATCH_FIELDS:
+                del item[field]
+        return item
 
 
 #: Why a burst record lists a sender as unknown (#1986).
@@ -122,6 +147,23 @@ def matches_chat(event: Any, chat_id: int | None) -> bool:
     return getattr(event, "chat_id", None) == chat_id
 
 
+def _is_bot(message: Any) -> bool | None:
+    """Whether the author is a bot; ``None`` when the update named no author entity."""
+    sender = getattr(message, "sender", None)
+    return bool(getattr(sender, "bot", False)) if sender is not None else None
+
+
+def _has_inline_buttons(message: Any) -> bool:
+    """Whether the message carries an inline keyboard (TL ``replyInlineMarkup``).
+
+    Read off the markup itself: Telethon's ``Message.buttons`` also wants the chat
+    and the bot resolved, and answers ``None`` without them.
+    """
+    from telethon.tl.types import ReplyInlineMarkup  # lazy: this module stays telethon-free
+
+    return isinstance(getattr(message, "reply_markup", None), ReplyInlineMarkup)
+
+
 def normalize_incoming(phone: str, event: Any) -> NormalizedIncoming | None:
     """Keep incoming (``out=False``) user messages; drop own and service ones."""
     message = getattr(event, "message", None)
@@ -139,6 +181,10 @@ def normalize_incoming(phone: str, event: Any) -> NormalizedIncoming | None:
         sender_name=sender_name(message),
         text=getattr(message, "text", None),
         date=date.isoformat() if date is not None else None,
+        sender_id=getattr(message, "sender_id", None),
+        is_bot=_is_bot(message),
+        has_buttons=_has_inline_buttons(message),
+        mentioned=bool(getattr(message, "mentioned", False)),
     )
 
 
@@ -248,6 +294,28 @@ async def wait_burst(
     return build_burst(items)
 
 
+async def collect_window(
+    queue: asyncio.Queue, *, seconds: float
+) -> list[tuple[datetime, NormalizedIncoming]]:
+    """Every arrival until ``seconds`` pass, each with the moment it arrived.
+
+    The join watch's collector (#2154): unlike :func:`wait_burst`, the first message
+    does not end the wait — an anti-bot's challenge follows other messages into the
+    chat. Re-raises any exception a producer dropped into the queue.
+    """
+    deadline = time.monotonic() + max(seconds, 0.0)
+    arrivals: list[tuple[datetime, NormalizedIncoming]] = []
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            item = await asyncio.wait_for(queue.get(), timeout=remaining)
+        except TimeoutError:
+            break
+        if isinstance(item, BaseException):
+            raise item
+        arrivals.append((datetime.now(timezone.utc), _as_incoming(item)))
+    return arrivals
+
+
 def attach_local_listener(
     client: Any,
     phone: str,
@@ -284,3 +352,72 @@ def attach_local_listener(
             logger.debug("messages wait: detach raised", exc_info=True)
 
     return _detach
+
+
+@asynccontextmanager
+async def chat_events(
+    pool: Any,
+    *,
+    phone: str,
+    chat_id: int | None,
+    first_wait_sec: float,
+    settle_sec: float,
+    client: Any | None = None,
+    watch_fields: bool = False,
+) -> AsyncIterator[asyncio.Queue]:
+    """New messages of ``chat_id`` on ``phone``'s connection, in one queue, for as long
+    as the caller keeps the context open.
+
+    Whoever owns the connection feeds the queue. Through a live relay (worker daemon
+    or gateway) the ``wait.messages`` op pushes the matches: an owner on the burst
+    contract (#1981) is served ``first_wait_sec`` and then the settle tail that every
+    pushed match re-arms, an older one the single fixed window ``timeout_sec`` — the
+    window is a backstop, the caller's own disconnect ends the op first. Without a
+    relay this process holds the connection and a Telethon handler feeds the queue
+    directly: ``client`` is that connection when the caller already has it, else the
+    pool's own. A failure of the relayed op is dropped into the queue for the
+    collector to raise. ``watch_fields`` asks the owner for :data:`WATCH_FIELDS` on
+    every pushed record — an owner that does not know the flag sends without them.
+    """
+    queue: asyncio.Queue = asyncio.Queue()
+    connection = getattr(pool, "relay", None)
+    if connection is None:
+        session = client if client is not None else getattr(pool, "clients", {}).get(phone)
+        detach = attach_local_listener(getattr(session, "raw_client", session), phone, chat_id, queue)
+        try:
+            yield queue
+        finally:
+            detach()
+        return
+
+    active = True
+
+    def _on_push(message: dict) -> None:
+        if active and message.get("push") == PUSH_KIND:
+            queue.put_nowait({k: v for k, v in message.items() if k != "push"})
+
+    async def _subscribe() -> None:
+        try:
+            await connection.call(
+                "wait.messages",
+                phone=phone,
+                chat_id=chat_id,
+                first_wait_sec=first_wait_sec,
+                settle_sec=settle_sec,
+                timeout_sec=first_wait_sec + settle_sec + RELAY_GRACE_SEC,
+                watch_fields=watch_fields,
+            )
+        except asyncio.CancelledError:
+            raise
+        except BaseException as exc:  # noqa: BLE001 - delivered through the queue
+            if active:
+                queue.put_nowait(exc)
+
+    connection.on_push(_on_push)
+    op_task = asyncio.create_task(_subscribe())
+    try:
+        yield queue
+    finally:
+        # The owner's window is a backstop: a caller that is done ends the op first.
+        active = False
+        op_task.cancel()

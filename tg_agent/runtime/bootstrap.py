@@ -228,7 +228,7 @@ async def build_runtime_container(
 
     repos = db.repos
     account_bundle = AccountBundle(repos.accounts)
-    channel_bundle = ChannelBundle(repos.channels, repos.channel_stats, repos.tasks)
+    channel_bundle = ChannelBundle(repos.channels, repos.channel_stats, repos.tasks, repos.join_log)
     collection_bundle = CollectionBundle(
         repos.channels,
         repos.messages,

@@ -1,5 +1,6 @@
 """Offline publication regressions at the real Telethon sender boundary."""
 import asyncio
+import logging
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -10,6 +11,7 @@ import pytest
 from telethon import TelegramClient, errors, functions, types
 from telethon.sessions import MemorySession
 from telethon.tl.tlobject import TLRequest
+from telethon.tl.types.channels import ChannelParticipant as ChannelParticipantAnswer
 from telethon_floodgate import (
     FloodCircuitBreaker,
     FloodWaitInfo,
@@ -47,7 +49,8 @@ def make_pool(*, send_cap=100, resolve_cap=2):
     )
 
 
-def make_session(pool, *, flood=None, phone=PHONE, send_flood=0, pending_send=False, premium_flood=0):
+def make_session(pool, *, flood=None, phone=PHONE, send_flood=0, pending_send=False, premium_flood=0,
+                 participant_flood=0):
     client = TelegramClient(MemorySession(), 1, "offline", flood_sleep_threshold=0)
     cast(Any, client.session).process_entities([types.User(id=42, access_hash=42, first_name="Known")])
     dispatched = []
@@ -70,6 +73,17 @@ def make_session(pool, *, flood=None, phone=PHONE, send_flood=0, pending_send=Fa
                 uid = 1000 + len(dispatched)
                 user = types.User(id=uid, access_hash=uid, first_name="Mention", username=rpc.username)
                 result = types.contacts.ResolvedPeer(peer=types.PeerUser(uid), chats=[], users=[user])
+            elif isinstance(rpc, functions.channels.GetParticipantRequest):
+                # The account's own standing in a chat (#2154); this harness floods it when asked.
+                if participant_flood:
+                    future.set_exception(errors.FloodWaitError(request=rpc, capture=participant_flood))
+                    futures.append(future)
+                    continue
+                result = ChannelParticipantAnswer(
+                    participant=types.ChannelParticipantSelf(user_id=999, inviter_id=999,
+                                                             date=datetime.now(timezone.utc)),
+                    chats=[], users=[],
+                )
             elif isinstance(rpc, (functions.channels.CheckSearchPostsFloodRequest,
                                   functions.channels.SearchPostsRequest)):
                 # The premium search RPCs: this harness only ever floods them.
@@ -246,6 +260,63 @@ async def test_stored_premium_search_pause_holds_the_search_rpc_alone():
 
     await lease.fetch_me()
     assert [type(r).__name__ for r in dispatched] == ["GetUsersRequest"]
+
+
+# --- channels.getParticipant (#2154): a registered read, flooded per family ---------------
+
+
+def test_get_participant_is_a_registered_read_at_the_dispatch_boundary():
+    """Without a row the boundary derives ``rpc:GetParticipantRequest`` — a warn-once line
+    and, under ``strict_categories``, a refusal (#1903). Floodgate's registered tag of
+    the participants read prices it; floodgate stays authoritative over the gap row."""
+    from telethon_floodgate import TelegramRateLimitGate
+
+    from tg_agent.telegram.rpc_guard import GAP_RPC_POLICY
+
+    request = functions.channels.GetParticipantRequest(
+        channel=types.InputChannel(5, 5), participant=types.InputPeerSelf()
+    )
+
+    assert GAP_RPC_POLICY.operation_for(request) == "rpc_default"
+    assert TelegramRateLimitGate(strict_categories=True).category_for("rpc_default") == "default"
+
+
+@pytest.mark.asyncio
+async def test_get_participant_is_answered_with_the_account_s_own_record():
+    pool = make_pool()
+    session, dispatched = make_session(pool)
+
+    answer = await session.get_participant(types.InputPeerChannel(channel_id=5, access_hash=5))
+
+    assert [type(r).__name__ for r in dispatched] == ["GetParticipantRequest"]
+    assert isinstance(answer.participant, types.ChannelParticipantSelf)
+    assert pool._rate_limit_gate.snapshot(PHONE)["categories"]["default"]["used"] == 1
+
+
+@pytest.mark.asyncio
+async def test_a_flood_on_get_participant_pauses_its_family_and_leaves_the_account_writable(caplog):
+    """A read's FloodWait is recorded per family (#1832). The installed floodgate lists
+    neither GetParticipantRequest as read-only nor as a registered RPC (the #2101 case of
+    the premium search RPCs), so this guard scopes it itself: never the account-wide
+    pause — the next send leaves at once — and no "not registered" line."""
+    pool = make_pool()
+    session, dispatched = make_session(pool, participant_flood=3600)
+
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(HandledFloodWaitError) as caught:
+            await session.get_participant(types.InputPeerChannel(channel_id=5, access_hash=5))
+
+    assert [type(r).__name__ for r in dispatched] == ["GetParticipantRequest"]
+    assert caught.value.info.rpc == "GetParticipantRequest"
+    pool.report_family_flood.assert_awaited_once()
+    assert pool.report_family_flood.await_args.args[:3] == (PHONE, 3600, "default")
+    pool.report_flood.assert_not_awaited()
+    assert not getattr(pool, "_rpc_account_deadlines", {})
+    assert not [r for r in caplog.records if "not registered" in r.getMessage()]
+
+    await session.send_message(PEER, "plain text")
+    assert [type(r).__name__ for r in dispatched[1:]] == ["SendMessageRequest"]
+    pool.report_flood.assert_not_awaited()
 
 
 @pytest.mark.asyncio

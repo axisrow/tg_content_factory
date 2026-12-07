@@ -6,7 +6,8 @@ import csv
 import io
 import json
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
+from datetime import datetime, timezone
 from enum import Enum
 
 import typer
@@ -30,8 +31,10 @@ from tg_agent.parsers import bare_channel_id, marked_channel_id, parse_identifie
 from tg_agent.services.account_service import resolve_default_phone
 from tg_agent.services.channel_service import ChannelService
 from tg_agent.services.chat_history_export import export_chat_history
+from tg_agent.services.join_watch import DEFAULT_WATCH_SEC, refresh_join_status, watch_join
 from tg_agent.services.telegram_actions import (
     BROADCAST_STAT_FIELDS,
+    JoinDialogResult,
     JoinLimitExceededError,
     TelegramActionClientUnavailableError,
     TelegramActionMessageNotFoundError,
@@ -266,6 +269,7 @@ async def _dialogs_join(args, db, pool) -> None:
     if not _confirm_or_abort(args, f"Join/subscribe account {phone} to {args.target}"):
         return
 
+    joined_at = datetime.now(timezone.utc)
     try:
         # One join funnel for every surface: the limit and the journal live in it (#2154).
         result = await TelegramActionService(pool, db=db).join_dialog(
@@ -282,15 +286,52 @@ async def _dialogs_join(args, db, pool) -> None:
 
     mode = "invite" if result.via_invite else "public"
     if result.status == "requested":
-        print(f"Join request sent to {result.target} as {result.phone} ({mode}) — it waits for an admin's approval.")
+        print(
+            f"Join request sent to {result.target} as {result.phone} ({mode}) — it waits for an admin's "
+            "approval; the collection daemon follows the request."
+        )
     else:
         print(f"Joined/subscribed to {result.target} as {result.phone} ({mode}).")
     # The line above is true to Telegram whatever its record came to. What could not
     # be kept goes to stderr and fails the command (#2173): exit 0 and the bare line
-    # read as a clean join while `join-status` stayed empty.
+    # read as a clean join while `join-status` stayed empty. A join that is not on
+    # record has nothing that follows it. One that is runs the post-join check first —
+    # its window comes once — and the note follows the verdict.
     notes = result.notes()
-    if notes:
+    if result.status == "joined" and result.journal_error is None:
+        await _watch_joined(args, db, pool, result, joined_at, notes)
+    elif notes:
         cli_error("\n".join(notes))
+
+
+async def _watch_joined(
+    args, db, pool, result: JoinDialogResult, joined_at: datetime, notes: Sequence[str] = ()
+) -> None:
+    """The check after a join (#2154): ``--watch`` seconds of the chat's messages, then the
+    account's standing there. The verdict is the command's last line; a join that held is
+    still a join when the check could not complete — the exit code says it did not. The
+    notes of the join's own record (#2173) follow the verdict on stderr."""
+    problems = list(notes)
+    watch = getattr(args, "watch", DEFAULT_WATCH_SEC)
+    if watch > 0:
+        if result.chat_id is None:
+            print("Watch skipped: the join's answer named no chat.")
+        else:
+            try:
+                verdict = await watch_join(
+                    pool, db.repos.join_log, phone=result.phone, chat_id=result.chat_id,
+                    joined=joined_at, watch_sec=watch,
+                )
+            except Exception as exc:
+                reason = error_text(exc)
+                # A daemon too old for the op answers this; it serves after one restart.
+                hint = " Restart it once: `tg-agent restart`." if "unknown relay operation" in reason else ""
+                problems.append(f"Joined, but the watch window failed: {reason}.{hint}")
+            else:
+                print(verdict.line)
+                problems.extend(f"Join check: {problem}" for problem in verdict.problems)
+    if problems:
+        cli_error("\n".join(problems))
 
 
 async def _dialogs_topics(args, db, pool) -> None:
@@ -1351,7 +1392,30 @@ def _join_event_detail(item: dict) -> str:
         return "join request sent — waits for an admin's approval"
     if item["event"] == "challenge":
         return f"from {item['bot_username']} after {item['delay_sec']:g} s — needs a human check"
+    if item["event"] == "restricted" and item["bot_username"]:
+        # The restriction row of a challenged join carries the challenge (the pair's
+        # status is its latest row): what needs the human check stays on the line.
+        return f"restricted; challenge from {item['bot_username']} after {item['delay_sec']:g} s — needs a human check"
+    if item["event"] == "kicked":
+        return "not a member"
+    if item["event"] == "clean":
+        # The window's length is what the default is calibrated on (#2154).
+        watched = f", watched {item['watched_sec']:g} s" if item["watched_sec"] else ""
+        return f"member{watched}"
     return ""
+
+
+def _join_chat_name(item: dict) -> str:
+    """What a journal row calls its chat: the @username, else the title a catalog knows,
+    else what the join was asked by, else the bare id. A request by an invite link has
+    no chat id at all."""
+    if item["username"]:
+        return "@" + item["username"]
+    if item["title"]:
+        return item["title"]
+    if item["target"]:
+        return item["target"]
+    return str(bare_channel_id(item["chat_id"])) if item["chat_id"] else "invite link"
 
 
 def _print_join_status(rows: list[dict], fmt: str) -> None:
@@ -1367,25 +1431,31 @@ def _print_join_status(rows: list[dict], fmt: str) -> None:
     columns = "{:<20} {:<13} {:<12} {:<10} "
     print(columns.format("Date", "Phone", "Chat", "Status") + "Detail")
     for item in items:
-        # A tracked or cached chat is named by its @username; an untracked one by what the join
-        # was asked by — else its bare id. A request by an invite link has no chat id at all.
-        if item["username"]:
-            chat = "@" + item["username"]
-        elif item["target"]:
-            chat = item["target"]
-        else:
-            chat = str(bare_channel_id(item["chat_id"])) if item["chat_id"] else "invite link"
+        stamp = item["at"][:16].replace("T", " ") + " UTC"
         print(
-            columns.format(item["at"][:16].replace("T", " ") + " UTC", item["phone"], chat, item["event"])
-            + _join_event_detail(item)
+            columns.format(stamp, item["phone"], _join_chat_name(item), item["event"]) + _join_event_detail(item)
         )
 
 
 async def _dialogs_join_status(args, db, pool) -> None:
+    """The journal as it stands; with ``--refresh`` first re-checked on Telegram (#2154):
+    each chat an account is in gets one ``channels.getParticipant``, and a standing that
+    changed is journaled before the table is read."""
     repo = db.repos.join_log
+    unchecked: list[tuple[dict, str]] = []
+    if pool is not None:
+        unchecked = await refresh_join_status(pool, db.repos.join_log, phone=args.phone, limit=args.limit)
     rows = await repo.latest_per_chat(phone=args.phone, limit=args.limit)
     await repo.describe(rows)
     _print_join_status(rows, args.output_format)
+    if unchecked:
+        # The table stays on stdout; what the refresh did not settle goes to stderr, and
+        # the report does not pass for complete (#2058) — a row refused included (#2173).
+        await repo.describe([row for row, _ in unchecked])
+        cli_error(
+            "Join status refresh incomplete:\n"
+            + "\n".join(f"  {row['phone']} {_join_chat_name(row)} — {reason}" for row, reason in unchecked)
+        )
 
 
 async def _dialogs_queue(args, db, pool) -> None:
@@ -1461,7 +1531,8 @@ async def _dialogs_queue(args, db, pool) -> None:
 # "not specified" state a paired boolean flag cannot express). Validated up front
 # so a malformed value fails before any connection is made.
 _PERMISSION_BOOL_FIELDS = frozenset({"send_messages", "send_media"})
-# DB-only views: never worth a Telegram connection.
+# DB-only views: never worth a Telegram connection. ``join-status`` is one of them
+# without ``--refresh``; the refresh re-checks the chats on Telegram.
 _POOL_FREE_ACTIONS = frozenset({"queue", "cache-status", "sent-list", "join-status"})
 
 
@@ -1528,7 +1599,7 @@ async def _dispatch(
             _parse_permission_bool(getattr(args, field, None), "--" + field.replace("_", "-"))
     config, db = await runtime_mod.init_db(args.config)
 
-    if args.dialogs_action in _POOL_FREE_ACTIONS:
+    if args.dialogs_action in _POOL_FREE_ACTIONS and not getattr(args, "refresh", False):
         try:
             handler, _needs_channel_service = _DIALOGS_HANDLERS[args.dialogs_action]
             await handler(args, db, None)
@@ -1678,9 +1749,14 @@ def dialogs_join(
     force: bool = typer.Option(
         False, "--force", help="Bypass the account's join limit (2 joins in 24 h); the join is journaled"
     ),
+    watch: float = typer.Option(
+        DEFAULT_WATCH_SEC, "--watch", min=0,
+        help="Seconds to watch the chat after the join — an anti-bot's challenge, then the account's "
+             "standing in the chat; the verdict is the last line (0 = no watch)",
+    ),
 ) -> None:
-    """Join/subscribe to a channel or group."""
-    _run_dialogs(ctx, "join", target=target, phone=phone, yes=yes, force=force)
+    """Join/subscribe to a channel or group; the last line is the verdict of the post-join check."""
+    _run_dialogs(ctx, "join", target=target, phone=phone, yes=yes, force=force, watch=watch)
 
 
 @dialogs_app.command("topics")
@@ -1751,9 +1827,17 @@ def dialogs_join_status(
     output_format: JoinStatusFormat = typer.Option(
         JoinStatusFormat.table, "--format", help="Output format (default: table)"
     ),
+    refresh: bool = typer.Option(
+        False, "--refresh",
+        help="Re-check each joined chat on Telegram (one channels.getParticipant per chat) and journal "
+             "what changed",
+    ),
 ) -> None:
-    """Join journal: the latest event of each account x chat pair — local store only, no Telegram requests."""
-    _run_dialogs(ctx, "join-status", phone=phone, limit=limit, output_format=output_format.value)
+    """Join journal: the latest event of each account x chat pair — local store only; --refresh re-checks
+    the joined chats on Telegram."""
+    _run_dialogs(
+        ctx, "join-status", phone=phone, limit=limit, output_format=output_format.value, refresh=refresh
+    )
 
 
 @dialogs_app.command("send", context_settings=_NEG_ID_POSITIONAL)

@@ -865,6 +865,9 @@ CREATE INDEX IF NOT EXISTS sent_messages_sent_at ON sent_messages(sent_at);
 -- per account counts; a gate-deferred call writes nothing). chat_id mirrors
 -- sent_messages (marked -100…); target is what the join was asked by (the
 -- registry's `recipient`, #1893): a request by an invite link names no chat.
+-- approves_request: on the `joined` row the collection queue writes when an
+-- admin approved a request — the id of that `requested` row; the limit does
+-- not count that row again. NULL on every other row.
 -- The latest row of an (account, chat) pair is its status. Kept forever.
 CREATE TABLE IF NOT EXISTS join_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -877,7 +880,8 @@ CREATE TABLE IF NOT EXISTS join_log (
     delay_sec REAL,
     watched_sec REAL,
     message_id INTEGER,
-    text TEXT
+    text TEXT,
+    approves_request INTEGER
 );
 CREATE INDEX IF NOT EXISTS join_log_phone_at ON join_log(phone, at);
 """ + SESSION_ENTITIES_SQL + ";\n"

@@ -18,8 +18,10 @@ from telethon_floodgate import TelegramRateLimitedError
 
 from tg_agent.database import Database, DatabaseBusyError
 from tg_agent.database.bundles import ChannelBundle
+from tg_agent.database.repositories.join_log import JoinLogRepository
 from tg_agent.live_runtime_pause import LiveRuntimePauseGate
 from tg_agent.models import Channel, CollectionTaskStatus
+from tg_agent.parsers import marked_channel_id
 from tg_agent.runtime import wake
 from tg_agent.telegram.block_state import blocked_accounts_suffix
 from tg_agent.telegram.collector import (
@@ -138,6 +140,8 @@ class CollectionFailureOutcome(NamedTuple):
 class CollectionQueue:
     DB_PULL_INTERVAL_SEC = 3.0
     NO_CLIENTS_RETRY_DELAY_SEC = 120
+    # A chat whose join request waits for an admin is asked again this often (#2154).
+    JOIN_REQUEST_RETRY_SEC = 300.0
     # Retry pass: total collection attempts a task gets (including the original)
     # and the delay before a retry attempt starts — the delayed requeue rides the
     # same reschedule path as the flood/gate retries.
@@ -171,6 +175,12 @@ class CollectionQueue:
         live_runtime_pause_gate: LiveRuntimePauseGate | None = None,
     ):
         self._collector = collector
+        # The join journal (#2154): a chat whose join request waits for an admin is
+        # gated before every pass. The queue is given the store either way — a Database
+        # or the bundle the runtime assembles from it; a double standing in for the
+        # bundle answers anything, so only the real repository opens the gate.
+        join_log = channels.repos.join_log if isinstance(channels, Database) else getattr(channels, "join_log", None)
+        self._join_log: JoinLogRepository | None = join_log if isinstance(join_log, JoinLogRepository) else None
         if isinstance(channels, Database):
             channels = ChannelBundle.from_database(channels)
         self._channels = channels
@@ -601,6 +611,12 @@ class CollectionQueue:
             # writes is theirs plus its own (#2017).
             saved_before = 0
             try:
+                waiting = await self._await_join_request(task_id, channel, force=force, full=full)
+                if waiting is not None:
+                    # The task is deferred and owned by its delayed requeue: nothing was
+                    # read this round, and the count did not move.
+                    failure = waiting
+                    continue
                 saved_before = await self._saved_before(task_id, full)
                 archive_until, payload = self._archive_until(stored_payload, full=full)
                 await self._channels.update_collection_task(
@@ -641,6 +657,75 @@ class CollectionQueue:
         except Exception:
             return  # ponytail: прогресс-строка косметическая — не роняем воркер
         logger.info("Collection queue progress: %d task(s) left to collect", left)
+
+    async def _await_join_request(
+        self, task_id: int, channel: Channel, *, force: bool, full: bool
+    ) -> CollectionFailureOutcome | None:
+        """A chat whose join request still waits for an admin is not read before the
+        approval (#2154): only the requester will be let in, and a pass by any other
+        account comes to a ChannelPrivateError that would deactivate the channel.
+
+        Returns the outcome of a task that waits, or ``None`` when the pass goes on —
+        no request waits, or one was approved since (``joined`` is journaled and the
+        requester remembered as an account that can read the chat).
+        """
+        if self._join_log is None:
+            return None
+        # Imported here, not at the top: the queue is the runtime, the watch a service.
+        from tg_agent.services import join_watch
+
+        try:
+            request = await self._join_log.latest_request(marked_channel_id(channel.channel_id))
+        except Exception:
+            logger.warning(
+                "Join journal unreadable for channel %d; reading it without the request gate",
+                channel.channel_id,
+                exc_info=True,
+            )
+            return None
+        if request is None:
+            return None
+        pool = getattr(self._collector, "_pool", None)
+        if pool is None:
+            return None
+        try:
+            verdict = await join_watch.follow_join_request(pool, self._join_log, channel_id=channel.channel_id)
+        except Exception as exc:
+            # The requester's account is busy, flooded or gone, or Telegram refused: the
+            # chat waits — never read by another account, never a failed pass.
+            verdict, reason = "failed", error_text(exc)
+        else:
+            reason = ""
+        if verdict in ("none", "joined"):
+            # Approved since — or approved between the two reads of the journal.
+            return None
+        run_after = datetime.now(timezone.utc) + timedelta(seconds=self.JOIN_REQUEST_RETRY_SEC)
+        note = (
+            "Отложено: заявка на вступление ждёт одобрения администратора"
+            if verdict == "waiting"
+            else f"Отложено: не удалось проверить заявку на вступление: {reason}"
+        )
+        await self._defer_collection_task(
+            task_id, channel, force=force, full=full, run_after=run_after, note=note
+        )
+        # Said after the deferral is on the row: a refused write leaves no line
+        # promising a deferral that did not happen (the failure's own line follows).
+        if verdict == "waiting":
+            # The designed outcome, once per deferral: a request waits for an admin.
+            logger.info(
+                "Rescheduled collection task %d for channel %d until %s: the join request waits for an admin",
+                task_id, channel.channel_id, run_after.isoformat(),
+            )
+        else:
+            # Not a wait: the requester's standing could not be asked. Said here too,
+            # and loudly — a refusal every five minutes (a removed account, a flood)
+            # must not read as the designed wait.
+            logger.warning(
+                "Rescheduled collection task %d for channel %d until %s: the requester's standing "
+                "could not be asked: %s",
+                task_id, channel.channel_id, run_after.isoformat(), reason,
+            )
+        return CollectionFailureOutcome(keep_known_task_id=True)
 
     async def _saved_before(self, task_id: int, full: bool) -> int:
         """What the earlier passes of a task saved; the next pass adds to it (#2017).

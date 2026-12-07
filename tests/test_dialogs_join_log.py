@@ -65,7 +65,8 @@ _CACHED = {"channel_id": CLUB, "title": "Club", "username": "club", "channel_typ
 
 JOINED_LINE = "Joined/subscribed to @third as +7001 (public)."
 REQUESTED_LINE = (
-    "Join request sent to @third as +7001 (public) — it waits for an admin's approval."
+    "Join request sent to @third as +7001 (public) — it waits for an admin's approval; "
+    "the collection daemon follows the request."
 )
 JOURNAL_NOTE = (
     "Join journal not written, the record needs reconciliation: synthetic write failure. "
@@ -462,6 +463,9 @@ async def test_the_journal_keeps_a_join_whose_cache_clear_was_cancelled(db):
 
 # --------------------------------------------------------------------------- #
 # dialogs join over the production app
+#
+# The doubles here serve the join alone: a join that held is asked `--watch 0`, the
+# post-join check that follows it by default is `tests/test_dialogs_join_watch.py`'s.
 # --------------------------------------------------------------------------- #
 
 
@@ -485,7 +489,7 @@ def test_force_lets_the_third_join_through(cli_env):
     _seed(cli_env, PHONE, NEWS, "joined", _ago(hours=1))
     transport = _Transport()
 
-    result = _run(cli_env, transport, "@third", "--phone", PHONE, "--yes", "--force")
+    result = _run(cli_env, transport, "@third", "--phone", PHONE, "--yes", "--force", "--watch", "0")
 
     assert result.exit_code == 0, result.output
     assert transport.join_calls == 1
@@ -495,7 +499,7 @@ def test_force_lets_the_third_join_through(cli_env):
 def test_a_join_keeps_its_line_and_is_journaled(cli_env):
     transport = _Transport()
 
-    result = _run(cli_env, transport, "@third", "--phone", PHONE, "--yes")
+    result = _run(cli_env, transport, "@third", "--phone", PHONE, "--yes", "--watch", "0")
 
     assert result.exit_code == 0, result.output
     # Nothing refused: the line alone, nothing on stderr.
@@ -557,7 +561,9 @@ def test_a_join_whose_dialog_cache_could_not_be_cleared_keeps_its_line_and_its_r
     asyncio.run(_refuse(cli_env, "dialog_cache"))
     transport = _Transport()
 
-    result = _run(cli_env, transport, "@third", "--phone", PHONE, "--yes")
+    # The join alone: with the row on record the post-join check follows (#2154) and is
+    # `tests/test_dialogs_join_watch.py`'s.
+    result = _run(cli_env, transport, "@third", "--phone", PHONE, "--yes", "--watch", "0")
 
     assert result.exit_code == 1
     assert (result.stdout, result.stderr) == (JOINED_LINE + "\n", CACHE_NOTE + "\n")

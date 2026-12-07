@@ -644,6 +644,9 @@ class RelayServer:
         phone = str(message.get("phone") or "")
         chat_id = message.get("chat_id")
         chat_id = int(chat_id) if chat_id is not None else None
+        # The join watch's fields (#2154) ride the pushes only for a subscriber that
+        # asked: an older CLI reads exactly the first seven keys of the record.
+        watch_fields = bool(message.get("watch_fields"))
         hold_sec = max(float(message.get("timeout_sec") or 0.0), 0.0)
         tail_sec: float | None = None
         if message.get("settle_sec") is not None:
@@ -669,7 +672,7 @@ class RelayServer:
                     # the burst after it is lost, the #1981 symptom again.
                     if tail_sec is not None:
                         hold_until = clock() + tail_sec
-                    await peer.push(PUSH_KIND, **item.as_item())
+                    await peer.push(PUSH_KIND, **item.as_item(watch_fields=watch_fields))
             except Exception:
                 logger.exception("relay: wait.messages handler failed for %s", mask_phone(phone))
 
