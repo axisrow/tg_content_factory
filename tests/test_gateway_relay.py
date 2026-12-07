@@ -860,6 +860,11 @@ async def test_a_waiting_recovery_reads_what_is_still_waiting_from_its_first_bou
         assert await db.get_setting("gateway_event_cursor") == "1"
         assert await _acknowledged(gateway.store, PROJECT_A) == 1
 
+        # One more event expires while the recovery waits: the journal floor moves to 4,
+        # past the floor the recovery took — a restore that re-took event_floor() would
+        # confirm 4 and jump over the boundary it started from.
+        await gateway.store.record_event(gateway.account, "5:6:0", _dm(6), now=time.time() - 8 * 86400)
+
         if restart:
             # The worker dies mid-recovery; a fresh one opens the same SQLite database.
             await db.close()
@@ -879,14 +884,17 @@ async def test_a_waiting_recovery_reads_what_is_still_waiting_from_its_first_bou
             db, "SELECT phone,chat_id,message_id FROM dm_messages ORDER BY phone,message_id"
         ) == [(PHONE, 5, 1), (PHONE, 5, 2), (OTHER, 8, 4)]
         assert consumer.status()["resync_required"] is False
+        # The boundary is the one taken before the first pass, not the journal's newer floor.
         assert await db.get_setting("gateway_event_cursor") == "3"
         assert await _acknowledged(gateway.store, PROJECT_A) == 3
 
-        await consumer.consume()  # the next poll adds no duplicate records
+        await consumer.consume()  # the poll after: a fresh recovery from the moved floor
 
         assert await _rows(
             db, "SELECT phone,chat_id,message_id FROM dm_messages ORDER BY phone,message_id"
         ) == [(PHONE, 5, 1), (PHONE, 5, 2), (OTHER, 8, 4)]
+        assert await db.get_setting("gateway_event_cursor") == "4"
+        assert await _acknowledged(gateway.store, PROJECT_A) == 4
         # The recovery is over: no stored inputs survive it to resurrect a stale boundary.
         assert await db.get_setting("gateway_recovery") is None
     finally:

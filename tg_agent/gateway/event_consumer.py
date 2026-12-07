@@ -228,11 +228,12 @@ class GatewayEventConsumer:
             if saved:
                 try:
                     self._recovery = _restore_recovery(saved)
-                except (ValueError, KeyError, TypeError):
+                except (ValueError, KeyError, TypeError, AttributeError) as exc:
                     # The row is ours and written atomically; a shape we cannot read
                     # is no recovery to continue — take fresh inputs rather than
                     # fail every poll on it.
-                    logger.warning("Gateway DM recovery state unreadable; starting over")
+                    logger.warning("Gateway DM recovery state unreadable (%s: %s); starting over",
+                                   type(exc).__name__, exc)
                     self._recovery = None
             if self._recovery is None:
                 floor = await self.client.event_floor()
