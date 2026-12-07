@@ -11,6 +11,7 @@ over the same relay.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 from dataclasses import dataclass, field
@@ -37,6 +38,9 @@ _CATALOG_REFRESH_SEC = 60.0
 # ponytail: one fixed pause after a failed recovery; make it grow if a long
 # outage should cost fewer dialog sweeps than four an hour.
 _RECOVERY_RETRY_SEC = 900.0
+# A recovery unfinished when the worker died is continued by the next one from
+# the same inputs (#2193): stored under this settings key until confirmed.
+_RECOVERY_STATE_KEY = "gateway_recovery"
 
 
 @dataclass
@@ -54,6 +58,25 @@ class _Recovery:
 
     def boundary(self, phone: str) -> datetime | None:
         return self.seen_until.get(phone, self.newest)
+
+
+def _dump_recovery(recovery: _Recovery) -> str:
+    return json.dumps({
+        "floor": recovery.floor,
+        "seen_until": {phone: date.isoformat() for phone, date in recovery.seen_until.items()},
+        "newest": recovery.newest.isoformat() if recovery.newest else None,
+        "done": sorted(recovery.done),
+    })
+
+
+def _restore_recovery(state: str) -> _Recovery:
+    raw = json.loads(state)
+    return _Recovery(
+        floor=int(raw["floor"]),
+        seen_until={phone: datetime.fromisoformat(date) for phone, date in raw["seen_until"].items()},
+        newest=datetime.fromisoformat(raw["newest"]) if raw["newest"] else None,
+        done=set(raw.get("done", ())),
+    )
 
 
 class GatewayEventConsumer:
@@ -197,11 +220,26 @@ class GatewayEventConsumer:
             # arriving during recovery are replayed and deduplicated by local keys.
             # "Seen until" is how far each account had seen before it fell behind —
             # not how far this recovery has archived by a later pass, and not how
-            # far another account had seen.
-            floor = await self.client.event_floor()
-            seen_until = await self.db.repos.dm_messages.latest_message_dates()
-            self._recovery = _Recovery(floor=floor, seen_until=seen_until,
-                                       newest=max(seen_until.values(), default=None))
+            # far another account had seen. The inputs are stored until the boundary
+            # is confirmed: a worker restarted mid-recovery continues them as they
+            # were — the database now holds what earlier passes archived, so taking
+            # them again would read that as "seen" and skip the gap it filled (#2193).
+            saved = await self.db.get_setting(_RECOVERY_STATE_KEY)
+            if saved:
+                try:
+                    self._recovery = _restore_recovery(saved)
+                except (ValueError, KeyError, TypeError):
+                    # The row is ours and written atomically; a shape we cannot read
+                    # is no recovery to continue — take fresh inputs rather than
+                    # fail every poll on it.
+                    logger.warning("Gateway DM recovery state unreadable; starting over")
+                    self._recovery = None
+            if self._recovery is None:
+                floor = await self.client.event_floor()
+                seen_until = await self.db.repos.dm_messages.latest_message_dates()
+                self._recovery = _Recovery(floor=floor, seen_until=seen_until,
+                                           newest=max(seen_until.values(), default=None))
+                await self.db.set_setting(_RECOVERY_STATE_KEY, _dump_recovery(self._recovery))
         recovery = self._recovery
         settings = await load_dm_catchup_settings(self.db)
         accounts = await self.client.accounts()
@@ -222,10 +260,14 @@ class GatewayEventConsumer:
             if recovery.waiting.get(phone) != reason:
                 logger.warning("Gateway DM recovery waits for account %s: %s", phone, reason)
         recovery.waiting = waiting
+        # The accounts read so far ride the same stored inputs: a restart must not
+        # sweep them again.
+        await self.db.set_setting(_RECOVERY_STATE_KEY, _dump_recovery(recovery))
         if waiting:
             return False
         await self.db.set_setting("gateway_event_cursor", str(recovery.floor))
         await self.client.acknowledge(recovery.floor)
+        await self.db.execute_write("DELETE FROM settings WHERE key=?", (_RECOVERY_STATE_KEY,))
         self._recovery = None
         return True
 
