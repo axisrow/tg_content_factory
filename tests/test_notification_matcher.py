@@ -459,6 +459,7 @@ def test_fts_prefix_star_matches_token_prefix():
     """A trailing `*` keeps FTS prefix semantics (`app*` matches `apple`)."""
     assert _fts_query_matches("app*", "an apple a day") is True
     assert _fts_query_matches("cat", "category list") is False
+    assert _fts_query_matches("zzz*", "plain text only") is False
 
 
 def test_fts_quoted_phrase_with_and_is_literal():

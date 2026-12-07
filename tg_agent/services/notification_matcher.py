@@ -230,34 +230,44 @@ def _contains_consecutive(tokens: list[str], phrase: list[str]) -> bool:
     return any(tokens[i : i + m] == phrase for i in range(n - m + 1))
 
 
+_FTS_ALT_SEGMENT_RE = re.compile(r'"([^"]*)"|([^"]+)')
+
+
 def _fts_alt_matches(alt: str, tokens: list[str], token_set: frozenset[str]) -> bool:
     """Match a single OR-alternative against the message's token list.
 
     Mirrors FTS5 token semantics rather than substring containment:
-    - a quoted phrase ("apple banana") matches a run of consecutive tokens;
+    - each quoted segment ("apple banana") is a phrase — a run of consecutive
+      tokens; several phrases and bare terms in one alternative combine with
+      implicit AND (2200 review: `"new york" "real estate"` is two phrases,
+      not one 4-token run);
     - bare terms are implicit-AND — each must equal a whole token (any position);
     - a trailing ``*`` makes a term a token prefix (``app*`` matches ``apple``).
     """
-    alt = alt.strip()
-    if not alt:
-        return False
-    if alt.startswith('"') and alt.endswith('"'):
-        phrase = _FTS_TOKEN_RE.findall(alt.strip('"').lower())
-        return bool(phrase) and _contains_consecutive(tokens, phrase)
-    saw_term = False
-    for raw in alt.split():
-        is_prefix = raw.endswith("*")
-        words = _FTS_TOKEN_RE.findall(raw.lower())
-        if not words:
-            continue
-        saw_term = True
-        term = words[0]
-        if is_prefix:
-            if not any(t.startswith(term) for t in token_set):
+    saw_requirement = False
+    for segment in _FTS_ALT_SEGMENT_RE.finditer(alt.strip()):
+        quoted = segment.group(1)
+        if quoted is not None:
+            phrase = _FTS_TOKEN_RE.findall(quoted.lower())
+            if not phrase:
+                continue
+            saw_requirement = True
+            if not _contains_consecutive(tokens, phrase):
                 return False
-        elif term not in token_set:
-            return False
-    return saw_term
+            continue
+        for raw in segment.group(2).split():
+            is_prefix = raw.endswith("*")
+            words = _FTS_TOKEN_RE.findall(raw.lower())
+            if not words:
+                continue
+            saw_requirement = True
+            term = words[0]
+            if is_prefix:
+                if not any(t.startswith(term) for t in token_set):
+                    return False
+            elif term not in token_set:
+                return False
+    return saw_requirement
 
 
 _FTS_AND_RE = re.compile(r"\bAND\b", re.IGNORECASE)
