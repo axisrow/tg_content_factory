@@ -1727,8 +1727,11 @@ class CollectionMixin:
             # above it without a ledger row is a refused delivery — exactly what
             # the rescan retries (#2025). A channel with neither rows nor a
             # boundary keeps the gate closed: its 24h window may hold pre-ledger
-            # deliveries.
-            if not ledger_seeded and channel_ids and channel_ids <= boundaries.keys():
+            # deliveries. The fallback runs on a quiet pass alone (#2025: the
+            # rescan is the quiet pass's job) — on a pass with fresh candidates
+            # it would re-present posts a silent `full` backfill read to the top
+            # and merged into the fresh notification.
+            if not ledger_seeded and not messages and channel_ids and channel_ids <= boundaries.keys():
                 ledger_seeded = True
             if ledger_seeded and channel_ids and callable(get_recent):
                 try:

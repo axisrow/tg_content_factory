@@ -315,10 +315,10 @@ async def test_rescan_stops_at_the_channel_boundary(collector, mock_db, boundary
 
 @pytest.mark.anyio
 async def test_rescan_stays_gated_for_a_channel_without_a_boundary(collector, mock_db):
-    """#2192: an archive boundary unlocks the rescan only for the channels that
-    have one. A channel whose ledger is empty and whose initial collection
-    never wrote a boundary keeps the gate closed — its 24h window may hold
-    pre-ledger deliveries."""
+    """#2192: on a quiet pass the archive boundary unlocks the rescan only for
+    the channels that have one. A channel whose ledger is empty and whose
+    initial collection never wrote a boundary keeps the gate closed — its 24h
+    window may hold pre-ledger deliveries."""
     notifier = AsyncMock()
     collector._notifier = notifier
     sq = cast(Any, SearchQuery)(id=1, query="hit", is_regex=False, is_fts=False)
@@ -333,14 +333,11 @@ async def test_rescan_stays_gated_for_a_channel_without_a_boundary(collector, mo
     )
     get_recent = AsyncMock(return_value=[])
     mock_db.repos.messages.get_recent_for_channels = get_recent
-    fresh = [
-        Message(channel_id=1, message_id=50, text="one", date=datetime.now(timezone.utc), channel_username="c"),
-        Message(channel_id=2, message_id=60, text="two", date=datetime.now(timezone.utc), channel_username="c"),
-    ]
 
-    await collector._check_notification_queries(fresh)
+    await collector._check_notification_queries([], backlog_channel_ids=[1, 2])
 
     get_recent.assert_not_awaited()
+    notifier.notify.assert_not_awaited()
 
 
 @pytest.mark.anyio
