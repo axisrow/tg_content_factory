@@ -86,9 +86,23 @@ class ContentTaskHandler:
                 # only the row would stay honest while the post went out.
                 fresh_task = await ctx.tasks.get_collection_task(task.id)
                 if fresh_task is not None and fresh_task.status == CollectionTaskStatus.CANCELLED:
+                    # Issue #2194: the draft must not stay publish-eligible,
+                    # or the separate queued CONTENT_PUBLISH batch (which
+                    # selects approved+completed runs) delivers it later. The
+                    # cancellation is the operator's decision — withdrawn as
+                    # 'rejected' with origin='human' (journaled, and safe from
+                    # auto re-approval); the generated text stays saved.
+                    assert run.id is not None
+                    await db.repos.generation_runs.set_moderation_status(
+                        run.id,
+                        "rejected",
+                        origin="human",
+                        actor="scheduler:task-cancel",
+                        reason=f"generation task {task.id} cancelled before publication",
+                    )
                     logger.info(
                         "Task %d was cancelled during generation; "
-                        "auto-publish of run id=%s is skipped",
+                        "auto-publish of run id=%s is skipped and the draft withdrawn",
                         task.id,
                         run.id,
                     )
