@@ -983,6 +983,14 @@ None of the four changes a run that is publishing or published: each names it
 stdout) and leaves it out of its count — `approve | reject` print no `Approved` /
 `Rejected` line for such a run (#2024).
 
+`scheduler task-cancel` on a still-generating CONTENT_GENERATE task also withdraws
+its AUTO draft (#2043, #2194): when the generation finishes, the run is flipped to
+`rejected` (`moderation_origin='human'`, journaled) — the text stays saved and
+inspectable via `pipeline runs`, but the task sends nothing and a queued
+`content_publish` batch skips it. To send that text after all, re-approve it
+(`pipeline approve` then `pipeline publish`); `pipeline publish` on the withdrawn
+draft alone refuses it as not approved.
+
 Choose a run's A/B variant before it goes out. Once the run is `publishing` or
 `published`, `pipeline select-variant | auto-select` and the `select_variant` /
 `auto_select_best` tools refuse the change (`Run id=N is publishing/published`, exit 1
