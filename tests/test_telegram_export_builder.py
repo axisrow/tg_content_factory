@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import os
 import re
@@ -377,6 +378,72 @@ async def test_write_export_retry_after_clearing_the_block_publishes_a_consisten
         assert json.loads((tmp_path / name).read_text(encoding="utf-8"))["name"] == "Rewritten"
 
 
+# ── a stale page the disk will not let go keeps the previous export (#2220) ──
+
+
+@pytest.mark.parametrize("immutable", [True, False], ids=["immutable-page", "unlink-refused"])
+async def test_write_export_a_stale_page_the_disk_refuses_to_remove_keeps_the_previous_export(
+    tmp_path, monkeypatch, immutable
+):
+    """#2220: the first export has two pages, the second one. The disk refuses
+    to remove the first export's second page — an immutable page refuses its
+    rename too (``uchg``), a plain refusal answers the unlink alone, under its
+    own name or a backup's. The export fails, and the failure is true of the
+    tree: the first export stands byte for byte, with nothing of the second
+    under its names and no backup, journal or staging left. A retry once the
+    disk lets go publishes the second export alone."""
+    await TelegramExportBuilder().write_export(tmp_path, _channel(), [_msg(1), _msg(2)], fmt="both", page_size=1)
+    previous = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+    real_unlink, real_replace = Path.unlink, os.replace
+
+    def is_stale_page(path: Path) -> bool:
+        return path.parent == tmp_path and path.name.startswith("messages2.html")
+
+    def refusing_unlink(self, *args, **kwargs):
+        if is_stale_page(self):
+            raise PermissionError(errno.EPERM, "the old export page will not go", str(self))
+        return real_unlink(self, *args, **kwargs)
+
+    def refusing_replace(src, dst):
+        if immutable and is_stale_page(Path(src)):
+            raise PermissionError(errno.EPERM, "the old export page will not go", str(src))
+        return real_replace(src, dst)
+
+    replacement = _channel(title="Replacement")
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", refusing_unlink)
+        patch.setattr(os, "replace", refusing_replace)
+        with pytest.raises(PermissionError, match="the old export page will not go"):
+            await TelegramExportBuilder().write_export(tmp_path, replacement, [_msg(3)], fmt="both", page_size=1)
+
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == previous
+
+    await TelegramExportBuilder().write_export(tmp_path, replacement, [_msg(3)], fmt="both", page_size=1)
+    assert {p.name for p in tmp_path.iterdir()} == {RESULT_JSON_NAME, MANIFEST_JSON_NAME, "messages.html"}
+    for name in (RESULT_JSON_NAME, MANIFEST_JSON_NAME):
+        assert json.loads((tmp_path / name).read_text(encoding="utf-8"))["name"] == "Replacement"
+    assert "message 3" in (tmp_path / "messages.html").read_text(encoding="utf-8")
+
+
+async def test_write_export_a_healthy_replacement_leaves_what_a_first_export_leaves(tmp_path):
+    """The control for #2220: nothing refuses, and a one-page export replacing
+    a two-page one leaves exactly what the same export into an empty directory
+    leaves — the second page gone, no backup, journal or staging behind."""
+    await TelegramExportBuilder().write_export(tmp_path, _channel(), [_msg(1), _msg(2)], fmt="both", page_size=1)
+
+    await TelegramExportBuilder().write_export(
+        tmp_path, _channel(title="Replacement"), [_msg(3)], fmt="both", page_size=1
+    )
+    fresh = tmp_path / "fresh"
+    await TelegramExportBuilder().write_export(
+        fresh, _channel(title="Replacement"), [_msg(3)], fmt="both", page_size=1
+    )
+
+    published = {p.name: p.read_bytes() for p in fresh.iterdir()}
+    assert set(published) == {RESULT_JSON_NAME, MANIFEST_JSON_NAME, "messages.html"}
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()} == published
+
+
 async def test_write_export_a_rename_that_fails_mid_commit_restores_the_previous_tree(tmp_path, monkeypatch):
     """#2197: whatever makes one rename of the commit fail, every earlier rename
     is undone — the directory holds the previous export byte for byte, with no
@@ -515,9 +582,10 @@ def test_overlapping_exports_into_one_directory_publish_one_after_the_other(tmp_
     assert any(owner != first_thread for owner, _ in events), "the second publisher never reached the publication"
     order = ["first" if owner == first_thread else "second" for owner, what in events if what != "lock"]
     # The first set renames straight in (the directory was empty); the second
-    # renames the four files it replaces aside before its own four land. None
-    # of one publisher's renames interleave with the other's.
-    assert order == ["first"] * 5 + ["second"] * 8
+    # renames aside the four files it replaces and the first export's third
+    # page, which it does not carry, before its own four land. None of one
+    # publisher's renames interleave with the other's.
+    assert order == ["first"] * 5 + ["second"] * 9
 
     # The tree a reader sees is the second export alone.
     assert sorted(p.name for p in tmp_path.iterdir()) == [
@@ -833,6 +901,60 @@ def test_the_next_publisher_into_the_directory_finishes_the_set_a_dead_one_left(
     assert replace_files(tmp_path, [("notes.txt", "a"), ("more.txt", "b")]) == ["notes.txt", "more.txt"]
 
     assert _published(tmp_path) == {**_REPLACEMENT, "notes.txt": b"a", "more.txt": b"b"}
+    assert not any(path.is_file() for path in staging.rglob("*"))
+
+
+@pytest.mark.parametrize("dies_after", ["journal", "aside"])
+def test_a_dead_publisher_that_was_removing_a_stale_page_is_finished_with_its_set(tmp_path, dies_after):
+    """#2212 for a page of the earlier set, which the journal names without a
+    source. The publisher died between its journal and its first rename, or
+    right after setting that page aside — the next one into the directory,
+    which has no stale rule of its own, removes the page with the set's
+    backups, and nothing of it stays behind."""
+    replace_files(tmp_path, [*_OLD.items(), ("messages2.html", "old second page")])
+    staging = _staged(tmp_path, "killed", _REPLACEMENT)
+    real_replace = os.replace
+
+    def dying_replace(source, target):
+        if dies_after == "journal":  # the journal is on disk, nothing has moved
+            raise _Died
+        real_replace(source, target)
+        if Path(source) == tmp_path / "messages2.html":  # the page is aside — and no more runs
+            raise _Died
+
+    with pytest.MonkeyPatch.context() as patch, pytest.raises(_Died):
+        patch.setattr(os, "replace", dying_replace)
+        publish_tree(staging, tmp_path, stale=is_export_file)
+
+    assert replace_files(tmp_path, [("notes.txt", "a"), ("more.txt", "b")]) == ["notes.txt", "more.txt"]
+
+    assert _published(tmp_path) == {**_REPLACEMENT, "notes.txt": b"a", "more.txt": b"b"}
+    assert not any(path.is_file() for path in staging.rglob("*"))
+
+
+def test_a_one_file_set_that_takes_a_stale_file_out_is_journaled_like_any_set(tmp_path):
+    """A single file has nothing to put back by itself (#2073); with a file of
+    an earlier set going out with it, it has — so it is set aside and
+    journaled like a set. The publisher died right after setting that file
+    aside: the next one into the directory lands the file and removes the
+    stale one, and nothing of either publisher stays behind."""
+    (tmp_path / RESULT_JSON_NAME).write_text("old export")
+    (tmp_path / "data.json").write_text("old data")
+    staging = _staged(tmp_path, "killed", {"data.json": b"new data"})
+    real_replace = os.replace
+
+    def dying_replace(source, target):
+        real_replace(source, target)
+        if Path(source) == tmp_path / RESULT_JSON_NAME:
+            raise _Died
+
+    with pytest.MonkeyPatch.context() as patch, pytest.raises(_Died):
+        patch.setattr(os, "replace", dying_replace)
+        publish_tree(staging, tmp_path, stale=is_export_file)
+
+    assert replace_files(tmp_path, [("notes.txt", "a")]) == ["notes.txt"]
+
+    assert _published(tmp_path) == {"data.json": b"new data", "notes.txt": b"a"}
     assert not any(path.is_file() for path in staging.rglob("*"))
 
 
