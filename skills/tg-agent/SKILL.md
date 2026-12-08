@@ -18,7 +18,11 @@ tg-agent --version
 ```
 
 - If missing: `pip install tg-agent`, then the user must provide Telegram API credentials
-  (`TG_API_ID`, `TG_API_HASH` from my.telegram.org) in `.env` in the working directory.
+  (`TG_API_ID`, `TG_API_HASH` from my.telegram.org) in `.env` at the project root — the CLI
+  never takes the project from the working directory (#1959): name the root via
+  `--root`/`TG_AGENT_ROOT` (a fresh project: create the directory, export the variable, put
+  `.env` there), or `~/.tg-agent` is used once it holds `config.yaml`; without a root every
+  command exits 1 with a one-line cause.
   Set a private `SESSION_ENCRYPTION_KEY` there before adding/importing accounts; retain it
   to decrypt stored sessions. Generate one with `python -c "import secrets; print(secrets.token_urlsafe(32))"`.
   The key is required for account writes; sessions are never stored in plaintext.
@@ -35,7 +39,10 @@ tg-agent --version
   re-logging in. Only accounts are shared: the project database stays project-local (#1724,
   global auth never implies a global DB). Legacy plain-path `.tg-agent-global` markers are
   inert; replace one with `enable`, check with `global status`.
-- `.env` from the current directory is picked up automatically.
+- `.env` is picked up from the project root, which the CLI resolves deterministically and
+  never from the current directory (#1959): a deliberate `--config` makes its directory the
+  root; otherwise `--root`/`TG_AGENT_ROOT` names it; otherwise `~/.tg-agent` when configured.
+  Without a root the command fails with a one-line cause instead of inventing state.
 - If Telegram connections time out (MTProto IPs blocked on this network), set
   `TG_PROXY=socks5://user:pass@host:port` (no-auth `socks5://host:port`, or
   `http://host:port`) in `.env`. Unset/empty = direct connection.

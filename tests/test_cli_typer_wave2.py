@@ -20,6 +20,7 @@ wiring from CLI tokens to the body is what is under test.
 
 from __future__ import annotations
 
+import os
 from unittest.mock import MagicMock, patch
 
 from typer.testing import CliRunner
@@ -104,6 +105,8 @@ def test_export_json_defaults():
 
 def test_export_csv_flags():
     mock_impl = MagicMock()
+    # The invocation dir as of BEFORE the CLI chdirs into the project root (#1959).
+    expected_output = os.path.abspath("out.csv")
     with (
         patch("tg_agent.cli.typer_commands.export_cmd.export_impl", mock_impl),
         patch("tg_agent.cli.typer_commands.run_async"),
@@ -113,7 +116,7 @@ def test_export_csv_flags():
         )
     assert result.exit_code == 0
     mock_impl.assert_called_once_with(
-        "config.yaml", fmt="csv", channel_id=42, limit=10, output="out.csv"
+        "config.yaml", fmt="csv", channel_id=42, limit=10, output=expected_output
     )
 
 
@@ -590,7 +593,9 @@ def test_global_config_threads_into_group():
     ):
         result = runner.invoke(app, ["--config", "prod.yaml", "debug", "timing"])
     assert result.exit_code == 0
-    mock_impl.assert_called_once_with("prod.yaml")
+    # A deliberate relative --config threads its resolved absolute form (#1959);
+    # computed pre-invoke, before startup chdirs into the root.
+    mock_impl.assert_called_once_with(os.path.abspath("prod.yaml"))
 
 
 # --------------------------------------------------------------------------- #

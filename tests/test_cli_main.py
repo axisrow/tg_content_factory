@@ -15,6 +15,7 @@ Per-command flag wiring is covered by the Wave CliRunner suites
 from __future__ import annotations
 
 import datetime
+import os
 from unittest.mock import patch
 
 import pytest
@@ -89,19 +90,35 @@ class TestMainEntryPoint:
         """A real command runs its shared body — ``serve`` → ``serve_web``.
 
         Confirms the entry point actually dispatches into a command (not just
-        help handling) and threads the default config.
+        help handling) and threads the default config. The optional-package
+        probe is mocked too: the runner may not have tg-webui installed, and
+        `serve` refuses before dispatch in that case (the core-wheel smoke's
+        contract).
         """
-        with patch("tg_agent.cli.typer_commands.serve_cmd.serve_web") as mock_serve:
+        with (
+            patch("tg_agent.cli.typer_commands.serve_cmd.serve_web") as mock_serve,
+            patch("tg_agent.cli.typer_commands.serve_cmd._load_web_surface"),
+        ):
             code = _run_main(["serve"])
         assert code == 0
         mock_serve.assert_called_once_with("config.yaml", web_pass=None, no_worker=False)
 
     def test_global_config_option_threads_to_body(self):
-        """The global ``--config`` reaches the command body (argparse parity)."""
-        with patch("tg_agent.cli.typer_commands.serve_cmd.serve_web") as mock_serve:
+        """The global ``--config`` reaches the command body (argparse parity).
+
+        A deliberate relative path threads its resolved absolute form (#1959):
+        the startup chdirs into the project root, so the raw value would
+        re-resolve against the root and silently load defaults.
+        """
+        with (
+            patch("tg_agent.cli.typer_commands.serve_cmd.serve_web") as mock_serve,
+            patch("tg_agent.cli.typer_commands.serve_cmd._load_web_surface"),
+        ):
             code = _run_main(["--config", "prod.yaml", "serve"])
         assert code == 0
-        mock_serve.assert_called_once_with("prod.yaml", web_pass=None, no_worker=False)
+        mock_serve.assert_called_once_with(
+            os.path.abspath("prod.yaml"), web_pass=None, no_worker=False
+        )
 
     @pytest.mark.parametrize(
         ("refusal", "line"),
@@ -137,7 +154,10 @@ class TestMainEntryPoint:
         caught closer to the call — a transfer the gate deferred, a spent
         history hour — leaves the entry point as one curated line on stderr
         with exit 1, not as a Python traceback."""
-        with patch("tg_agent.cli.typer_commands.serve_cmd.serve_web", side_effect=refusal):
+        with (
+            patch("tg_agent.cli.typer_commands.serve_cmd.serve_web", side_effect=refusal),
+            patch("tg_agent.cli.typer_commands.serve_cmd._load_web_surface"),
+        ):
             code = _run_main(["serve"])
 
         assert code == 1

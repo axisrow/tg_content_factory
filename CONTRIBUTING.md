@@ -74,8 +74,11 @@ pip install -e '.[dev]'
   the worktree code is picked up via conftest sys.path prepend. The editable
   install lives in the main checkout; reinstall it there, not per worktree.
 
-Create `.env` in the working directory (never commit it — session strings are
-full account access):
+Create `.env` in the project root (never commit it — session strings are
+full account access). The CLI resolves the root deterministically, never from
+the working directory (#1959): export `TG_AGENT_ROOT=<project dir>` (or pass
+`--root`); a dev checkout typically points it at the repository root, where
+`config.yaml` lives:
 
 ```
 TG_API_ID=...

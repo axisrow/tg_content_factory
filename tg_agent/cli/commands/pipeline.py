@@ -14,6 +14,7 @@ from tg_agent.cli.commands.common import (
     SinceUnit,
     TriBool,
     apply_startup,
+    caller_path,
     run_async,
 )
 from tg_agent.cli.pipeline import crud, generation, graph, moderation, requests
@@ -162,6 +163,8 @@ def pipeline_add(
     since_unit: SinceUnit = typer.Option(SinceUnit.h, "--since-unit"),
 ) -> None:
     """Add a pipeline."""
+    if json_file is not None:
+        json_file = caller_path(json_file)  # caller-relative, pre-chdir (#1959)
     _run_pipeline(
         ctx,
         requests.PipelineAddCommand(
@@ -449,6 +452,8 @@ def pipeline_export(
     force: bool = typer.Option(False, "--force", "-f"),
 ) -> None:
     """Export a pipeline as JSON."""
+    if output is not None:
+        output = caller_path(output)  # caller-relative, pre-chdir (#1959)
     _run_pipeline(ctx, requests.PipelineExportCommand(id=id, output=output, force=force))
 
 
@@ -459,6 +464,7 @@ def pipeline_import(
     name: str | None = typer.Option(None, "--name"),
 ) -> None:
     """Import a pipeline from a JSON file."""
+    file = caller_path(file)  # caller-relative, pre-chdir (#1959)
     _run_pipeline(ctx, requests.PipelineImportCommand(file=file, name=name))
 
 

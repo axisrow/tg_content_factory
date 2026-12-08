@@ -1,10 +1,21 @@
 # tg-agent CLI reference
 
-Global form: `tg-agent [--config CONFIG] <group> <command> [args]`.
+Global form: `tg-agent [--config CONFIG] [--root DIR] <group> <command> [args]`.
 Every group and command has `--help`. Where a `--format text|json|csv` flag exists, prefer
-`json` when you need to parse output. Config comes from `config.yaml` + `.env` in the working
-directory (auto-loaded). `TG_PROXY=socks5://user:pass@host:port` (or `http://...`) routes all
-Telegram traffic through that proxy when MTProto is blocked; unset = direct.
+`json` when you need to parse output. The project root is resolved deterministically (#1959),
+never from the current directory: a deliberate `--config` makes its directory the root;
+otherwise `--root` / `TG_AGENT_ROOT` names it; otherwise `~/.tg-agent` when it holds
+`config.yaml`; otherwise the command fails with a one-line cause and writes nothing. From the
+root come `config.yaml`, `.env`, the database, `data/` and the PID files — the same target no
+matter which directory the command was launched from. User-supplied file paths
+(`--files`, `--file`, `--manifest`, `--output/-o`, `--output-dir`, `--session-file`,
+`--project-db`, `--json-file`, `--personas`, the `channel import SOURCE` file mode
+and the `pipeline import` / `dialogs edit-message-media` FILE arguments) still mean
+"next to the caller": they are anchored to the launch directory before the root
+takes over, and relative paths inside a `batch-create` manifest are anchored to the
+manifest's own directory. `TG_PROXY=socks5://user:pass@host:port`
+(or `http://...`) routes all Telegram traffic through that proxy when MTProto is blocked;
+unset = direct.
 `TG_CATCH_UP_INTERVAL=<seconds>` (min 30; unset/0 = off) makes the worker daemon re-poll missed
 updates every N seconds after connection gaps, instead of relying on reconnect-time catch-up.
 
@@ -544,8 +555,8 @@ search-query list | get | add | edit | delete | toggle | run | stats
   requeues only the `running` items of a process that is gone, so the tick does
   not send the live run's item a second time. A relative file path in a
   `batch-create` manifest is
-  read from the directory the command runs in and stored absolute (#2090) —
-  the item is sent from the worker's directory.
+  read from the manifest's own directory and stored absolute (#2090, anchored
+  since #1959) — the item is sent from the worker's directory.
   A photo schedule needs lead (#2077): Telegram publishes a time less than ten
   seconds ahead at once, so `photo-loader schedule-send` and the
   `schedule_photos` tool refuse a time closer than 15 seconds — also when the
@@ -820,7 +831,7 @@ On an archive filled by an older version the first run walks every listed dialog
 its oldest message again — no earlier run recorded where it stopped — so start it
 knowingly, in a quiet window, on a non-primary account first. Local DB write, no
 Telegram send.
-`dialogs download-media` writes to `--output-dir` (default: current directory); the agent
+`dialogs download-media` writes to `--output-dir` (default: the directory the command is launched from, #1959); the agent
 tool (which carries no directory by contract) lands files in the runtime data root (`./data/downloads`, overridable via `TG_AGENT_DATA_DIR`) — never inside the
 installed package (#1595).
 `dialogs edit-message-media <chat> <message-id> <file> [--text CAPTION] [--parse-mode md|html|plain]`

@@ -46,7 +46,18 @@ The skill drives the `tg-agent` CLI, which must be on the machine where your age
 pip install tg-agent
 ```
 
-Create `.env` in your working directory (auto-loaded by every command):
+Create the project root — the directory that holds your `.env`, `config.yaml`
+and database. The CLI resolves it deterministically and **never** from the
+working directory it was launched from (#1959): an explicit `--config` makes its
+directory the root, otherwise `--root` / `TG_AGENT_ROOT` names it, otherwise the
+well-known `~/.tg-agent` is used when it holds `config.yaml`; without any root
+the command exits 1 with a one-line cause. To bootstrap a fresh project, set the
+root once (shell profile, tmux, systemd unit) and put `.env` there — it is
+auto-loaded from the root by every command:
+
+```bash
+mkdir -p ~/tg-agent-factory && export TG_AGENT_ROOT=~/tg-agent-factory   # or --root on each command
+```
 
 ```
 TG_API_ID=your_api_id
@@ -98,6 +109,10 @@ docker-compose up -d
 The image runs the Telegram worker runtime (automation-first) — collection,
 scheduler, queues — with the managed PID file. The image has no web surface (the
 optional web panel is not part of it), hence no published port and no HTTP healthcheck.
+The image's project root is fixed to `/app` (`ENV TG_AGENT_ROOT=/app`): the CLI
+never takes its project from the working directory (#1959) — it resolves one
+explicit root / `--root` / `TG_AGENT_ROOT`, then `~/.tg-agent` (when it holds
+`config.yaml`), and refuses to start otherwise.
 
 ## Semantic Search Roadmap Note
 

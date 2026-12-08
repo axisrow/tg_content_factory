@@ -19,6 +19,7 @@ from tg_agent.cli.commands.common import (
     _NEG_ID_POSITIONAL,
     CollectStoppedError,
     apply_startup,
+    caller_path,
     cli_error,
     interrupted_collect_advice,
     requested_ids,
@@ -2049,6 +2050,10 @@ def channel_import(
     source: str = typer.Argument(..., help="Path to .txt/.csv file, or comma-separated identifiers"),
 ) -> None:
     """Bulk-import channels from a file or identifier list."""
+    # SOURCE is dual-mode: a caller-relative file anchors to the invocation
+    # directory (pre-chdir, #1959); an identifier list passes through as-is.
+    if Path(source).exists():
+        source = caller_path(source)
     apply_startup(ctx)
     run_async(import_impl(ctx.obj.config, source=source))
 

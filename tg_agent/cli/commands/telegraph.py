@@ -18,7 +18,7 @@ from pathlib import Path
 import typer
 
 from tg_agent.cli import runtime
-from tg_agent.cli.commands.common import apply_startup, cli_error, run_async
+from tg_agent.cli.commands.common import apply_startup, caller_path, cli_error, run_async
 from tg_agent.services.telegraph_service import (
     ACCESS_TOKEN_SETTING,
     AUTHOR_NAME_MAX,
@@ -165,6 +165,8 @@ def telegraph_create(
     ),
 ) -> None:
     """Publish a telegra.ph page from markdown; prints the page URL."""
+    if file is not None:
+        file = Path(caller_path(str(file)))  # caller-relative, pre-chdir (#1959)
     apply_startup(ctx)
     body = _read_body(file)
     run_async(

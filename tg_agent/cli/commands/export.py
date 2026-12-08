@@ -17,6 +17,7 @@ from tg_agent.cli import runtime
 from tg_agent.cli.commands.common import (
     ExportFormat,
     apply_startup,
+    caller_path,
     cli_error,
     resolve_date_bounds,
     run_async,
@@ -331,6 +332,8 @@ def _export_flat(
     output: str | None,
 ) -> None:
     """Shared body for the flat json/csv/rss export sub-commands."""
+    if output is not None:
+        output = caller_path(output)  # caller-relative, pre-chdir (#1959)
     apply_startup(ctx)
     run_async(
         export_impl(
@@ -399,6 +402,8 @@ def export_telegram(
     ),
 ) -> None:
     """Export as Telegram-Desktop JSON/HTML."""
+    if output is not None:
+        output = caller_path(output)  # caller-relative, pre-chdir (#1959)
     apply_startup(ctx)
     date_from, date_to = resolve_date_bounds(date_from, date_to)
     run_async(

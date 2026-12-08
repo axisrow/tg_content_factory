@@ -18,6 +18,7 @@ import sys
 import time
 from collections.abc import Awaitable, Callable
 from datetime import datetime
+from pathlib import Path
 from typing import TypeVar
 
 import typer
@@ -26,6 +27,7 @@ from tg_agent.cli import runtime
 from tg_agent.cli.commands.common import (
     PhotoMode,
     apply_startup,
+    caller_path,
     cli_error,
     run_async,
 )
@@ -281,12 +283,34 @@ async def schedule_send_impl(
     await _run_with_services(config_path, _body)
 
 
+def _anchor_manifest_entries(entries: list[dict], manifest: str) -> list[dict]:
+    """Anchor the manifest's relative file entries to the manifest directory (#1959).
+
+    The manifest path is already caller-anchored (``caller_path``), but the
+    relative entries INSIDE it used to resolve against the process cwd — which
+    is now the project root, so a same-named file from the root would be
+    queued and sent instead of the caller's photo (#2090's promise, restated:
+    relative manifest entries belong to the manifest).
+    """
+    manifest_dir = Path(manifest).expanduser().resolve().parent
+    for entry in entries:
+        files = entry.get("files")
+        if isinstance(files, list):
+            entry["files"] = [
+                str(path) if Path(str(path)).is_absolute()
+                else str((manifest_dir / str(path)).resolve())
+                for path in files
+                if str(path).strip()  # blanks are validate_files' drop, not paths
+            ]
+    return entries
+
+
 async def batch_create_impl(
     config_path: str, *, phone: str, target: str, manifest: str, caption: str | None = None
 ) -> None:
     """Create a delayed batch from a manifest."""
     async def _body(s: _Services) -> None:
-        entries = s.tasks.load_manifest(manifest)
+        entries = _anchor_manifest_entries(s.tasks.load_manifest(manifest), manifest)
         batch_id = await s.tasks.create_batch(
             phone=phone,
             target=await _resolve_target(target, s.pool, phone=phone),
@@ -653,6 +677,7 @@ def photo_loader_send(
     caption: str | None = typer.Option(None, "--caption", help="Caption"),
 ) -> None:
     """Send photos now."""
+    files = [caller_path(f) for f in files]  # caller-relative, pre-chdir (#1959)
     apply_startup(ctx)
     run_async(
         send_impl(
@@ -672,6 +697,7 @@ def photo_loader_schedule_send(
     caption: str | None = typer.Option(None, "--caption", help="Caption"),
 ) -> None:
     """Schedule photo send via Telegram."""
+    files = [caller_path(f) for f in files]  # caller-relative, pre-chdir (#1959)
     apply_startup(ctx)
     run_async(
         schedule_send_impl(
@@ -695,6 +721,7 @@ def photo_loader_batch_create(
     caption: str | None = typer.Option(None, "--caption", help="Default caption"),
 ) -> None:
     """Create delayed batch from manifest."""
+    manifest = caller_path(manifest)  # caller-relative, pre-chdir (#1959)
     apply_startup(ctx)
     run_async(
         batch_create_impl(
@@ -757,6 +784,7 @@ def photo_loader_auto_create(
     caption: str | None = typer.Option(None, "--caption", help="Caption"),
 ) -> None:
     """Create auto-upload job."""
+    folder = caller_path(folder)  # caller-relative, pre-chdir (#1959)
     apply_startup(ctx)
     run_async(
         auto_create_impl(
@@ -790,6 +818,8 @@ def photo_loader_auto_update(
     paused: bool = typer.Option(False, "--paused", help="Pause job"),
 ) -> None:
     """Update auto-upload job."""
+    if folder is not None:
+        folder = caller_path(folder)  # caller-relative, pre-chdir (#1959)
     apply_startup(ctx)
     run_async(
         auto_update_impl(

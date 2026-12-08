@@ -159,8 +159,8 @@ class TestStartupSideEffects:
         assert exported == os.path.abspath("myconf.yaml")
         assert exported.endswith("myconf.yaml")
 
-    def test_default_config_is_config_yaml(self, monkeypatch):
-        """Without --config the default mirrors argparse (config.yaml)."""
+    def test_default_config_is_config_yaml(self, monkeypatch, tmp_path):
+        """Without --config the default name resolves under the root (#1959)."""
         assert DEFAULT_CONFIG == "config.yaml"
         monkeypatch.delenv("TG_CONFIG_PATH", raising=False)
         with (
@@ -172,7 +172,23 @@ class TestStartupSideEffects:
 
         assert result.exit_code == 0
         exported = os.environ["TG_CONFIG_PATH"]
-        assert exported == os.path.abspath("config.yaml")
+        assert exported == str(tmp_path / DEFAULT_CONFIG)
+
+    def test_explicit_root_wins_and_is_exported(self, monkeypatch, tmp_path):
+        """--root names the project root: chdir + TG_AGENT_ROOT export (#1959)."""
+        root = tmp_path / "proj"
+        root.mkdir()
+        monkeypatch.setenv("TG_AGENT_ROOT", str(tmp_path / "other"))  # flag beats env
+        with (
+            patch.object(typer_app, "setup_logging"),
+            patch.object(typer_app, "ensure_data_dirs"),
+            patch.object(typer_app, "load_cli_dotenv"),
+        ):
+            result = runner.invoke(_app_with_probe(), ["--root", str(root), "probe"])
+
+        assert result.exit_code == 0
+        assert os.environ["TG_AGENT_ROOT"] == str(root.resolve())
+        assert os.environ["TG_CONFIG_PATH"] == str(root / DEFAULT_CONFIG)
 
     def test_command_runs_startup_side_effects_in_order(self, monkeypatch):
         """A real subcommand triggers dotenv + logging + data-dirs (1:1 main())."""
@@ -185,10 +201,11 @@ class TestStartupSideEffects:
             result = runner.invoke(_app_with_probe(), ["--config", "x.yaml", "probe"])
 
         assert result.exit_code == 0
-        # Same trio of side effects as tg_agent/cli/main.py::main(), and dotenv is
-        # passed the raw config path (not the abspath), matching main(). Plain
-        # commands append to app.log — only worker/serve rotate it (#1880).
-        mock_dotenv.assert_called_once_with("x.yaml")
+        # Same trio of side effects as tg_agent/cli/main.py::main(); the
+        # deliberate relative --config resolves against the invocation
+        # directory (#1959). Plain commands append to app.log — only
+        # worker/serve rotate it (#1880).
+        mock_dotenv.assert_called_once_with(os.path.abspath("x.yaml"))
         mock_log.assert_called_once_with(rotate=False)
         mock_dirs.assert_called_once_with()
 
@@ -222,7 +239,7 @@ class TestStartupSideEffects:
         """A second apply_startup in the same process is a no-op (CliState.started)."""
         monkeypatch.delenv("TG_CONFIG_PATH", raising=False)
         ctx = typer.Context(typer.main.get_command(app))
-        ctx.obj = typer_app.CliState(config="once.yaml")
+        ctx.obj = typer_app.CliState(config="once.yaml", config_explicit=True)
         with (
             patch.object(typer_app, "setup_logging") as mock_log,
             patch.object(typer_app, "ensure_data_dirs") as mock_dirs,
@@ -233,7 +250,7 @@ class TestStartupSideEffects:
 
         mock_log.assert_called_once_with(rotate=False)
         mock_dirs.assert_called_once_with()
-        mock_dotenv.assert_called_once_with("once.yaml")
+        mock_dotenv.assert_called_once_with(os.path.abspath("once.yaml"))
 
 
 # --------------------------------------------------------------------------- #

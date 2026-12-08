@@ -38,6 +38,35 @@ _REPO_HOST_MARKER = Path(__file__).resolve().parent.parent / ".tg-agent-global"
 
 
 @pytest.fixture(autouse=True)
+def _pin_cli_root(tmp_path, monkeypatch):
+    """Hermetic per-test #1959 project root for CLI invocations.
+
+    ``apply_startup`` resolves the project root from ``--config`` /
+    ``--root`` / ``TG_AGENT_ROOT`` / ``~/.tg-agent`` — never the invocation
+    directory. Tests that invoke the CLI without naming a root must not
+    depend on the host machine's ``~/.tg-agent`` — and must not share one
+    root-wide ``data/`` database between tests: the root is this test's
+    ``tmp_path``, so every default-rooted invocation lands in test-private
+    state. Resolution tests delenv to exercise the real fallbacks.
+    """
+    monkeypatch.setenv("TG_AGENT_ROOT", str(tmp_path))
+    monkeypatch.delenv("TG_CONFIG_PATH", raising=False)
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _restore_cwd_after_cli():
+    """Undo any ``os.chdir`` a CLI startup performed inside the test (#1959).
+
+    ``apply_startup`` chdirs to the resolved project root; in the pytest
+    process that must not leak into the next test.
+    """
+    cwd = os.getcwd()
+    yield
+    os.chdir(cwd)
+
+
+@pytest.fixture(autouse=True)
 def _hide_host_gateway_binding(monkeypatch):
     from tg_agent.gateway.project import read_binding as _real_read_binding
 

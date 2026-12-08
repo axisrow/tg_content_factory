@@ -24,8 +24,9 @@ SOURCE_ROOT = Path(__file__).resolve().parent.parent
 
 
 def _isolate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Isolated project dir: cwd, config, designs root outside the worktree."""
+    """Isolated project dir: cwd, named root (#1959), config, designs root."""
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("TG_AGENT_ROOT", str(tmp_path))
     (tmp_path / "config.yaml").write_text("database:\n  path: local.db\n", encoding="utf-8")
     monkeypatch.setenv("TG_AGENT_GLOBAL_DIR", str(tmp_path / "global"))
     return tmp_path / "global" / "designs"
@@ -54,6 +55,7 @@ def test_init_keeps_worktree_git_status_clean(tmp_path, monkeypatch):
     repo = tmp_path / "repo"
     repo.mkdir()
     monkeypatch.chdir(repo)
+    monkeypatch.setenv("TG_AGENT_ROOT", str(repo))  # the repo is the project (#1959)
     (repo / "config.yaml").write_text("database:\n  path: local.db\n", encoding="utf-8")
     (repo / ".gitignore").write_text("data/\n", encoding="utf-8")
     monkeypatch.setenv("TG_AGENT_GLOBAL_DIR", str(tmp_path / "global"))

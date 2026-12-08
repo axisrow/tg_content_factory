@@ -20,6 +20,7 @@ tokens to the body is what is under test.
 
 from __future__ import annotations
 
+import os
 from unittest.mock import MagicMock, patch
 
 from typer.testing import CliRunner
@@ -948,6 +949,9 @@ def test_photo_loader_dialogs_refresh_require_phone():
 
 def test_photo_loader_send_files_list_and_mode():
     mock_impl = MagicMock()
+    # Paths anchor to the invocation directory pre-chdir (#1959): compute the
+    # expectation before the CLI chdirs into the project root.
+    expected_files = [os.path.abspath("a.jpg"), os.path.abspath("b.jpg")]
     with (
         patch("tg_agent.cli.typer_commands.photo_loader_cmd.send_impl", mock_impl),
         patch("tg_agent.cli.typer_commands.run_async"),
@@ -962,8 +966,14 @@ def test_photo_loader_send_files_list_and_mode():
             ],
         )
     assert result.exit_code == 0
+    # Path options anchor to the invocation directory pre-chdir (#1959).
     mock_impl.assert_called_once_with(
-        "config.yaml", phone="+1", target="me", files=["a.jpg", "b.jpg"], mode="separate", caption="hi"
+        "config.yaml",
+        phone="+1",
+        target="me",
+        files=expected_files,
+        mode="separate",
+        caption="hi",
     )
 
 
@@ -992,6 +1002,7 @@ def test_photo_loader_send_rejects_bad_mode():
 
 def test_photo_loader_schedule_send_requires_at():
     mock_impl = MagicMock()
+    expected_files = [os.path.abspath("a.jpg")]  # pre-chdir invocation dir (#1959)
     with (
         patch("tg_agent.cli.typer_commands.photo_loader_cmd.schedule_send_impl", mock_impl),
         patch("tg_agent.cli.typer_commands.run_async"),
@@ -1009,7 +1020,7 @@ def test_photo_loader_schedule_send_requires_at():
         "config.yaml",
         phone="+1",
         target="me",
-        files=["a.jpg"],
+        files=expected_files,
         at="2026-07-01T10:00:00",
         mode="album",
         caption=None,
