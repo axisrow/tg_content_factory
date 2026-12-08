@@ -1,7 +1,8 @@
-"""Regressions for #2043 and #2194: a CONTENT_GENERATE task cancelled while
-its generation is still held must not start a new automatic publication when
-the generation resumes — and its saved draft must stay unpublishable, so the
-separate queued batch publisher (CONTENT_PUBLISH) never delivers it either.
+"""Regressions for #2043, #2194 and #2208: a CONTENT_GENERATE or PIPELINE_RUN
+task cancelled while its generation is still held must not start a new
+automatic publication when the generation resumes — and its saved AUTO draft
+must stay unpublishable, so the separate queued batch publisher
+(CONTENT_PUBLISH) never delivers it either.
 
 Deterministic behavioral scenario on test doubles + a disposable SQLite
 database (the ``db`` fixture). The scheduler's task-cancel DB flip is applied
@@ -24,9 +25,14 @@ from tg_agent.models import (
     ContentPipeline,
     ContentPublishTaskPayload,
     PipelinePublishMode,
+    PipelineRunTaskPayload,
     PipelineTarget,
 )
-from tg_agent.services.task_handlers import ContentTaskHandler, TaskHandlerContext
+from tg_agent.services.task_handlers import (
+    ContentTaskHandler,
+    PipelineTaskHandler,
+    TaskHandlerContext,
+)
 
 CANCEL_WAIT_TIMEOUT_SEC = 5.0
 HANDLER_TIMEOUT_SEC = 10.0
@@ -36,13 +42,16 @@ class _GatedGenerationService:
     """Test double: a generation whose provider response is held on an event.
 
     Mirrors the real lifecycle up to the boundary under test: the run row is
-    created before the provider answers, saved and AUTO-approved only after the
-    response resumes.
+    created before the provider answers, saved and — for an AUTO pipeline —
+    approved only after the response resumes (a MODERATED draft stays pending).
     """
 
-    def __init__(self, db, release: asyncio.Event) -> None:
+    def __init__(
+        self, db, release: asyncio.Event, *, publish_mode: str = "auto"
+    ) -> None:
         self._db = db
         self.release = release
+        self.publish_mode = publish_mode
         self.entered = asyncio.Event()
         self.run_id: int | None = None
 
@@ -54,11 +63,14 @@ class _GatedGenerationService:
         self.entered.set()
         await self.release.wait()
         await runs.save_result(
-            run_id, "offline publication", {"effective_publish_mode": "auto"}
+            run_id,
+            "offline publication",
+            {"effective_publish_mode": self.publish_mode},
         )
-        await runs.set_moderation_status(
-            run_id, "approved", origin="auto", actor="pipeline"
-        )
+        if self.publish_mode == "auto":
+            await runs.set_moderation_status(
+                run_id, "approved", origin="auto", actor="pipeline"
+            )
         run = await runs.get(run_id)
         assert run is not None
         return run
@@ -95,6 +107,15 @@ class _CountingPool(FakeClientPool):
         super().__init__(should_succeed=True)
         self.send_attempts = 0
 
+    @property
+    def sent_texts(self) -> list[str]:
+        """Every text the fake transport received, in send order."""
+        return [
+            sent["text"]
+            for client in self._clients.values()
+            for sent in client.sent_messages
+        ]
+
     async def get_client_by_phone(self, phone, *, wait_for_flood=False):
         self.send_attempts += 1
         return await super().get_client_by_phone(phone, wait_for_flood=wait_for_flood)
@@ -130,38 +151,99 @@ async def _await_event(event: asyncio.Event, timeout: float, what: str) -> None:
         raise AssertionError(f"{what} never fired within {timeout}s") from exc
 
 
-async def _setup_pipeline_and_task(db) -> tuple[int, int]:
+async def _add_pipeline(
+    db, publish_mode: PipelinePublishMode = PipelinePublishMode.AUTO
+) -> int:
     pipeline = ContentPipeline(
         name="cancel-race",
         prompt_template="p",
-        publish_mode=PipelinePublishMode.AUTO,
+        publish_mode=publish_mode,
         generate_interval_minutes=60,
         ab_num_variants=1,
     )
-    pipeline_id = await db.repos.content_pipelines.add(
+    return await db.repos.content_pipelines.add(
         pipeline,
         [],
         [PipelineTarget(pipeline_id=0, phone=PHONE, dialog_id=42, dialog_type="user")],
     )
+
+
+async def _running_task(
+    db,
+    task_type: CollectionTaskType,
+    payload: ContentGenerateTaskPayload | PipelineRunTaskPayload,
+) -> int:
     task_id = await db.repos.tasks.create_generic_task_if_inactive(
-        CollectionTaskType.CONTENT_GENERATE,
-        payload=ContentGenerateTaskPayload(pipeline_id=pipeline_id),
+        task_type, payload=payload
     )
     await db.repos.tasks.update_collection_task(task_id, CollectionTaskStatus.RUNNING)
+    return task_id
+
+
+async def _setup_pipeline_and_task(db) -> tuple[int, int]:
+    pipeline_id = await _add_pipeline(db)
+    task_id = await _running_task(
+        db, CollectionTaskType.CONTENT_GENERATE, ContentGenerateTaskPayload(pipeline_id=pipeline_id)
+    )
     return pipeline_id, task_id
 
 
-async def _run_generate_handler(db, pool, task_id, gen_double) -> None:
+async def _setup_pipeline_run_task(
+    db, publish_mode: PipelinePublishMode = PipelinePublishMode.AUTO
+) -> tuple[int, int]:
+    pipeline_id = await _add_pipeline(db, publish_mode)
+    task_id = await _running_task(
+        db, CollectionTaskType.PIPELINE_RUN, PipelineRunTaskPayload(pipeline_id=pipeline_id)
+    )
+    return pipeline_id, task_id
+
+
+async def _run_generate_handler(
+    db, pool, task_id, gen_double, *, module: str = "content"
+) -> None:
+    """Drive the CONTENT_GENERATE handler, or the PIPELINE_RUN one
+    (``module="pipeline"``), with the generation service swapped for a double."""
     task = await db.repos.tasks.get_collection_task(task_id)
     assert task is not None
-    handler = ContentTaskHandler(_context(db, pool))
+    handler_cls = PipelineTaskHandler if module == "pipeline" else ContentTaskHandler
     with patch(
-        "tg_agent.services.task_handlers.content.build_content_generation_service",
+        f"tg_agent.services.task_handlers.{module}.build_content_generation_service",
         AsyncMock(return_value=gen_double),
     ):
-        await asyncio.wait_for(
-            handler.handle_content_generate(task), HANDLER_TIMEOUT_SEC
-        )
+        await asyncio.wait_for(handler_cls(_context(db, pool)).handle(task), HANDLER_TIMEOUT_SEC)
+
+
+async def _run_held_generation(
+    db, pool, task_id, gen: _GatedGenerationService, *, cancel: bool, module: str
+) -> None:
+    """Drive a handler with the generation held; cancel the task mid-hold when
+    asked, then release the generation and wait for the handler to end."""
+    handler_done = asyncio.Event()
+
+    async def _drive() -> None:
+        await _run_generate_handler(db, pool, task_id, gen, module=module)
+        handler_done.set()
+
+    driver = asyncio.create_task(_drive())
+    await _await_event(gen.entered, CANCEL_WAIT_TIMEOUT_SEC, "generation gate entry")
+    if cancel:
+        assert await db.repos.tasks.cancel_collection_task(task_id) is True
+    gen.release.set()
+    await _await_event(handler_done, HANDLER_TIMEOUT_SEC, "handler completion")
+    await asyncio.wait_for(driver, HANDLER_TIMEOUT_SEC)
+
+
+async def _run_publish_batch(db, pool, pipeline_id: int) -> int:
+    """Enqueue and run the queued CONTENT_PUBLISH batch for one pipeline."""
+    publish_task_id = await db.repos.tasks.create_generic_task_if_inactive(
+        CollectionTaskType.CONTENT_PUBLISH,
+        payload=ContentPublishTaskPayload(pipeline_id=pipeline_id),
+    )
+    assert publish_task_id is not None
+    publish_task = await db.repos.tasks.get_collection_task(publish_task_id)
+    assert publish_task is not None
+    await ContentTaskHandler(_context(db, pool)).handle_content_publish(publish_task)
+    return publish_task_id
 
 
 async def _published_state(db, run_id: int) -> tuple[object, list[str] | None]:
@@ -358,3 +440,93 @@ async def test_batch_publication_does_not_send_an_auto_run_cancelled_during_gene
     publish_row = await db.repos.tasks.get_collection_task(publish_task_id)
     assert publish_row is not None
     assert publish_row.status == CollectionTaskStatus.COMPLETED
+
+
+async def test_batch_publication_skips_a_pipeline_run_cancelled_during_generation(db):
+    """#2208: a PIPELINE_RUN task cancelled while its generation is held saves
+    an AUTO-approved draft. The queued CONTENT_PUBLISH batch must not deliver
+    it — while an independently approved control draft on the same pipeline is
+    still sent, exactly once."""
+    pool = _CountingPool()
+    gen = _GatedGenerationService(db, asyncio.Event())
+    pipeline_id, task_id = await _setup_pipeline_run_task(db)
+
+    await _run_held_generation(db, pool, task_id, gen, cancel=True, module="pipeline")
+    cancelled_run_id = gen.run_id
+    assert cancelled_run_id is not None
+
+    # Independent control draft on the same pipeline, approved without the
+    # cancelled task (a human approval, as the moderation CLI does).
+    runs = db.repos.generation_runs
+    control_run_id = await runs.create_run(pipeline_id, "offline prompt")
+    await runs.save_result(
+        control_run_id, "control publication", {"effective_publish_mode": "auto"}
+    )
+    await runs.set_moderation_status(control_run_id, "approved", origin="human", actor="test")
+
+    await _run_publish_batch(db, pool, pipeline_id)
+
+    # Only the control reached the transport; the cancelled draft did not.
+    assert pool.sent_texts == ["control publication"]
+    cancelled_run = await runs.get(cancelled_run_id)
+    assert cancelled_run is not None
+    assert cancelled_run.published_at is None
+    assert not (cancelled_run.metadata or {}).get("published_targets")
+    # The output stays saved, but withdrawn as the operator's decision.
+    assert cancelled_run.status == "completed"
+    assert cancelled_run.generated_text == "offline publication"
+    assert cancelled_run.moderation_status == "rejected"
+    assert cancelled_run.moderation_origin == "human"
+    journal = await db.repos.decisions.history(
+        "generation_run", cancelled_run_id, field="moderation_status"
+    )
+    assert [(d.old_value, d.new_value, d.origin, d.actor) for d in journal] == [
+        ("approved", "rejected", "human", "scheduler:task-cancel")
+    ]
+
+    task_row = await db.repos.tasks.get_collection_task(task_id)
+    assert task_row is not None
+    assert task_row.status == CollectionTaskStatus.CANCELLED
+
+
+async def test_batch_publication_delivers_an_uncancelled_pipeline_run_once(db):
+    """Control: the same flow without a cancellation — the run of the same
+    pipeline is delivered exactly once and its task completes."""
+    pool = _CountingPool()
+    gen = _GatedGenerationService(db, asyncio.Event())
+    pipeline_id, task_id = await _setup_pipeline_run_task(db)
+
+    await _run_held_generation(db, pool, task_id, gen, cancel=False, module="pipeline")
+    run_id = gen.run_id
+    assert run_id is not None
+    assert pool.sent_texts == []
+
+    await _run_publish_batch(db, pool, pipeline_id)
+
+    assert pool.sent_texts == ["offline publication"]
+    run = await db.repos.generation_runs.get(run_id)
+    assert run is not None
+    assert run.published_at is not None
+    assert (run.metadata or {}).get("published_targets") == [f"{PHONE}:42"]
+    task_row = await db.repos.tasks.get_collection_task(task_id)
+    assert task_row is not None
+    assert task_row.status == CollectionTaskStatus.COMPLETED
+
+
+async def test_cancelled_pipeline_run_leaves_a_moderated_draft_to_the_moderator(db):
+    """Scope: the withdrawal is for the AUTO draft alone (#2194's contract). A
+    MODERATED draft awaits a human either way — a cancelled task leaves it
+    pending and untouched."""
+    pool = _CountingPool()
+    gen = _GatedGenerationService(db, asyncio.Event(), publish_mode="moderated")
+    _pipeline_id, task_id = await _setup_pipeline_run_task(db, PipelinePublishMode.MODERATED)
+
+    await _run_held_generation(db, pool, task_id, gen, cancel=True, module="pipeline")
+
+    assert pool.sent_texts == []
+    assert gen.run_id is not None
+    run = await db.repos.generation_runs.get(gen.run_id)
+    assert run is not None
+    assert run.status == "completed"
+    assert run.moderation_status == "pending"
+    assert run.moderation_origin == "auto"
