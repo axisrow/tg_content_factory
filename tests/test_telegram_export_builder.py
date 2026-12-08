@@ -307,6 +307,137 @@ async def test_write_export_failure_keeps_previous_tree(tmp_path):
     assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == previous
 
 
+# ── a page a directory blocks fails the export before it touches anything (#2197) ──
+
+
+async def test_write_export_blocked_page_fails_and_keeps_the_previous_export_byte_for_byte(tmp_path):
+    """#2197: a directory named like one of the new pages makes the commit raise
+    before the first rename — the previous export stays exactly as it was."""
+
+    await TelegramExportBuilder().write_export(tmp_path, _channel(), [_msg(1)], fmt="both")
+    (tmp_path / "messages2.html").mkdir()
+    previous = {p.name: (p.read_bytes() if p.is_file() else "<dir>") for p in tmp_path.iterdir()}
+
+    with pytest.raises(OSError, match="messages2.html"):
+        await TelegramExportBuilder().write_export(
+            tmp_path, _channel(title="Rewritten"), [_msg(1), _msg(2)], fmt="both", page_size=1
+        )
+
+    assert {p.name: (p.read_bytes() if p.is_file() else "<dir>") for p in tmp_path.iterdir()} == previous
+    assert (tmp_path / "messages2.html").is_dir()  # the blocker is named, never destroyed
+
+
+async def test_write_export_a_blocked_page_refuses_before_the_first_rename(tmp_path, monkeypatch):
+    """The refusal is a guard, not a half-commit that is rolled back: not one
+    rename of the commit runs when a destination is blocked."""
+    calls: list[Path] = []
+    real_replace = os.replace
+
+    def recording_replace(src, dst):
+        if Path(dst).parent == tmp_path:
+            calls.append(Path(dst))
+        return real_replace(src, dst)
+
+    await TelegramExportBuilder().write_export(tmp_path, _channel(), [_msg(1)], fmt="both")
+    (tmp_path / "messages2.html").mkdir()
+
+    monkeypatch.setattr(os, "replace", recording_replace)
+    with pytest.raises(OSError, match="messages2.html"):
+        await TelegramExportBuilder().write_export(
+            tmp_path, _channel(title="Rewritten"), [_msg(1), _msg(2)], fmt="both", page_size=1
+        )
+
+    assert calls == []
+
+
+async def test_write_export_retry_after_clearing_the_block_publishes_a_consistent_set(tmp_path):
+    await TelegramExportBuilder().write_export(tmp_path, _channel(), [_msg(1)], fmt="both")
+    (tmp_path / "messages2.html").mkdir()
+
+    with pytest.raises(OSError, match="messages2.html"):
+        await TelegramExportBuilder().write_export(
+            tmp_path, _channel(title="Rewritten"), [_msg(1), _msg(2)], fmt="both", page_size=1
+        )
+    # the failed attempt cost the previous export nothing
+    assert json.loads((tmp_path / RESULT_JSON_NAME).read_text(encoding="utf-8"))["name"] == "Test Channel"
+
+    # An ordinary retry with a usable destination publishes one consistent set.
+    import shutil as _shutil
+
+    _shutil.rmtree(tmp_path / "messages2.html")
+    await TelegramExportBuilder().write_export(
+        tmp_path, _channel(title="Rewritten"), [_msg(1), _msg(2)], fmt="both", page_size=1
+    )
+    names = {p.name for p in tmp_path.iterdir()}
+    assert names == {RESULT_JSON_NAME, "messages.html", "messages2.html", MANIFEST_JSON_NAME}
+    for name in (RESULT_JSON_NAME, MANIFEST_JSON_NAME):
+        assert json.loads((tmp_path / name).read_text(encoding="utf-8"))["name"] == "Rewritten"
+
+
+async def test_write_export_a_rename_that_fails_mid_commit_restores_the_previous_tree(tmp_path, monkeypatch):
+    """#2197: whatever makes one rename of the commit fail, every earlier rename
+    is undone — the directory holds the previous export byte for byte, with no
+    ``.old`` remainders and no staged leftovers."""
+    import errno
+
+    await TelegramExportBuilder().write_export(tmp_path, _channel(), [_msg(1), _msg(2)], fmt="both", page_size=1)
+    previous = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+    real_replace = os.replace
+    landed = {"n": 0}
+
+    def flaky_replace(src, dst):
+        target = Path(dst)
+        if target.parent == tmp_path and not target.name.endswith(".old"):
+            landed["n"] += 1
+            if landed["n"] == 2:  # the second file of the set is already in place — then it breaks
+                raise OSError(errno.EIO, "rename failed mid-commit")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", flaky_replace)
+    with pytest.raises(OSError, match="rename failed mid-commit"):
+        await TelegramExportBuilder().write_export(
+            tmp_path, _channel(title="Rewritten"), [_msg(1), _msg(2)], fmt="both", page_size=1
+        )
+
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == previous
+
+
+# ── the tree commit: guards and stale cleanup cover media paths too (#2197) ──
+
+
+def test_publish_tree_refuses_when_a_media_subdir_is_blocked(tmp_path):
+    """A file sitting where a media directory must land refuses the whole
+    commit before any rename (#2197) — the blocker is left alone."""
+    from tg_agent.utils.files import publish_tree
+
+    staging = tmp_path / "staging"
+    (staging / "photos").mkdir(parents=True)
+    (staging / "photos" / "p.jpg").write_bytes(b"pic")
+    (tmp_path / "photos").write_text("not a directory")
+
+    with pytest.raises(OSError, match="not a directory"):
+        publish_tree(staging, tmp_path, stale=is_export_file)
+
+    assert (tmp_path / "photos").read_text() == "not a directory"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["photos", "staging"]
+
+
+def test_publish_tree_stale_cleanup_ignores_media_names(tmp_path):
+    """A media file called result.json must not shield the stale top-level
+    result.json of an earlier export from the #2019 cleanup."""
+    from tg_agent.utils.files import publish_tree
+
+    (tmp_path / "result.json").write_text("old export")
+    staging = tmp_path / "staging"
+    (staging / "photos").mkdir(parents=True)
+    (staging / "photos" / "result.json").write_bytes(b"a document called so")
+
+    publish_tree(staging, tmp_path, stale=is_export_file)
+
+    assert not (tmp_path / "result.json").exists()  # still cleaned
+    assert (tmp_path / "photos" / "result.json").read_bytes() == b"a document called so"
+
+
 # ── two exports into one directory publish one after the other (#2092) ──────
 
 
@@ -328,16 +459,24 @@ def test_overlapping_exports_into_one_directory_publish_one_after_the_other(tmp_
     one publisher must be done before the other's begin."""
     fcntl = pytest.importorskip("fcntl")
     events: list[tuple[int, str]] = []  # (thread, "lock" or the target name), in call order
-    renames: dict[int, int] = {}
+    commit_renames: dict[int, int] = {}  # commit-rename count per thread; one publisher commits in one thread
     failures: list[BaseException] = []
     paused, go_on = threading.Event(), threading.Event()
     replace, flock = os.replace, fcntl.flock
 
     def recording_replace(temporary, target):
         me = threading.get_ident()
+        target = Path(target)
+        if target.parent != tmp_path:
+            return replace(temporary, target)  # a render inside a staging directory, not the commit
+        commit_renames[me] = commit_renames.get(me, 0) + 1
         events.append((me, target.name))
-        renames[me] = renames.get(me, 0) + 1
-        if me == events[0][0] and renames[me] == 2:  # result.json and the first page are in place
+        if len(commit_renames) == 1 and commit_renames[me] == 2:
+            # The first publisher's second rename — only one thread has committed
+            # so far, the second one has not started. The publisher's render and
+            # its commit may run in different executor threads, so the publisher
+            # is told by "whose commit renames exist at all", not by one pinned
+            # ident.
             paused.set()
             assert go_on.wait(10), "the first publisher was never let go on"
         replace(temporary, target)
@@ -361,7 +500,7 @@ def test_overlapping_exports_into_one_directory_publish_one_after_the_other(tmp_
     threads[1].start()
     # The second publisher has its set on disk and reaches the publication: it
     # renames at once, or asks for the lock and waits.
-    first_thread = events[0][0]
+    first_thread = next(iter(commit_renames))  # the thread that committed first is the first publisher
     deadline = time.monotonic() + 10
     while not any(owner != first_thread for owner, _ in events) and time.monotonic() < deadline:
         time.sleep(0.001)
@@ -372,7 +511,10 @@ def test_overlapping_exports_into_one_directory_publish_one_after_the_other(tmp_
     assert failures == [] and not any(thread.is_alive() for thread in threads)
     assert any(owner != first_thread for owner, _ in events), "the second publisher never reached the publication"
     order = ["first" if owner == first_thread else "second" for owner, what in events if what != "lock"]
-    assert order == ["first"] * 5 + ["second"] * 4
+    # The first set renames straight in (the directory was empty); the second
+    # renames the four files it replaces aside before its own four land. None
+    # of one publisher's renames interleave with the other's.
+    assert order == ["first"] * 5 + ["second"] * 8
 
     # The tree a reader sees is the second export alone.
     assert sorted(p.name for p in tmp_path.iterdir()) == [
@@ -419,14 +561,27 @@ async def test_a_publisher_that_cannot_get_the_directory_in_time_refuses_and_lea
 
 def test_one_file_is_published_without_the_directory_lock(tmp_path, monkeypatch):
     """A single rename is atomic by itself: ``export json --output`` and an
-    export-history checkpoint never open or wait for their directory."""
+    export-history checkpoint never open or wait for their directory, and one
+    file over an existing one is exactly one rename into place — no aside
+    window in which the path is missing (#2073, review on #2206)."""
     from tg_agent.utils import files
 
     def refuse(_directory):
         raise AssertionError("one file must not take the directory lock")
 
     monkeypatch.setattr(files, "_one_publisher", refuse, raising=False)
+    renames: list[Path] = []
+    real_replace = os.replace
+
+    def counting_replace(src, dst):
+        renames.append(Path(dst))
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", counting_replace)
     assert replace_files(tmp_path, [("data.json", "{}")]) == ["data.json"]
     assert (tmp_path / "data.json").read_text(encoding="utf-8") == "{}"
+    assert [p.name for p in renames] == ["data.json"]
+    renames.clear()
     assert replace_files(tmp_path, [("data.json", "[]")]) == ["data.json"]  # over itself too
     assert (tmp_path / "data.json").read_text(encoding="utf-8") == "[]"
+    assert [p.name for p in renames] == ["data.json"]  # still exactly one rename

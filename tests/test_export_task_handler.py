@@ -350,7 +350,7 @@ async def test_handle_with_media_cancelled_mid_run_downloads_no_further_and_publ
     assert row.status == CollectionTaskStatus.CANCELLED
     # the row stays as the cancel wrote it
     assert (row.messages_collected, row.note) == (task.messages_collected, task.note)
-    assert [p.name for p in tmp_path.iterdir()] == ["photos"]  # no result.json, no manifest, no page
+    assert list(tmp_path.iterdir()) == []  # not even the media folder: nothing of this export is published
 
 
 async def test_handle_with_media_cancelled_during_the_last_download_publishes_nothing(db, tmp_path, monkeypatch):
@@ -367,7 +367,107 @@ async def test_handle_with_media_cancelled_during_the_last_download_publishes_no
     assert downloaded == [1]
     assert row.status == CollectionTaskStatus.CANCELLED
     assert (row.messages_collected, row.note) == (task.messages_collected, task.note)
-    assert [p.name for p in tmp_path.iterdir()] == ["photos"]
+    assert list(tmp_path.iterdir()) == []
+
+
+# ── a cancelled export overwrites nothing in another project's export (#2196) ──
+
+
+def _same_name_media_client(downloads: list[bytes], *, on_first_download=None) -> AsyncMock:
+    """A telethon-like client (as the real download service consumes one) whose
+    every transfer is a photo called same.jpg, carrying the next bytes in
+    *downloads*. ``on_first_download`` runs once the first file is on disk —
+    where a cancel lands mid-transfer in the field."""
+    state = {"n": 0}
+
+    def message(mid: int) -> SimpleNamespace:
+        return SimpleNamespace(
+            id=mid, media=object(), photo=True, file=SimpleNamespace(size=100, mime_type="image/jpeg")
+        )
+
+    async def _iter(entity, ids):
+        yield message(ids)
+
+    async def _download(msg, *, file: str):
+        target = Path(file) / "same.jpg"
+        target.write_bytes(downloads[state["n"]])
+        state["n"] += 1
+        if state["n"] == 1 and on_first_download is not None:
+            await on_first_download()
+        return str(target)
+
+    client = AsyncMock()
+    client.iter_messages = _iter
+    client.download_media = _download
+    return client
+
+
+def _media_pool(client: AsyncMock) -> MagicMock:
+    pool = _pool_with_an_account()
+    pool.get_native_client_by_phone = AsyncMock(return_value=(client, "+15550001111"))
+    pool.release_client = AsyncMock()
+    return pool
+
+
+async def test_a_cancelled_export_preserves_another_projects_completed_export(db, tmp_path):
+    """#2196: two media exports to one directory, both photos named same.jpg.
+    Cancelling the first must leave the bytes, JSON and manifest of the second
+    exactly as that second export published them."""
+    await _seed_photos(db, 920, count=1)  # export A — the cancelled one
+    await _seed_photos(db, 921, count=1)  # export B — another project, completes
+    task_a = await _make_task(db, ExportTaskPayload(channel_id=920, with_media=True, out_dir=str(tmp_path)))
+
+    async def cancel_a() -> None:
+        await db.repos.tasks.cancel_collection_task(task_a.id)
+
+    await ExportTaskHandler(
+        _context(
+            db,
+            client_pool=_media_pool(_same_name_media_client([b"export A picture"], on_first_download=cancel_a)),
+        )
+    ).handle(task_a)
+    assert (await _export_task(db, task_a.id)).status == CollectionTaskStatus.CANCELLED
+
+    task_b = await _make_task(db, ExportTaskPayload(channel_id=921, with_media=True, out_dir=str(tmp_path)))
+    await ExportTaskHandler(
+        _context(db, client_pool=_media_pool(_same_name_media_client([b"export B picture"])))
+    ).handle(task_b)
+    assert (await _export_task(db, task_b.id)).status == CollectionTaskStatus.COMPLETED
+
+    # B's tree alone: its JSON and the attachment carrying B's bytes.
+    assert json.loads((tmp_path / "result.json").read_text(encoding="utf-8"))["id"] == 921
+    photos = list((tmp_path / "photos").iterdir())
+    assert [p.name for p in photos] == ["same.jpg"]
+    assert photos[0].read_bytes() == b"export B picture"
+    data = json.loads((tmp_path / "result.json").read_text(encoding="utf-8"))
+    assert data["messages"][0]["photo"] == "photos/same.jpg"
+
+
+async def test_the_last_committed_export_leaves_a_self_consistent_tree(db, tmp_path):
+    """#2196: two completed exports race for one directory — whatever export
+    commits last, its JSON and its media bytes land together; no media reference
+    of the published tree resolves to another export's download."""
+    await _seed_photos(db, 930, count=1)  # export B — completes first
+    await _seed_photos(db, 931, count=1)  # export A — commits after it
+
+    task_b = await _make_task(db, ExportTaskPayload(channel_id=930, with_media=True, out_dir=str(tmp_path)))
+    await ExportTaskHandler(
+        _context(db, client_pool=_media_pool(_same_name_media_client([b"export B picture"])))
+    ).handle(task_b)
+    assert (await _export_task(db, task_b.id)).status == CollectionTaskStatus.COMPLETED
+
+    task_a = await _make_task(db, ExportTaskPayload(channel_id=931, with_media=True, out_dir=str(tmp_path)))
+    await ExportTaskHandler(
+        _context(db, client_pool=_media_pool(_same_name_media_client([b"export A picture"])))
+    ).handle(task_a)
+    assert (await _export_task(db, task_a.id)).status == CollectionTaskStatus.COMPLETED
+
+    data = json.loads((tmp_path / "result.json").read_text(encoding="utf-8"))
+    assert data["id"] == 931  # the tree is the last export's
+    assert data["messages"][0]["photo"] == "photos/same.jpg"
+    photos = list((tmp_path / "photos").iterdir())
+    assert [p.name for p in photos] == ["same.jpg"]  # no "(1)" dedup variants left behind
+    assert photos[0].read_bytes() == b"export A picture"  # and that reference holds this export's bytes
 
 
 # ── a failed download leaves no cut file in the export tree (#2042) ─────────

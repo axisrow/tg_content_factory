@@ -458,8 +458,16 @@ search-query list | get | add | edit | delete | toggle | run | stats
   publish one after the other; the second waits up to 30 s for the first and
   then exits 1 naming the directory (#2092).
   A `--with-media` export whose download fails leaves no cut file behind
-  (#2042) — a worker killed mid-download leaves a `partial-*` directory
-  inside the media folder, to remove by hand. `scheduler task-cancel` on an
+  (#2042) — a worker killed mid-download leaves a hidden `.export-staging-*`
+  directory in the export's output directory holding everything downloaded
+  so far (the unfinished `partial-*` sits inside it), to remove by hand.
+  Nothing of a running export is written into the live tree: the whole tree
+  is committed there as one step, so a cancelled export leaves the output
+  directory exactly as other exports published it, and the export that
+  commits last owns the tree — its JSON and its media bytes land together
+  (#2196). A directory sitting where a file of the new export must land
+  fails the export naming the path, with the previous export intact — clear
+  the path and run again (#2197). `scheduler task-cancel` on an
   export that is running starts no further download and publishes no tree
   (#2038). A worker that stops mid-export leaves the task `running`; the next
   worker's start fails it with `Task was interrupted by the worker stopping
