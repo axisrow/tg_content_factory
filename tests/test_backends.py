@@ -2,18 +2,30 @@
 
 from __future__ import annotations
 
+import logging
 import sqlite3
+from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from telethon import TelegramClient
+from telethon.crypto import AuthKey
 from telethon.errors import FloodWaitError, TypeNotFoundError
+from telethon.sessions import StringSession
+from telethon_cli import runtime as telethon_cli_runtime
 from telethon_floodgate import HandledFloodWaitError, TelegramRateLimitGate
 
 from tests.helpers import AsyncIterMessages, FakeCliTelethonClient
 from tg_agent.models import Account
+from tg_agent.telegram import backends as backends_module
 from tg_agent.telegram.backends import (
+    BackendAcquireError,
+    BackendClientLease,
+    BackendRouter,
     NativeTelethonBackend,
+    RelayBackend,
     TelegramTransportSession,
     TelethonCliBackend,
     fetch_message_reaction_users_raw,
@@ -21,6 +33,12 @@ from tg_agent.telegram.backends import (
 from tg_agent.telegram.collector_types import unknown_tl_type_note
 from tg_agent.telegram.reactions import TelegramReactionInvalidError
 from tg_agent.telegram.schema_drift import SchemaDriftError
+from tg_shared.auth import TelegramAuth
+from tg_shared.session_materializer import SessionMaterializer
+
+# The suite stubs ``create_client`` for every test (tests/conftest.py); the
+# session contract below runs the real one, taken here before the stub lands.
+_REAL_CREATE_CLIENT = telethon_cli_runtime.create_client
 
 
 def _session(**kwargs) -> TelegramTransportSession:
@@ -157,7 +175,9 @@ async def test_fetch_message_reaction_users_raw_invokes_request():
 
     await fetch_message_reaction_users_raw(client, "chat", 42, limit=10)
 
-    request = client.invoke.await_args.args[0]
+    call = client.invoke.await_args
+    assert call is not None
+    request = call.args[0]
     assert request.peer == "chat"
     assert request.id == 42
     assert request.limit == 10
@@ -618,12 +638,23 @@ async def test_get_broadcast_stats():
 # --- flood_sleep_threshold (#495) ---
 
 
+class _FakeMaterializer(SessionMaterializer):
+    """SessionMaterializer double: passthrough paths, no filesystem work."""
+
+    def materialize(self, phone: str, session_string: str) -> str:
+        return str(self.cache_dir / "session")
+
+    def ensure_empty_env_file(self) -> str:
+        return str(self.cache_dir / ".env")
+
+
 @pytest.mark.anyio
 async def test_native_backend_disables_flood_auto_sleep():
     """NativeTelethonBackend.acquire_client must set flood_sleep_threshold=0
     so Telethon raises FloodWaitError instead of sleeping silently (#495)."""
     fake_client = SimpleNamespace(flood_sleep_threshold=60)
-    auth = SimpleNamespace(create_client_from_session=AsyncMock(return_value=fake_client))
+    auth = MagicMock()
+    auth.create_client_from_session = AsyncMock(return_value=fake_client)
     backend = NativeTelethonBackend(auth)
 
     lease = await backend.acquire_client(
@@ -644,12 +675,7 @@ async def test_telethon_cli_backend_disables_flood_auto_sleep(monkeypatch, tmp_p
         lambda namespace: fake_client,
     )
 
-    materializer = SimpleNamespace(
-        materialize=lambda phone, session_string: str(tmp_path / "session"),
-        ensure_empty_env_file=lambda: str(tmp_path / ".env"),
-    )
-    auth = SimpleNamespace(api_id=1, api_hash="hash", proxy=None)
-    backend = TelethonCliBackend(auth, materializer, transport="hybrid")
+    backend = TelethonCliBackend(TelegramAuth(1, "hash"), _FakeMaterializer(tmp_path))
 
     lease = await backend.acquire_client(
         Account(phone="+70001112233", session_string="session-xyz")
@@ -670,13 +696,8 @@ async def test_telethon_cli_backend_applies_proxy_before_connect(monkeypatch, tm
         lambda namespace: fake_client,
     )
 
-    materializer = SimpleNamespace(
-        materialize=lambda phone, session_string: str(tmp_path / "session"),
-        ensure_empty_env_file=lambda: str(tmp_path / ".env"),
-    )
     proxy = {"proxy_type": "socks5", "addr": "h", "port": 1080, "rdns": True}
-    auth = SimpleNamespace(api_id=1, api_hash="hash", proxy=proxy)
-    backend = TelethonCliBackend(auth, materializer, transport="hybrid")
+    backend = TelethonCliBackend(TelegramAuth(1, "hash", proxy), _FakeMaterializer(tmp_path))
 
     lease = await backend.acquire_client(
         Account(phone="+70001112233", session_string="session-xyz")
@@ -695,12 +716,7 @@ async def test_telethon_cli_backend_disconnects_partial_client_on_acquire_error(
         lambda namespace: fake_client,
     )
 
-    materializer = SimpleNamespace(
-        materialize=lambda phone, session_string: str(tmp_path / "session"),
-        ensure_empty_env_file=lambda: str(tmp_path / ".env"),
-    )
-    auth = SimpleNamespace(api_id=1, api_hash="hash", proxy=None)
-    backend = TelethonCliBackend(auth, materializer, transport="hybrid")
+    backend = TelethonCliBackend(TelegramAuth(1, "hash"), _FakeMaterializer(tmp_path))
 
     with pytest.raises(sqlite3.OperationalError, match="database is locked"):
         await backend.acquire_client(
@@ -846,3 +862,331 @@ async def test_transport_session_leaves_entity_not_found_errors_untouched():
 
     assert "input entity" in str(exc_info.value)
     assert not isinstance(exc_info.value, SchemaDriftError)
+
+
+# --- backend selection and the telethon-cli wiring (#1681) ---
+#
+# Direct mode prefers TelethonCliBackend, the native backend stays the supported
+# fallback, and a session-owner relay, when present, takes every request. All of
+# it offline: transport doubles at the create_client seam, and — for the session
+# contract — the real telethon-cli and Telethon with the connect step stubbed.
+
+PHONE_1681 = "+15550000001"
+SESSION_1681 = "session-1681"
+
+
+def _account_1681() -> Account:
+    return Account(phone=PHONE_1681, session_string=SESSION_1681, is_active=True)
+
+
+class _RecordingBackend:
+    """Backend behaviour double: records its calls, answers a lease or raises ``error``."""
+
+    name: str
+    error: Exception | None
+    calls: list[tuple[Account, bool]]
+    released: list[BackendClientLease]
+
+    def __init__(self, error: Exception | None = None) -> None:
+        self.error = error
+        self.calls = []
+        self.released = []
+
+    async def acquire_client(self, account: Account, *, ephemeral: bool = False):
+        self.calls.append((account, ephemeral))
+        if self.error is not None:
+            raise self.error
+        return BackendClientLease(
+            phone=account.phone,
+            session=TelegramTransportSession(SimpleNamespace()),
+            backend_name=self.name,
+        )
+
+    async def release(self, lease: BackendClientLease) -> None:
+        self.released.append(lease)
+
+
+class _RecordingPrimary(_RecordingBackend, TelethonCliBackend):
+    name = "telethon_cli"
+
+
+class _RecordingNative(_RecordingBackend, NativeTelethonBackend):
+    name = "native"
+
+
+def _calls(backend: _RecordingBackend) -> list[tuple[str, bool]]:
+    return [(account.phone, ephemeral) for account, ephemeral in backend.calls]
+
+
+@pytest.fixture
+def session_lock_calls(monkeypatch) -> list[str]:
+    """The cross-process session lock (#1548) as a recording no-op."""
+    calls: list[str] = []
+
+    async def _record(session_string: str, *, phone: str) -> None:
+        calls.append(session_string)
+
+    monkeypatch.setattr(backends_module, "acquire_session_lock", _record)
+    return calls
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("mode", "force_native", "backend_name", "ephemeral"),
+    [
+        ("auto", False, "telethon_cli", False),  # auto prefers the telethon-cli backend
+        ("telethon_cli", False, "telethon_cli", False),
+        ("auto", True, "native", True),  # force_native: a short-lived native client
+        ("native", False, "native", False),  # backend_mode: native
+        ("native", True, "native", True),
+    ],
+)
+async def test_router_selects_the_backend_the_mode_asks_for(
+    mode, force_native, backend_name, ephemeral, session_lock_calls
+):
+    """Primary selection and the native escapes in one table: exactly one backend
+    runs, the session lock is taken once per direct acquire, and the release
+    returns to the backend that built the lease."""
+    primary = _RecordingPrimary()
+    native = _RecordingNative()
+    router = BackendRouter(mode=mode, primary=primary, native=native)
+
+    lease = await router.acquire_client(_account_1681(), force_native=force_native)
+    await router.release(lease)
+
+    chosen, other = (primary, native) if backend_name == primary.name else (native, primary)
+    assert lease.backend_name == backend_name
+    assert (_calls(chosen), chosen.released) == ([(PHONE_1681, ephemeral)], [lease])
+    assert (other.calls, other.released) == ([], [])
+    assert session_lock_calls == [SESSION_1681]
+
+
+@pytest.mark.anyio
+async def test_auto_mode_falls_back_to_a_pooled_native_client(session_lock_calls, caplog):
+    """The supported native fallback: an ordinary failure of the primary hands the
+    account to the native backend as a pooled client — the per-phone watchdog
+    logger, unlike a force_native one — under the session lock already taken."""
+    primary = _RecordingPrimary(error=BackendAcquireError("telethon-cli unavailable"))
+    native = _RecordingNative()
+    router = BackendRouter(mode="auto", primary=primary, native=native)
+
+    with caplog.at_level(logging.WARNING, logger="tg_agent.telegram.backends"):
+        lease = await router.acquire_client(_account_1681())
+
+    assert lease.backend_name == "native"
+    assert _calls(native) == [(PHONE_1681, False)]
+    assert "falling back to native: telethon-cli unavailable" in caplog.text
+    assert session_lock_calls == [SESSION_1681]
+
+
+@pytest.mark.anyio
+async def test_telethon_cli_mode_reports_a_primary_failure_without_fallback(session_lock_calls):
+    """``backend_mode: telethon_cli`` is an explicit choice: no silent fallback."""
+    primary = _RecordingPrimary(error=BackendAcquireError("telethon-cli unavailable"))
+    native = _RecordingNative()
+    router = BackendRouter(mode="telethon_cli", primary=primary, native=native)
+
+    with pytest.raises(BackendAcquireError, match="telethon-cli unavailable"):
+        await router.acquire_client(_account_1681())
+
+    assert (native.calls, session_lock_calls) == ([], [SESSION_1681])
+
+
+class _RelayConnection:
+    """The session owner's connection as RelayBackend sees it: no network, one call."""
+
+    is_open = True
+
+    def __init__(self) -> None:
+        self.phones = {PHONE_1681}
+        self.calls: list[tuple[str, dict]] = []
+
+    async def refresh_phones(self) -> list[str]:
+        return [PHONE_1681]
+
+    async def call(self, op: str, **fields):
+        self.calls.append((op, fields))
+        return []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["auto", "telethon_cli", "native"])
+@pytest.mark.parametrize("force_native", [False, True])
+async def test_relay_takes_every_request_when_present(mode, force_native, session_lock_calls):
+    """A relayed pool never touches the auth key (#1868): whatever the mode and
+    force_native say, the session owner's connection serves the account. No
+    session lock, no direct backend runs, and the release closes the relayed
+    client through the relay backend alone."""
+    primary, native = _RecordingPrimary(), _RecordingNative()
+    connection = _RelayConnection()
+    router = BackendRouter(
+        mode=mode,
+        primary=primary,
+        native=native,
+        relay=RelayBackend(connection, api_id=1, api_hash="hash"),
+    )
+
+    lease = await router.acquire_client(_account_1681(), force_native=force_native)
+    raw = lease.session.raw_client
+
+    assert lease.backend_name == "relay"
+    assert raw.is_connected() and raw.flood_sleep_threshold == 0
+    assert connection.calls == [("entities", {"phone": PHONE_1681})]
+
+    await router.release(lease)
+
+    assert not raw.is_connected()
+    assert (primary.calls, native.calls, session_lock_calls) == ([], [], [])
+
+
+def _synthetic_session_string() -> str:
+    """A structurally valid StringSession: a made-up key and a documentation address."""
+    session = StringSession()
+    session.set_dc(2, "203.0.113.1", 443)
+    session.auth_key = AuthKey(b"\x01" * 256)
+    return session.save()
+
+
+async def _acquire_real_client(monkeypatch, tmp_path, *, base_logger=None):
+    """``TelethonCliBackend.acquire_client`` on the real telethon-cli
+    ``create_client`` and the real ``SessionMaterializer``, the connect step
+    stubbed out: the real stack, no network. Call from a test marked
+    ``real_materializer``. Returns the lease and the namespace telethon-cli got."""
+    for name in (
+        "TG_API_ID",
+        "TG_API_HASH",
+        "TG_SESSION",
+        "TG_PASSWORD",
+        "TG_PROXY",
+        "TELETHON_API_ID",
+        "TELETHON_API_HASH",
+        "TELETHON_SESSION",
+        "TELETHON_PASSWORD",
+        "TELETHON_PROXY",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))  # no user-level telethon-cli config
+    namespaces: list[SimpleNamespace] = []
+
+    def _create_client(namespace):
+        namespaces.append(namespace)
+        return _REAL_CREATE_CLIENT(namespace)
+
+    monkeypatch.setattr(telethon_cli_runtime, "create_client", _create_client)
+    monkeypatch.setattr(backends_module, "connect_with_auth_key_retry", AsyncMock())
+    monkeypatch.setattr(TelegramClient, "is_user_authorized", AsyncMock(return_value=True))
+    backend = TelethonCliBackend(
+        TelegramAuth(12345, "test_hash"),
+        SessionMaterializer(tmp_path / "sessions"),
+        client_logger_provider=None if base_logger is None else (lambda phone: base_logger),
+    )
+
+    lease = await backend.acquire_client(
+        Account(phone=PHONE_1681, session_string=_synthetic_session_string())
+    )
+    return lease, namespaces[0]
+
+
+@pytest.mark.anyio
+@pytest.mark.real_materializer
+async def test_cli_backend_opens_the_materialized_db_session(monkeypatch, tmp_path):
+    """The session source stays the project DB: the account's session string is
+    materialized into the session cache, and the client telethon-cli builds opens
+    exactly that file with that key. telethon-cli's own login store takes no
+    part — no 2FA password, an empty env file instead of the project ``.env``."""
+    lease, namespace = await _acquire_real_client(monkeypatch, tmp_path)
+    session = lease.session.raw_client.session
+    assert isinstance(lease.session.raw_client, TelegramClient) and session is not None
+    try:
+        cache = tmp_path / "sessions"
+        assert (namespace.api_id, namespace.api_hash) == (12345, "test_hash")
+        assert namespace.session == str(cache / "15550000001")
+        assert namespace.password is None
+        assert namespace.env_file == str(cache / ".telethon-cli.env")
+
+        assert Path(session.filename) == cache / "15550000001.session"
+        assert session.auth_key.key == b"\x01" * 256
+        assert (session.dc_id, session.server_address, session.port) == (2, "203.0.113.1", 443)
+    finally:
+        await lease.session.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.real_materializer
+async def test_cli_client_keeps_telethon_default_reconnect_budget(monkeypatch, tmp_path):
+    """What the #1681 audit found, against the installed Telethon. The native
+    path builds its clients with ``connection_retries=None, retry_delay=2``; the
+    CLI path cannot: ``create_client()`` forwards no TelegramClient kwargs, and
+    MTProtoSender captures both in its own ``__init__`` — Telethon's default
+    stays (5 attempts 1 s apart). Flip this test once telethon-cli forwards the
+    kwargs and the backend passes them. The watchdog logger is bound all the
+    same: the sender reads its logger on every line."""
+    base = logging.getLogger("telethon.tgcf.test1681")
+    lease, _namespace = await _acquire_real_client(monkeypatch, tmp_path, base_logger=base)
+    client = lease.session.raw_client
+    # Telethon annotates connection_retries as int, though None (unlimited) is documented.
+    native = TelegramClient(
+        StringSession(), 1, "x", connection_retries=None, retry_delay=2  # type: ignore[arg-type]
+    )
+    try:
+        assert (client._sender._retries, client._sender._delay) == (5, 1)
+        assert (native._sender._retries, native._sender._delay) == (None, 2)
+        assert client._sender._log.name == f"{base.name}.network.mtprotosender"
+    finally:
+        await lease.session.close()
+
+
+class _PrivateWriteSpy:
+    """A client double recording every private (underscored) attribute write
+    made on it: the private surface a backend leaves on a client."""
+
+    private_writes: list[str]
+    flood_sleep_threshold: int  # the public knob, set through __init__
+    _log: logging.Logger  # what bind_telethon_base_logger leaves behind
+
+    def __init__(self, **public: Any) -> None:
+        object.__setattr__(self, "private_writes", [])
+        for name, value in public.items():
+            setattr(self, name, value)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name.startswith("_"):
+            self.private_writes.append(name)
+        object.__setattr__(self, name, value)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("watchdog_logger", [False, True])
+async def test_cli_backend_leaves_only_the_watchdog_logger_on_a_client(
+    monkeypatch, tmp_path, watchdog_logger
+):
+    """#1681 wants no private Telethon write on clients built through
+    telethon-cli. One remains and is pinned here: ``create_client()`` exposes no
+    ``base_logger=``, so the MTProto watchdog (#556) needs
+    ``bind_telethon_base_logger`` — the client's loggers mapping and the
+    sender's logger. Everything else is public API; a new private write fails
+    here. The pool's RPC guard keeps its own marker on the client and is not in
+    this picture."""
+    client = _PrivateWriteSpy(
+        flood_sleep_threshold=60,
+        connect=AsyncMock(),
+        is_user_authorized=AsyncMock(return_value=True),
+    )
+    sender = _PrivateWriteSpy()
+    object.__setattr__(client, "_sender", sender)  # what Telethon's __init__ leaves behind
+    monkeypatch.setattr(telethon_cli_runtime, "create_client", lambda namespace: client)
+    base = logging.getLogger("telethon.tgcf.test1681")
+    backend = TelethonCliBackend(
+        TelegramAuth(1, "hash"),
+        _FakeMaterializer(tmp_path),
+        client_logger_provider=(lambda phone: base) if watchdog_logger else None,
+    )
+
+    lease = await backend.acquire_client(_account_1681())
+
+    assert lease.backend_name == "telethon_cli"
+    assert client.flood_sleep_threshold == 0
+    expected = ["_log"] if watchdog_logger else []
+    assert (client.private_writes, sender.private_writes) == (expected, expected)
+    if watchdog_logger:
+        assert sender._log.name == f"{base.name}.network.mtprotosender"
