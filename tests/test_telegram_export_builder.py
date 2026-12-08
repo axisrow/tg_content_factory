@@ -609,8 +609,9 @@ from tg_agent.models import Channel, Message
 from tg_agent.services.telegram_export_builder import MediaArtifact, TelegramExportBuilder
 
 out, staging, stop_after, title = Path(sys.argv[1]), Path(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
+date = datetime(2026, 6, 12, 15, 4, 5, tzinfo=timezone.utc)
 channel = Channel(channel_id=100, title=title, username="testchan", channel_type="channel")
-message = Message(channel_id=100, message_id=1, date=datetime(2026, 6, 12, 15, 4, 5, tzinfo=timezone.utc), text="message 1")
+message = Message(channel_id=100, message_id=1, date=date, text="message 1")
 replace, landed = os.replace, 0
 
 
@@ -620,7 +621,8 @@ def stop_after_a_landing(source, target):
     target = Path(target)
     if not target.is_relative_to(out) or target.name.endswith(".old"):
         return
-    if not target.relative_to(out).parts[0].startswith(".export-staging-"):  # not a page rendered into a staging directory
+    staged = target.relative_to(out).parts[0].startswith(".export-staging-")  # a page rendered into a staging directory
+    if not staged:
         landed += 1
         if landed == stop_after:
             os.kill(os.getpid(), signal.SIGKILL)
@@ -674,9 +676,9 @@ def _export_in_another_process(out: Path, name: str, *, stop_after: int) -> subp
     what the interpreter needs: no credential, no data directory of a daemon.
     """
     pytest.importorskip("fcntl")  # SIGKILL and the directory lock are POSIX's
+    staging = _staged(out, name, {_PHOTO: b"Replacement photo"})
     return subprocess.run(
-        [sys.executable, "-c", _EXPORT_IN_ANOTHER_PROCESS, str(out), str(_staged(out, name, {_PHOTO: b"Replacement photo"})),
-         str(stop_after), "Replacement"],
+        [sys.executable, "-c", _EXPORT_IN_ANOTHER_PROCESS, str(out), str(staging), str(stop_after), "Replacement"],
         cwd=_REPO_ROOT,
         env={
             **{key: os.environ[key] for key in ("PATH", "HOME", "TMPDIR") if key in os.environ},
@@ -748,55 +750,99 @@ def test_an_uninterrupted_replacement_publishes_the_whole_export(tmp_path):
 
 
 class _Died(BaseException):
-    """A publisher's process dying between two renames: nothing above it runs, nothing is put back."""
+    """A publisher's process dying between two steps of its commit: nothing above it runs, nothing is put back."""
 
 
-def _commit_interrupted(out: Path) -> tuple[dict[str, bytes], Path]:
-    """Leave in *out* what a publisher holds that died after the first file of
-    its set landed: a page, JSON, a manifest and a photo over an export of the first three."""
-    replacement = {
-        MANIFEST_JSON_NAME: b"new manifest",
-        "messages.html": b"new page",
-        _PHOTO: b"new photo",
-        RESULT_JSON_NAME: b"new json",
-    }
-    replace_files(out, [(MANIFEST_JSON_NAME, "old manifest"), ("messages.html", "old page"), (RESULT_JSON_NAME, "old json")])
-    staging = _staged(out, "killed", replacement)
-    real_replace = os.replace
+# What the dead publisher was moving in: a page, JSON, a manifest and a photo
+# over an export of the first three — the photo needs a directory of its own.
+_REPLACEMENT = {
+    MANIFEST_JSON_NAME: b"new manifest",
+    "messages.html": b"new page",
+    _PHOTO: b"new photo",
+    RESULT_JSON_NAME: b"new json",
+}
+
+
+def _commit_interrupted(out: Path, dies_after: str = "landing") -> Path:
+    """Leave in *out* what a publisher holds that died right after the first
+    step of its commit's it ever made — ``backup``: an old file moved aside,
+    ``landing``: a file of its own in place, ``cleanup``: a backup removed.
+    Its set is ``_REPLACEMENT``; the staging directory is returned."""
+    old = [(MANIFEST_JSON_NAME, "old manifest"), ("messages.html", "old page"), (RESULT_JSON_NAME, "old json")]
+    replace_files(out, old)
+    staging = _staged(out, "killed", _REPLACEMENT)
+    real_replace, real_unlink = os.replace, Path.unlink
 
     def dying_replace(source, target):
         real_replace(source, target)
-        if Path(target) == out / MANIFEST_JSON_NAME:  # the set's first file is in place — and no more runs
+        target = Path(target)
+        first_backup = dies_after == "backup" and target.name.endswith(".old")
+        first_landing = dies_after == "landing" and target == out / MANIFEST_JSON_NAME
+        if first_backup or first_landing:
+            raise _Died
+
+    def dying_unlink(self, *args, **kwargs):
+        real_unlink(self, *args, **kwargs)
+        if dies_after == "cleanup" and self.name.endswith(".old"):
             raise _Died
 
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(os, "replace", dying_replace)
+        patch.setattr(Path, "unlink", dying_unlink)
         with pytest.raises(_Died):
             publish_tree(staging, out, stale=is_export_file)
-    return replacement, staging
+    return staging
 
 
-def test_the_next_publisher_into_the_directory_finishes_the_set_a_dead_one_left(tmp_path):
+def _in_place(out: Path) -> list[str]:
+    """The names under which the replacement's own files stand."""
+    return [
+        name
+        for name, content in _REPLACEMENT.items()
+        if (out / name).is_file() and (out / name).read_bytes() == content
+    ]
+
+
+@pytest.mark.parametrize(
+    ("dies_after", "in_place"),
+    [("backup", []), ("landing", [MANIFEST_JSON_NAME]), ("cleanup", list(_REPLACEMENT))],
+    ids=["backup", "landing", "cleanup"],
+)
+def test_the_next_publisher_into_the_directory_finishes_the_set_a_dead_one_left(tmp_path, dies_after, in_place):
     """#2212 at the commit itself, seen on its own: the next publisher into
     the directory writes two names of its own, so what became of the
-    interrupted set is not covered by it. The set the dead publisher had not
-    finished is in — the page, the JSON and the photo in a directory that did
-    not exist — the backups of the export it replaced are gone, the journal
-    with them, and nothing is left in the staging directory."""
-    replacement, staging = _commit_interrupted(tmp_path)
-    assert [name for name in replacement if (tmp_path / name).is_file()] == [MANIFEST_JSON_NAME]
+    interrupted set is not covered by it. Whatever step the dead publisher
+    stopped at, its set is in whole — the photo in a directory that did not
+    exist — the backups of the export it replaced are gone, the journal with
+    them, and nothing is left in the staging directory."""
+    staging = _commit_interrupted(tmp_path, dies_after)
+    assert _in_place(tmp_path) == in_place  # where the death caught the commit
 
     assert replace_files(tmp_path, [("notes.txt", "a"), ("more.txt", "b")]) == ["notes.txt", "more.txt"]
 
-    assert _published(tmp_path) == {**replacement, "notes.txt": b"a", "more.txt": b"b"}
+    assert _published(tmp_path) == {**_REPLACEMENT, "notes.txt": b"a", "more.txt": b"b"}
     assert not any(path.is_file() for path in staging.rglob("*"))
+
+
+def test_a_commit_the_guard_refuses_still_finishes_what_a_dead_one_left(tmp_path):
+    """The next publisher into the directory is refused — a directory sits
+    where one of its files must land (#2197). The interrupted set is finished
+    before that guard, so what the refusal leaves behind is one whole set."""
+    _commit_interrupted(tmp_path)
+    (tmp_path / "messages2.html").mkdir()
+
+    with pytest.raises(OSError, match="messages2.html"):
+        replace_files(tmp_path, [("messages2.html", "a page"), ("notes.txt", "a")])
+
+    assert _published(tmp_path) == _REPLACEMENT
+    assert (tmp_path / "messages2.html").is_dir()
 
 
 def test_a_set_whose_staged_copy_is_gone_is_refused_and_the_backups_stay(tmp_path):
     """A staged file removed by hand before the next publisher came: the set
     can be finished no more, and its backups are the previous export's last
     copies. The commit is refused naming the file and nothing moves."""
-    _replacement, staging = _commit_interrupted(tmp_path)
+    staging = _commit_interrupted(tmp_path)
     (staging / RESULT_JSON_NAME).unlink()
     before = _published(tmp_path)
 
@@ -804,6 +850,30 @@ def test_a_set_whose_staged_copy_is_gone_is_refused_and_the_backups_stay(tmp_pat
         replace_files(tmp_path, [("notes.txt", "a"), ("more.txt", "b")])
 
     assert _published(tmp_path) == before
+
+
+def test_a_set_interrupted_under_relative_names_is_finished_from_another_directory(tmp_path, monkeypatch):
+    """The journal holds absolute names: the dead publisher named its
+    directory relative to where it ran, and the next one runs from elsewhere."""
+    work, elsewhere = tmp_path / "work", tmp_path / "elsewhere"
+    work.mkdir()
+    elsewhere.mkdir()
+    monkeypatch.chdir(work)
+    _commit_interrupted(Path("."))
+    monkeypatch.chdir(elsewhere)
+
+    replace_files(work, [("notes.txt", "a"), ("more.txt", "b")])
+
+    assert _published(work) == {**_REPLACEMENT, "notes.txt": b"a", "more.txt": b"b"}
+
+
+def test_a_journal_the_disk_refuses_leaves_the_directory_as_it_was(tmp_path):
+    """The journal is the commit's first write: refused, the commit has not
+    begun — no file of the set, no temporary, no half journal."""
+    with disk_full(tmp_path, ".publish-*"), pytest.raises(OSError, match="File too large"):
+        replace_files(tmp_path, [("notes.txt", "a"), ("more.txt", "b")])
+
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_a_journal_its_publisher_never_wrote_whole_is_removed(tmp_path):
@@ -817,4 +887,5 @@ def test_a_journal_its_publisher_never_wrote_whole_is_removed(tmp_path):
 
     replace_files(tmp_path, [("notes.txt", "a"), ("more.txt", "b")])
 
-    assert _published(tmp_path) == {name: text.encode() for name, text in old.items()} | {"notes.txt": b"a", "more.txt": b"b"}
+    published = {name: text.encode() for name, text in old.items()}
+    assert _published(tmp_path) == published | {"notes.txt": b"a", "more.txt": b"b"}

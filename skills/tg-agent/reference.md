@@ -484,6 +484,16 @@ search-query list | get | add | edit | delete | toggle | run | stats
   (#2042) — a worker killed mid-download leaves a hidden `.export-staging-*`
   directory in the export's output directory holding everything downloaded
   so far (the unfinished `partial-*` sits inside it), to remove by hand.
+  A process killed while it commits the tree is finished by the next export
+  into that directory: the files it had not moved in yet go in from its
+  staging directory and the `*.old` backups of the export it replaced are
+  removed, so the directory again holds one whole export — also when that
+  recovery is killed in turn; until then a part of each export may be
+  visible. A hidden `.publish-*.journal` marks a commit that was
+  interrupted: remove a killed run's `.export-staging-*` only after an export
+  into the directory has run. Staging removed first, the next export is
+  refused naming a file it cannot finish and leaves the backups and the
+  journal in place — delete that journal to publish over the tree anyway.
   Nothing of a running export is written into the live tree: the whole tree
   is committed there as one step, so a cancelled export leaves the output
   directory exactly as other exports published it, and the export that
