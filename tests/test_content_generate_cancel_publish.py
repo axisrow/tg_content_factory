@@ -17,6 +17,8 @@ import asyncio
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
+
 from tests.test_publish_service import PHONE, FakeClientPool
 from tg_agent.models import (
     CollectionTaskStatus,
@@ -126,13 +128,13 @@ class _CountingPool(FakeClientPool):
         return types.InputPeerUser(dialog_id, 1)
 
 
-def _context(db, pool) -> TaskHandlerContext:
+def _context(db, pool, tasks=None) -> TaskHandlerContext:
     from tg_agent.database.bundles import PipelineBundle
 
     return TaskHandlerContext(
         collector=MagicMock(),
         channel_bundle=MagicMock(),
-        tasks=db.repos.tasks,
+        tasks=tasks if tasks is not None else db.repos.tasks,
         stop_event=asyncio.Event(),
         search_engine=MagicMock(),
         pipeline_bundle=PipelineBundle.from_database(db),
@@ -199,10 +201,11 @@ async def _setup_pipeline_run_task(
 
 
 async def _run_generate_handler(
-    db, pool, task_id, gen_double, *, module: str = "content"
+    db, pool, task_id, gen_double, *, module: str = "content", tasks=None
 ) -> None:
     """Drive the CONTENT_GENERATE handler, or the PIPELINE_RUN one
-    (``module="pipeline"``), with the generation service swapped for a double."""
+    (``module="pipeline"``), with the generation service swapped for a double
+    and, when given, ``tasks`` standing in for the repository it talks to."""
     task = await db.repos.tasks.get_collection_task(task_id)
     assert task is not None
     handler_cls = PipelineTaskHandler if module == "pipeline" else ContentTaskHandler
@@ -210,18 +213,20 @@ async def _run_generate_handler(
         f"tg_agent.services.task_handlers.{module}.build_content_generation_service",
         AsyncMock(return_value=gen_double),
     ):
-        await asyncio.wait_for(handler_cls(_context(db, pool)).handle(task), HANDLER_TIMEOUT_SEC)
+        await asyncio.wait_for(
+            handler_cls(_context(db, pool, tasks)).handle(task), HANDLER_TIMEOUT_SEC
+        )
 
 
 async def _run_held_generation(
-    db, pool, task_id, gen: _GatedGenerationService, *, cancel: bool, module: str
+    db, pool, task_id, gen: _GatedGenerationService, *, cancel: bool, module: str, tasks=None
 ) -> None:
     """Drive a handler with the generation held; cancel the task mid-hold when
     asked, then release the generation and wait for the handler to end."""
     handler_done = asyncio.Event()
 
     async def _drive() -> None:
-        await _run_generate_handler(db, pool, task_id, gen, module=module)
+        await _run_generate_handler(db, pool, task_id, gen, module=module, tasks=tasks)
         handler_done.set()
 
     driver = asyncio.create_task(_drive())
@@ -530,3 +535,112 @@ async def test_cancelled_pipeline_run_leaves_a_moderated_draft_to_the_moderator(
     assert run.status == "completed"
     assert run.moderation_status == "pending"
     assert run.moderation_origin == "auto"
+
+
+class _CancelBeforeCompletionWrite:
+    """The real tasks repository, with the cancellation landing right before
+    the handler's COMPLETED write — after the gate has read the row."""
+
+    def __init__(self, repo) -> None:
+        self._repo = repo
+
+    def __getattr__(self, name):
+        return getattr(self._repo, name)
+
+    async def update_collection_task(self, task_id, status, *args, **kwargs):
+        if status == CollectionTaskStatus.COMPLETED:
+            assert await self._repo.cancel_collection_task(task_id) is True
+        return await self._repo.update_collection_task(task_id, status, *args, **kwargs)
+
+
+@pytest.mark.parametrize(
+    "publish_mode",
+    [PipelinePublishMode.AUTO, PipelinePublishMode.MODERATED],
+    ids=["auto", "moderated"],
+)
+async def test_pipeline_run_cancelled_before_its_completion_write_stays_unpublished(
+    db, publish_mode
+):
+    """A cancellation that lands just before the handler's COMPLETED write, past
+    the gate: the #633 guard refuses that write (rowcount 0), and the handler
+    consults the gate again on the refusal. The batch delivers nothing of the
+    task — an AUTO draft is withdrawn, a MODERATED one is left to the moderator."""
+    pool = _CountingPool()
+    gen = _GatedGenerationService(db, asyncio.Event(), publish_mode=publish_mode.value)
+    pipeline_id, task_id = await _setup_pipeline_run_task(db, publish_mode)
+    gen.release.set()
+
+    await _run_generate_handler(
+        db,
+        pool,
+        task_id,
+        gen,
+        module="pipeline",
+        tasks=_CancelBeforeCompletionWrite(db.repos.tasks),
+    )
+
+    await _run_publish_batch(db, pool, pipeline_id)
+    assert pool.sent_texts == []
+
+    assert gen.run_id is not None
+    run = await db.repos.generation_runs.get(gen.run_id)
+    assert run is not None
+    assert run.status == "completed"
+    assert run.published_at is None
+    expected = (
+        ("rejected", "human")
+        if publish_mode == PipelinePublishMode.AUTO
+        else ("pending", "auto")
+    )
+    assert (run.moderation_status, run.moderation_origin) == expected
+
+    task_row = await db.repos.tasks.get_collection_task(task_id)
+    assert task_row is not None
+    assert task_row.status == CollectionTaskStatus.CANCELLED
+
+
+class _RefusingCompletionWrite:
+    """The real tasks repository, whose COMPLETED write raises — a busy
+    database at the moment the handler finishes."""
+
+    def __init__(self, repo) -> None:
+        self._repo = repo
+
+    def __getattr__(self, name):
+        return getattr(self._repo, name)
+
+    async def update_collection_task(self, task_id, status, *args, **kwargs):
+        if status == CollectionTaskStatus.COMPLETED:
+            raise RuntimeError("database is locked")
+        return await self._repo.update_collection_task(task_id, status, *args, **kwargs)
+
+
+async def test_pipeline_run_cancelled_during_generation_is_withdrawn_when_the_completion_write_fails(
+    db,
+):
+    """Why the gate also runs before the COMPLETED write: a task cancelled while
+    its generation ran has its AUTO draft withdrawn before that write is tried.
+    The refusal path alone would need the write's answer — here the write
+    raises, and the draft is already withdrawn, not left to the failure path."""
+    pool = _CountingPool()
+    gen = _GatedGenerationService(db, asyncio.Event())
+    pipeline_id, task_id = await _setup_pipeline_run_task(db)
+
+    await _run_held_generation(
+        db,
+        pool,
+        task_id,
+        gen,
+        cancel=True,
+        module="pipeline",
+        tasks=_RefusingCompletionWrite(db.repos.tasks),
+    )
+
+    assert gen.run_id is not None
+    run = await db.repos.generation_runs.get(gen.run_id)
+    assert run is not None
+    assert run.status == "completed"
+    assert (run.moderation_status, run.moderation_origin) == ("rejected", "human")
+
+    await _run_publish_batch(db, pool, pipeline_id)
+    assert pool.sent_texts == []
