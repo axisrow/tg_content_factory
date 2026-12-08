@@ -1945,10 +1945,10 @@ class TelethonCliBackend(TelegramBackend):
             client = telethon_cli_runtime.create_client(namespace)
             # The pool's reconnect policy (the native path's connection_retries=None,
             # retry_delay=2) does not reach this client: create_client() forwards no
-            # TelegramClient kwargs, and MTProtoSender captures both in its own
-            # __init__ — a write to the client after the constructor changes nothing.
-            # Telethon's default stays (5 attempts 1 s apart) until telethon-cli
-            # exposes the kwargs (#1681).
+            # TelegramClient kwargs but the proxy its own config carries, and
+            # MTProtoSender captures both in its own __init__ — a write to the client
+            # after the constructor changes nothing. Telethon's default stays (5
+            # attempts 1 s apart) until telethon-cli exposes the kwargs (#1681).
             client.flood_sleep_threshold = 0
             if self.client_preparer is not None:
                 self.client_preparer(client, account)
