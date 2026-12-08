@@ -23,6 +23,7 @@ from tests.helpers import AsyncIterMessages, make_mock_message, make_mock_pool
 from tg_agent.config import SchedulerConfig
 from tg_agent.database import Database
 from tg_agent.database.bundles import NotificationBundle
+from tg_agent.database.repositories.notified_messages import NotifiedMessagesRepository
 from tg_agent.models import Channel, NotificationBot, SearchQuery
 from tg_agent.telegram.collector import Collector
 from tg_agent.telegram.notifier import Notifier
@@ -144,6 +145,136 @@ async def test_a_quiet_pass_retries_the_refused_notification(tmp_path):
         # the alert already on record is not repeated.
         assert bot_api.texts == [_text_for(11), _text_for(12), _text_for(12)]
         # The Bot API fast path served every send: no Telegram client was ever used.
+        target_service.use_client.assert_not_called()
+    finally:
+        await db.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("first_send", ["bot-refused", "delivered"])
+async def test_the_first_alert_survives_a_quiet_restart(tmp_path, first_send):
+    """#2192: a fresh channel's first refused alert is retried by the quiet pass.
+
+    The initial archive pass leaves the ledger empty (#2130: archive never
+    notifies), and the quiet-pass rescan used to be gated on a prior ledger
+    row for the channel — so the first definitely refused delivery had nothing
+    to unlock it and waited for an unrelated post until it aged out. A channel
+    whose initial collection wrote its archive boundary is safe to rescan: the
+    boundary keeps the archive silent (#2159), and every match above it was
+    collected under ledger-aware code. The `delivered` control (the lost-reply
+    shape is covered in test_notifier_delivery_paths) must never repeat.
+    """
+    db = Database(str(tmp_path / "fresh.db"))
+    await db.initialize()
+    bot_api = _FakeBotApi()
+    bot_api.access_down = first_send == "bot-refused"
+    try:
+        await db.add_channel(Channel(channel_id=_CHANNEL_ID, title="Fresh"))
+        await db.repos.search_queries.add(SearchQuery(query=_RULE, notify_on_collect=True, interval_minutes=60))
+        # Historical posts: the initial collection's archive, read silently.
+        history = [
+            make_mock_message(i, text=f"{_RULE} {i}", date=_ARCHIVE_DATE) for i in range(1, 11)
+        ]
+        collector, target_service = _collector(db, history)
+
+        # The initial archive pass: the boundary is written, the matching
+        # historical post is stored, nothing is sent, the ledger stays empty.
+        with patch("tg_agent.telegram.notifier._send_via_bot_api", bot_api):
+            assert await collector.collect_single_channel(await _stored(db), force=True) == 10
+        assert bot_api.texts == []
+        assert await _ledger(db) == []
+
+        # The first fresh matching post; the send answers per the case.
+        # bot_api.texts records every attempt, refused ones included.
+        history.append(make_mock_message(11, text=f"{_RULE} 11", date=datetime.now(timezone.utc)))
+        with patch("tg_agent.telegram.notifier._send_via_bot_api", bot_api):
+            assert await collector.collect_single_channel(await _stored(db), force=True) == 1
+        assert bot_api.texts == [_text_for(11)]
+        if first_send == "bot-refused":
+            assert await _ledger(db) == []
+        else:
+            assert await _ledger(db) == [11]
+
+        # Access recovered; the worker restarts on the same DB — a fresh process
+        # over the same file. The channel stays quiet: the rescan is the only
+        # thing that can deliver a refused alert.
+        bot_api.access_down = False
+        await db.close()
+        db = Database(str(tmp_path / "fresh.db"))
+        await db.initialize()
+        collector, target_service = _collector(db, history)
+        with patch("tg_agent.telegram.notifier._send_via_bot_api", bot_api):
+            assert await collector.collect_single_channel(await _stored(db), force=True) == 0
+            # The first quiet pass: a refused alert is attempted again and now
+            # goes out; a delivered one is not repeated.
+            assert bot_api.texts == (
+                [_text_for(11), _text_for(11)] if first_send == "bot-refused" else [_text_for(11)]
+            )
+            assert await _ledger(db) == [11]
+            # A second quiet pass must not repeat the delivery.
+            assert await collector.collect_single_channel(await _stored(db), force=True) == 0
+
+        assert bot_api.texts == (
+            [_text_for(11), _text_for(11)] if first_send == "bot-refused" else [_text_for(11)]
+        )
+        # The Bot API fast path served every send: no Telegram client was ever used.
+        target_service.use_client.assert_not_called()
+    finally:
+        await db.close()
+
+
+@pytest.mark.anyio
+async def test_a_confirmed_send_whose_ledger_write_failed_is_not_sent_again(tmp_path, monkeypatch):
+    """#2199: the ledger row is written before the send.
+
+    A delivery whose ledger write failed used to leave no row behind, and the
+    next quiet pass delivered the same alert again. Now a failed reservation
+    sends nothing and surfaces as the check's error; the quiet pass delivers
+    the alert exactly once.
+    """
+    db = Database(str(tmp_path / "ledger.db"))
+    await db.initialize()
+    bot_api = _FakeBotApi()
+    try:
+        await db.add_channel(Channel(channel_id=_CHANNEL_ID, title="Ledger"))
+        await db.update_channel_last_id(_CHANNEL_ID, 10)  # an ordinary channel, collected long ago
+        await db.repos.search_queries.add(SearchQuery(query=_RULE, notify_on_collect=True, interval_minutes=60))
+        history = [
+            make_mock_message(i, text=f"{_RULE} {i}", date=_ARCHIVE_DATE) for i in range(1, 11)
+        ]
+        collector, target_service = _collector(db, history)
+
+        # The alert already on record: post 11 matched, was sent and ledgered.
+        history.append(make_mock_message(11, text=f"{_RULE} 11", date=_ARCHIVE_DATE))
+        with patch("tg_agent.telegram.notifier._send_via_bot_api", bot_api):
+            assert await collector.collect_single_channel(await _stored(db), force=True) == 1
+        assert await _ledger(db) == [11]
+
+        # One new matching post; the Bot API would confirm, but the ledger
+        # insert fails transiently (a busy database).
+        def _broken_record(self, query_id, channel_id, message_ids):
+            raise RuntimeError("database is busy")
+
+        monkeypatch.setattr(NotifiedMessagesRepository, "record", _broken_record)
+        history.append(make_mock_message(12, text=f"{_RULE} 12", date=datetime.now(timezone.utc)))
+        with patch("tg_agent.telegram.notifier._send_via_bot_api", bot_api):
+            assert await collector.collect_single_channel(await _stored(db), force=True) == 1
+        # The reservation failed, so nothing was sent and nothing was recorded.
+        assert bot_api.texts == [_text_for(11)]
+        assert await _ledger(db) == [11]
+
+        # The write recovers; the worker restarts on the same DB. The channel
+        # stays quiet — the quiet pass delivers post 12's alert exactly once.
+        monkeypatch.undo()
+        await db.close()
+        db = Database(str(tmp_path / "ledger.db"))
+        await db.initialize()
+        collector, target_service = _collector(db, history)
+        with patch("tg_agent.telegram.notifier._send_via_bot_api", bot_api):
+            assert await collector.collect_single_channel(await _stored(db), force=True) == 0
+
+        assert bot_api.texts == [_text_for(11), _text_for(12)]
+        assert await _ledger(db) == [11, 12]
         target_service.use_client.assert_not_called()
     finally:
         await db.close()

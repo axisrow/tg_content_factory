@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
+from datetime import datetime, timezone
 from unittest.mock import AsyncMock
 
 import pytest
@@ -28,7 +30,7 @@ def make_message(
         message_id=message_id,
         text=text,
         channel_username=channel_username,
-        date="2024-01-01T00:00:00",
+        date=datetime(2024, 1, 1, tzinfo=timezone.utc),
     )
 
 
@@ -49,6 +51,7 @@ def make_query(
         exclude_patterns=exclude_patterns,
         max_length=max_length,
         chat_filter=chat_filter,
+        interval_minutes=60,
     )
 
 
@@ -320,7 +323,8 @@ async def test_match_and_notify_message_no_text():
     notifier = AsyncMock()
     matcher = NotificationMatcher(notifier)
 
-    messages = [make_message("valid text"), Message(channel_id=-100, message_id=1, text=None, date="2024")]
+    no_text = Message(channel_id=-100, message_id=1, text=None, date=datetime(2024, 1, 1, tzinfo=timezone.utc))
+    messages = [make_message("valid text"), no_text]
     queries = [make_query("valid")]
 
     result = await matcher.match_and_notify(messages, queries)
@@ -475,6 +479,10 @@ class _FakeNotifiedStore:
         for mid in message_ids:
             self.recorded.add((query_id, channel_id, mid))
 
+    async def unrecord(self, query_id, channel_id, message_ids):
+        for mid in message_ids:
+            self.recorded.discard((query_id, channel_id, mid))
+
     async def has_any(self, channel_ids):
         cids = set(channel_ids)
         return any(cid in cids for (_q, cid, _m) in self.recorded)
@@ -522,7 +530,7 @@ async def test_failed_send_is_not_recorded_and_retries():
 async def test_notification_uses_query_name_not_raw_query():
     notifier = AsyncMock()
     matcher = NotificationMatcher(notifier)
-    sq = SearchQuery(id=1, query="прода(ю|жа)", name="Лиды на продажу", is_regex=True)
+    sq = SearchQuery(id=1, query="прода(ю|жа)", name="Лиды на продажу", is_regex=True, interval_minutes=60)
     messages = [make_message("продаю квартиру")]
 
     await matcher.match_and_notify(messages, [sq])
@@ -530,6 +538,137 @@ async def test_notification_uses_query_name_not_raw_query():
     sent_text = notifier.notify.await_args.args[0]
     assert "Лиды на продажу" in sent_text
     assert "прода(ю|жа)" not in sent_text
+
+
+# === the ledger row is a reservation written before the send (#2199) ===
+
+
+@pytest.mark.anyio
+async def test_ledger_write_failure_skips_the_send_and_raises():
+    """#2199: a failed ledger write sends nothing and surfaces — it is never
+    swallowed behind a confirmed delivery."""
+    notifier = AsyncMock()
+    store = _FakeNotifiedStore()
+
+    async def _broken_record(query_id, channel_id, message_ids):
+        raise RuntimeError("database is busy")
+
+    store.record = _broken_record
+    matcher = NotificationMatcher(notifier, notified_store=store)
+
+    with pytest.raises(RuntimeError, match="database is busy"):
+        await matcher.match_and_notify([make_message("hello world", message_id=10)], [make_query("world")])
+
+    notifier.notify.assert_not_called()
+    assert store.recorded == set()
+
+
+@pytest.mark.anyio
+async def test_a_send_that_raises_releases_the_reservation():
+    """A send that raises (not merely refuses) must leave no reservation
+    behind — a kept row would silence the retry."""
+    notifier = AsyncMock()
+    notifier.notify = AsyncMock(side_effect=RuntimeError("transport gone"))
+    store = _FakeNotifiedStore()
+    matcher = NotificationMatcher(notifier, notified_store=store)
+
+    with pytest.raises(RuntimeError, match="transport gone"):
+        await matcher.match_and_notify([make_message("hello world", message_id=10)], [make_query("world")])
+
+    assert store.recorded == set()
+
+
+@pytest.mark.anyio
+async def test_a_cancelled_send_releases_the_reservation_and_raises(caplog):
+    """`Notifier.notify()` re-raises `asyncio.CancelledError` (a BaseException,
+    invisible to `except Exception`): a cancelled send must release the
+    reservation and say so — a kept row would silence an alert that never went
+    out, and the queue worker's task.cancel() lands exactly here."""
+    notifier = AsyncMock()
+    notifier.notify = AsyncMock(side_effect=asyncio.CancelledError)
+    store = _FakeNotifiedStore()
+    matcher = NotificationMatcher(notifier, notified_store=store)
+
+    with pytest.raises(asyncio.CancelledError), caplog.at_level("ERROR"):
+        await matcher.match_and_notify([make_message("hello world", message_id=10)], [make_query("world")])
+
+    assert store.recorded == set()
+    assert any("cancelled" in r.message for r in caplog.records)
+
+
+@pytest.mark.anyio
+async def test_a_cancelled_reservation_releases_what_it_wrote():
+    """A cancellation mid-reserve must not leave the groups already written:
+    those posts would be treated as delivered by the next rescan."""
+    notifier = AsyncMock()
+    store = _FakeNotifiedStore()
+
+    async def _half_cancelled_record(query_id, channel_id, message_ids):
+        if channel_id == 2:
+            raise asyncio.CancelledError
+        for mid in message_ids:
+            store.recorded.add((query_id, channel_id, mid))
+
+    store.record = _half_cancelled_record
+    matcher = NotificationMatcher(notifier, notified_store=store)
+    messages = [
+        make_message("hello one", channel_id=1, message_id=1),
+        make_message("hello two", channel_id=2, message_id=2),
+    ]
+
+    with pytest.raises(asyncio.CancelledError):
+        await matcher.match_and_notify(messages, [make_query("hello")])
+
+    notifier.notify.assert_not_called()
+    assert store.recorded == set()
+
+
+@pytest.mark.anyio
+async def test_a_failed_release_is_logged_and_does_not_mask_the_outcome(caplog):
+    """An `unrecord` that refuses must not mask the send's outcome: the
+    refusal is answered, the release failure is logged loudly."""
+    notifier = AsyncMock()
+    notifier.notify = AsyncMock(return_value=False)
+    store = _FakeNotifiedStore()
+
+    async def _broken_unrecord(query_id, channel_id, message_ids):
+        raise RuntimeError("database is busy")
+
+    store.unrecord = _broken_unrecord
+    matcher = NotificationMatcher(notifier, notified_store=store)
+
+    result = await matcher.match_and_notify([make_message("hello world", message_id=10)], [make_query("world")])
+
+    assert result == {}
+    assert (1, make_message("x").channel_id, 10) in store.recorded  # release failed: the row stays
+    assert any("release failed" in r.message for r in caplog.records)
+
+
+@pytest.mark.anyio
+async def test_a_partial_ledger_write_releases_what_it_wrote():
+    """A multi-channel reservation that fails halfway releases the groups
+    already written — a half-written reservation would silence those alerts."""
+    notifier = AsyncMock()
+    store = _FakeNotifiedStore()
+
+    async def _half_broken_record(query_id, channel_id, message_ids):
+        if channel_id == 2:
+            raise RuntimeError("database is busy")
+        for mid in message_ids:
+            store.recorded.add((query_id, channel_id, mid))
+
+    store.record = _half_broken_record
+    matcher = NotificationMatcher(notifier, notified_store=store)
+    messages = [
+        make_message("hello one", channel_id=1, message_id=1),
+        make_message("hello two", channel_id=2, message_id=2),
+    ]
+
+    with pytest.raises(RuntimeError, match="database is busy"):
+        await matcher.match_and_notify(messages, [make_query("hello")])
+
+    notifier.notify.assert_not_called()
+    assert store.recorded == set()
 
 
 # === audit #838/3: dry-run uses production predicate, not FTS ===
@@ -542,7 +681,7 @@ def test_dry_run_matches_regex_query():
         make_message("продаю квартиру срочно", message_id=1),
         make_message("просто текст", message_id=2),
     ]
-    regex_q = SearchQuery(id=1, query="прода(ю|жа)", is_regex=True)
+    regex_q = SearchQuery(id=1, query="прода(ю|жа)", is_regex=True, interval_minutes=60)
     matched, total = dry_run_matches(msgs, regex_q)
     assert total == 1
     assert matched[0].message_id == 1
@@ -556,7 +695,7 @@ def test_dry_run_matches_partial_substring():
         make_message("самолёт", message_id=2),
     ]
     # "теплох" is a partial substring (not a whole FTS token) — must still match.
-    partial_q = SearchQuery(id=2, query="теплох")
+    partial_q = SearchQuery(id=2, query="теплох", interval_minutes=60)
     matched, total = dry_run_matches(msgs, partial_q)
     assert total == 1
     assert matched[0].message_id == 1
