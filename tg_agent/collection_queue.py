@@ -34,7 +34,11 @@ from tg_agent.telegram.collector import (
     UsernameResolveFloodWaitDeferredError,
     UsernameResolveRateLimitedError,
 )
-from tg_agent.telegram.collector_types import ChannelCollectionTerminalError, unknown_tl_type_note
+from tg_agent.telegram.collector_types import (
+    ChannelCollectionTerminalError,
+    cut_pass_place,
+    unknown_tl_type_note,
+)
 from tg_agent.utils.errors import error_text
 
 logger = logging.getLogger(__name__)
@@ -130,6 +134,25 @@ def _terminal_collection_code(exc: BaseException) -> str | None:
     return None
 
 
+def _resume_from(payload: dict[str, Any]) -> int | None:
+    """Where a task's payload says its next pass starts (#2055): the id an
+    earlier pass of the ``full`` task saved under, or ``None`` for a task that
+    reads from the top. Only an id above zero is read."""
+    resume_from = payload.get("resume_from")
+    return resume_from if isinstance(resume_from, int) and resume_from > 0 else None
+
+
+def _reread(exc: BaseException) -> int:
+    """How many stored posts the retry of ``exc``'s pass reads once more (#2170).
+
+    A pass that started at the row's cursor and could not move it leaves the
+    retry rereading what it stored — that part is no base for the count. A
+    pass that kept its own place (#2055) continues above what it stored: its
+    retry rereads nothing of it.
+    """
+    return 0 if cut_pass_place(exc) is not None else getattr(exc, "read_again", 0)
+
+
 class CollectionFailureOutcome(NamedTuple):
     """Ownership and worker-lifecycle decisions after a collection failure."""
 
@@ -193,6 +216,10 @@ class CollectionQueue:
         # retry scope is one queue run; FAILED rows must not resurrect after a
         # restart. Kept strictly separate from _channel_private_error_counts.
         self._retry_pass: dict[int, int] = {}
+        # #2055: task_id -> where the cut pass of a ``full`` task saved. Set when
+        # its pass ends with an exception, read by the deferral that follows;
+        # like the retry scope, it lives for one queue run.
+        self._full_resume_points: dict[int, int] = {}
         self._channel_private_error_counts: dict[int, int] = {}
         # #1895: channel pk -> consecutive passes whose task exhausted the
         # retry pass and ended FAILED. In-memory like _retry_pass: the skip is
@@ -617,14 +644,16 @@ class CollectionQueue:
                     # read this round, and the count did not move.
                     failure = waiting
                     continue
-                saved_before = await self._saved_before(task_id, full)
+                # Where the last pass of a ``full`` task saved (#2055): this one reads on from there.
+                resume_from = _resume_from(stored_payload)
+                saved_before = await self._saved_before(task_id, full, resumed=resume_from is not None)
                 archive_until, payload = self._archive_until(stored_payload, full=full)
                 await self._channels.update_collection_task(
                     task_id, CollectionTaskStatus.RUNNING, payload=payload
                 )
                 collect_kwargs = self._build_collect_kwargs(
                     task_id, full=full, force=force, cancel_event=cancel_event, saved_before=saved_before,
-                    archive_until=archive_until,
+                    archive_until=archive_until, resume_from=resume_from,
                 )
                 count = await self._collector.collect_single_channel(channel, **collect_kwargs)
                 await self._handle_collection_completion(
@@ -638,6 +667,8 @@ class CollectionQueue:
                 )
             finally:
                 self._active_task_ids.pop(task_id, None)
+                # Said nothing to a deferral (the task ended for good) — nothing to keep.
+                self._full_resume_points.pop(task_id, None)
                 if not failure.keep_known_task_id:
                     self._known_task_ids.discard(task_id)
                 self._queue.task_done()
@@ -727,14 +758,16 @@ class CollectionQueue:
             )
         return CollectionFailureOutcome(keep_known_task_id=True)
 
-    async def _saved_before(self, task_id: int, full: bool) -> int:
+    async def _saved_before(self, task_id: int, full: bool, *, resumed: bool = False) -> int:
         """What the earlier passes of a task saved; the next pass adds to it (#2017).
 
         A deferral leaves the count on the row, so the row is where it is read
         back — the same after a restart. A ``full`` pass reads from the top and
         counts that part again: it stands for the whole task and adds to nothing.
+        One that continues from where an earlier pass of the task saved (#2055)
+        adds to what the row holds, like any other continuation.
         """
-        if full:
+        if full and not resumed:
             return 0
         task = await self._channels.get_collection_task(task_id)
         return int(task.messages_collected or 0) if task is not None else 0
@@ -748,8 +781,8 @@ class CollectionQueue:
         read before the dispatch.
 
         A ``full`` task starts from the top like a first run: its first pass is
-        silent by the cursor, a cut one is continued from a cursor that already
-        moved, so the moment the task began lives on the row — stored before
+        silent by the cursor, a cut one is continued from where its pass saved
+        (#2055), so the moment the task began lives on the row — stored before
         the first pass runs, read before every later one.
 
         An initial collection carries no mark here: its boundary is the
@@ -768,12 +801,13 @@ class CollectionQueue:
 
     def _build_collect_kwargs(
         self, task_id: int, *, full: bool, force: bool, cancel_event: asyncio.Event, saved_before: int = 0,
-        archive_until: datetime | None = None,
+        archive_until: datetime | None = None, resume_from: int | None = None,
     ) -> dict:
         """Build the kwargs for ``collect_single_channel``, including a progress
-        callback bound to ``task_id``, the task's archive mark (#2130) and a
-        ``cancel_event``, the last two only when the collector's signature
-        accepts them. Split out of ``_run_single_worker`` (#922).
+        callback bound to ``task_id``, the task's archive mark (#2130), where
+        its last pass saved (#2055) and a ``cancel_event``, the last three only
+        when the collector's signature accepts them. Split out of
+        ``_run_single_worker`` (#922).
         The callback writes the task's count: ``saved_before`` plus this pass's.
         """
         async def _progress(count: int) -> None:
@@ -792,14 +826,18 @@ class CollectionQueue:
             )
             accepts_cancel_event = "cancel_event" in parameters or has_var_keyword
             accepts_archive_until = "archive_until" in parameters or has_var_keyword
+            accepts_resume_from = "resume_from" in parameters or has_var_keyword
         except (TypeError, ValueError):
             # Unintrospectable: a double, never the collector — it takes no mark.
             accepts_cancel_event = True
             accepts_archive_until = False
+            accepts_resume_from = False
         if accepts_cancel_event:
             collect_kwargs["cancel_event"] = cancel_event
         if archive_until is not None and accepts_archive_until:
             collect_kwargs["archive_until"] = archive_until
+        if resume_from is not None and accepts_resume_from:
+            collect_kwargs["resume_from"] = resume_from
         return collect_kwargs
 
     async def _validate_task_pre_dispatch(
@@ -990,8 +1028,14 @@ class CollectionQueue:
         The task keeps the count it has: ``messages_collected`` replaces it only
         when given (#2017). ``payload`` replaces the task's stored one, for a
         continuation that must not run like the first attempt.
+
+        A ``full`` task whose pass was cut after it saved is deferred with
+        where that pass saved (``resume_from`` on its payload, #2055): the
+        deferral is written before the retry can run, so the retry — and one
+        after a restart — starts there, never from the top.
         """
         self._retried_tasks.discard(task_id)
+        payload = await self._payload_with_resume(task_id, payload)
         await self._channels.reschedule_collection_task(
             task_id, run_after=run_after, note=note, messages_collected=messages_collected, payload=payload,
         )
@@ -999,6 +1043,40 @@ class CollectionQueue:
             self._schedule_requeue_after_delay(
                 task_id=task_id, channel=channel, force=force, full=full, run_after=run_after
             )
+
+    async def _payload_with_resume(self, task_id: int, payload: dict[str, Any] | None) -> dict[str, Any] | None:
+        """``payload`` with the saved place of a cut pass merged in (#2055).
+
+        A pass whose run keeps its own place ended with the place on its
+        exception: every deferral of that task writes it — the deferral is on
+        the row before the retry can run, so the retry, and one after a
+        restart, starts there. ``payload`` given is merged, ``None`` is read
+        off the row; nothing to say leaves both as they were.
+        """
+        saved_at = self._full_resume_points.pop(task_id, None)
+        if saved_at is None:
+            return payload
+        if payload is None:
+            task = await self._channels.get_collection_task(task_id)
+            payload = dict(cast("dict[str, Any]", (task.payload if task else None) or {}))
+        return {**payload, "resume_from": saved_at}
+
+    def _note_full_resume(self, task_id: int, exc: Exception) -> None:
+        """A pass whose run keeps its own place was cut after it saved: its task
+        reads on from there when a deferral comes (#2055).
+
+        The collector leaves the place on the exception the run ended with
+        (``CollectionRun.report``) — only a run that keeps its own place sets
+        it, whatever ``full`` the task row now says: an idle deferral sends
+        the retry back incremental, and that retry's own cut must move the
+        place again, not keep the stale one. The channel row's cursor is not
+        the place: it only moves forward, and on a channel collected before
+        it sits above the read. A pass that saved nothing says nothing — the
+        task keeps reading from the top, as a new one does.
+        """
+        saved_at = cut_pass_place(exc)
+        if saved_at is not None:
+            self._full_resume_points[task_id] = saved_at
 
     async def _handle_collection_exception(
         self, exc: Exception, *, task_id: int, channel: Channel, force: bool, full: bool, saved_before: int = 0,
@@ -1014,6 +1092,7 @@ class CollectionQueue:
         # channel must earn its own streak, not ride a busy network's.
         if not isinstance(exc, ChannelPrivateError) and channel.id is not None:
             self._channel_private_error_counts.pop(channel.id, None)
+        self._note_full_resume(task_id, exc)
         if isinstance(exc, CollectionStreamIdleError):
             # Neither a failed pass nor a finished one: the stream went silent
             # before the end of the history, and the task says so (#2015).
@@ -1219,13 +1298,15 @@ class CollectionQueue:
     ) -> CollectionFailureOutcome:
         """Continue a pass the stream idle timeout cut short (#2015).
 
-        What the pass read is saved and the cursor sits past it, so the retry
-        starts there, never from the top: a ``full`` task that saved something
-        goes back to the queue incremental. One that saved nothing moved no
-        cursor and stays ``full``. Bounded like the retry pass — after
-        ``RETRY_PASS_MAX_ATTEMPTS`` idle passes the task ends FAILED with the
-        reason. Under a blocked read the retry waits for the guard's window —
-        the later of it and the plain retry delay (#2004).
+        What the pass read is saved and the pass's place sits past it, so the
+        retry starts there, never from the top: a ``full`` task that saved
+        something goes back to the queue incremental. One that saved nothing
+        moved no cursor and stays ``full``. On a channel the cursor could not
+        follow — collected before, a ``full`` read below its cursor — the
+        place rides on the payload (#2055). Bounded like the retry pass —
+        after ``RETRY_PASS_MAX_ATTEMPTS`` idle passes the task ends FAILED
+        with the reason. Under a blocked read the retry waits for the guard's
+        window — the later of it and the plain retry delay (#2004).
         """
         # The task's count, in the row now and if the task ends here: what the
         # earlier passes saved plus this pass (#2017).
@@ -1268,10 +1349,10 @@ class CollectionQueue:
             note = f"{note}; чтение было заблокировано: {exc.blocked}"
         task = await self._channels.get_collection_task(task_id)
         payload = dict(cast("dict[str, Any]", (task.payload if task else None) or {}))
-        # A ``full`` task continues from the cursor only once the cut pass moved
-        # it. With nothing saved the cursor stayed where it was, and an
-        # incremental retry would never read the history below it — the task
-        # stays ``full`` and reads from the top, as it was asked to.
+        # A ``full`` task goes back incremental only once the cut pass saved
+        # something. With nothing saved neither cursor nor payload place moved,
+        # and an incremental retry would never read the history below them —
+        # the task stays ``full`` and reads from the top, as it was asked to.
         if exc.collected:
             payload["full"] = False
         await self._defer_collection_task(
@@ -1311,7 +1392,9 @@ class CollectionQueue:
 
         A cursor that did not move is the one deferral that drops a count:
         the retry reads what the pass stored above it again and counts that
-        part once more, so only what the cursor sits past is a base (#2170).
+        part once more, so only what the cursor sits past is a base (#2170) —
+        a continued pass's retry reads on from its saved place and rereads
+        nothing of it (#2055).
         """
         # What the task saved: the earlier passes plus this one (#2017).
         saved = saved_before + exc.collected
@@ -1330,7 +1413,7 @@ class CollectionQueue:
             )
             await self._defer_collection_task(
                 task_id, channel, force=force, full=full, run_after=run_after, note=note,
-                messages_collected=saved - exc.read_again,
+                messages_collected=saved - _reread(exc),
             )
             logger.info(
                 "Rescheduled collection task %d for channel %d until %s: the database is "
@@ -1496,7 +1579,12 @@ class CollectionQueue:
         if not reconnected:
             return "failed"
         self._retried_tasks.add(task_id)
-        await self._channels.update_collection_task(task_id, CollectionTaskStatus.PENDING, note="Reconnect retry")
+        # A cut pass's saved place rides along (#2055): the reconnect retry is a
+        # continuation like any deferral's, never a read from the top.
+        payload = await self._payload_with_resume(task_id, None)
+        await self._channels.update_collection_task(
+            task_id, CollectionTaskStatus.PENDING, note="Reconnect retry", payload=payload,
+        )
         try:
             self._queue.put_nowait((task_id, channel, force, full))
             self._known_task_ids.add(task_id)

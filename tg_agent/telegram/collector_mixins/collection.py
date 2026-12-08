@@ -54,10 +54,12 @@ from tg_agent.telegram.collector_resolve import (
 )
 from tg_agent.telegram.collector_types import (
     _ACQUIRE_RETRY,
+    ROW_CURSOR_RUN,
     AllCollectionClientsFloodedError,
     ChannelCollectionTerminalError,
     CollectionPassState,
     CollectionPersistenceError,
+    CollectionRun,
     CollectionStreamIdleError,
     NoActiveCollectionClientsError,
     _format_channel_log_name,
@@ -372,6 +374,7 @@ class CollectionMixin:
         force: bool = False,
         cancel_event: asyncio.Event | None = None,
         archive_until: datetime | None = None,
+        resume_from: int | None = None,
     ) -> int:
         """Collect messages from a single channel. If full=True, reset last_collected_id to 0.
 
@@ -406,6 +409,13 @@ class CollectionMixin:
         mark — the channel's boundary is not where a ``full`` task stops — and
         a collection that begins under such a mark begins at it, not at the
         moment of the pass.
+
+        A ``full`` read cut short after it saved goes on from what it stored,
+        never from the row's cursor — that only moves forward, and on a channel
+        collected before it sits above the read (#2055). The place goes to the
+        task on the exception the run ends with, and ``resume_from`` is that
+        place on the task's next pass: the read starts after it instead of at
+        the bottom, where a new one starts.
         """
         if channel.is_filtered and not force:
             logger.info(
@@ -422,19 +432,28 @@ class CollectionMixin:
                 # The channel begins its initial collection — a ``full`` run on
                 # a channel never collected before is that collection too.
                 channel = await self._begin_channel_archive(channel, began=archive_until)
-            if full:
+            run = ROW_CURSOR_RUN
+            if full or resume_from is not None:
+                # The read collects through a copy with no cursor and no
+                # boundary; one continued from a saved place starts there.
                 channel = Channel(
-                    **{**channel.model_dump(), "last_collected_id": 0, "archive_until": None}
+                    **{**channel.model_dump(), "last_collected_id": resume_from or 0, "archive_until": None}
                 )
+                run = CollectionRun(own_place=True)
             min_subs = await self._load_min_subscribers_filter()
-            return await self._collect_channel(
-                channel,
-                progress_callback=progress_callback,
-                force=force,
-                min_subs=min_subs,
-                cancel_event=cancel_event,
-                archive_until=archive_until,
-            )
+            try:
+                return await self._collect_channel(
+                    channel,
+                    progress_callback=progress_callback,
+                    force=force,
+                    min_subs=min_subs,
+                    cancel_event=cancel_event,
+                    archive_until=archive_until,
+                    run=run,
+                )
+            except Exception as exc:
+                run.report(exc)
+                raise
         finally:
             self._active_collection_count = max(0, self._active_collection_count - 1)
 
@@ -653,12 +672,15 @@ class CollectionMixin:
         attempted_resolve_phones: set[str],
         total_collected: int,
         collected_count: int,
+        run: CollectionRun = ROW_CURSOR_RUN,
     ) -> tuple[str, int, Channel]:
         """Decide what to do after a collection pass ended on a FloodWait.
 
         Returns ``(kind, total_collected, channel)`` where kind is:
           * ``"continue"`` — retry the collection loop with the returned
             (possibly advanced) total_collected and (possibly re-read) channel;
+            a run that keeps its own place continues at the place the cut pass
+            stored (``run.resume``), not at the re-read row's cursor (#2055);
           * ``"return"`` — stop; caller returns ``total_collected + collected_count``.
         Raises ``UsernameResolveFloodWaitDeferredError`` when a long resolve flood
         must defer the channel and no free account can take it.
@@ -774,7 +796,7 @@ class CollectionMixin:
         if channel.id is not None:
             updated = await self._db.get_channel_by_pk(channel.id)
         if updated:
-            return ("continue", total_collected + collected_count, updated)
+            return ("continue", total_collected + collected_count, run.resume(updated))
         return ("return", total_collected, channel)
 
     async def _verify_persisted_ids(self: "Collector", channel_id: int, expected_ids: set[int]) -> set[int]:
@@ -1013,6 +1035,7 @@ class CollectionMixin:
         min_subs: int = 0,
         cancel_event: asyncio.Event | None = None,
         archive_until: datetime | None = None,
+        run: CollectionRun = ROW_CURSOR_RUN,
     ) -> int:
         """Collect new messages from a single channel. Returns count.
 
@@ -1020,6 +1043,11 @@ class CollectionMixin:
         :class:`CollectionStreamIdleError` instead, a pass that could not
         write what it read :class:`CollectionPersistenceError` (see
         :meth:`collect_single_channel`).
+
+        ``run`` is where the passes of the whole run continue from: one that
+        keeps its own place is told where every pass stored (``run.saved``)
+        and continues there after a FloodWait or a rotation, never at the
+        row's cursor (#2055).
         """
         total_collected = 0
         # A run that began with an empty cursor reads the archive in every
@@ -1202,6 +1230,10 @@ class CollectionMixin:
                     state=state, flush_batch=flush_batch, session=session,
                 )
 
+            # The pass is over and what it stored is final: a run that keeps
+            # its own place continues from there (#2055).
+            run.saved(state)
+
             # The finally block above already flushed any pending batch and
             # advanced last_collected_id past the messages that persisted this
             # pass. Run the notification check ONCE for them before any exit
@@ -1267,7 +1299,7 @@ class CollectionMixin:
                 drifted = await self._db.get_channel_by_channel_id(channel_id)
                 if drifted is None:
                     raise state.schema_drift_exc
-                channel = drifted
+                channel = run.resume(drifted)
                 continue
 
             # Handle FloodWait AFTER finally has flushed progress.
@@ -1286,6 +1318,7 @@ class CollectionMixin:
                     attempted_resolve_phones,
                     total_collected,
                     state.collected_count,
+                    run,
                 )
                 if kind == "continue":
                     continue
