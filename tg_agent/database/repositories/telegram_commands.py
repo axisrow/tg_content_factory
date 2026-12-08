@@ -10,22 +10,27 @@ import aiosqlite
 
 from tg_agent.database.pool import ReadConnection
 from tg_agent.database.repositories.task_journal import COMMAND, PHOTO_ITEM, Journal, TaskJournalMixin
-from tg_agent.models import PhotoBatchStatus, TelegramCommand, TelegramCommandStatus
+from tg_agent.models import PhotoBatchStatus, TelegramCommand, TelegramCommandStatus, photo_batch_status_for
 from tg_agent.runtime import wake
 from tg_agent.utils.datetime import parse_datetime
 from tg_agent.utils.json import safe_json_dumps
 
 #: A photo item a cancelled photo.send_now still owned goes with it: the tick
 #: must not send the rest after the operator cancelled the command. The ids of
-#: what went out before the cancel stay on the row (#2147).
+#: what went out before the cancel stay on the row. No SCHEDULED here: a
+#: scheduled post needs the Telegram-side unschedule first (#835/3, #2076) —
+#: that is the funnel's precondition, not a bulk UPDATE's. RETURNING names the
+#: rows this call cancelled — only they lose their journals and only their
+#: batches get re-summed (#2147).
 _CANCEL_OWNED_ITEM = """
     UPDATE photo_batch_items
     SET status = ?, completed_at = ?
-    WHERE status IN (?, ?, ?, ?)
+    WHERE status IN (?, ?, ?)
       AND id IN (
         SELECT json_extract(j.journal, '$.item.ref') FROM task_journals j
         WHERE j.owner_kind = ? AND j.owner_id IN ({ids})
       )
+    RETURNING id, batch_id
 """
 
 
@@ -327,32 +332,44 @@ class TelegramCommandsRepository(TaskJournalMixin):
         """The photo items these commands own by their journal's ``item`` step are
         cancelled here, before the journals go — a pending ``photo.send_now``
         can hold a live item while it waits for another run's, and the due tick
-        would send its rest after the cancel (#2036's shape; the review of 2211)."""
+        would send its rest after the cancel (#2036's shape; the review of 2211).
+
+        The funnel's rules hold: only the rows this call cancelled lose their
+        journals — a failed item keeps its record of what got no answer — and
+        each cancelled item's batch is re-summed (#837/11), or a cancelled item
+        would leave a phantom ``running`` batch behind."""
         if not command_ids:
             return
         marks = ",".join("?" * len(command_ids))
         now = datetime.now(timezone.utc).isoformat()
-        await conn.execute(
+        cur = await conn.execute(
             _CANCEL_OWNED_ITEM.format(ids=marks),
             (
                 PhotoBatchStatus.CANCELLED.value,
                 now,
                 PhotoBatchStatus.HELD.value,
                 PhotoBatchStatus.PENDING.value,
-                PhotoBatchStatus.SCHEDULED.value,
                 PhotoBatchStatus.RUNNING.value,
                 COMMAND,
                 *command_ids,
             ),
         )
-        refs = await conn.execute(
-            f"SELECT json_extract(j.journal, '$.item.ref') AS ref FROM task_journals j "
-            f"WHERE j.owner_kind = ? AND j.owner_id IN ({marks})",
-            (COMMAND, *command_ids),
-        )
-        for row in await refs.fetchall():
-            if row["ref"] is not None:
-                await self._write_journal(conn, row["ref"], None, owner=PHOTO_ITEM)
+        cancelled = await cur.fetchall()
+        batch_ids: set[int] = set()
+        for row in cancelled:
+            await self._write_journal(conn, row["id"], None, owner=PHOTO_ITEM)
+            if row["batch_id"] is not None:
+                batch_ids.add(row["batch_id"])
+        for batch_id in batch_ids:
+            items = await conn.execute(
+                "SELECT status FROM photo_batch_items WHERE batch_id = ?",
+                (batch_id,),
+            )
+            status = photo_batch_status_for(row["status"] for row in await items.fetchall())
+            await conn.execute(
+                "UPDATE photo_batches SET status = ?, last_run_at = ? WHERE id = ?",
+                (status.value, now, batch_id),
+            )
 
     async def cancel_pending_commands(
         self,

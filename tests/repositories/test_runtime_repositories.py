@@ -7,7 +7,7 @@ from unittest.mock import patch
 import pytest
 
 from tg_agent.database import Database
-from tg_agent.database.repositories.task_journal import LEAVING, Journal, Step
+from tg_agent.database.repositories.task_journal import LEAVING, UNKNOWN, Journal, Step
 from tg_agent.models import (
     PhotoBatch,
     PhotoBatchItem,
@@ -762,6 +762,30 @@ async def test_cancel_of_a_pending_send_now_cancels_the_item_it_owns(tmp_path):
         assert item is not None and item.status is PhotoBatchStatus.CANCELLED
         assert item.telegram_message_ids == [100, 200]  # what went out stays named
         assert await loader.task_journal(item_id) is None  # the cancelled item carries no journal
+        batch = await loader.get_batch(batch_id)
+        assert batch is not None and batch.status is PhotoBatchStatus.CANCELLED  # no phantom running batch
+
+        # A failed item the ref names is not this call's to cancel: its record
+        # of what got no answer survives the command's cancel (the review of 2211).
+        failed_command = await commands.create_command(
+            TelegramCommand(command_type="photo.send_now", payload={"phone": "+3"}, requested_by="t")
+        )
+        failed_item_id = await loader.create_item(
+            PhotoBatchItem(
+                batch_id=batch_id, phone="+3", target_dialog_id=-100,
+                file_paths=["/x.jpg"], status=PhotoBatchStatus.PENDING,
+            ),
+            command_id=failed_command,
+        )
+        await loader.write_journal(failed_item_id, Journal({"x.jpg": Step(UNKNOWN, note="TimeoutError")}))
+        await loader.update_item(failed_item_id, status=PhotoBatchStatus.FAILED, error="boom")
+        await commands.update_command(failed_command, status=TelegramCommandStatus.PENDING)
+
+        assert await commands.cancel_command(failed_command) is True
+        failed_item = await loader.get_item(failed_item_id)
+        assert failed_item is not None and failed_item.status is PhotoBatchStatus.FAILED
+        left = await loader.task_journal(failed_item_id)
+        assert left is not None and left.unsettled() == ["x.jpg"]  # what left without an answer stays named
 
         # The item ref of a dialogs.send journal is none: its cancel cancels nothing else.
         other = await commands.create_command(
@@ -787,6 +811,7 @@ async def test_bulk_cancel_of_pending_send_now_commands_cancels_their_items(tmp_
         commands = db.repos.telegram_commands
         loader = db.repos.photo_loader
         ids: list[int] = []
+        batch_ids: list[int] = []
         for phone in ("+1", "+2"):
             command_id = await commands.create_command(
                 TelegramCommand(command_type="photo.send_now", payload={"phone": phone}, requested_by="t")
@@ -800,6 +825,7 @@ async def test_bulk_cancel_of_pending_send_now_commands_cancels_their_items(tmp_
                 command_id=command_id,
             )
             ids.append(command_id)
+            batch_ids.append(batch_id)
 
         assert await commands.cancel_pending_commands(command_type="photo.send_now") == 2
 
@@ -811,6 +837,9 @@ async def test_bulk_cancel_of_pending_send_now_commands_cancels_their_items(tmp_
         assert await loader.task_journal(second_id) is None
         for command_id in ids:
             assert await commands.task_journal(command_id) is None
+        for batch_id in batch_ids:  # no phantom running batches after the cascade
+            batch = await loader.get_batch(batch_id)
+            assert batch is not None and batch.status is PhotoBatchStatus.CANCELLED
     finally:
         await db.close()
 

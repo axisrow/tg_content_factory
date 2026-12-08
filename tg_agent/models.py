@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
@@ -1089,6 +1090,34 @@ class PhotoBatchStatus(StrEnum):
     FAILED = "failed"
     CANCELLED = "cancelled"
     SCHEDULED = "scheduled"
+
+
+def photo_batch_status_for(item_statuses: Iterable[PhotoBatchStatus | str]) -> PhotoBatchStatus:
+    """Статус батча по статусам его элементов (#837/11).
+
+    Пока хоть один элемент в полёте батч не терминален: все HELD — HELD, все
+    SCHEDULED — SCHEDULED, иначе RUNNING. Терминальный набор: FAILED перевешивает,
+    все CANCELLED — CANCELLED, иначе COMPLETED. Один вывод для всех сайтов
+    сведения статуса (воронка отмены и каскад отмены ждущей команды, #2147).
+    """
+    statuses = {PhotoBatchStatus(s) for s in item_statuses}
+    in_flight = {
+        PhotoBatchStatus.HELD,
+        PhotoBatchStatus.PENDING,
+        PhotoBatchStatus.RUNNING,
+        PhotoBatchStatus.SCHEDULED,
+    }
+    if statuses & in_flight:
+        if statuses <= {PhotoBatchStatus.HELD}:
+            return PhotoBatchStatus.HELD
+        if statuses <= {PhotoBatchStatus.SCHEDULED}:
+            return PhotoBatchStatus.SCHEDULED
+        return PhotoBatchStatus.RUNNING
+    if PhotoBatchStatus.FAILED in statuses:
+        return PhotoBatchStatus.FAILED
+    if statuses <= {PhotoBatchStatus.CANCELLED}:
+        return PhotoBatchStatus.CANCELLED
+    return PhotoBatchStatus.COMPLETED
 
 
 class PhotoBatch(BaseModel):

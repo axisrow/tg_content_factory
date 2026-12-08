@@ -12,7 +12,13 @@ from telethon_floodgate import TelegramRateLimitedError
 
 from tg_agent.database.bundles import PhotoLoaderBundle
 from tg_agent.database.repositories.task_journal import Delivery, Journal, TaskNotActiveError
-from tg_agent.models import PhotoBatch, PhotoBatchItem, PhotoBatchStatus, PhotoSendMode
+from tg_agent.models import (
+    PhotoBatch,
+    PhotoBatchItem,
+    PhotoBatchStatus,
+    PhotoSendMode,
+    photo_batch_status_for,
+)
 from tg_agent.services.photo_publish_service import PhotoPublishService
 from tg_agent.services.step_journal import StepJournal
 from tg_agent.telegram.backends import (
@@ -833,43 +839,20 @@ class PhotoTaskService:
         fallback_error: str | None = None,
     ) -> None:
         items = await self._bundle.list_items_for_batch(batch_id)
-        statuses = {item.status for item in items}
-        # SCHEDULED is a server-side in-flight state; PENDING/RUNNING are local
-        # in-flight. While any item is in-flight the batch is not terminal.
-        in_flight = {
-            PhotoBatchStatus.HELD,
-            PhotoBatchStatus.PENDING,
-            PhotoBatchStatus.RUNNING,
-            PhotoBatchStatus.SCHEDULED,
-        }
-        if statuses & in_flight:
-            # All-SCHEDULED batches surface as SCHEDULED, otherwise RUNNING.
-            if statuses <= {PhotoBatchStatus.HELD}:
-                status = PhotoBatchStatus.HELD
-            elif statuses <= {PhotoBatchStatus.SCHEDULED}:
-                status = PhotoBatchStatus.SCHEDULED
-            else:
-                status = PhotoBatchStatus.RUNNING
+        status = photo_batch_status_for(item.status for item in items)
+        if status in (PhotoBatchStatus.HELD, PhotoBatchStatus.RUNNING, PhotoBatchStatus.SCHEDULED):
             await self._bundle.update_batch(batch_id, status=status, last_run_at=last_run_at)
             return
-        # Every item is terminal (COMPLETED / FAILED / CANCELLED). Recognise
-        # CANCELLED so a COMPLETED+CANCELLED mix doesn't get stuck RUNNING
-        # (audit #837/11).
-        if PhotoBatchStatus.FAILED in statuses:
-            await self._bundle.update_batch(
-                batch_id,
-                status=PhotoBatchStatus.FAILED,
-                error=fallback_error,
-                last_run_at=last_run_at,
-            )
-        elif statuses <= {PhotoBatchStatus.CANCELLED}:
-            await self._bundle.update_batch(
-                batch_id, status=PhotoBatchStatus.CANCELLED, last_run_at=last_run_at
-            )
-        else:
-            await self._bundle.update_batch(
-                batch_id, status=PhotoBatchStatus.COMPLETED, last_run_at=last_run_at
-            )
+        # Every item is terminal (COMPLETED / FAILED / CANCELLED). FAILED
+        # carries the reason that belongs to the run which failed last;
+        # recognise CANCELLED so a COMPLETED+CANCELLED mix doesn't get stuck
+        # RUNNING (audit #837/11).
+        await self._bundle.update_batch(
+            batch_id,
+            status=status,
+            error=fallback_error if status is PhotoBatchStatus.FAILED else None,
+            last_run_at=last_run_at,
+        )
 
     def load_manifest(self, manifest_path: str) -> list[dict]:
         path = Path(manifest_path)
