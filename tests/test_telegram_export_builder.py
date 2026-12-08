@@ -6,6 +6,9 @@ import asyncio
 import json
 import os
 import re
+import signal
+import subprocess
+import sys
 import threading
 import time
 from datetime import datetime, timezone
@@ -29,7 +32,7 @@ from tg_agent.services.telegram_export_builder import (
     offline_media_resolver,
     telegram_chat_type,
 )
-from tg_agent.utils.files import replace_files
+from tg_agent.utils.files import publish_tree, replace_files
 
 
 def _channel(**kw: Any) -> Channel:
@@ -585,3 +588,233 @@ def test_one_file_is_published_without_the_directory_lock(tmp_path, monkeypatch)
     assert replace_files(tmp_path, [("data.json", "[]")]) == ["data.json"]  # over itself too
     assert (tmp_path / "data.json").read_text(encoding="utf-8") == "[]"
     assert [p.name for p in renames] == ["data.json"]  # still exactly one rename
+
+
+# ── a publisher killed between its renames is finished by the next one (#2212) ──
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+_PHOTO = "photos/new.jpg"
+
+# One export — a page, JSON, a manifest and a photo — run by a process of its
+# own, over a staging directory the test made (as the worker's is the media
+# download's). Once ``stop_after`` of its files are in place under their own
+# names the process kills itself where it stands: no ``finally``, nothing put
+# back — a worker that dies mid-commit. A file the commit of a killed run left
+# in its staging and the next one moves in counts the same way.
+_EXPORT_IN_ANOTHER_PROCESS = """
+import asyncio, os, signal, sys
+from datetime import datetime, timezone
+from pathlib import Path
+from tg_agent.models import Channel, Message
+from tg_agent.services.telegram_export_builder import MediaArtifact, TelegramExportBuilder
+
+out, staging, stop_after, title = Path(sys.argv[1]), Path(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
+channel = Channel(channel_id=100, title=title, username="testchan", channel_type="channel")
+message = Message(channel_id=100, message_id=1, date=datetime(2026, 6, 12, 15, 4, 5, tzinfo=timezone.utc), text="message 1")
+replace, landed = os.replace, 0
+
+
+def stop_after_a_landing(source, target):
+    global landed
+    replace(source, target)
+    target = Path(target)
+    if not target.is_relative_to(out) or target.name.endswith(".old"):
+        return
+    if not target.relative_to(out).parts[0].startswith(".export-staging-"):  # not a page rendered into a staging directory
+        landed += 1
+        if landed == stop_after:
+            os.kill(os.getpid(), signal.SIGKILL)
+
+
+os.replace = stop_after_a_landing
+asyncio.run(TelegramExportBuilder().write_export(
+    out, channel, [message], fmt="both", staging=staging,
+    media_resolver=lambda message: MediaArtifact(kind="photo", rel_path="photos/new.jpg"),
+))
+"""
+
+
+def _staged(out: Path, name: str, files: dict[str, bytes]) -> Path:
+    """A staging directory of *out* holding *files*, as the worker's media download leaves one."""
+    staging = out / f".export-staging-{name}"
+    for rel, content in files.items():
+        (staging / rel).parent.mkdir(parents=True, exist_ok=True)
+        (staging / rel).write_bytes(content)
+    return staging
+
+
+def _export_with_a_photo(out: Path, title: str) -> None:
+    """One export of a page, JSON, a manifest and one photo, published from start to end."""
+    staging = _staged(out, title, {_PHOTO: f"{title} photo".encode()})
+    asyncio.run(
+        TelegramExportBuilder().write_export(
+            out,
+            _channel(title=title),
+            [_msg(1)],
+            fmt="both",
+            media_resolver=lambda message: MediaArtifact(kind="photo", rel_path=_PHOTO),
+            staging=staging,
+        )
+    )
+
+
+def _published(out: Path) -> dict[str, bytes]:
+    """The files of the export, backups and journals included; a killed run's staging directory is not the export."""
+    return {
+        path.relative_to(out).as_posix(): path.read_bytes()
+        for path in out.rglob("*")
+        if path.is_file() and not path.relative_to(out).parts[0].startswith(".export-staging-")
+    }
+
+
+def _export_in_another_process(out: Path, name: str, *, stop_after: int) -> subprocess.CompletedProcess[str]:
+    """Run the export above on a staging of its own; ``stop_after=0`` lets it finish.
+
+    The process gets this checkout's code and nothing of this machine's but
+    what the interpreter needs: no credential, no data directory of a daemon.
+    """
+    pytest.importorskip("fcntl")  # SIGKILL and the directory lock are POSIX's
+    return subprocess.run(
+        [sys.executable, "-c", _EXPORT_IN_ANOTHER_PROCESS, str(out), str(_staged(out, name, {_PHOTO: b"Replacement photo"})),
+         str(stop_after), "Replacement"],
+        cwd=_REPO_ROOT,
+        env={
+            **{key: os.environ[key] for key in ("PATH", "HOME", "TMPDIR") if key in os.environ},
+            "PYTHONPATH": os.pathsep.join((str(_REPO_ROOT), str(_REPO_ROOT / "packages/tg_shared/src"))),
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "TG_AGENT_DATA_DIR": str(out.parent / "the-other-process-data"),
+            "TG_AGENT_SECRET_STORE": "off",
+        },
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+
+
+@pytest.mark.mutmut_skip
+def test_an_export_killed_while_it_commits_is_finished_by_the_next_export(tmp_path):
+    """#2212: a process publishing a replacement dies after its first file is
+    in place. The new manifest stands alone — the page, JSON and media are
+    gone from their names, and the previous export is under backup names only.
+    The next export into the directory finishes that set first, so what is
+    left is one whole export and none of the backups — also when that recovery
+    is killed after its own first file and a third export runs."""
+    pytest.importorskip("fcntl")
+    out = tmp_path / "out"
+    _export_with_a_photo(out, "Old")
+    old = _published(out)
+    _export_with_a_photo(tmp_path / "expected", "Replacement")
+    expected = _published(tmp_path / "expected")
+
+    def exported() -> dict[str, bytes | None]:
+        """The replacement's files under their names — ``None`` where one is missing."""
+        return {name: (out / name).read_bytes() if (out / name).is_file() else None for name in expected}
+
+    killed = _export_in_another_process(out, "killed", stop_after=1)
+    assert killed.returncode == -signal.SIGKILL, killed.stderr
+    nothing = dict.fromkeys(expected)
+    # Where the stop caught the commit: the new manifest is in, the page, JSON and media are not.
+    assert exported() == nothing | {MANIFEST_JSON_NAME: expected[MANIFEST_JSON_NAME]}
+    assert old[RESULT_JSON_NAME] in {path.read_bytes() for path in out.rglob("*.old")}
+
+    # The next export finishes that set — and is killed after the first file it moved in.
+    killed_again = _export_in_another_process(out, "killed-again", stop_after=1)
+    assert killed_again.returncode == -signal.SIGKILL, killed_again.stderr
+    assert exported() == nothing | {
+        MANIFEST_JSON_NAME: expected[MANIFEST_JSON_NAME],
+        "messages.html": expected["messages.html"],
+    }
+
+    # The third runs to its end: one whole export, no backup, no journal, nothing of the killed runs.
+    finished = _export_in_another_process(out, "finished", stop_after=0)
+    assert finished.returncode == 0, finished.stderr
+    assert _published(out) == expected
+
+
+@pytest.mark.mutmut_skip
+def test_an_uninterrupted_replacement_publishes_the_whole_export(tmp_path):
+    """The control: the same export by the same other process, never stopped.
+    One whole export replaces the previous one, and nothing of either run stays behind."""
+    pytest.importorskip("fcntl")
+    out = tmp_path / "out"
+    _export_with_a_photo(out, "Old")
+    _export_with_a_photo(tmp_path / "expected", "Replacement")
+
+    finished = _export_in_another_process(out, "once", stop_after=0)
+
+    assert finished.returncode == 0, finished.stderr
+    assert _published(out) == _published(tmp_path / "expected")
+
+
+class _Died(BaseException):
+    """A publisher's process dying between two renames: nothing above it runs, nothing is put back."""
+
+
+def _commit_interrupted(out: Path) -> tuple[dict[str, bytes], Path]:
+    """Leave in *out* what a publisher holds that died after the first file of
+    its set landed: a page, JSON, a manifest and a photo over an export of the first three."""
+    replacement = {
+        MANIFEST_JSON_NAME: b"new manifest",
+        "messages.html": b"new page",
+        _PHOTO: b"new photo",
+        RESULT_JSON_NAME: b"new json",
+    }
+    replace_files(out, [(MANIFEST_JSON_NAME, "old manifest"), ("messages.html", "old page"), (RESULT_JSON_NAME, "old json")])
+    staging = _staged(out, "killed", replacement)
+    real_replace = os.replace
+
+    def dying_replace(source, target):
+        real_replace(source, target)
+        if Path(target) == out / MANIFEST_JSON_NAME:  # the set's first file is in place — and no more runs
+            raise _Died
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(os, "replace", dying_replace)
+        with pytest.raises(_Died):
+            publish_tree(staging, out, stale=is_export_file)
+    return replacement, staging
+
+
+def test_the_next_publisher_into_the_directory_finishes_the_set_a_dead_one_left(tmp_path):
+    """#2212 at the commit itself, seen on its own: the next publisher into
+    the directory writes two names of its own, so what became of the
+    interrupted set is not covered by it. The set the dead publisher had not
+    finished is in — the page, the JSON and the photo in a directory that did
+    not exist — the backups of the export it replaced are gone, the journal
+    with them, and nothing is left in the staging directory."""
+    replacement, staging = _commit_interrupted(tmp_path)
+    assert [name for name in replacement if (tmp_path / name).is_file()] == [MANIFEST_JSON_NAME]
+
+    assert replace_files(tmp_path, [("notes.txt", "a"), ("more.txt", "b")]) == ["notes.txt", "more.txt"]
+
+    assert _published(tmp_path) == {**replacement, "notes.txt": b"a", "more.txt": b"b"}
+    assert not any(path.is_file() for path in staging.rglob("*"))
+
+
+def test_a_set_whose_staged_copy_is_gone_is_refused_and_the_backups_stay(tmp_path):
+    """A staged file removed by hand before the next publisher came: the set
+    can be finished no more, and its backups are the previous export's last
+    copies. The commit is refused naming the file and nothing moves."""
+    _replacement, staging = _commit_interrupted(tmp_path)
+    (staging / RESULT_JSON_NAME).unlink()
+    before = _published(tmp_path)
+
+    with pytest.raises(FileNotFoundError, match=RESULT_JSON_NAME):
+        replace_files(tmp_path, [("notes.txt", "a"), ("more.txt", "b")])
+
+    assert _published(tmp_path) == before
+
+
+def test_a_journal_its_publisher_never_wrote_whole_is_removed(tmp_path):
+    """The window between creating the journal and writing it: an empty file
+    stays, and no rename ever followed it — it goes, and the commit runs."""
+    from tg_agent.utils import files
+
+    old = {MANIFEST_JSON_NAME: "old manifest", RESULT_JSON_NAME: "old json"}
+    replace_files(tmp_path, list(old.items()))
+    (tmp_path / f"{files._JOURNAL_PREFIX}abandoned{files._JOURNAL_SUFFIX}").write_bytes(b"")
+
+    replace_files(tmp_path, [("notes.txt", "a"), ("more.txt", "b")])
+
+    assert _published(tmp_path) == {name: text.encode() for name, text in old.items()} | {"notes.txt": b"a", "more.txt": b"b"}
