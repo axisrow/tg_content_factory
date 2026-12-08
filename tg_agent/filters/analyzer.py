@@ -25,14 +25,17 @@ from tg_agent.filters.criteria import (
     LOW_SUBSCRIBER_RATIO_THRESHOLD,
     LOW_UNIQUENESS_THRESHOLD,
     NON_CYRILLIC_THRESHOLD,
+    RECOMPUTED_FLAGS,
     SETTING_FILTER_MAX_CROSS_DUPE_PCT,
     SETTING_FILTER_MIN_CYRILLIC_PCT,
     SETTING_FILTER_MIN_SUBSCRIBER_RATIO,
     SETTING_FILTER_MIN_UNIQUENESS,
     SUSPICIOUS_USERNAME_RE,
+    USEFULNESS_SAMPLE_SIZE,
     WHITELIST_FLAG,
 )
 from tg_agent.filters.models import ChannelFilterResult, FilterReport
+from tg_agent.filters.usefulness import score_channel
 from tg_agent.settings_utils import parse_float_setting, parse_int_setting
 
 logger = logging.getLogger(__name__)
@@ -430,6 +433,7 @@ class ChannelAnalyzer:
         high_volume_p95: float | None,
         min_subs: int,
         thresholds: FilterThresholds,
+        water_ids: set[int],
     ) -> ChannelFilterResult:
         channel_id_value = channel["channel_id"]
         message_count = int(channel["message_count"] or 0)
@@ -452,6 +456,9 @@ class ChannelAnalyzer:
         auto_feed_pct = self._append_auto_feed_flag(flags, channel_id_value, auto_feed_map)
         views_ratio_pct = self._append_engagement_flag(flags, channel, subscriber_count, engagement_map)
         forward_pct = self._append_forward_flag(flags, channel_id_value, forward_map)
+        if channel_id_value in water_ids:
+            # Label-only (LABEL_ONLY_FLAGS): тир «вода» — метка для кураторства.
+            flags.append("water")
         volume_24h = self._append_volume_flag(flags, channel_id_value, volume_map, high_volume_p95)
         self._append_suspicious_username_flag(flags, channel)
 
@@ -489,6 +496,7 @@ class ChannelAnalyzer:
         volume_map: dict,
         min_subs: int,
         thresholds: FilterThresholds,
+        water_ids: set[int],
     ) -> list[ChannelFilterResult]:
         # P95 считается один раз по всей когорте отчёта (включая каналы с нулём
         # за сутки из volume_map) и спускается в каждый результат.
@@ -508,6 +516,7 @@ class ChannelAnalyzer:
                 high_volume_p95=high_volume_p95,
                 min_subs=min_subs,
                 thresholds=thresholds,
+                water_ids=water_ids,
             )
             for channel in channels
         ]
@@ -531,6 +540,7 @@ class ChannelAnalyzer:
         channel_id: int | None = None,
         *,
         skip_cross_dupe: bool = False,
+        skip_water: bool = False,
         sample_size: int | None = None,
     ) -> FilterReport:
         t0 = time.monotonic()
@@ -553,6 +563,9 @@ class ChannelAnalyzer:
         )
         min_subs = await self._load_min_subscribers_filter()
         thresholds = await self._load_thresholds()
+        water_ids: set[int] = set()
+        if not skip_water:
+            water_ids = await self._water_channel_ids(channel_id)
         results = self._build_channel_results(
             channels,
             uniqueness_map=uniqueness_map,
@@ -566,8 +579,26 @@ class ChannelAnalyzer:
             volume_map=volume_map,
             min_subs=min_subs,
             thresholds=thresholds,
+            water_ids=water_ids,
         )
         return self._filter_report_from_results(results, t0)
+
+    async def _water_channel_ids(self, channel_id: int | None) -> set[int]:
+        """Каналы тира «вода» (#1754) — метка `water`.
+
+        Тот же сэмпл и та же формула тира, что у отчёта `analytics usefulness`:
+        метка и тиры отчёта не расходятся. Окно — всегда USEFULNESS_SAMPLE_SIZE;
+        меньше USEFULNESS_MIN_POSTS постов — нет данных, метки нет.
+        """
+        # ponytail: перканальный сэмпл, каждый пост классифицируется в Python —
+        # проход стоит столько же, сколько весь `analytics usefulness` (замер
+        # 08.12.26 на синтетике 1722 канала × 200 постов: quick-analyze 1.0 с без
+        # него, 10.7 с с ним; агрегат в SQL с UDF — те же 10 с, цена — классификация).
+        # Отсюда skip_water у quick; удешевлять — ускорением classify_post.
+        samples = await self._repo.fetch_recent_post_samples(
+            channel_id, sample_size=USEFULNESS_SAMPLE_SIZE
+        )
+        return {cid for cid, posts in samples.items() if score_channel(posts).tier == "water"}
 
     async def analyze_channel(self, channel_id: int) -> ChannelFilterResult:
         report = await self._build_report(channel_id=channel_id)
@@ -578,9 +609,11 @@ class ChannelAnalyzer:
     async def analyze_all(self, quick: bool = False, *, sample_size: int | None = None) -> FilterReport:
         """Analyze all channels.
 
-        quick=True skips the heavy cross-dupe self-join (#774) AND samples only the
-        last N messages per channel for the text metrics instead of scanning the
-        whole messages table (#1138) — turning a ~6-min full scan into seconds.
+        quick=True skips the heavy cross-dupe self-join (#774), the `water` label pass
+        (it costs what `analytics usefulness` costs — see _water_channel_ids) AND
+        samples only the last N messages per channel for the text metrics instead of
+        scanning the whole messages table (#1138) — turning a ~6-min full scan into
+        seconds.
         N defaults to DEFAULT_QUICK_SAMPLE_SIZE (300, calibrated); pass sample_size
         to override. sample_size is ignored unless quick=True (a full analyze always
         scans the whole history).
@@ -598,7 +631,9 @@ class ChannelAnalyzer:
             effective_sample = DEFAULT_QUICK_SAMPLE_SIZE
         else:
             effective_sample = sample_size
-        return await self._build_report(skip_cross_dupe=quick, sample_size=effective_sample)
+        return await self._build_report(
+            skip_cross_dupe=quick, skip_water=quick, sample_size=effective_sample
+        )
 
     async def apply_filters(self, report: FilterReport) -> int:
         # Dedupe by channel_id (merge flags via set union) to avoid double updates/count inflation.
@@ -643,6 +678,7 @@ class ChannelAnalyzer:
         for result in report.results:
             fresh_flags.setdefault(result.channel_id, set()).update(result.flags)
         keep_rows = await self._database.repos.channels.fetch_channels_with_tag(KEEP_TAG)
+        keep_ids = {row["channel_id"] for row in keep_rows}
         for row in keep_rows:
             deduped.pop(row["channel_id"], None)
 
@@ -676,14 +712,44 @@ class ChannelAnalyzer:
                     "WHERE channel_id = ? AND NOT (is_filtered = 1 AND filtered_origin = 'human')",
                     (flags_csv, cid),
                 )
+            # Пересчитанные метки (RECOMPUTED_FLAGS) отчёт заменяет своим вердиктом:
+            # канал, который он очистил, теряет и хранимую метку. Читается после
+            # reset — строка с блокирующим флагом и меткой уже очищена им.
+            unconfirmed = set(fresh_flags) - set(deduped) - keep_ids
+            if unconfirmed:
+                await self._drop_recomputed_flags(conn, unconfirmed)
             for row in keep_rows:
                 old = {f.strip() for f in (row["filter_flags"] or "").split(",") if f.strip()}
+                if row["channel_id"] in fresh_flags:
+                    # Эскроу хранит старые флаги метками — кроме пересчитанных:
+                    # по ним отчёт только что сказал своё.
+                    old -= RECOMPUTED_FLAGS
                 merged = ",".join(sorted(old | fresh_flags.get(row["channel_id"], set()))) or None
                 await conn.execute(
                     "UPDATE channels SET is_filtered = 0, filter_flags = ? WHERE id = ?",
                     (merged, row["pk"]),
                 )
         return count
+
+    @staticmethod
+    async def _drop_recomputed_flags(conn, channel_ids: set[int]) -> None:
+        """Снять с `channel_ids` хранимые метки из RECOMPUTED_FLAGS, прочее не трогая.
+
+        Только каналы отчёта: human-решение (`is_filtered = 1` + `filtered_origin
+        = 'human'`, могло прийти между analyze и apply) не переписывается.
+        """
+        cur = await conn.execute("SELECT channel_id, filter_flags FROM channels WHERE filter_flags != ''")
+        for row in await cur.fetchall():
+            if row["channel_id"] not in channel_ids:
+                continue
+            stored = {f.strip() for f in (row["filter_flags"] or "").split(",") if f.strip()}
+            if not stored & RECOMPUTED_FLAGS:
+                continue
+            await conn.execute(
+                "UPDATE channels SET filter_flags = ? WHERE channel_id = ? "
+                "AND NOT (is_filtered = 1 AND filtered_origin = 'human')",
+                (",".join(sorted(stored - RECOMPUTED_FLAGS)), row["channel_id"]),
+            )
 
     async def apply_whitelist(self) -> int:
         """Whitelist-режим (#1490, MVP): доверие по тегу «авторский контент».

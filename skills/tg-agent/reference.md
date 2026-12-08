@@ -266,7 +266,8 @@ filter analyze | apply | reset | precheck | suspects | toggle | flag | purge | p
 - `filter analyze|apply` — score channels for spam/quality (flags incl. `low_engagement` —
   dead engagement: avg views <10% of subscribers over the last 100 posts; `forwarder` —
   forwarding channel: ≥50% of the last 100 posts are forwards, label-only; `high_volume` —
-  mass poster: ≥100 messages/24h AND above the P95 of per-channel 24h volume); the uniqueness /
+  mass poster: ≥100 messages/24h AND above the P95 of per-channel 24h volume; `water` —
+  the channel's deterministic usefulness tier is `water`, label-only); the uniqueness /
   subscriber-ratio / cross-dupe / cyrillic thresholds are overridable via
   `settings filter-criteria` (defaults built in, out-of-range values fall back to defaults);
   the four text metrics of a full analyze come from an incremental stats cache (#1679) —
@@ -274,6 +275,12 @@ filter analyze | apply | reset | precheck | suspects | toggle | flag | purge | p
   large DBs) until the follow-up cache lands; `filter analyze --rebuild` recomputes the
   cache from full history (exact manual mode, first run on a large DB takes tens of minutes);
   filtered channels are skipped unless `force=True`.
+  `water` comes from the same sample and tier formula as `analytics usefulness`
+  (last 200 posts; ≥50% stamped posts over ≥30 posts) and is the one flag every plain
+  `filter apply` recomputes: a stored `water` the new report does not confirm is
+  dropped, on `keep`-tagged channels too (their other old flags stay).
+  `filter analyze --quick` skips the `water` pass (it costs what `analytics
+  usefulness` costs): the label comes from a full analyze and from every apply.
   Channels approved by a human
   (`filtered_origin='human'`) are invisible to the analyzer — no metrics, no verdicts,
   no proposals; `--channel-id <human>` prints «No channels found.» (#1312).
@@ -1114,7 +1121,9 @@ profile `own/quality_retell/rewrite` shares (same keys as the judge's
 `authorship` axis), and a tier (`useful`/`mixed`/`water`/`no_data`;
 `no_data` = fewer than 30 posts in the sample). Read-only, never
 calls an LLM. Tiers are calibration-grade labels for curation, not collection
-blocks (no is_filtered effect).
+blocks (no is_filtered effect). The report writes nothing; `filter apply`
+persists the `water` tier as the label-only `water` flag in `filter_flags`
+(see `filter analyze|apply`).
 
 `analytics channel-rate <channel_id>` — LLM judge (water/authorship rubric +
 useful/genre). CALIBRATION ONLY: costs provider spend; its verdicts are the

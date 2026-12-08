@@ -64,9 +64,11 @@ def register(db, client_pool, embedding_service, **kwargs):
         "analyze_filters",
         "Analyze all channels and compute filter scores (low_uniqueness, low_subscriber_ratio, "
         "cross_channel_spam, non_cyrillic, chat_noise, auto_feed, low_engagement, forwarder, "
-        "high_volume). "
-        "Shows which channels should be filtered. "
-        "Set quick=true for a fast sampled run (last N messages/channel, no cross-dupe) on large DBs.",
+        "high_volume, water). "
+        "Shows which channels should be filtered; non_cyrillic, forwarder and water "
+        "are labels only. "
+        "Set quick=true for a fast sampled run (last N messages/channel, no cross-dupe, "
+        "no water label) on large DBs.",
         {
             "quick": Annotated[
                 bool,

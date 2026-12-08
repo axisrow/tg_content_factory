@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import json
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -8,6 +11,10 @@ from tg_agent.filters.analyzer import ChannelAnalyzer
 from tg_agent.filters.criteria import (
     AUTHOR_CONTENT_TAG,
     LABEL_ONLY_FLAGS,
+    RECOMPUTED_FLAGS,
+    USEFULNESS_MIN_POSTS,
+    USEFULNESS_SAMPLE_SIZE,
+    USEFULNESS_TIER_WATER_SCORE,
     VALID_FLAGS,
     WHITELIST_FLAG,
     contains_cyrillic,
@@ -129,7 +136,8 @@ class TestValidFlags:
         assert "forwarder" in VALID_FLAGS
         assert "no_author_content" in VALID_FLAGS
         assert "high_volume" in VALID_FLAGS
-        assert len(VALID_FLAGS) == 15
+        assert "water" in VALID_FLAGS
+        assert len(VALID_FLAGS) == 16
 
 
 class TestAnalyzerLowUniqueness:
@@ -1759,6 +1767,229 @@ class TestAnalyzerForwardShare:
         quick = await analyzer.analyze_all(quick=True, sample_size=50)
         result = next(r for r in quick.results if r.channel_id == 4304)
         assert "forwarder" in result.flags
+
+
+_WATER_STAMP = "В современном мире нейросети играют важную роль. "
+_CONCRETE = "Бенчмарк 89.3%, цена $3/млн токенов, контекст 200k."
+
+
+async def _insert_rated_posts(
+    raw_db, channel_id, stamped, plain, *, base=1, forward=False, stamp=_WATER_STAMP
+):
+    """`stamped` постов со штампами + `plain` конкретных, id с `base`.
+
+    Тексты уникальны по каналу и номеру: low_uniqueness и cross_channel_spam
+    остаются чистыми — канал зарабатывает только то, что в нём заложили.
+    """
+    posts = [
+        f"{stamp if i < stamped else _CONCRETE}Record {channel_id}/{i}."
+        for i in range(stamped + plain)
+    ]
+    await raw_db.executemany(
+        "INSERT INTO messages (channel_id, message_id, text, date, forward_from_channel_id) "
+        "VALUES (?, ?, ?, '2025-01-01', ?)",
+        [(channel_id, base + i, text, 999 if forward else None) for i, text in enumerate(posts)],
+    )
+    await raw_db.commit()
+
+
+class TestAnalyzerWater:
+    """Метка `water` (#1754): тир «вода» детерминированного рейтинга
+    (filters/usefulness.py, пороги калиброваны 22.10.26) — тот же сэмпл и та же
+    формула, что у `analytics usefulness`.
+
+    Label-only (LABEL_ONLY_FLAGS): метка для кураторства, сбор не блокирует.
+    Пересчитывается каждым `filter apply` (RECOMPUTED_FLAGS): отчёт, не
+    подтвердивший метку, снимает и хранимую.
+    """
+
+    async def _apply(self, db):
+        analyzer = ChannelAnalyzer(db)
+        await analyzer.apply_filters(await analyzer.analyze_all())
+
+    async def _stored(self, raw_db, channel_id):
+        cur = await raw_db.execute(
+            "SELECT is_filtered, filter_flags FROM channels WHERE channel_id = ?", (channel_id,)
+        )
+        is_filtered, flags = await cur.fetchone()
+        return is_filtered, set((flags or "").split(",")) - {""}
+
+    def test_water_is_a_recomputed_label(self):
+        assert "water" in LABEL_ONLY_FLAGS
+        assert RECOMPUTED_FLAGS <= LABEL_ONLY_FLAGS
+
+    async def test_water_labeled_persisted_and_collected(self, db, raw_db):
+        from tg_agent.services.collection_service import CollectionService
+
+        await _insert_channel(raw_db, 4400)
+        await _insert_rated_posts(raw_db, 4400, stamped=40, plain=0)
+
+        result = await ChannelAnalyzer(db).analyze_channel(4400)
+        assert result.flags == ["water"]
+        assert result.is_filtered is False
+        await self._apply(db)
+        assert await self._stored(raw_db, 4400) == (0, {"water"})
+
+        # Сбор не заблокирован: канал ставится в очередь как чистый.
+        pk = (await db.get_channel_by_channel_id(4400)).id
+        service = CollectionService(db, None, collection_queue=None)
+        assert await service.enqueue_channel_by_pk(pk) == "queued"
+
+    async def test_concrete_channel_not_labeled(self, db, raw_db):
+        await _insert_channel(raw_db, 4401)
+        await _insert_rated_posts(raw_db, 4401, stamped=0, plain=40)
+        await self._apply(db)
+        assert await self._stored(raw_db, 4401) == (0, set())
+
+    async def test_missing_data_leaves_channel_as_before(self, db, raw_db):
+        # Меньше USEFULNESS_MIN_POSTS и вовсе без постов — нет данных: ни метки,
+        # ни блокировки, строка канала не тронута.
+        await _insert_channel(raw_db, 4402)
+        await _insert_rated_posts(raw_db, 4402, stamped=USEFULNESS_MIN_POSTS - 1, plain=0)
+        await _insert_channel(raw_db, 4403)
+        report = await ChannelAnalyzer(db).analyze_all()
+        assert all("water" not in r.flags for r in report.results)
+        await self._apply(db)
+        assert await self._stored(raw_db, 4402) == (0, set())
+        assert await self._stored(raw_db, 4403) == (0, set())
+
+    async def test_water_with_blocking_flag_keeps_the_block(self, db, raw_db):
+        from tg_agent.services.collection_service import CollectionService
+
+        await _insert_channel(raw_db, 4404, username="S0IMD1EDUAW")
+        await _insert_rated_posts(raw_db, 4404, stamped=40, plain=0)
+        await self._apply(db)
+        # Блокирующий флаг на месте, метка рядом: water ничего не снимает.
+        assert await self._stored(raw_db, 4404) == (1, {"suspicious_username", "water"})
+        pk = (await db.get_channel_by_channel_id(4404)).id
+        service = CollectionService(db, None, collection_queue=None)
+        assert await service.enqueue_channel_by_pk(pk) == "filtered"
+
+    async def test_water_with_other_label_stays_unblocked(self, db, raw_db):
+        await _insert_channel(raw_db, 4405)
+        await _insert_rated_posts(raw_db, 4405, stamped=20, plain=0, forward=True)
+        await _insert_rated_posts(raw_db, 4405, stamped=20, plain=0, base=500)
+        await self._apply(db)
+        assert await self._stored(raw_db, 4405) == (0, {"forwarder", "water"})
+
+    async def test_quick_mode_skips_water_pass(self, db, raw_db):
+        # Проход water стоит как весь `analytics usefulness` (замер 08.12.26 на
+        # синтетике 1722 × 200: quick-analyze 1.0 с без него, 10.7 с с ним) — quick
+        # его пропускает, как cross-dupe. Метку дают полный analyze и каждый apply.
+        await _insert_channel(raw_db, 4406)
+        await _insert_rated_posts(raw_db, 4406, stamped=40, plain=0)
+        with patch.object(db.filter_repo, "fetch_recent_post_samples", new_callable=AsyncMock) as sample:
+            quick = await ChannelAnalyzer(db).analyze_all(quick=True)
+        sample.assert_not_awaited()
+        assert "water" not in next(r for r in quick.results if r.channel_id == 4406).flags
+
+        full = await ChannelAnalyzer(db).analyze_all()
+        assert "water" in next(r for r in full.results if r.channel_id == 4406).flags
+
+    async def test_water_removed_when_content_becomes_concrete(self, db, raw_db):
+        await _insert_channel(raw_db, 4407)
+        await _insert_rated_posts(raw_db, 4407, stamped=40, plain=0)
+        await self._apply(db)
+        assert await self._stored(raw_db, 4407) == (0, {"water"})
+
+        # Последние USEFULNESS_SAMPLE_SIZE постов — без штампов.
+        await _insert_rated_posts(raw_db, 4407, stamped=0, plain=USEFULNESS_SAMPLE_SIZE, base=1000)
+        await self._apply(db)
+        assert await self._stored(raw_db, 4407) == (0, set())
+
+    async def test_water_removed_when_posts_gone(self, db, raw_db):
+        # Данных, заработавших метку, больше нет — метке не на что опереться.
+        await _insert_channel(raw_db, 4408)
+        await _insert_rated_posts(raw_db, 4408, stamped=40, plain=0)
+        await self._apply(db)
+        assert await self._stored(raw_db, 4408) == (0, {"water"})
+
+        await raw_db.execute("DELETE FROM messages WHERE channel_id = 4408")
+        await raw_db.commit()
+        await self._apply(db)
+        assert await self._stored(raw_db, 4408) == (0, set())
+
+    async def test_keep_channel_recomputes_water_keeps_other_flags(self, db, raw_db):
+        from tg_agent.filters.criteria import KEEP_TAG
+
+        await _insert_channel(raw_db, 4409)
+        await _insert_rated_posts(raw_db, 4409, stamped=40, plain=0)
+        await _tag_channel(raw_db, 4409, KEEP_TAG)
+        await self._apply(db)
+        assert await self._stored(raw_db, 4409) == (0, {"water"})
+
+        # Эскроу keep хранит прежние флаги метками — пересчитанную метку отчёт
+        # заменяет, прочие прежние флаги остаются.
+        await raw_db.execute(
+            "UPDATE channels SET is_filtered = 1, filter_flags = 'low_subscriber_ratio,water' "
+            "WHERE channel_id = 4409"
+        )
+        await _insert_rated_posts(raw_db, 4409, stamped=0, plain=USEFULNESS_SAMPLE_SIZE, base=1000)
+        await self._apply(db)
+        assert await self._stored(raw_db, 4409) == (0, {"low_subscriber_ratio"})
+
+    async def test_only_water_is_recomputed(self, db, raw_db):
+        # Англоязычные штампы: non_cyrillic и water вместе. Прочие метки живут
+        # как жили (#1754 их жизненный цикл не меняет): исчезнувшие посты снимают
+        # только пересчитываемую.
+        await _insert_channel(raw_db, 4411)
+        await _insert_rated_posts(
+            raw_db, 4411, stamped=40, plain=0, stamp="In today's world, it's worth noting that "
+        )
+        await self._apply(db)
+        assert await self._stored(raw_db, 4411) == (0, {"non_cyrillic", "water"})
+
+        await raw_db.execute("DELETE FROM messages WHERE channel_id = 4411")
+        await raw_db.commit()
+        await self._apply(db)
+        assert await self._stored(raw_db, 4411) == (0, {"non_cyrillic"})
+
+    async def test_human_decision_between_analyze_and_apply_wins(self, db, raw_db):
+        # Отчёт по авто-строке метку снял; до apply пришло человеческое «фильтровать
+        # вручную» — apply не переписывает human-строку, чем бы он ни закончил.
+        await _insert_channel(raw_db, 4410)
+        await _insert_rated_posts(raw_db, 4410, stamped=40, plain=0)
+        await self._apply(db)
+        await raw_db.execute("DELETE FROM messages WHERE channel_id = 4410")
+        await raw_db.commit()
+        analyzer = ChannelAnalyzer(db)
+        report = await analyzer.analyze_all()
+        pk = (await db.get_channel_by_channel_id(4410)).id
+        assert await db.repos.channels.merge_filter_flag(pk, "manual", add=True) is True
+
+        await analyzer.apply_filters(report)
+        assert await self._stored(raw_db, 4410) == (1, {"manual", "water"})
+
+    async def test_persisted_cohort_matches_calibration_snapshot(self, db, raw_db):
+        """Калибровочный снапшот (50 каналов): `water` получает ровно когорта
+        judge_water ≥ USEFULNESS_TIER_WATER_SCORE и ни один другой канал; вся
+        когорта label-only. Сэмплы постов снапшот не хранит — постройка
+        синтетическая: k = round(W · n / 100) постов со штампами воспроизводят
+        судейскую долю (±1.3 п.п.; значений у порога в снапшоте нет).
+        """
+        fixture = Path(__file__).parent / "fixtures" / "usefulness_calibration.json"
+        labeled = json.loads(fixture.read_text(encoding="utf-8"))["labeled_channels"]
+        n = 40
+        for row in labeled:
+            stamped = round(row["judge_water"] / 100 * n)
+            await _insert_channel(raw_db, row["channel_id"])
+            await _insert_rated_posts(raw_db, row["channel_id"], stamped=stamped, plain=n - stamped)
+        await self._apply(db)
+
+        flagged = set()
+        for row in labeled:
+            is_filtered, flags = await self._stored(raw_db, row["channel_id"])
+            assert is_filtered == 0, row["channel_id"]
+            if "water" in flags:
+                flagged.add(row["channel_id"])
+        assert flagged == {
+            1610126983, 1698167203, 1727243060, 1846601423, 1874113080, 1997217439,
+            2055446553, 2077616731, 2139004015, 2146394514, 2147773294, 2201302010,
+            2294772081, 2298309511, 2453800600,
+        }
+        assert flagged == {
+            r["channel_id"] for r in labeled if r["judge_water"] >= USEFULNESS_TIER_WATER_SCORE
+        }
 
 
 class TestApplyWhitelist:
