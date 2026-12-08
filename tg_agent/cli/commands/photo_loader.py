@@ -18,6 +18,7 @@ import sys
 import time
 from collections.abc import Awaitable, Callable
 from datetime import datetime
+from pathlib import Path
 from typing import TypeVar
 
 import typer
@@ -282,12 +283,34 @@ async def schedule_send_impl(
     await _run_with_services(config_path, _body)
 
 
+def _anchor_manifest_entries(entries: list[dict], manifest: str) -> list[dict]:
+    """Anchor the manifest's relative file entries to the manifest directory (#1959).
+
+    The manifest path is already caller-anchored (``caller_path``), but the
+    relative entries INSIDE it used to resolve against the process cwd — which
+    is now the project root, so a same-named file from the root would be
+    queued and sent instead of the caller's photo (#2090's promise, restated:
+    relative manifest entries belong to the manifest).
+    """
+    manifest_dir = Path(manifest).expanduser().resolve().parent
+    for entry in entries:
+        files = entry.get("files")
+        if isinstance(files, list):
+            entry["files"] = [
+                str(path) if Path(str(path)).is_absolute()
+                else str((manifest_dir / str(path)).resolve())
+                for path in files
+                if str(path).strip()  # blanks are validate_files' drop, not paths
+            ]
+    return entries
+
+
 async def batch_create_impl(
     config_path: str, *, phone: str, target: str, manifest: str, caption: str | None = None
 ) -> None:
     """Create a delayed batch from a manifest."""
     async def _body(s: _Services) -> None:
-        entries = s.tasks.load_manifest(manifest)
+        entries = _anchor_manifest_entries(s.tasks.load_manifest(manifest), manifest)
         batch_id = await s.tasks.create_batch(
             phone=phone,
             target=await _resolve_target(target, s.pool, phone=phone),

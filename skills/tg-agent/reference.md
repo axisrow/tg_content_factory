@@ -8,10 +8,12 @@ otherwise `--root` / `TG_AGENT_ROOT` names it; otherwise `~/.tg-agent` when it h
 `config.yaml`; otherwise the command fails with a one-line cause and writes nothing. From the
 root come `config.yaml`, `.env`, the database, `data/` and the PID files — the same target no
 matter which directory the command was launched from. User-supplied file paths
-(`--files`, `--file`, `--manifest`, `--source`, `--output/-o`, `--output-dir`,
-`--session-file`, `--project-db`, `--json-file`) still mean "next to the caller":
-they are anchored to the launch directory before the root takes over.
-`TG_PROXY=socks5://user:pass@host:port`
+(`--files`, `--file`, `--manifest`, `--output/-o`, `--output-dir`, `--session-file`,
+`--project-db`, `--json-file`, `--personas`, the `channel import SOURCE` file mode
+and the `pipeline import` / `dialogs edit-message-media` FILE arguments) still mean
+"next to the caller": they are anchored to the launch directory before the root
+takes over, and relative paths inside a `batch-create` manifest are anchored to the
+manifest's own directory. `TG_PROXY=socks5://user:pass@host:port`
 (or `http://...`) routes all Telegram traffic through that proxy when MTProto is blocked;
 unset = direct.
 `TG_CATCH_UP_INTERVAL=<seconds>` (min 30; unset/0 = off) makes the worker daemon re-poll missed
@@ -533,8 +535,8 @@ search-query list | get | add | edit | delete | toggle | run | stats
   requeues only the `running` items of a process that is gone, so the tick does
   not send the live run's item a second time. A relative file path in a
   `batch-create` manifest is
-  read from the project root the command resolved to and stored absolute (#2090) —
-  the item is sent from the worker's directory.
+  read from the manifest's own directory and stored absolute (#2090, anchored
+  since #1959) — the item is sent from the worker's directory.
   A photo schedule needs lead (#2077): Telegram publishes a time less than ten
   seconds ahead at once, so `photo-loader schedule-send` and the
   `schedule_photos` tool refuse a time closer than 15 seconds — also when the

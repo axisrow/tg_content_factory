@@ -25,6 +25,7 @@ from __future__ import annotations
 import os
 import sqlite3
 from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 import pytest
 from typer.testing import CliRunner
@@ -211,6 +212,73 @@ class TestCallerRelativePathOptions:
         assert result.exit_code == 0, result.output
         assert (neutral / "out.csv").exists()
         assert not (proj_a / "out.csv").exists()
+
+    def test_channel_import_file_anchors_but_identifiers_pass_through(self, monkeypatch, tmp_path):
+        """SOURCE is dual-mode: a caller file anchors pre-chdir, identifiers stay raw."""
+        proj_a, _ = _make_project(tmp_path, "proj_a")
+        neutral = tmp_path / "neutral"
+        neutral.mkdir()
+        (neutral / "channels.txt").write_text("t.me/some_channel\n", encoding="utf-8")
+        monkeypatch.chdir(neutral)
+        from tg_agent.cli.commands import channel as channel_cmd
+
+        with (
+            patch.object(channel_cmd, "import_impl", MagicMock()) as mock_impl,
+            patch.object(channel_cmd, "run_async"),
+        ):
+            result = _invoke("--root", str(proj_a), "channel", "import", "channels.txt")
+        assert result.exit_code == 0, result.output
+        assert mock_impl.call_args.kwargs["source"] == str((neutral / "channels.txt").resolve())
+
+        with (
+            patch.object(channel_cmd, "import_impl", MagicMock()) as mock_impl,
+            patch.object(channel_cmd, "run_async"),
+        ):
+            result = _invoke("--root", str(proj_a), "channel", "import", "123,-456,@name")
+        assert result.exit_code == 0, result.output
+        assert mock_impl.call_args.kwargs["source"] == "123,-456,@name"
+
+    def test_edit_message_media_file_anchors(self, monkeypatch, tmp_path):
+        proj_a, _ = _make_project(tmp_path, "proj_a")
+        neutral = tmp_path / "neutral"
+        neutral.mkdir()
+        (neutral / "photo.jpg").write_bytes(b"x")
+        monkeypatch.chdir(neutral)
+        from tg_agent.cli.commands import dialogs as dialogs_cmd
+
+        with patch.object(dialogs_cmd, "_run_dialogs") as mock_dispatch:
+            result = _invoke("--root", str(proj_a), "dialogs", "edit-message-media", "123", "5", "photo.jpg")
+        assert result.exit_code == 0, result.output
+        assert mock_dispatch.call_args.kwargs["file"] == str((neutral / "photo.jpg").resolve())
+
+    def test_seeding_validate_scenario_anchors(self, monkeypatch, tmp_path):
+        proj_a, _ = _make_project(tmp_path, "proj_a")
+        neutral = tmp_path / "neutral"
+        neutral.mkdir()
+        (neutral / "scenario.json").write_text("{}", encoding="utf-8")
+        monkeypatch.chdir(neutral)
+        from tg_agent.cli.commands import seeding as seeding_cmd
+
+        with (
+            patch.object(seeding_cmd, "validate_impl", MagicMock()) as mock_impl,
+            patch.object(seeding_cmd, "run_async"),
+        ):
+            result = _invoke("--root", str(proj_a), "seeding", "validate", "scenario.json", "--chat", "1")
+        assert result.exit_code == 0, result.output
+        assert mock_impl.call_args.kwargs["scenario_path"] == str((neutral / "scenario.json").resolve())
+
+    def test_batch_manifest_entries_anchor_to_manifest_dir(self, tmp_path):
+        """Relative entries inside a batch manifest belong to the manifest (#1959/#2090)."""
+        from tg_agent.cli.commands.photo_loader import _anchor_manifest_entries
+
+        manifest = tmp_path / "sub" / "m.json"
+        entries = [{"at": "2027-01-01T10:00:00", "files": ["a.jpg", "/abs/b.png", "  "]}]
+        anchored = _anchor_manifest_entries(entries, str(manifest))
+        # Blanks are dropped here exactly as validate_files drops them later.
+        assert anchored[0]["files"] == [
+            str((tmp_path / "sub" / "a.jpg").resolve()),
+            "/abs/b.png",
+        ]
 
 
 # --------------------------------------------------------------------------- #

@@ -1908,6 +1908,7 @@ def dialogs_edit_message_media(
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt"),
 ) -> None:
     """Replace the media attachment of a sent message (no repost, metrics kept)."""
+    file = caller_path(file)  # caller-relative, pre-chdir (#1959)
     _run_dialogs(
         ctx, "edit-message-media", chat_id=chat_id, message_id=message_id, file=file,
         text=text, parse_mode=parse_mode, phone=phone, yes=yes,

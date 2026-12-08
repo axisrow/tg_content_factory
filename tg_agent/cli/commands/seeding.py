@@ -31,7 +31,13 @@ from pydantic import TypeAdapter, ValidationError
 from telethon_floodgate import HandledFloodWaitError, run_with_flood_wait
 
 from tg_agent.cli import runtime
-from tg_agent.cli.commands.common import _NEG_ID_POSITIONAL, apply_startup, cli_error, run_async
+from tg_agent.cli.commands.common import (
+    _NEG_ID_POSITIONAL,
+    apply_startup,
+    caller_path,
+    cli_error,
+    run_async,
+)
 from tg_agent.models import (
     CollectionTaskType,
     Message,
@@ -816,6 +822,7 @@ def validate_command(
 
     Words the chat's members never wrote are listed as a hint (exit code stays 0).
     """
+    scenario_path = caller_path(scenario_path)  # caller-relative, pre-chdir (#1959)
     apply_startup(ctx)
     run_async(
         validate_impl(
@@ -837,6 +844,7 @@ def thread_create_command(
     ref: str | None = typer.Option(None, "--ref", help="Composer run reference (provenance)"),
 ) -> None:
     """Create a draft seeding thread (personas map «name → phone»)."""
+    personas_path = caller_path(personas_path)  # caller-relative, pre-chdir (#1959)
     apply_startup(ctx)
     run_async(thread_create_impl(ctx.obj.config, chat=chat, personas_path=personas_path, ref=ref))
 
@@ -852,6 +860,7 @@ def add_command(
     ),
 ) -> None:
     """Validate the scenario and record it as draft rows with a planned schedule."""
+    scenario_path = caller_path(scenario_path)  # caller-relative, pre-chdir (#1959)
     apply_startup(ctx)
     run_async(
         add_impl(
