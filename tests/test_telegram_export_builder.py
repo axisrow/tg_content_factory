@@ -8,6 +8,7 @@ import os
 import re
 import threading
 import time
+from contextlib import suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -402,6 +403,35 @@ async def test_write_export_a_rename_that_fails_mid_commit_restores_the_previous
     assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == previous
 
 
+@pytest.mark.xfail(
+    strict=True, raises=AssertionError, reason="#2220: a stale-page unlink fails outside the publication rollback",
+)
+async def test_failed_stale_page_cleanup_preserves_the_export_until_retry(tmp_path, monkeypatch):
+    builder = TelegramExportBuilder()
+    await builder.write_export(tmp_path, _channel(), [_msg(1), _msg(2)], fmt="both", page_size=1)
+    previous = {path.name: path.read_bytes() for path in tmp_path.iterdir()}
+    obsolete = tmp_path / "messages2.html"
+    real_unlink = Path.unlink
+
+    def refuse_obsolete_page(path, *args, **kwargs):
+        if path == obsolete:
+            raise PermissionError("cannot remove the old export page")
+        return real_unlink(path, *args, **kwargs)
+
+    replacement = _channel(title="Replacement")
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", refuse_obsolete_page)
+        with pytest.raises(PermissionError, match="cannot remove the old export page"):
+            await builder.write_export(tmp_path, replacement, [_msg(3)], fmt="both", page_size=1)
+    after_failure = {path.name: path.read_bytes() for path in tmp_path.iterdir()}
+
+    await builder.write_export(tmp_path, replacement, [_msg(3)], fmt="both", page_size=1)
+    assert {path.name for path in tmp_path.iterdir()} == {RESULT_JSON_NAME, MANIFEST_JSON_NAME, "messages.html"}
+    for name in (RESULT_JSON_NAME, MANIFEST_JSON_NAME):
+        assert json.loads((tmp_path / name).read_bytes())["name"] == "Replacement"
+    assert after_failure == previous
+
+
 # ── the tree commit: guards and stale cleanup cover media paths too (#2197) ──
 
 
@@ -420,6 +450,29 @@ def test_publish_tree_refuses_when_a_media_subdir_is_blocked(tmp_path):
 
     assert (tmp_path / "photos").read_text() == "not a directory"
     assert sorted(p.name for p in tmp_path.iterdir()) == ["photos", "staging"]
+
+
+@pytest.mark.xfail(
+    strict=True, raises=AssertionError, reason="#2216: the publisher follows a media directory link outside the target",
+)
+def test_publishing_media_preserves_files_outside_the_output_directory(tmp_path):
+    from tg_agent.utils.files import publish_tree
+
+    outside = tmp_path / "other-directory"
+    target = tmp_path / "export"
+    outside.mkdir()
+    target.mkdir()
+    protected = outside / "picture.jpg"
+    protected.write_bytes(b"existing contents")
+    (target / "photos").symlink_to(outside, target_is_directory=True)
+    staging = target / "staging"
+    (staging / "photos").mkdir(parents=True)
+    (staging / "photos" / protected.name).write_bytes(b"new export contents")
+
+    with suppress(OSError, ValueError):
+        publish_tree(staging, target, stale=is_export_file)
+
+    assert protected.read_bytes() == b"existing contents"
 
 
 def test_publish_tree_stale_cleanup_ignores_media_names(tmp_path):

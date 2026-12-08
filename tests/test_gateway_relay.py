@@ -901,8 +901,14 @@ async def test_a_waiting_recovery_reads_what_is_still_waiting_from_its_first_bou
         await db.close()
 
 
+@pytest.mark.parametrize("first_write_refused", [
+    pytest.param(False, id="first-pass"),
+    pytest.param(True, id="after-state-write-refusal", marks=pytest.mark.xfail(
+        strict=True, raises=AssertionError, reason="#2217: retry can read history before saving the recovery inputs",
+    )),
+])
 async def test_a_pass_killed_after_archiving_keeps_its_boundary_for_the_restart(
-    gateway, tmp_path, monkeypatch
+    gateway, tmp_path, monkeypatch, first_write_refused
 ):
     """A pass that archived a message and died before its sweep stored the inputs must
     not leave the restart to take newer ones: they were stored before anything was
@@ -938,11 +944,23 @@ async def test_a_pass_killed_after_archiving_keeps_its_boundary_for_the_restart(
         consumer = GatewayEventConsumer(pool, db, TelegramGatewayClient(await gateway.connect(TOKEN_A)))
         await _expire_the_event_cursor(gateway)
 
+        if first_write_refused:
+            await db.execute_write(
+                "CREATE TRIGGER refuse_recovery_state BEFORE INSERT ON settings "
+                "WHEN NEW.key = 'gateway_recovery' "
+                "BEGIN SELECT RAISE(ABORT, 'temporary recovery-state write failure'); END"
+            )
+            with pytest.raises(sqlite3.IntegrityError, match="temporary recovery-state write failure"):
+                await consumer.consume()
+            assert reads == []
+            await db.execute_write("DROP TRIGGER refuse_recovery_state")
+            consumer._recover_not_before = 0.0  # the retry deadline has passed
+
         with pytest.raises(RuntimeError):  # PHONE's message is archived, then the pass dies
             await consumer.consume()
 
         assert await _rows(db, "SELECT message_id FROM dm_messages ORDER BY message_id") == [(1,), (2,)]
-        assert await db.get_setting("gateway_recovery") is not None
+        saved_boundary = await db.get_setting("gateway_recovery")
 
         await db.close()
         db = Database(db_path, session_encryption_secret="test-session-encryption-key")
@@ -952,12 +970,13 @@ async def test_a_pass_killed_after_archiving_keeps_its_boundary_for_the_restart(
 
         await consumer.consume()
 
-        assert reads == [(PHONE, 5, 1, None), (PHONE, 5, 2, None), (PHONE, 5, 2, None),
-                         (OTHER, 8, 0, archive_date), (OTHER, 8, 4, None)]
+        assert consumer.status()["resync_required"] is False
         assert await _rows(
             db, "SELECT phone,chat_id,message_id FROM dm_messages ORDER BY phone,message_id"
         ) == [(PHONE, 5, 1), (PHONE, 5, 2), (OTHER, 8, 4)]
-        assert consumer.status()["resync_required"] is False
+        assert saved_boundary is not None
+        assert reads == [(PHONE, 5, 1, None), (PHONE, 5, 2, None), (PHONE, 5, 2, None),
+                         (OTHER, 8, 0, archive_date), (OTHER, 8, 4, None)]
     finally:
         await db.close()
 

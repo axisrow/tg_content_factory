@@ -685,6 +685,49 @@ async def test_a_cancelled_reservation_releases_what_it_wrote():
 
 
 @pytest.mark.anyio
+@pytest.mark.xfail(
+    strict=True, raises=AssertionError, reason="#2218: cancellation after COMMIT leaves the unsent alert reserved",
+)
+async def test_a_cancelled_reservation_after_commit_does_not_suppress_the_next_delivery(db, monkeypatch):
+    message = make_message("news")
+    query = make_query("news")
+    delivered = []
+
+    async def deliver(text):
+        delivered.append(text)
+        return True
+
+    notifier = AsyncMock(notify=deliver)
+    store = db.repos.notified_messages
+    matcher = NotificationMatcher(notifier, notified_store=store)
+    committed = asyncio.Event()
+    real_commit = db.db.commit
+
+    async def commit_then_wait():
+        await real_commit()
+        committed.set()
+        await asyncio.Future()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(db.db, "commit", commit_then_wait)
+        first = asyncio.create_task(matcher.match_and_notify([message], [query]))
+        try:
+            async with asyncio.timeout(5):
+                await committed.wait()
+        finally:
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+    assert delivered == []
+
+    retry = NotificationMatcher(notifier, notified_store=store)
+    await retry.match_and_notify([message], [query])
+    await retry.match_and_notify([message], [query])
+    assert len(delivered) == 1
+    assert await store.filter_unnotified(query.id, message.channel_id, [message.message_id]) == set()
+
+
+@pytest.mark.anyio
 async def test_a_failed_release_is_logged_and_does_not_mask_the_outcome(caplog):
     """An `unrecord` that refuses must not mask the send's outcome: the
     refusal is answered, the release failure is logged loudly."""
