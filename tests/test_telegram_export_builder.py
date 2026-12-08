@@ -755,6 +755,7 @@ class _Died(BaseException):
 
 # What the dead publisher was moving in: a page, JSON, a manifest and a photo
 # over an export of the first three — the photo needs a directory of its own.
+_OLD = {MANIFEST_JSON_NAME: "old manifest", "messages.html": "old page", RESULT_JSON_NAME: "old json"}
 _REPLACEMENT = {
     MANIFEST_JSON_NAME: b"new manifest",
     "messages.html": b"new page",
@@ -766,19 +767,23 @@ _REPLACEMENT = {
 def _commit_interrupted(out: Path, dies_after: str = "landing") -> Path:
     """Leave in *out* what a publisher holds that died right after the first
     step of its commit's it ever made — ``backup``: an old file moved aside,
-    ``landing``: a file of its own in place, ``cleanup``: a backup removed.
-    Its set is ``_REPLACEMENT``; the staging directory is returned."""
-    old = [(MANIFEST_JSON_NAME, "old manifest"), ("messages.html", "old page"), (RESULT_JSON_NAME, "old json")]
-    replace_files(out, old)
+    ``landing``: a file of its own in place, ``cleanup``: a backup removed —
+    or right after the first backup it put back (``rollback``: a rename of
+    its set failed before). Its set is ``_REPLACEMENT`` over ``_OLD``; the
+    staging directory is returned."""
+    replace_files(out, list(_OLD.items()))
     staging = _staged(out, "killed", _REPLACEMENT)
     real_replace, real_unlink = os.replace, Path.unlink
 
     def dying_replace(source, target):
+        if dies_after == "rollback" and Path(target) == out / RESULT_JSON_NAME:
+            raise OSError("a rename of the set failed")  # its last file cannot land
         real_replace(source, target)
-        target = Path(target)
+        source, target = Path(source), Path(target)
         first_backup = dies_after == "backup" and target.name.endswith(".old")
         first_landing = dies_after == "landing" and target == out / MANIFEST_JSON_NAME
-        if first_backup or first_landing:
+        first_put_back = dies_after == "rollback" and source.name.endswith(".old")
+        if first_backup or first_landing or first_put_back:
             raise _Died
 
     def dying_unlink(self, *args, **kwargs):
@@ -800,6 +805,13 @@ def _in_place(out: Path) -> list[str]:
         name
         for name, content in _REPLACEMENT.items()
         if (out / name).is_file() and (out / name).read_bytes() == content
+    ]
+
+
+def _old_back(out: Path) -> list[str]:
+    """The names of the previous export that stand under their own names again."""
+    return [
+        name for name, text in _OLD.items() if (out / name).is_file() and (out / name).read_bytes() == text.encode()
     ]
 
 
@@ -836,6 +848,55 @@ def test_a_commit_the_guard_refuses_still_finishes_what_a_dead_one_left(tmp_path
 
     assert _published(tmp_path) == _REPLACEMENT
     assert (tmp_path / "messages2.html").is_dir()
+
+
+def test_a_publisher_that_dies_putting_the_old_files_back_is_put_back_by_the_next_one(tmp_path):
+    """A rename of the set fails, and the publisher — putting the old files
+    back (#2197) — dies after the first one (#2212). The next publisher into
+    the directory must not finish the set over what is old again: it puts the
+    rest back, and the directory holds the previous export whole — no backup,
+    no journal."""
+    _commit_interrupted(tmp_path, "rollback")
+    # Where the death caught the rollback: the manifest is the old one again, the page and the photo are still new.
+    assert _old_back(tmp_path) == [MANIFEST_JSON_NAME]
+    assert _in_place(tmp_path) == ["messages.html", _PHOTO]
+
+    assert replace_files(tmp_path, [("notes.txt", "a"), ("more.txt", "b")]) == ["notes.txt", "more.txt"]
+
+    assert _published(tmp_path) == {
+        MANIFEST_JSON_NAME: b"old manifest",
+        "messages.html": b"old page",
+        RESULT_JSON_NAME: b"old json",
+        "notes.txt": b"a",
+        "more.txt": b"b",
+    }
+
+
+def test_a_put_back_that_is_killed_itself_is_repeated_by_the_next_one(tmp_path):
+    """The publisher that puts the dead set back is killed after its first
+    backup: the one after it puts the rest back. Each step is one rename."""
+    _commit_interrupted(tmp_path, "rollback")
+    real_replace = os.replace
+
+    def dying_replace(source, target):
+        real_replace(source, target)
+        if Path(source).name.endswith(".old"):  # a backup is back — and no more runs
+            raise _Died
+
+    with pytest.MonkeyPatch.context() as patch, pytest.raises(_Died):
+        patch.setattr(os, "replace", dying_replace)
+        replace_files(tmp_path, [("notes.txt", "a"), ("more.txt", "b")])
+    assert _old_back(tmp_path) == [MANIFEST_JSON_NAME, "messages.html"]
+
+    assert replace_files(tmp_path, [("notes.txt", "a"), ("more.txt", "b")]) == ["notes.txt", "more.txt"]
+
+    assert _published(tmp_path) == {
+        MANIFEST_JSON_NAME: b"old manifest",
+        "messages.html": b"old page",
+        RESULT_JSON_NAME: b"old json",
+        "notes.txt": b"a",
+        "more.txt": b"b",
+    }
 
 
 def test_a_set_whose_staged_copy_is_gone_is_refused_and_the_backups_stay(tmp_path):
