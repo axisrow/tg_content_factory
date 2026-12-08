@@ -289,42 +289,100 @@ def _make_message_link(msg: Message) -> str:
 _FTS_TOKEN_RE = re.compile(r"\w+", re.UNICODE)
 
 
-def _contains_consecutive(tokens: list[str], phrase: list[str]) -> bool:
-    """True if ``phrase`` appears as a run of consecutive entries in ``tokens``."""
+def _contains_consecutive(
+    tokens: list[str], phrase: list[str], prefix_last: bool = False
+) -> bool:
+    """True if ``phrase`` appears as a run of consecutive entries in ``tokens``.
+
+    With ``prefix_last`` the final phrase entry matches as a token prefix —
+    FTS5's quoted-prefix form ``"one tw"*`` (2200 review round 2)."""
     n, m = len(tokens), len(phrase)
     if m == 0 or m > n:
         return False
-    return any(tokens[i : i + m] == phrase for i in range(n - m + 1))
+    for i in range(n - m + 1):
+        if tokens[i : i + m - 1] == phrase[:-1] and (
+            tokens[i + m - 1] == phrase[-1]
+            or (prefix_last and tokens[i + m - 1].startswith(phrase[-1]))
+        ):
+            return True
+    return False
+
+
+_FTS_ALT_SEGMENT_RE = re.compile(r'"([^"]*)"(\*)?|([^"]+)')
 
 
 def _fts_alt_matches(alt: str, tokens: list[str], token_set: frozenset[str]) -> bool:
     """Match a single OR-alternative against the message's token list.
 
     Mirrors FTS5 token semantics rather than substring containment:
-    - a quoted phrase ("apple banana") matches a run of consecutive tokens;
+    - each quoted segment ("apple banana") is a phrase — a run of consecutive
+      tokens; several phrases and bare terms in one alternative combine with
+      implicit AND (2200 review: `"new york" "real estate"` is two phrases,
+      not one 4-token run);
     - bare terms are implicit-AND — each must equal a whole token (any position);
     - a trailing ``*`` makes a term a token prefix (``app*`` matches ``apple``).
     """
-    alt = alt.strip()
-    if not alt:
-        return False
-    if alt.startswith('"') and alt.endswith('"'):
-        phrase = _FTS_TOKEN_RE.findall(alt.strip('"').lower())
-        return bool(phrase) and _contains_consecutive(tokens, phrase)
-    saw_term = False
-    for raw in alt.split():
-        is_prefix = raw.endswith("*")
-        words = _FTS_TOKEN_RE.findall(raw.lower())
-        if not words:
-            continue
-        saw_term = True
-        term = words[0]
-        if is_prefix:
-            if not any(t.startswith(term) for t in token_set):
+    saw_requirement = False
+    for segment in _FTS_ALT_SEGMENT_RE.finditer(alt.strip()):
+        quoted = segment.group(1)
+        if quoted is not None:
+            phrase = _FTS_TOKEN_RE.findall(quoted.lower())
+            if not phrase:
+                continue
+            saw_requirement = True
+            if not _contains_consecutive(tokens, phrase, prefix_last=bool(segment.group(2))):
                 return False
-        elif term not in token_set:
-            return False
-    return saw_term
+            continue
+        for raw in segment.group(3).split():
+            is_prefix = raw.endswith("*")
+            words = _FTS_TOKEN_RE.findall(raw.lower())
+            if not words:
+                continue
+            saw_requirement = True
+            term = words[0]
+            if is_prefix:
+                if not any(t.startswith(term) for t in token_set):
+                    return False
+            elif term not in token_set:
+                return False
+    return saw_requirement
+
+
+_FTS_AND_RE = re.compile(r"\bAND\b", re.IGNORECASE)
+_FTS_OR_RE = re.compile(r"\bOR\b", re.IGNORECASE)
+
+
+def _split_outside_quotes(query: str, operator: re.Pattern[str]) -> list[str]:
+    """Split *query* at *operator* matches outside double quotes (#2200).
+
+    A quoted phrase is a literal search string: FTS5 treats the ``AND``/``OR``
+    inside ``"research and development"`` as phrase tokens, not operators. The
+    former unconditional ``re.split`` tore such phrases apart and the pieces
+    matched as bare terms, notifying for reordered words the saved search never
+    returns.
+    """
+    parts: list[str] = []
+    buf: list[str] = []
+    in_quote = False
+    i = 0
+    while i < len(query):
+        ch = query[i]
+        if ch == '"':
+            in_quote = not in_quote
+            buf.append(ch)
+            i += 1
+            continue
+        if not in_quote:
+            match = operator.match(query, i)
+            if match:
+                parts.append("".join(buf))
+                buf = []
+                i = match.end()
+                continue
+        buf.append(ch)
+        i += 1
+    parts.append("".join(buf))
+    return parts
 
 
 def _fts_query_matches(fts_query: str, text: str) -> bool:
@@ -339,10 +397,10 @@ def _fts_query_matches(fts_query: str, text: str) -> bool:
     """
     tokens = _FTS_TOKEN_RE.findall(text.lower())
     token_set = frozenset(tokens)
-    parts = re.split(r"\bAND\b", fts_query, flags=re.IGNORECASE)
+    parts = _split_outside_quotes(fts_query, _FTS_AND_RE)
     for part in parts:
         part = part.strip().strip("()")
-        alternatives = re.split(r"\bOR\b", part, flags=re.IGNORECASE)
+        alternatives = _split_outside_quotes(part, _FTS_OR_RE)
         if not any(_fts_alt_matches(alt, tokens, token_set) for alt in alternatives):
             return False
     return True
