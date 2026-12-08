@@ -30,6 +30,13 @@ def _make_mock_pool():
     mock_client.send_reaction = AsyncMock()
     mock_client.edit_message = AsyncMock()
     mock_client.delete_messages = AsyncMock(return_value=[MagicMock(pts_count=1)])
+    # The production shape of a message lookup (#2195): a plain call returning
+    # an async iterator whose every id belongs to this conversation.
+    async def _iter_messages(conversation, ids=None, **_kwargs):
+        for _message_id in ids or ():
+            yield SimpleNamespace(id=_message_id, peer_id=conversation)
+
+    mock_client.iter_messages = _iter_messages
     mock_client.forward_messages = AsyncMock(return_value=[MagicMock()])
     mock_client.pin_message = AsyncMock()
     mock_client.unpin_message = AsyncMock()

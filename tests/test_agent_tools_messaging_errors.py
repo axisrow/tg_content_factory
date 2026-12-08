@@ -77,6 +77,13 @@ def _make_client():
     client.send_message = AsyncMock()
     client.edit_message = AsyncMock()
     client.delete_messages = AsyncMock()
+    # The production shape of a message lookup (#2195): a plain call returning
+    # an async iterator whose every id belongs to this conversation.
+    async def _iter_messages(conversation, ids=None, **_kwargs):
+        for _message_id in ids or ():
+            yield SimpleNamespace(id=_message_id, peer_id=conversation)
+
+    client.iter_messages = _iter_messages
     client.forward_messages = AsyncMock()
     client.pin_message = AsyncMock()
     client.unpin_message = AsyncMock()
@@ -88,7 +95,6 @@ def _make_client():
     client.get_broadcast_stats = AsyncMock()
     client.edit_folder = AsyncMock()
     client.send_read_acknowledge = AsyncMock()
-    client.iter_messages = AsyncMock(return_value=[])
     return client
 
 

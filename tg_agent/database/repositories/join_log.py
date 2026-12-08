@@ -1,14 +1,14 @@
 """Repository for the join journal (#2154).
 
 ``TelegramActionService.join_dialog`` writes one row per event of an account's
-join of a chat: ``joined`` and ``requested`` when Telegram answered, later the
-anti-bot verdicts. The latest row of an (account, chat) pair is the pair's
-status.
+join of a chat: ``reserved`` while a join is in flight (#2198), ``joined`` and
+``requested`` when Telegram answered, later the anti-bot verdicts. The latest
+row of an (account, chat) pair is the pair's status.
 """
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING
 
 from tg_agent.database.pool import ReadConnection
@@ -66,6 +66,64 @@ class JoinLogRepository:
              bot_username, delay_sec, watched_sec, message_id, text, approves_request),
         )
         return int(cur.lastrowid or 0)
+
+    async def reserve_slot(
+        self,
+        phone: str,
+        *,
+        target: str,
+        since: datetime,
+        limit: int,
+        now: datetime,
+        ttl: timedelta,
+    ) -> int | None:
+        """Take the account's next join slot atomically, or ``None`` when the
+        limit is full (#2198).
+
+        The limit's check and the slot's row are one write (``BEGIN IMMEDIATE``):
+        a concurrent join — in this process or another — cannot slip into the
+        same free slot between the count and the insert. The row is an ordinary
+        ``join_log`` row with the ``reserved`` event: ``joins_since`` does not
+        count it, this check does while the row is fresh (younger than ``ttl``)
+        — a join whose process died mid-call frees the slot once its reservation
+        is stale. The release is :meth:`release_reservation`.
+        """
+        assert self._database is not None, "JoinLogRepository.reserve_slot requires a Database reference"
+        async with self._database.transaction() as conn:
+            marks = ", ".join("?" for _ in JOIN_EVENTS)
+            cur = await conn.execute(
+                "SELECT COUNT(*) FROM join_log"
+                f" WHERE phone = ? AND at >= ? AND event IN ({marks}) AND approves_request IS NULL",
+                (phone, utc_isoformat(since), *JOIN_EVENTS),
+            )
+            counted = await cur.fetchone()
+            joins = int(counted[0]) if counted is not None else 0
+            cur = await conn.execute(
+                "SELECT COUNT(*) FROM join_log WHERE phone = ? AND event = 'reserved' AND at >= ?",
+                (phone, utc_isoformat(now - ttl)),
+            )
+            counted = await cur.fetchone()
+            reserved = int(counted[0]) if counted is not None else 0
+            if joins + reserved >= limit:
+                return None
+            cur = await conn.execute(
+                "INSERT INTO join_log (phone, chat_id, target, event, at)"
+                " VALUES (?, NULL, ?, 'reserved', ?)",
+                (phone, target, utc_isoformat(now)),
+            )
+            return int(cur.lastrowid or 0)
+
+    async def release_reservation(self, row_id: int) -> None:
+        """Drop the reservation of a join that did not happen — a refusal before
+        Telegram answered — or whose real journal row now stands in its place.
+        The ``event = 'reserved'`` guard leaves a real join's row deletable by
+        no release."""
+        assert self._database is not None, (
+            "JoinLogRepository.release_reservation requires a Database reference"
+        )
+        await self._database.execute_write(
+            "DELETE FROM join_log WHERE id = ? AND event = 'reserved'", (row_id,)
+        )
 
     async def joins_since(self, phone: str, *, since: datetime) -> list[dict]:
         """The account's joins at or after ``since``, oldest first — one row per join.

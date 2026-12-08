@@ -404,6 +404,131 @@ async def test_a_join_the_gate_deferred_is_not_journaled_and_spends_nothing(db):
     assert transport.join_calls == 2
 
 
+class _OneHoldTransport(_Transport):
+    """Its first join holds at the transport until ``release`` is set, so a second
+    join runs its limit check against the still-unjournaled first — the race of
+    #2198 without threads or sleeps."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.release = asyncio.Event()
+
+    async def join_channel(self, entity):
+        self.join_calls += 1
+        if self.join_calls == 1:
+            await self.release.wait()
+
+
+@pytest.mark.anyio
+async def test_two_concurrent_joins_cannot_take_the_last_slot_together(db):
+    """(#2198) The limit's check and the slot's write are one transaction. With one
+    slot left, exactly one of two joins racing on the same account reaches
+    Telegram; the other is refused by the limit."""
+    from tg_agent.services.telegram_actions import JoinLimitExceededError
+
+    await _record(db, PHONE, CLUB, "joined", _ago(hours=2))
+    transport = _OneHoldTransport()
+    service = TelegramActionService(_pool(transport), db)
+
+    first = asyncio.create_task(service.join_dialog(phone=PHONE, target="@racer1"))
+    while not transport.join_calls and not first.done():
+        await asyncio.sleep(0)
+    assert transport.join_calls == 1, "the first join must hold at the transport"
+
+    second_refused = False
+    try:
+        await service.join_dialog(phone=PHONE, target="@racer2")
+    except JoinLimitExceededError:
+        second_refused = True
+    transport.release.set()
+    await first
+
+    assert second_refused, "the second racing join must be refused by the limit"
+    assert transport.join_calls == 1
+    rows = await db.execute_fetchall("SELECT event FROM join_log WHERE phone = ?", (PHONE,))
+    assert [row["event"] for row in rows] == ["joined", "joined"]
+
+
+@pytest.mark.anyio
+async def test_a_fresh_reservation_of_a_join_in_flight_counts_as_a_join(db):
+    """(#2198) A slot another join of the account holds right now is not free:
+    the racing join is refused while the reservation is fresh."""
+    from tg_agent.services.telegram_actions import JoinLimitExceededError
+
+    await _record(db, PHONE, CLUB, "joined", _ago(hours=2))
+    await _record(db, PHONE, None, "reserved", _ago(minutes=1), target="@in-flight")
+    transport = _Transport()
+
+    with pytest.raises(JoinLimitExceededError):
+        await TelegramActionService(_pool(transport), db).join_dialog(phone=PHONE, target="@third")
+
+    assert transport.join_calls == 0
+
+
+@pytest.mark.anyio
+async def test_a_stale_reservation_burns_no_slot(db):
+    """(#2198) A join whose process died mid-call does not hold the slot forever:
+    past the reservation's freshness (15 minutes) the slot is free again."""
+    await _record(db, PHONE, CLUB, "joined", _ago(hours=2))
+    await _record(db, PHONE, None, "reserved", _ago(minutes=15, seconds=1), target="@dead")
+    transport = _Transport()
+
+    result = await TelegramActionService(_pool(transport), db).join_dialog(phone=PHONE, target="@third")
+
+    assert (result.status, transport.join_calls) == ("joined", 1)
+
+
+@pytest.mark.anyio
+async def test_an_approval_is_one_join_for_the_reserved_limit_too(db):
+    """(#2198) The reserve counts joins the way ``joins_since`` does: the ``joined``
+    row that completes the account's own ``requested`` row spends nothing again
+    (`approves_request`), so the limit still has one slot for the next join."""
+    requested_id = await db.repos.join_log.record(
+        phone=PHONE, chat_id=_mark(CLUB), target="@club", event="requested", at=_ago(hours=3)
+    )
+    await db.repos.join_log.record(
+        phone=PHONE, chat_id=_mark(CLUB), target="@club", event="joined", at=_ago(hours=2),
+        approves_request=requested_id,
+    )
+    transport = _Transport()
+
+    result = await TelegramActionService(_pool(transport), db).join_dialog(phone=PHONE, target="@third")
+
+    assert (result.status, transport.join_calls) == ("joined", 1)
+
+
+@pytest.mark.anyio
+async def test_a_release_drops_only_its_own_reservation(db):
+    """(#2198) ``release_reservation`` deletes its one row: another account's
+    reservation — or a real join's row — survives it."""
+    await _record(db, OTHER, None, "reserved", _ago(minutes=1), target="@other")
+    transport = _Transport()
+
+    await TelegramActionService(_pool(transport), db).join_dialog(phone=PHONE, target="@third")
+
+    rows = await db.execute_fetchall("SELECT phone FROM join_log WHERE event = 'reserved'")
+    assert [tuple(row) for row in rows] == [(OTHER,)]
+
+
+@pytest.mark.anyio
+async def test_a_join_refused_by_telegram_frees_its_reserved_slot(db):
+    """(#2198) A refusal before Telegram joined costs nothing: no ``reserved``
+    row stays behind and the account's two joins are intact."""
+    transport = _Transport(outcome=RuntimeError("invite link is invalid"))
+    service = TelegramActionService(_pool(transport), db)
+
+    with pytest.raises(RuntimeError, match="invite link"):
+        await service.join_dialog(phone=PHONE, target="@dead-link")
+
+    rows = await db.execute_fetchall("SELECT event FROM join_log WHERE phone = ?", (PHONE,))
+    assert [row["event"] for row in rows] == []
+
+    transport = _Transport()
+    await TelegramActionService(_pool(transport), db).join_dialog(phone=PHONE, target="@first")
+    await TelegramActionService(_pool(transport), db).join_dialog(phone=PHONE, target="@second")
+    assert transport.join_calls == 2
+
+
 @pytest.mark.anyio
 async def test_an_invite_join_records_the_chat_it_joined(db):
     result = await TelegramActionService(_pool(_Transport()), db).join_dialog(

@@ -335,8 +335,13 @@ search-query list | get | add | edit | delete | toggle | run | stats
   demanded; with neither, any row for the id counts. A deletion made by
   `dialogs delete-message` is journaled at once for the deleting account
   (#1950) — in Saved Messages and private chats Telegram reports it only in
-  the request's own answer, which the gateway's update loop never sees. The
-  store prunes deletions after 7 days.
+  the request's own answer, which the gateway's update loop never sees. Every
+  requested id is first read back and must be vouched for by the named
+  conversation: an id of another conversation — and an id the conversation
+  does not answer, which a peer-less delete would hit just as blindly —
+  refuses the whole command before anything is deleted (#2195). A
+  channel-scoped delete carries the channel and is not verified. The store
+  prunes deletions after 7 days.
 - **Incoming long-poll (`messages wait --chat …`, #1871):** one blocking call
   instead of a `messages read --live` polling loop — send X, then wait for the
   peer's reply. `--chat` takes a chat id / `@username` / phone, or `any` for
@@ -381,10 +386,15 @@ search-query list | get | add | edit | delete | toggle | run | stats
   **2 joins in 24 h** per account: the third is refused before any Telegram
   request (exit **1**, stderr names `--force`); a gate-deferred call does not
   count, and a request an admin approves is one join — the approval row names
-  its request (`approves_request`) and does not spend the limit again. `Join
-  request sent …` (exit **0**) is not a join yet; the collection daemon follows
-  the request — a pass over a chat whose request waits asks the requester's
-  standing first and waits (5 min) until an admin approves it.
+  its request (`approves_request`) and does not spend the limit again. The
+  check and the slot's reservation are one write (#2198): a join of the
+  account that is in flight holds its own slot, so two racing joins cannot
+  both take the last one; a join refused before Telegram answers frees its
+  reservation at once, and one whose process died mid-call frees it within
+  15 minutes. `Join request sent …` (exit **0**) is not a join yet; the
+  collection daemon follows the request — a pass over a chat whose request
+  waits asks the requester's standing first and waits (5 min) until an admin
+  approves it.
 - **The check after a join (#2154):** `dialogs join` then watches the chat for
   `--watch` seconds (default 50, `0` = off) and asks for the account's standing
   there (one `channels.getParticipant`; a basic group has no standing to ask —
