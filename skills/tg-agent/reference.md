@@ -971,7 +971,9 @@ Publisher half (#1757), each publish run gated on explicit owner consent:
 - `seeding approve <thread-id>` — the owner's YES: thread `draft→scheduled`,
   messages `draft→approved` (atomic). Not sending yet.
 - `seeding schedule <thread-id>` — safety rails, then messages
-  `approved→scheduled` and a SEED_DUE worker task on the earliest `planned_at`.
+  `approved→scheduled` and a SEED_DUE worker task of its own, armed at the
+  earliest `planned_at` across threads (a task already pending for a later time
+  never stands in for it); the command names this thread's first send (UTC).
   Rails REJECT the whole scheduling on: any link in any text (spam-reportable),
   a gap < 20s between consecutive messages of different accounts, any message
   planned more than 5 minutes in the past (an overdue prefix would fire as one

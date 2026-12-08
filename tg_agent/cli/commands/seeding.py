@@ -642,11 +642,16 @@ async def approve_impl(config_path: str, *, thread_id: int) -> int:
 
 
 async def schedule_impl(config_path: str, *, thread_id: int, days: int) -> int:
-    """Рельсы безопасности + постановка в расписание + enqueue SEED_DUE.
+    """Рельсы безопасности + постановка в расписание + постановка SEED_DUE.
 
     Рельсы (publishing-rails #1757): ссылки запрещены, минимальный зазор
     между аккаунтами, дневной лимит на аккаунт, тихие часы чата. Нарушение —
     отклонение всей постановки (CLI не надеется на валидацию композера).
+
+    Своя SEED_DUE на каждый schedule (#1793): задача вооружается на ближайший
+    ``planned_at`` всех тредов. Дедуп по типу задачи пропускал постановку, пока
+    ждала задача другого треда с более поздним ``run_after``: ранний тред не
+    уходил до того времени — и тогда залпом.
     """
     _, db = await runtime.init_db(config_path)
     try:
@@ -659,20 +664,19 @@ async def schedule_impl(config_path: str, *, thread_id: int, days: int) -> int:
                 f"Тред #{thread_id}: ни одной реплики не поставлено в расписание "
                 "(approved без planned_at — расписание строит seeding add)."
             )
+        rows = await db.repos.seeding.list_messages_for_thread(thread_id)
+        first_at = min(m.planned_at for m in rows if m.planned_at is not None)
         next_at = await db.repos.seeding.earliest_scheduled_planned_at()
-        task_id = await db.repos.tasks.create_generic_task_if_inactive(
+        task_id = await db.repos.tasks.create_generic_task(
             CollectionTaskType.SEED_DUE,
             title="Отправка посевных реплик (SEED_DUE)",
             run_after=next_at,
         )
     finally:
         await db.close()
-    when = next_at.strftime("%Y-%m-%d %H:%M UTC") if next_at else "-"
+    when = first_at.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     print(f"Запланировано {scheduled} реплик; первая отправка ~ {when}.")
-    if task_id is None:
-        print("SEED_DUE-задача уже активна — воркер подхватит расписание.")
-    else:
-        print(f"SEED_DUE-задача #{task_id} поставлена (воркер отправит по planned_at).")
+    print(f"SEED_DUE-задача #{task_id} поставлена (воркер отправит по planned_at).")
     return scheduled
 
 

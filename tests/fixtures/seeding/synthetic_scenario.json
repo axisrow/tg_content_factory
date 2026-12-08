@@ -1,0 +1,62 @@
+{
+  "chat_channel_id": -1001900000001,
+  "personas": [
+    {"name": "Шурш", "account_phone": "+79000000001"},
+    {"name": "Мота", "account_phone": "+79000000002"},
+    {"name": "Кант", "account_phone": "+79000000003"}
+  ],
+  "messages": [
+    {
+      "position": 1,
+      "persona": "Шурш",
+      "text": "мота пришёл с подушкой, как обещал",
+      "delay_seconds": 43
+    },
+    {
+      "position": 2,
+      "persona": "Мота",
+      "text": "на полу больше не сплю, это было один раз",
+      "delay_seconds": 96,
+      "reply_to_position": 1
+    },
+    {
+      "position": 3,
+      "persona": "Шурш",
+      "text": "один раз за полгода это привычка",
+      "delay_seconds": 27
+    },
+    {
+      "position": 4,
+      "persona": "Кант",
+      "text": "зато подушка под голову, а не под правила",
+      "delay_seconds": 148
+    },
+    {
+      "position": 5,
+      "persona": "Мота",
+      "text": "у канта журнал есть, тоньше не бывает",
+      "delay_seconds": 83,
+      "reply_to_position": 4
+    },
+    {
+      "position": 6,
+      "persona": "Шурш",
+      "text": "ты на полу уснул, кот на поле перебрался",
+      "delay_seconds": 261,
+      "reply_to_position": 5
+    },
+    {
+      "position": 7,
+      "persona": "Кант",
+      "text": "он с тех пор на подушку смотрит с обидой",
+      "delay_seconds": 44
+    },
+    {
+      "position": 8,
+      "persona": "Мота",
+      "text": "поэтому и вторая, коту тоже положу",
+      "delay_seconds": 103,
+      "reply_to_position": 7
+    }
+  ]
+}
