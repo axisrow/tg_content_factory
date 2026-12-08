@@ -118,8 +118,9 @@ async def analyze_impl(
     """Analyze channels and print the uniqueness / ratio / flags report.
 
     quick=True samples the last ``sample_size`` messages per channel (default 300,
-    #1138) and skips the cross-dupe self-join, finishing in seconds; without it the
-    analysis scans the whole message history. ``sample_size`` only applies to quick.
+    #1138) and skips the cross-dupe self-join and the ``water`` label pass, finishing
+    in seconds; without it the analysis scans the whole message history. ``sample_size``
+    only applies to quick.
 
     Full analyze reads the four text metrics from the incremental stats cache
     (#1679); cross-dupe still scans history (the slow tail on large DBs).
@@ -501,7 +502,7 @@ def filter_analyze(
     quick: bool = typer.Option(
         False,
         "--quick",
-        help="Sample the last N messages/channel + skip cross-dupe analysis (seconds on large DBs)",
+        help="Sample the last N messages/channel, skip cross-dupe analysis and the water label (seconds on large DBs)",
     ),
     sample_size: int = typer.Option(
         DEFAULT_QUICK_SAMPLE_SIZE,

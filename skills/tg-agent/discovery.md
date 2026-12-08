@@ -104,8 +104,8 @@ tg-agent channel tag set <pk> keep
 
 - `filter apply` = reset + re-apply: sticky flags (`manual`) and `keep`-tagged
   channels survive, everything else is re-judged by metrics.
-- `non_cyrillic` and `forwarder` are labels only — they do not filter a
-  channel by themselves.
+- `non_cyrillic`, `forwarder` and `water` (usefulness tier, recomputed by every
+  `filter apply`) are labels only — they do not filter a channel by themselves.
 - Whitelist mode (`filter apply --whitelist`) is manual and conflicts with the
   blacklist cycle — the next plain `filter apply` sweeps it away.
 - Filtered channels are NOT collected by `collect_all` at all (force works

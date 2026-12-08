@@ -94,9 +94,17 @@ HIGH_VOLUME_MIN_24H = 100
 # для LLM-кураторства, но не ставит is_filtered — нерусскоязычные ИИ-каналы
 # (TestingCatalog, AI_News_CN и т.п.) собираются, язык виден куратору.
 # forwarder — там же (16.10.26): пересылочный канал — не спам.
+# water — там же (#1754): тир «вода» детерминированного рейтинга
+# (usefulness.py, пороги калиброваны 22.10.26) — метка для кураторства.
 # high_volume больше не label-only (#1676, решение владельца 24.10.26):
 # P95-лента блокирует сбор.
-LABEL_ONLY_FLAGS = frozenset({"non_cyrillic", "forwarder"})
+LABEL_ONLY_FLAGS = frozenset({"non_cyrillic", "forwarder", "water"})
+
+#: Метки, которые каждый `filter apply` пересчитывает своим отчётом: не
+#: подтверждённая хранимая метка снимается. Reset их не видит (строка с одними
+#: метками не фильтруется, is_filtered=0), поэтому без этого метка жила бы
+#: вечно. У `water` вердикт — по последним постам и меняется вместе с контентом.
+RECOMPUTED_FLAGS = frozenset({"water"})
 
 # Тег-эскроу: канал с тегом KEEP_TAG исключается из авто-фильтрации целиком —
 # apply_filters сбрасывает всем is_filtered, но keep-каналу возвращает is_filtered=0
@@ -319,6 +327,7 @@ VALID_FLAGS = frozenset(
         "forwarder",
         "no_author_content",
         "high_volume",
+        "water",
     }
 )
 
