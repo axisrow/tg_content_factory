@@ -538,7 +538,16 @@ search-query list | get | add | edit | delete | toggle | run | stats
   the same queued `photo.send_now` command continues its own item (#2147): the
   confirmed photos are not posted again, only the rest goes out; a deliberately
   separate send — a new command — creates its own item and posts the whole
-  batch. An album
+  batch. A queued `photo.send_now` can answer `photo item #N is not finished
+  yet` (`state=waiting_photo_item`, still `pending`): another run is sending
+  its item, or a flood deferred it — the command comes back by itself and
+  continues that item, so do not send a second command for the same files: it
+  would be a separate publication of the whole batch. Cancelling such a
+  pending command (`dialogs queue cancel`, `clear-pending`) cancels its item
+  too — the ids of what went out stay on the row. And an item cancelled by
+  `batch-cancel` while its command waited is not a success: the command ends
+  `failed` naming what was not sent by anyone and the ids that are live — do
+  not resend them. An album
   longer than ten files goes out in groups of ten, each recorded before the
   next one is tried.
   An auto-upload job that could not run does not stop the jobs behind it
