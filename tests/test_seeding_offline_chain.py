@@ -28,8 +28,12 @@ from tg_agent.cli.commands import seeding as seeding_cli
 from tg_agent.cli.typer_app import app
 from tg_agent.config import load_config
 from tg_agent.database import Database
-from tg_agent.models import Channel, CollectionTaskStatus, Message, SeedingMessage
+from tg_agent.models import Channel, CollectionTaskStatus, Message, SeedingMessage, SeedingThread
 from tg_agent.services.seeding_publisher import SeedingPublisherService
+
+#: Integration by declaration: the stand is a real file-backed SQLite behind the real config load and
+#: the production CLI, and the heuristics look at each test's own fixtures and body — not into the fixture.
+pytestmark = pytest.mark.integration
 
 FIXTURES = Path(__file__).parent / "fixtures" / "seeding"
 BARE_CHAT_ID = 1900000001
@@ -372,37 +376,59 @@ def test_nothing_moves_before_approve_and_schedule(stand):
     assert "SEED_DUE-задача: нет" in status
 
 
+def _approved_rows_past_the_composer(stand, replicas: list[tuple], *, chat: int = BARE_CHAT_ID) -> int:
+    """An approved thread whose ``(persona, text, planned_at)`` rows went straight to the store — the
+    only way a set the composer refuses can reach the schedule rails."""
+    thread = SeedingThread(chat_channel_id=chat, personas={persona: PHONES[persona] for persona, _, _ in replicas})
+
+    async def _write() -> int:
+        thread_id = await stand.db.repos.seeding.create_thread(thread)
+        await stand.db.repos.seeding.create_messages(
+            thread_id,
+            [
+                SeedingMessage(
+                    thread_id=thread_id, position=position, account_phone=PHONES[persona], persona_name=persona,
+                    text=text, planned_at=planned_at,
+                )
+                for position, (persona, text, planned_at) in enumerate(replicas, start=1)
+            ],
+        )
+        return thread_id
+
+    thread_id = asyncio.run(_write())
+    _ok(_cli(stand, "seeding", "approve", str(thread_id)))
+    return thread_id
+
+
 def test_schedule_rails_refuse_the_whole_scheduling(stand):
+    # Through the composer: a thread recorded 40 minutes ago is overdue as a whole.
     overdue = _approved(stand, _last_utc(11))
 
     assert "записи уйдут залпом" in _refused(_schedule(stand, overdue))
     assert [r.status.value for r in _rows(stand, overdue)] == ["approved"] * 8
-    assert _seed_due_tasks(stand) == []
     assert _drain(stand, datetime.now(timezone.utc) + timedelta(hours=1)) == []
 
-    # The composer already refuses a 10 s gap between accounts; the rail holds against rows written past it.
-    soon = datetime.now(timezone.utc) + timedelta(minutes=30)
-    cramped = _create(stand)
-    replicas = (("Шурш", TEXTS[0], 0), ("Мота", TEXTS[1], 10))
+    # Past the composer, one thread per rail: the composer already refuses each of these on its own.
+    soon = _next_utc(10) + timedelta(minutes=30)  # an active hour, in the future
+    quiet = soon.replace(hour=9)  # 09 UTC is quiet in the fixture
+    if quiet - datetime.now(timezone.utc) < timedelta(minutes=30):
+        quiet += timedelta(days=1)
+    rails = [
+        ("ссылки в посевах запрещены", [("Шурш", TEXTS[0] + " https://example.com", soon)]),
+        ("зазор между аккаунтами", [("Шурш", TEXTS[0], soon), ("Мота", TEXTS[1], soon + timedelta(seconds=10))]),
+        ("тихие часы чата", [("Шурш", TEXTS[0], quiet)]),
+        ("дневного лимита", [("Шурш", f"{TEXTS[0]} {count}", soon + timedelta(minutes=count)) for count in range(13)]),
+    ]
+    for reason, replicas in rails:
+        thread_id = _approved_rows_past_the_composer(stand, replicas)
 
-    async def _write_past_the_composer() -> None:
-        await stand.db.repos.seeding.create_messages(
-            cramped,
-            [
-                SeedingMessage(
-                    thread_id=cramped, position=position, account_phone=PHONES[persona], persona_name=persona,
-                    text=text, planned_at=soon + timedelta(seconds=offset),
-                )
-                for position, (persona, text, offset) in enumerate(replicas, start=1)
-            ],
-        )
+        assert reason in _refused(_schedule(stand, thread_id)), reason
+        assert {r.status.value for r in _rows(stand, thread_id)} == {"approved"}, reason
 
-    asyncio.run(_write_past_the_composer())
-    _ok(_cli(stand, "seeding", "approve", str(cramped)))
+    unregistered = _approved_rows_past_the_composer(stand, [("Шурш", TEXTS[0], soon)], chat=777000)
 
-    assert "зазор между аккаунтами" in _refused(_schedule(stand, cramped))
-    assert [r.status.value for r in _rows(stand, cramped)] == ["approved"] * 2
-    assert _seed_due_tasks(stand) == []
+    assert "не зарегистрирован в channels" in _refused(_schedule(stand, unregistered))
+    assert _seed_due_tasks(stand) == []  # none of it was put on the schedule
     assert stand.transport.calls == []
 
 
@@ -483,3 +509,11 @@ def test_schedule_arms_its_own_run_next_to_a_thread_waiting_longer(stand):
     assert _ok(scheduled).startswith(
         f"Запланировано 8 реплик; первая отправка ~ {_planned(next_day)[0]:%Y-%m-%d %H:%M} UTC.\n"
     )
+
+    # Two tasks are now armed for the same instant — the chain's and that schedule's. The replica leaves once.
+    second = _planned(earlier)[1]
+
+    calls = _tick(stand, second + timedelta(seconds=1))
+
+    assert calls is not None and [c["text"] for c in calls] == [TEXTS[1]]
+    assert _tick(stand, second + timedelta(seconds=1)) == []  # the second task runs and finds nothing due

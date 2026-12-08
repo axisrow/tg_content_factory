@@ -193,10 +193,10 @@ tg-agent seeding cancel <thread-id>
 - Escalate `failed` replicas to the owner: check the chat, then decide —
   cancel the thread or re-record. There is no CLI reschedule verb (yet).
 
-Offline evidence of every gate, no Telegram: a worked synthetic example (an
-invented chat history, the personas file and a scenario for it —
-`tests/fixtures/seeding/`, nothing collected from a chat) is walked through the
-commands above with a fake transport and a simulated clock by
+Offline evidence of each gate in the chain, no Telegram: a worked synthetic
+example — an invented chat history, the personas file and a scenario for it
+(`tests/fixtures/seeding/`, nothing collected from a chat) — is walked through
+the commands above with a fake transport and a simulated clock by
 `pytest tests/test_seeding_offline_chain.py`.
 
 ## Safety
