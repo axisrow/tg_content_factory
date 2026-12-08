@@ -728,9 +728,14 @@ class PhotoLoaderBundle:
         """Последние `limit` батчей."""
         return await self.photo_loader.list_batches(limit)
 
-    async def create_item(self, item: PhotoBatchItem) -> int:
-        """Создать элемент батча (единицу отправки/планирования); возвращает его id."""
-        return await self.photo_loader.create_item(item)
+    async def create_item(self, item: PhotoBatchItem, *, command_id: int | None = None) -> int:
+        """Создать элемент батча (единицу отправки/планирования); возвращает его id.
+
+        ``command_id`` — команда, заказавшая элемент: её журнал шагов получает id
+        элемента той же транзакцией (#2147)."""
+        if command_id is None:
+            return await self.photo_loader.create_item(item)
+        return await self.photo_loader.create_item(item, command_id=command_id)
 
     async def get_item(self, item_id: int) -> PhotoBatchItem | None:
         """Элемент батча по id, либо None."""

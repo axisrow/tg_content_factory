@@ -526,10 +526,19 @@ search-query list | get | add | edit | delete | toggle | run | stats
   went out — written as each group of ten goes out, before the next is tried
   (#2080) — and the reason, on the row and on stderr, says `N of M file(s)
   published, message ids …`: only the rest is to be sent, as a new item.
+  An item the restart requeued sends the rest by itself (#2147): what no
+  confirmed step answers for goes out exactly once, and the ids Telegram
+  already answered are kept. Files that left for Telegram and got no answer
+  are `delivery unknown` — the row names them and the confirmed ids, and
+  nothing sends them again: check the chat before sending them yourself.
   A photo send that went out only in part fails as well (#1981):
   `photo-loader send` and `schedule-send` exit 1, and the line on stderr says
   how many files went out, their message ids and the reason — what went out is
-  live (scheduled: queued on Telegram) and is not to be sent again. An album
+  live (scheduled: queued on Telegram) and is not to be sent again. A retry of
+  the same queued `photo.send_now` command continues its own item (#2147): the
+  confirmed photos are not posted again, only the rest goes out; a deliberately
+  separate send — a new command — creates its own item and posts the whole
+  batch. An album
   longer than ten files goes out in groups of ten, each recorded before the
   next one is tried.
   An auto-upload job that could not run does not stop the jobs behind it

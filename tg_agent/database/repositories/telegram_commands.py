@@ -47,7 +47,9 @@ INTERRUPTED_ONCE_ONLY_RESULT = {"state": "interrupted", "delivery_state": "uncer
 #: a step that left without an answer — failed, not run again. A row of one of
 #: these types that holds no journal was left by the older version and keeps
 #: the rule of ``ONCE_ONLY_COMMAND_TYPES``.
-STEP_JOURNALED_COMMAND_TYPES = frozenset({"dialogs.send", "dialogs.forward_messages", "dialogs.create_channel"})
+STEP_JOURNALED_COMMAND_TYPES = frozenset(
+    {"dialogs.send", "dialogs.forward_messages", "dialogs.create_channel", "photo.send_now"}
+)
 
 _TERMINAL = (TelegramCommandStatus.SUCCEEDED, TelegramCommandStatus.FAILED, TelegramCommandStatus.CANCELLED)
 
@@ -374,6 +376,10 @@ class TelegramCommandsRepository(TaskJournalMixin):
             "TelegramCommandsRepository.reset_running_on_startup requires a Database reference"
         )
         finished_at = datetime.now(timezone.utc).isoformat()
+        no_journal = (
+            "AND NOT EXISTS (SELECT 1 FROM task_journals j "
+            "WHERE j.owner_kind = ? AND j.owner_id = telegram_commands.id)"
+        )
         async with self._database.transaction() as conn:
             journaled = await conn.execute(
                 "SELECT j.owner_id, j.journal FROM task_journals j WHERE j.owner_kind = ? AND EXISTS "
@@ -383,32 +389,33 @@ class TelegramCommandsRepository(TaskJournalMixin):
             settled = [
                 (row["owner_id"], Journal.load(row["journal"]).unsettled()) for row in await journaled.fetchall()
             ]
-            await conn.executemany(
-                "UPDATE telegram_commands SET status = ?, error = ?, result_payload = ?, finished_at = ?, "
-                "run_after = NULL WHERE id = ?",
-                [
-                    (
-                        TelegramCommandStatus.FAILED.value,
-                        INTERRUPTED_ONCE_ONLY_ERROR,
-                        safe_json_dumps(INTERRUPTED_ONCE_ONLY_RESULT),
-                        finished_at,
-                        owner_id,
-                    )
-                    for owner_id, unsettled in settled
-                    if unsettled
-                ],
-            )
+            unknown = [
+                (
+                    TelegramCommandStatus.FAILED.value,
+                    INTERRUPTED_ONCE_ONLY_ERROR,
+                    safe_json_dumps(INTERRUPTED_ONCE_ONLY_RESULT),
+                    finished_at,
+                    owner_id,
+                )
+                for owner_id, unsettled in settled
+                if unsettled
+            ]
+            if unknown:
+                await conn.executemany(
+                    "UPDATE telegram_commands SET status = ?, error = ?, result_payload = ?, finished_at = ?, "
+                    "run_after = NULL WHERE id = ?",
+                    unknown,
+                )
             await conn.executemany(
                 "UPDATE telegram_commands SET status = ?, started_at = NULL WHERE id = ?",
                 [(TelegramCommandStatus.PENDING.value, owner_id) for owner_id, unsettled in settled if not unsettled],
             )
-            # What is still RUNNING holds no journal — a row of the older
-            # version: the once-only rule.
             failed = await conn.execute(
                 f"""
                 UPDATE telegram_commands
                 SET status = ?, error = ?, result_payload = ?, finished_at = ?, run_after = NULL
                 WHERE status = ? AND command_type IN ({','.join('?' * len(ONCE_ONLY_COMMAND_TYPES))})
+                  {no_journal}
                 """,
                 (
                     TelegramCommandStatus.FAILED.value,
@@ -417,15 +424,16 @@ class TelegramCommandsRepository(TaskJournalMixin):
                     finished_at,
                     TelegramCommandStatus.RUNNING.value,
                     *sorted(ONCE_ONLY_COMMAND_TYPES),
+                    COMMAND,
                 ),
             )
             requeued = await conn.execute(
-                """
+                f"""
                 UPDATE telegram_commands
                 SET status = ?, started_at = NULL
-                WHERE status = ?
+                WHERE status = ? {no_journal}
                 """,
-                (TelegramCommandStatus.PENDING.value, TelegramCommandStatus.RUNNING.value),
+                (TelegramCommandStatus.PENDING.value, TelegramCommandStatus.RUNNING.value, COMMAND),
             )
             return len(settled) + (failed.rowcount or 0) + (requeued.rowcount or 0)
 

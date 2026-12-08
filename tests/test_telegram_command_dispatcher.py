@@ -2044,7 +2044,7 @@ async def test_photo_send_now_partial_send_is_not_a_success():
     mock_svc = MagicMock()
     mock_svc.send_now = AsyncMock(
         return_value=SimpleNamespace(
-            id=1, batch_id=10, error="partial send failure: boom",
+            id=1, batch_id=10, status="completed", error="partial send failure: boom",
             telegram_message_ids=[501], file_paths=["/a.jpg", "/b.jpg"],
         )
     )

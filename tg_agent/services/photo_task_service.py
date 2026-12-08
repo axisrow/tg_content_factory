@@ -11,8 +11,10 @@ import yaml
 from telethon_floodgate import TelegramRateLimitedError
 
 from tg_agent.database.bundles import PhotoLoaderBundle
+from tg_agent.database.repositories.task_journal import Delivery, Journal, TaskNotActiveError
 from tg_agent.models import PhotoBatch, PhotoBatchItem, PhotoBatchStatus, PhotoSendMode
 from tg_agent.services.photo_publish_service import PhotoPublishService
+from tg_agent.services.step_journal import StepJournal
 from tg_agent.telegram.backends import (
     CANCEL_CONFIRM_LEAD_SEC,
     SchedulePublishedImmediatelyError,
@@ -25,6 +27,10 @@ from tg_agent.utils.errors import error_text
 logger = logging.getLogger(__name__)
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
+
+#: On an item's row: files that left for Telegram and got no answer. They may
+#: be out, so nothing sends them again and nothing calls them "not sent".
+UNKNOWN_DELIVERY = "delivery unknown"
 
 #: Why a scheduled item is not cancelled: its schedule time passed before the
 #: cancel reached Telegram, and the post went out.
@@ -63,6 +69,21 @@ def _without_retry_hint(error: str | None) -> tuple[list[str], bool]:
     if lines and lines[-1].endswith(_RETRY_HINT):
         return lines[:-1], True
     return lines, False
+
+
+def _unknown_reason(journal: StepJournal | Journal, files: list[str], cause: str | None = None) -> str:
+    """Why an item ended with files that left and got no answer (#2141): they
+    are not sent again, and the row says which they are and what is confirmed."""
+    unknown = ", ".join(Path(key).name for key in journal.unsettled())
+    reason = (
+        f"{UNKNOWN_DELIVERY}: {unknown} left for Telegram and got no answer — they may or may not be out; "
+        "check the chat before sending them again"
+    )
+    if cause:
+        reason += f" ({cause})"
+    if journal.ids:
+        reason = f"{len(journal.ids)} of {len(files)} file(s) published, message ids {journal.ids}; {reason}"
+    return reason
 
 
 @dataclass(frozen=True)
@@ -133,6 +154,7 @@ class PhotoTaskService:
         caption: str | None,
         status: PhotoBatchStatus,
         schedule_at: datetime | None = None,
+        command_id: int | None = None,
     ) -> tuple[int, int]:
         """Create the PhotoBatch + its first PhotoBatchItem for an ad-hoc send.
 
@@ -166,7 +188,12 @@ class PhotoTaskService:
             item_kwargs["started_at"] = datetime.now(timezone.utc)
         elif schedule_at is not None:
             item_kwargs["schedule_at"] = schedule_at
-        item_id = await self._bundle.create_item(PhotoBatchItem(**item_kwargs))
+        # ``command_id``: the photo command that asked for the item learns its
+        # id in the same transaction, so a stop between the two cannot leave
+        # an item no run continues (#2147).
+        item_id = await self._bundle.create_item(
+            PhotoBatchItem(**item_kwargs), command_id=command_id
+        )
         return batch_id, item_id
 
     async def send_now(
@@ -177,45 +204,62 @@ class PhotoTaskService:
         file_paths: list[str],
         mode: str | PhotoSendMode,
         caption: str | None = None,
+        resume_item_id: int | None = None,
+        command_id: int | None = None,
     ) -> PhotoBatchItem:
-        files = self.validate_files(file_paths)
-        send_mode = self.normalize_mode(mode, len(files))
-        batch_id, item_id = await self._create_send_batch_item(
-            phone=phone,
-            target=target,
-            files=files,
-            send_mode=send_mode,
-            caption=caption,
-            status=PhotoBatchStatus.RUNNING,
-        )
-        # Accumulate ids of files already published live on Telegram. In SEPARATE
-        # mode send_now publishes file-by-file immediately, so if a later file
-        # fails the earlier ones are irreversibly live. Without this, the item is
-        # marked FAILED with no ids → the CLI/agent/UI report failure → the user
-        # reruns the command → file 1 is published a SECOND time (#864 review).
-        accumulated: list[int] = []
+        """Send the files now.
 
-        async def _record_sent(_path: str, ids: list[int]) -> None:
-            # ALBUM fires the callback once per path sharing the same id set, so
-            # de-dupe to store the album's ids exactly once.
-            for mid in ids:
-                if mid not in accumulated:
-                    accumulated.append(mid)
-            await self._bundle.update_item(
-                item_id,
+        ``command_id`` is the ``photo.*`` command that asked for the send: its
+        step journal takes the item's id, and a later run of that command
+        passes ``resume_item_id`` and continues the same item — sending what
+        no confirmed step answers for — instead of creating a second one
+        (#2147). A resumed item that is finished, not due yet or another run's
+        is returned as it stands.
+        """
+        if resume_item_id is None:
+            files = self.validate_files(file_paths)
+            send_mode = self.normalize_mode(mode, len(files))
+            batch_id, item_id = await self._create_send_batch_item(
+                phone=phone,
+                target=target,
+                files=files,
+                send_mode=send_mode,
+                caption=caption,
                 status=PhotoBatchStatus.RUNNING,
-                telegram_message_ids=list(accumulated),
+                command_id=command_id,
             )
+        else:
+            item = await self._bundle.get_item(resume_item_id)
+            if item is None:
+                raise ValueError(f"photo item #{resume_item_id} not found")
+            claimed = (
+                await self._bundle.claim_next_due_item(datetime.now(timezone.utc), item_id=resume_item_id)
+                if item.status is PhotoBatchStatus.PENDING
+                else None
+            )
+            if claimed is None:
+                return item
+            batch_id, item_id, phone = claimed.batch_id or 0, claimed.id or 0, claimed.phone
+            target = PhotoTarget(claimed.target_dialog_id, claimed.target_title, claimed.target_type)
+            files, send_mode, caption = claimed.file_paths, claimed.send_mode, claimed.caption
 
+        # Each group is confirmed on the row with its ids as Telegram answers
+        # it (#2080). In SEPARATE mode the files go out one by one, so if a
+        # later file fails the earlier ones are irreversibly live. Without
+        # this, the item is marked FAILED with no ids → the CLI/agent/UI report
+        # failure → the user reruns the command → file 1 is published a SECOND
+        # time (#864 review).
+        journal = await self._item_journal(item_id)
         try:
-            message_ids = await self._send_item(item_id,
+            message_ids = await self._send_owed(
+                item_id,
+                journal,
                 phone=phone,
                 target_dialog_id=target.dialog_id,
                 target_type=target.target_type,
                 file_paths=files,
                 send_mode=send_mode,
                 caption=caption,
-                on_file_sent=_record_sent,
                 ref=f"photo_item:{item_id}",
             )
             now = datetime.now(timezone.utc)
@@ -230,41 +274,54 @@ class PhotoTaskService:
                 status=PhotoBatchStatus.COMPLETED,
                 last_run_at=now,
             )
+        except TaskNotActiveError:
+            # Cancelled meanwhile: the row is the cancel's, holding the ids of
+            # what had gone out before it.
+            raise
         except Exception as exc:
             now = datetime.now(timezone.utc)
-            if accumulated:
+            # What this run marked is settled by the failure (#2141): a refusal
+            # drops the step, a lost answer leaves it unknown.
+            await journal.failed(exc)
+            if journal.ids:
                 # Some files are already published live (irreversible — there is no
                 # unschedule handle for an immediate send). Persist their ids so the
                 # live posts are tied to the record for audit/cleanup, and mark the
                 # item COMPLETED-with-error rather than FAILED. Do NOT raise: a
                 # FAILED report makes callers tell the user it failed, the user
                 # reruns, and the published files are duplicated (#864 review).
+                reason = f"partial send failure: {error_text(exc)}"
+                if journal.unsettled():
+                    reason += f"; {_unknown_reason(journal, files)}"
                 await self._bundle.update_item(
                     item_id,
                     status=PhotoBatchStatus.COMPLETED,
-                    telegram_message_ids=list(accumulated),
-                    error=f"partial send failure: {error_text(exc)}",
+                    telegram_message_ids=journal.ids,
+                    error=reason,
                     completed_at=now,
                 )
                 await self._bundle.update_batch(
                     batch_id,
                     status=PhotoBatchStatus.COMPLETED,
-                    error=f"partial send failure: {error_text(exc)}",
+                    error=reason,
                     last_run_at=now,
                 )
             else:
                 # Nothing was published — failing with no ids is correct; raise so
                 # the caller/dispatcher reports a genuine failure.
+                reason = (
+                    _unknown_reason(journal, files, error_text(exc)) if journal.unsettled() else error_text(exc)
+                )
                 await self._bundle.update_item(
                     item_id,
                     status=PhotoBatchStatus.FAILED,
-                    error=error_text(exc),
+                    error=reason,
                     completed_at=now,
                 )
                 await self._bundle.update_batch(
                     batch_id,
                     status=PhotoBatchStatus.FAILED,
-                    error=error_text(exc),
+                    error=reason,
                     last_run_at=now,
                 )
                 raise
@@ -492,75 +549,116 @@ class PhotoTaskService:
                 on_progress(processed, max(total, processed))
         return processed
 
+    async def _item_journal(self, item_id: int) -> StepJournal:
+        """The item's step journal: a confirmed group reaches the row together
+        with its ids, in one write."""
+        loader = self._bundle.photo_loader
+        return await StepJournal.load(
+            loader, item_id, persist=lambda journal: loader.confirm_item_steps(item_id, journal)
+        )
+
+    async def _send_owed(
+        self,
+        item_id: int,
+        journal: StepJournal,
+        *,
+        phone: str,
+        target_dialog_id: int,
+        target_type: str | None,
+        file_paths: list[str],
+        send_mode: PhotoSendMode,
+        caption: str | None,
+        ref: str | None = None,
+    ) -> list[int]:
+        """Send what no confirmed step answers for — every file on a first run,
+        the rest after a restart — and return every id the item holds (#2141)."""
+        owed = journal.remaining(file_paths)
+        if not owed:
+            return journal.ids  # Telegram has them all: the run that sent them stopped before it could say so
+        await self._send_item(
+            item_id,
+            phone=phone,
+            target_dialog_id=target_dialog_id,
+            target_type=target_type,
+            file_paths=owed,
+            send_mode=send_mode,
+            # the caption reads on the first album only: of a resumed album it is already out
+            caption=caption if send_mode is PhotoSendMode.SEPARATE or owed[0] == file_paths[0] else None,
+            on_file_sent=journal.confirm,
+            before_send=journal.leaving,
+            ref=ref,
+        )
+        return journal.ids
+
     async def _run_claimed_item(self, item: PhotoBatchItem) -> None:
         now = datetime.now(timezone.utc)
         # What goes out is on the row before the next group is tried (#2080), so
         # a refusal after part of the item leaves with the ids of that part. A
         # FAILED due item is terminal — claim_next_due_item only claims
         # status='pending' and no verb resets FAILED→PENDING — so it is never
-        # re-run and cannot double-publish. If a retry/requeue-failed verb is
-        # ever added, add skip-already-sent logic to it, or partial sends will
-        # duplicate.
-        sent: list[int] = []
-
-        async def _record_sent(_path: str, ids: list[int]) -> None:
-            # ALBUM reports one group once per file, with all of its ids
-            merged = list(dict.fromkeys([*sent, *ids]))
-            if merged == sent:
-                return
-            sent[:] = merged
-            await self._bundle.update_item(item.id or 0, telegram_message_ids=sent)
-
+        # re-run and cannot double-publish. The item's step journal says what
+        # is confirmed: a run sends only what no confirmed step answers for,
+        # so a requeued item (#2125) resumes instead of repeating (#2147).
+        journal = await self._item_journal(item.id or 0)
+        confirmed_before = journal.ids
+        item_id = item.id or 0
         try:
-            message_ids = await self._send_item(item.id,
+            message_ids = await self._send_owed(
+                item_id,
+                journal,
                 phone=item.phone,
                 target_dialog_id=item.target_dialog_id,
                 target_type=item.target_type,
                 file_paths=item.file_paths,
                 send_mode=item.send_mode,
                 caption=item.caption,
-                on_file_sent=_record_sent,
             )
             await self._bundle.update_item(
-                item.id or 0,
+                item_id,
                 status=PhotoBatchStatus.COMPLETED,
                 telegram_message_ids=message_ids,
                 completed_at=now,
             )
             if item.batch_id:
                 await self._sync_batch_status(item.batch_id, last_run_at=now)
+        except TaskNotActiveError:
+            return  # cancelled meanwhile: the row is the cancel's
         except Exception as exc:
-            if isinstance(exc, TelegramRateLimitedError) and not sent:
-                # Nothing left for this item: a guard refused it before dispatch —
-                # the account is flooded longer than the acquisition waits. The
-                # item is not lost, it is early: back to pending, due after the
-                # window (#2054). After part of it went out the rerun would repeat
-                # that part, so there it stays a failure.
-                await self._defer_item(item, exc)
+            if await journal.failed(exc) is Delivery.UNKNOWN:
+                # The last request got no answer: the files it named may be out.
+                # Not sent again, and not called "not sent" (#2141).
+                await self._fail_item(item, _unknown_reason(journal, item.file_paths, error_text(exc)), now)
                 return
             reason = error_text(exc)
-            if sent:
+            if isinstance(exc, TelegramRateLimitedError) and journal.ids == confirmed_before:
+                # Nothing left for this item in this run: a guard refused it before
+                # dispatch — the account is flooded longer than the acquisition
+                # waits. The item is not lost, it is early: back to pending, due
+                # after the window (#2054). After part of it went out in this run
+                # the rerun would repeat that part, so there it stays a failure.
+                await self._defer_item(item, exc)
+                return
+            if journal.ids:
                 # Part of the item is live: the reason names it and its ids, or
                 # a rerun of the "unsent" item publishes that part a second time.
                 reason = (
-                    f"{len(sent)} of {len(item.file_paths)} file(s) published, message ids {sent}; "
+                    f"{len(journal.ids)} of {len(item.file_paths)} file(s) published, message ids {journal.ids}; "
                     f"the rest were not sent: {reason}. "
                     "The published files are live — rerun only the failed ones."
                 )
-            self.last_run_errors.append(f"item #{item.id}: {reason}")
-            self.last_run_failed += 1
-            await self._bundle.update_item(
-                item.id or 0,
-                status=PhotoBatchStatus.FAILED,
-                error=reason,
-                completed_at=now,
-            )
-            if item.batch_id:
-                await self._sync_batch_status(
-                    item.batch_id,
-                    last_run_at=now,
-                    fallback_error=reason,
-                )
+            await self._fail_item(item, reason, now)
+
+    async def _fail_item(self, item: PhotoBatchItem, reason: str, now: datetime) -> None:
+        self.last_run_errors.append(f"item #{item.id}: {reason}")
+        self.last_run_failed += 1
+        await self._bundle.update_item(
+            item.id or 0,
+            status=PhotoBatchStatus.FAILED,
+            error=reason,
+            completed_at=now,
+        )
+        if item.batch_id:
+            await self._sync_batch_status(item.batch_id, last_run_at=now, fallback_error=reason)
 
     async def _defer_item(self, item: PhotoBatchItem, exc: TelegramRateLimitedError) -> None:
         """A due item nothing was sent for stays due — after the window that refused it."""
@@ -697,11 +795,35 @@ class PhotoTaskService:
         alive at that moment — a manual `run-due` under the daemon's restart —
         keeps its claims (#2114). A RUNNING item of a process alive at that
         moment keeps its status too (#2125); one of a process that is gone is
-        due again."""
+        due again — unless its last request got no answer: such an item is not
+        sent again, it fails saying what is confirmed and what may be out
+        (#2147)."""
         released = await self._bundle.photo_loader.release_abandoned_auto_files()
         if released:
             logger.warning("Released %d photo files an interrupted auto-upload run claimed", released)
-        return await self._bundle.requeue_running_items_on_startup(datetime.now(timezone.utc))
+        requeued = await self._bundle.requeue_running_items_on_startup(datetime.now(timezone.utc))
+        await self._fail_items_left_unknown()
+        return requeued
+
+    async def _fail_items_left_unknown(self) -> None:
+        """The start returned an item to ``pending`` whose journal holds a step
+        that left without an answer. It is not run again: the files of that
+        step may be out, and nobody can tell (#2141). An item nothing left is
+        left alone — it is due again, and its next run sends what it owes."""
+        pending = (await self._bundle.photo_loader.task_journals_in(PhotoBatchStatus.PENDING.value)).items()
+        for item_id, journal in pending:
+            if not journal.unsettled():
+                continue
+            item = await self._bundle.get_item(item_id)
+            if item is None:
+                continue
+            now = datetime.now(timezone.utc)
+            reason = _unknown_reason(journal, item.file_paths)
+            await self._bundle.update_item(
+                item_id, status=PhotoBatchStatus.FAILED, error=reason, completed_at=now
+            )
+            if item.batch_id:
+                await self._sync_batch_status(item.batch_id, last_run_at=now, fallback_error=reason)
 
     async def _sync_batch_status(
         self,
