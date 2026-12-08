@@ -3,8 +3,18 @@ from __future__ import annotations
 import logging
 import time
 
-from tg_agent.models import CollectionTask, CollectionTaskStatus, CollectionTaskType, PipelineRunTaskPayload
-from tg_agent.services.task_handlers.base import TaskHandlerContext, build_content_generation_service
+from tg_agent.models import (
+    CollectionTask,
+    CollectionTaskStatus,
+    CollectionTaskType,
+    PipelinePublishMode,
+    PipelineRunTaskPayload,
+)
+from tg_agent.services.task_handlers.base import (
+    TaskHandlerContext,
+    build_content_generation_service,
+    withdraw_cancelled_draft,
+)
 from tg_agent.utils.errors import error_text
 
 logger = logging.getLogger(__name__)
@@ -67,6 +77,17 @@ class PipelineTaskHandler:
                     since_hours=payload.since_hours,
                 )
                 run_id = run.id
+                # Issue #2208: this handler publishes nothing itself, but an
+                # AUTO run is approved the moment its generation ends — without
+                # the #2043 gate the next CONTENT_PUBLISH batch delivered the
+                # draft of a task cancelled while the generation ran.
+                effective_mode = (run.metadata or {}).get(
+                    "effective_publish_mode", pipeline.publish_mode.value
+                )
+                if effective_mode == PipelinePublishMode.AUTO.value and await withdraw_cancelled_draft(
+                    ctx, task.id, run
+                ):
+                    return
                 await ctx.tasks.update_collection_task(
                     task.id,
                     CollectionTaskStatus.COMPLETED,

@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Protocol
 
 from tg_agent.database.bundles import ChannelBundle, PipelineBundle, SearchQueryBundle
 from tg_agent.database.repositories.collection_tasks import CollectionTasksRepository
-from tg_agent.models import CollectionTask, CollectionTaskType
+from tg_agent.models import CollectionTask, CollectionTaskStatus, CollectionTaskType, GenerationRun
 from tg_agent.telegram.collector import Collector
 
 if TYPE_CHECKING:
@@ -53,6 +53,47 @@ class TaskHandlerContext:
     notifier: "Notifier | None" = None
     config: "AppConfig | None" = None
     llm_provider_service: object | None = None
+
+
+async def withdraw_cancelled_draft(context: TaskHandlerContext, task_id: int, run: GenerationRun) -> bool:
+    """The #2043 gate: call it once the task's generation has returned.
+
+    Generic tasks get no in-flight cancel event — the DB status flip of
+    ``scheduler task-cancel`` is the only cancellation signal a handler sees
+    (#2043). The task row is re-read here, before anything leaves for Telegram.
+    A row that reads CANCELLED has its AUTO draft withdrawn (#2194): the run
+    goes from ``approved`` to ``rejected`` with ``origin='human'`` — the
+    cancellation is the operator's decision (journaled, and safe from
+    automatic re-approval). The generated text stays saved, but no queued
+    CONTENT_PUBLISH batch, which selects approved+completed runs, delivers it.
+
+    Shared by the handlers whose generation approves an AUTO draft:
+    CONTENT_GENERATE, which publishes from the same task, and PIPELINE_RUN
+    (#2208), which publishes nothing itself and so left the approved draft of
+    a cancelled task to the next batch. The callers consult it for an AUTO
+    run alone — a MODERATED draft awaits a human either way.
+
+    Returns True when the task was cancelled: the caller stops there, before
+    its publication and before its COMPLETED write.
+    """
+    fresh_task = await context.tasks.get_collection_task(task_id)
+    if fresh_task is None or fresh_task.status != CollectionTaskStatus.CANCELLED:
+        return False
+    assert run.id is not None
+    assert context.db is not None
+    await context.db.repos.generation_runs.set_moderation_status(
+        run.id,
+        "rejected",
+        origin="human",
+        actor="scheduler:task-cancel",
+        reason=f"generation task {task_id} cancelled before publication",
+    )
+    logger.info(
+        "Task %d was cancelled during generation; nothing is published for run id=%s and its draft is withdrawn",
+        task_id,
+        run.id,
+    )
+    return True
 
 
 async def build_image_service(context: TaskHandlerContext) -> "ImageGenerationService":

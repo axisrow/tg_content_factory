@@ -9,7 +9,11 @@ from tg_agent.models import (
     ContentGenerateTaskPayload,
     ContentPublishTaskPayload,
 )
-from tg_agent.services.task_handlers.base import TaskHandlerContext, build_content_generation_service
+from tg_agent.services.task_handlers.base import (
+    TaskHandlerContext,
+    build_content_generation_service,
+    withdraw_cancelled_draft,
+)
 from tg_agent.utils.errors import error_text
 
 logger = logging.getLogger(__name__)
@@ -77,35 +81,9 @@ class ContentTaskHandler:
             )
             if effective_mode == PipelinePublishMode.AUTO.value and run is not None:
                 # Issue #2043: the task may have been cancelled while the
-                # generation ran — the DB status flip is the only cancellation
-                # signal this handler sees (no in-flight cancel event reaches
-                # generic tasks). A cancellation confirmed before transmission
-                # starts must prevent a new automatic publication: re-read the
-                # row and stop before the irreversible send. A CANCELLED row is
-                # terminal for status writes too (#633), so without this gate
-                # only the row would stay honest while the post went out.
-                fresh_task = await ctx.tasks.get_collection_task(task.id)
-                if fresh_task is not None and fresh_task.status == CollectionTaskStatus.CANCELLED:
-                    # Issue #2194: the draft must not stay publish-eligible,
-                    # or the separate queued CONTENT_PUBLISH batch (which
-                    # selects approved+completed runs) delivers it later. The
-                    # cancellation is the operator's decision — withdrawn as
-                    # 'rejected' with origin='human' (journaled, and safe from
-                    # auto re-approval); the generated text stays saved.
-                    assert run.id is not None
-                    await db.repos.generation_runs.set_moderation_status(
-                        run.id,
-                        "rejected",
-                        origin="human",
-                        actor="scheduler:task-cancel",
-                        reason=f"generation task {task.id} cancelled before publication",
-                    )
-                    logger.info(
-                        "Task %d was cancelled during generation; "
-                        "auto-publish of run id=%s is skipped and the draft withdrawn",
-                        task.id,
-                        run.id,
-                    )
+                # generation ran. The #633 write guard keeps the row honest but
+                # does not stop the send — the gate comes before it.
+                if await withdraw_cancelled_draft(ctx, task.id, run):
                     return
                 publish_svc = PublishService(db, ctx.client_pool)
                 try:
