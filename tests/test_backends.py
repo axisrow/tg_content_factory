@@ -175,7 +175,9 @@ async def test_fetch_message_reaction_users_raw_invokes_request():
 
     await fetch_message_reaction_users_raw(client, "chat", 42, limit=10)
 
-    request = client.invoke.await_args.args[0]
+    call = client.invoke.await_args
+    assert call is not None
+    request = call.args[0]
     assert request.peer == "chat"
     assert request.id == 42
     assert request.limit == 10
@@ -636,12 +638,23 @@ async def test_get_broadcast_stats():
 # --- flood_sleep_threshold (#495) ---
 
 
+class _FakeMaterializer(SessionMaterializer):
+    """SessionMaterializer double: passthrough paths, no filesystem work."""
+
+    def materialize(self, phone: str, session_string: str) -> str:
+        return str(self.cache_dir / "session")
+
+    def ensure_empty_env_file(self) -> str:
+        return str(self.cache_dir / ".env")
+
+
 @pytest.mark.anyio
 async def test_native_backend_disables_flood_auto_sleep():
     """NativeTelethonBackend.acquire_client must set flood_sleep_threshold=0
     so Telethon raises FloodWaitError instead of sleeping silently (#495)."""
     fake_client = SimpleNamespace(flood_sleep_threshold=60)
-    auth = SimpleNamespace(create_client_from_session=AsyncMock(return_value=fake_client))
+    auth = MagicMock()
+    auth.create_client_from_session = AsyncMock(return_value=fake_client)
     backend = NativeTelethonBackend(auth)
 
     lease = await backend.acquire_client(
@@ -662,12 +675,7 @@ async def test_telethon_cli_backend_disables_flood_auto_sleep(monkeypatch, tmp_p
         lambda namespace: fake_client,
     )
 
-    materializer = SimpleNamespace(
-        materialize=lambda phone, session_string: str(tmp_path / "session"),
-        ensure_empty_env_file=lambda: str(tmp_path / ".env"),
-    )
-    auth = SimpleNamespace(api_id=1, api_hash="hash", proxy=None)
-    backend = TelethonCliBackend(auth, materializer, transport="hybrid")
+    backend = TelethonCliBackend(TelegramAuth(1, "hash"), _FakeMaterializer(tmp_path))
 
     lease = await backend.acquire_client(
         Account(phone="+70001112233", session_string="session-xyz")
@@ -688,13 +696,8 @@ async def test_telethon_cli_backend_applies_proxy_before_connect(monkeypatch, tm
         lambda namespace: fake_client,
     )
 
-    materializer = SimpleNamespace(
-        materialize=lambda phone, session_string: str(tmp_path / "session"),
-        ensure_empty_env_file=lambda: str(tmp_path / ".env"),
-    )
     proxy = {"proxy_type": "socks5", "addr": "h", "port": 1080, "rdns": True}
-    auth = SimpleNamespace(api_id=1, api_hash="hash", proxy=proxy)
-    backend = TelethonCliBackend(auth, materializer, transport="hybrid")
+    backend = TelethonCliBackend(TelegramAuth(1, "hash", proxy), _FakeMaterializer(tmp_path))
 
     lease = await backend.acquire_client(
         Account(phone="+70001112233", session_string="session-xyz")
@@ -713,12 +716,7 @@ async def test_telethon_cli_backend_disconnects_partial_client_on_acquire_error(
         lambda namespace: fake_client,
     )
 
-    materializer = SimpleNamespace(
-        materialize=lambda phone, session_string: str(tmp_path / "session"),
-        ensure_empty_env_file=lambda: str(tmp_path / ".env"),
-    )
-    auth = SimpleNamespace(api_id=1, api_hash="hash", proxy=None)
-    backend = TelethonCliBackend(auth, materializer, transport="hybrid")
+    backend = TelethonCliBackend(TelegramAuth(1, "hash"), _FakeMaterializer(tmp_path))
 
     with pytest.raises(sqlite3.OperationalError, match="database is locked"):
         await backend.acquire_client(
@@ -1136,16 +1134,6 @@ async def test_cli_client_keeps_telethon_default_reconnect_budget(monkeypatch, t
         assert client._sender._log.name == f"{base.name}.network.mtprotosender"
     finally:
         await lease.session.close()
-
-
-class _FakeMaterializer(SessionMaterializer):
-    """SessionMaterializer double: passthrough paths, no filesystem work."""
-
-    def materialize(self, phone: str, session_string: str) -> str:
-        return str(self.cache_dir / "session")
-
-    def ensure_empty_env_file(self) -> str:
-        return str(self.cache_dir / ".env")
 
 
 class _PrivateWriteSpy:
