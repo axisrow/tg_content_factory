@@ -9,11 +9,24 @@ from typing import TYPE_CHECKING, Any
 import aiosqlite
 
 from tg_agent.database.pool import ReadConnection
-from tg_agent.database.repositories.task_journal import COMMAND, Journal, TaskJournalMixin
-from tg_agent.models import TelegramCommand, TelegramCommandStatus
+from tg_agent.database.repositories.task_journal import COMMAND, PHOTO_ITEM, Journal, TaskJournalMixin
+from tg_agent.models import PhotoBatchStatus, TelegramCommand, TelegramCommandStatus
 from tg_agent.runtime import wake
 from tg_agent.utils.datetime import parse_datetime
 from tg_agent.utils.json import safe_json_dumps
+
+#: A photo item a cancelled photo.send_now still owned goes with it: the tick
+#: must not send the rest after the operator cancelled the command. The ids of
+#: what went out before the cancel stay on the row (#2147).
+_CANCEL_OWNED_ITEM = """
+    UPDATE photo_batch_items
+    SET status = ?, completed_at = ?
+    WHERE status IN (?, ?, ?, ?)
+      AND id IN (
+        SELECT json_extract(j.journal, '$.item.ref') FROM task_journals j
+        WHERE j.owner_kind = ? AND j.owner_id IN ({ids})
+      )
+"""
 
 
 def _parse_json(raw: str | None) -> dict[str, Any] | None:
@@ -306,8 +319,40 @@ class TelegramCommandsRepository(TaskJournalMixin):
             )
             if not cur.rowcount:
                 return False
+            await self._cancel_owned_items(conn, [command_id])
             await self._write_journal(conn, command_id, None)  # a cancelled command carries no journal
             return True
+
+    async def _cancel_owned_items(self, conn: aiosqlite.Connection, command_ids: list[int]) -> None:
+        """The photo items these commands own by their journal's ``item`` step are
+        cancelled here, before the journals go — a pending ``photo.send_now``
+        can hold a live item while it waits for another run's, and the due tick
+        would send its rest after the cancel (#2036's shape; the review of 2211)."""
+        if not command_ids:
+            return
+        marks = ",".join("?" * len(command_ids))
+        now = datetime.now(timezone.utc).isoformat()
+        await conn.execute(
+            _CANCEL_OWNED_ITEM.format(ids=marks),
+            (
+                PhotoBatchStatus.CANCELLED.value,
+                now,
+                PhotoBatchStatus.HELD.value,
+                PhotoBatchStatus.PENDING.value,
+                PhotoBatchStatus.SCHEDULED.value,
+                PhotoBatchStatus.RUNNING.value,
+                COMMAND,
+                *command_ids,
+            ),
+        )
+        refs = await conn.execute(
+            f"SELECT json_extract(j.journal, '$.item.ref') AS ref FROM task_journals j "
+            f"WHERE j.owner_kind = ? AND j.owner_id IN ({marks})",
+            (COMMAND, *command_ids),
+        )
+        for row in await refs.fetchall():
+            if row["ref"] is not None:
+                await self._write_journal(conn, row["ref"], None, owner=PHOTO_ITEM)
 
     async def cancel_pending_commands(
         self,
@@ -349,6 +394,13 @@ class TelegramCommandsRepository(TaskJournalMixin):
                     *params,
                 ),
             )
+            cancelled = await conn.execute(
+                # the rows this call cancelled (same stamp)
+                "SELECT id FROM telegram_commands WHERE status = ? AND finished_at = ?",
+                (TelegramCommandStatus.CANCELLED.value, finished_at),
+            )
+            ids = [row["id"] for row in await cancelled.fetchall()]
+            await self._cancel_owned_items(conn, ids)
             await conn.execute(
                 # the journals of the rows this call cancelled (same stamp)
                 "DELETE FROM task_journals WHERE owner_kind = ? AND owner_id IN "

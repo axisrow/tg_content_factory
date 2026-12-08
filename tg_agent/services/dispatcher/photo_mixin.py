@@ -86,8 +86,11 @@ class PhotoCommandsMixin(_Base):
             raise self._terminal_refusal(exc) from exc
         if item.status in (PhotoBatchStatus.PENDING, PhotoBatchStatus.RUNNING):
             # Not this run's to finish: another run is sending the item, or a
-            # flood left it due later. Nothing new is created meanwhile.
-            run_after = item.schedule_at or datetime.now(timezone.utc) + _ITEM_WAIT
+            # flood left it due later. Nothing new is created meanwhile. A
+            # claimed item keeps its schedule_at — the past deadline the tick
+            # took it by (#2054) — so the item's term counts only when it is
+            # still ahead; the floor is this command's own wait.
+            run_after = max(item.schedule_at or datetime.now(timezone.utc), datetime.now(timezone.utc) + _ITEM_WAIT)
             raise TelegramCommandRetryLaterError(
                 run_after=run_after,
                 reason=f"photo item #{item.id} is not finished yet (status={item.status.value})",
@@ -99,6 +102,16 @@ class PhotoCommandsMixin(_Base):
             )
         if item.status is PhotoBatchStatus.FAILED:
             raise RuntimeError(item.error or f"photo item #{item.id} failed")
+        if item.status is PhotoBatchStatus.CANCELLED:
+            # Cancelled between this command's runs (batch-cancel while it
+            # waited): the rest is not this command's to send, and what went
+            # out before the cancel is live (#2147).
+            sent_ids = item.telegram_message_ids or []
+            raise RuntimeError(
+                f"photo item #{item.id} was cancelled: {len(item.file_paths) - len(sent_ids)} of "
+                f"{len(item.file_paths)} photo file(s) were not sent by anyone (message ids {sent_ids} "
+                "are live — do not resend them)"
+            )
         if item.error:
             # Some files are live, some were not sent: the item is COMPLETED on
             # purpose (#864), and the command must not read as a full success —

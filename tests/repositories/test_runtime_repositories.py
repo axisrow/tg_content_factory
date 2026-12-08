@@ -8,7 +8,14 @@ import pytest
 
 from tg_agent.database import Database
 from tg_agent.database.repositories.task_journal import LEAVING, Journal, Step
-from tg_agent.models import RuntimeSnapshot, TelegramCommand, TelegramCommandStatus
+from tg_agent.models import (
+    PhotoBatch,
+    PhotoBatchItem,
+    PhotoBatchStatus,
+    RuntimeSnapshot,
+    TelegramCommand,
+    TelegramCommandStatus,
+)
 from tg_agent.services.telegram_command_service import TelegramCommandService
 
 
@@ -717,6 +724,93 @@ async def test_reset_running_on_startup_fails_a_once_only_command_that_may_have_
         reclaimed = await repo.claim_next_command()
         assert reclaimed is not None and reclaimed.id == nothing_left
         assert await repo.claim_next_command() is None
+    finally:
+        await db.close()
+
+
+@pytest.mark.anyio
+async def test_cancel_of_a_pending_send_now_cancels_the_item_it_owns(tmp_path):
+    """A pending photo.send_now can hold a live item while it waits for another
+    run's (the RetryLater of 2211). The cancel drops the command's journal —
+    and must take the item with it, in the same transaction, or the due tick
+    sends the rest after the operator cancelled the command (the review of
+    2211). The ids of what went out stay on the item row."""
+    db = Database(str(tmp_path / "test.db"))
+    await db.initialize()
+
+    try:
+        commands = db.repos.telegram_commands
+        command_id = await commands.create_command(
+            TelegramCommand(command_type="photo.send_now", payload={"phone": "+1"}, requested_by="t")
+        )
+        loader = db.repos.photo_loader
+        batch_id = await loader.create_batch(PhotoBatch(phone="+1", target_dialog_id=-100))
+        item_id = await loader.create_item(
+            PhotoBatchItem(
+                batch_id=batch_id, phone="+1", target_dialog_id=-100,
+                file_paths=["/a.jpg", "/b.jpg", "/c.jpg"], status=PhotoBatchStatus.RUNNING,
+                telegram_message_ids=[100, 200],
+            ),
+            command_id=command_id,
+        )
+        await commands.update_command(command_id, status=TelegramCommandStatus.PENDING)
+
+        assert await commands.cancel_command(command_id) is True
+        assert await commands.task_journal(command_id) is None
+
+        item = await loader.get_item(item_id)
+        assert item is not None and item.status is PhotoBatchStatus.CANCELLED
+        assert item.telegram_message_ids == [100, 200]  # what went out stays named
+        assert await loader.task_journal(item_id) is None  # the cancelled item carries no journal
+
+        # The item ref of a dialogs.send journal is none: its cancel cancels nothing else.
+        other = await commands.create_command(
+            TelegramCommand(command_type="dialogs.send", payload={"phone": "+2"}, requested_by="t")
+        )
+        assert await commands.claim_next_command() is not None
+        await commands.write_journal(other, Journal({"send": Step(LEAVING)}))
+        await commands.update_command(other, status=TelegramCommandStatus.PENDING)
+        assert await commands.cancel_command(other) is True
+        assert await commands.task_journal(other) is None
+    finally:
+        await db.close()
+
+
+@pytest.mark.anyio
+async def test_bulk_cancel_of_pending_send_now_commands_cancels_their_items(tmp_path):
+    """``clear-pending`` over photo.send_now commands takes the items they own
+    with them, the same as the single cancel."""
+    db = Database(str(tmp_path / "test.db"))
+    await db.initialize()
+
+    try:
+        commands = db.repos.telegram_commands
+        loader = db.repos.photo_loader
+        ids: list[int] = []
+        for phone in ("+1", "+2"):
+            command_id = await commands.create_command(
+                TelegramCommand(command_type="photo.send_now", payload={"phone": phone}, requested_by="t")
+            )
+            batch_id = await loader.create_batch(PhotoBatch(phone=phone, target_dialog_id=-100))
+            await loader.create_item(
+                PhotoBatchItem(
+                    batch_id=batch_id, phone=phone, target_dialog_id=-100,
+                    file_paths=["/a.jpg"], status=PhotoBatchStatus.PENDING,
+                ),
+                command_id=command_id,
+            )
+            ids.append(command_id)
+
+        assert await commands.cancel_pending_commands(command_type="photo.send_now") == 2
+
+        items = await loader.list_items()
+        assert [item.status for item in items] == [PhotoBatchStatus.CANCELLED, PhotoBatchStatus.CANCELLED]
+        first_id, second_id = items[0].id, items[1].id
+        assert first_id is not None and second_id is not None
+        assert await loader.task_journal(first_id) is None
+        assert await loader.task_journal(second_id) is None
+        for command_id in ids:
+            assert await commands.task_journal(command_id) is None
     finally:
         await db.close()
 

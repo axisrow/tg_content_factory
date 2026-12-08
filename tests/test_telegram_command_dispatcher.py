@@ -26,6 +26,7 @@ from tg_agent.models import (
     Account,
     AccountSessionStatus,
     AccountSummary,
+    PhotoBatchStatus,
     SearchResult,
     TelegramCommand,
     TelegramCommandStatus,
@@ -2054,6 +2055,85 @@ async def test_photo_send_now_partial_send_is_not_a_success():
     ):
         await d._handle_photo_send_now({
             "phone": "+1", "target_dialog_id": -100, "file_paths": ["/a.jpg", "/b.jpg"],
+            "mode": "separate",
+        })
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("status", [PhotoBatchStatus.RUNNING, PhotoBatchStatus.PENDING])
+async def test_photo_send_now_waiting_for_a_live_item_never_reschedules_into_the_past(status):
+    """The retry of a command whose item another run holds waits at least its own
+    grace: an item's schedule_at is the past deadline the tick took it by
+    (#2054), and a run_after in the past put the command into a claim–wait–claim
+    spin while every command behind it stood still (the review of 2211)."""
+    db = _mock_db()
+    pool = _mock_pool()
+    d = _dispatcher(db=db, pool=pool)
+    mock_svc = MagicMock()
+    mock_svc.send_now = AsyncMock(
+        return_value=SimpleNamespace(
+            id=7, batch_id=3, status=status, error=None,
+            schedule_at=datetime.now(timezone.utc) - timedelta(minutes=2),
+            telegram_message_ids=[100], file_paths=["/a.jpg", "/b.jpg"],
+        )
+    )
+    with patch.object(type(d), "_photo_task_service", return_value=mock_svc):
+        with pytest.raises(TelegramCommandRetryLaterError) as exc:
+            await d._handle_photo_send_now({
+                "phone": "+1", "target_dialog_id": -100, "file_paths": ["/a.jpg", "/b.jpg"],
+                "mode": "separate",
+            })
+    assert exc.value.run_after >= datetime.now(timezone.utc) + timedelta(seconds=10)
+
+
+@pytest.mark.anyio
+async def test_photo_send_now_waiting_for_a_due_later_item_uses_its_deadline():
+    """An item a flood left due later is worth waiting for at its own deadline."""
+    db = _mock_db()
+    pool = _mock_pool()
+    d = _dispatcher(db=db, pool=pool)
+    due = datetime.now(timezone.utc) + timedelta(minutes=5)
+    mock_svc = MagicMock()
+    mock_svc.send_now = AsyncMock(
+        return_value=SimpleNamespace(
+            id=7, batch_id=3, status=PhotoBatchStatus.PENDING, error=None,
+            schedule_at=due, telegram_message_ids=[], file_paths=["/a.jpg"],
+        )
+    )
+    with patch.object(type(d), "_photo_task_service", return_value=mock_svc):
+        with pytest.raises(TelegramCommandRetryLaterError) as exc:
+            await d._handle_photo_send_now({
+                "phone": "+1", "target_dialog_id": -100, "file_paths": ["/a.jpg"],
+                "mode": "separate",
+            })
+    assert exc.value.run_after == due
+
+
+@pytest.mark.anyio
+async def test_photo_send_now_of_a_cancelled_item_is_not_a_success():
+    """The item was cancelled between this command's runs (batch-cancel while it
+    waited): the command must not answer succeeded — the rest went nowhere and
+    what is live is not to be resent (the review of 2211)."""
+    db = _mock_db()
+    pool = _mock_pool()
+    d = _dispatcher(db=db, pool=pool)
+    mock_svc = MagicMock()
+    mock_svc.send_now = AsyncMock(
+        return_value=SimpleNamespace(
+            id=9, batch_id=4, status=PhotoBatchStatus.CANCELLED, error=None,
+            telegram_message_ids=[100, 200], file_paths=["/a.jpg", "/b.jpg", "/c.jpg"],
+        )
+    )
+    with (
+        patch.object(type(d), "_photo_task_service", return_value=mock_svc),
+        pytest.raises(
+            RuntimeError,
+            match=r"photo item #9 was cancelled: 1 of 3 photo file\(s\) were not sent by anyone "
+            r"\(message ids \[100, 200\] are live",
+        ),
+    ):
+        await d._handle_photo_send_now({
+            "phone": "+1", "target_dialog_id": -100, "file_paths": ["/a.jpg", "/b.jpg", "/c.jpg"],
             "mode": "separate",
         })
 
