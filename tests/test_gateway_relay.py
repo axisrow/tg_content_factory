@@ -24,6 +24,7 @@ from telethon import functions, types
 
 from tests.test_relay import FakeOwnerClient
 from tests.test_rpc_guard_integration import make_pool, make_session
+from tg_agent.database import Database
 from tg_agent.gateway import event_consumer
 from tg_agent.gateway.catalog import GatewayAdministrator
 from tg_agent.gateway.client import GatewayRequestError, TelegramGatewayClient
@@ -756,6 +757,10 @@ def _history_message(n, date=None):
                            date=date or datetime.now(timezone.utc) - timedelta(minutes=5))
 
 
+async def _reads_nothing(raw_client, *, api_id, api_hash, peer, min_id, limit, offset_date=None):
+    return []
+
+
 async def _fall_behind(gateway, consumer):
     """The project saved DM 1, then missed DMs 2–3 until their events left the journal;
     the event of the newer DM 4 is still held behind the expired ones."""
@@ -810,52 +815,170 @@ async def test_dm_recovery_waits_for_an_account_it_cannot_read(gateway, db, capl
     assert len(_waits_logged(caplog)) == 1
 
 
+@pytest.mark.parametrize("restart", [False, True], ids=["same-worker", "after-restart"])
 async def test_a_waiting_recovery_reads_what_is_still_waiting_from_its_first_boundary(
-    gateway, db, monkeypatch
+    gateway, tmp_path, monkeypatch, restart
 ):
     """A retry sweeps the accounts still waiting alone and keeps the "seen until"
     taken before the first pass. A recovery started over would take the newer
     messages the first pass archived for "seen" and skip a conversation the waiting
-    account started in the gap (#2070)."""
-    await gateway.store.grant(PROJECT_A, gateway.other)
-    seen = datetime.now(timezone.utc) - timedelta(days=10)  # how far the project had seen
-    newer = seen + timedelta(days=9)  # what the first pass archives
-    started = seen + timedelta(days=5)  # the waiting account's conversation in the gap
-    reads = []
+    account started in the gap (#2070). A worker restarted mid-recovery continues
+    that same recovery: its inputs were taken before anything was read (#2193)."""
+    db_path = str(tmp_path / "project.db")
+    db = Database(db_path, session_encryption_secret="test-session-encryption-key")
+    await db.initialize()
+    try:
+        await gateway.store.grant(PROJECT_A, gateway.other)
+        seen = datetime.now(timezone.utc) - timedelta(days=10)  # how far the project had seen
+        newer = seen + timedelta(days=9)  # what the first pass archives
+        started = seen + timedelta(days=5)  # the waiting account's conversation in the gap
+        reads = []
 
-    async def history(raw_client, *, api_id, api_hash, peer, min_id, limit, offset_date=None):
-        reads.append((raw_client, peer, min_id, offset_date))
-        return {(PHONE, 5, 1): [_history_message(2, date=newer)],
-                (OTHER, 8, 0): [_history_message(4, date=started)]}.get((raw_client, peer, min_id), [])
+        async def history(raw_client, *, api_id, api_hash, peer, min_id, limit, offset_date=None):
+            reads.append((raw_client, peer, min_id, offset_date))
+            return {(PHONE, 5, 1): [_history_message(2, date=newer)],
+                    (OTHER, 8, 0): [_history_message(4, date=started)]}.get((raw_client, peer, min_id), [])
 
-    monkeypatch.setattr(event_consumer, "read_dialog_history_since", history)
-    pool = _WaitingPool(
-        {PHONE: PHONE, OTHER: OTHER},
-        {PHONE: [{"channel_type": "dm", "dialog_id": 5, "channel_id": 5}],
-         OTHER: [{"channel_type": "dm", "dialog_id": 8, "channel_id": 8, "last_message_date": started}]},
-    )
-    pool.serving.add(PHONE)
-    consumer = GatewayEventConsumer(pool, db, TelegramGatewayClient(await gateway.connect(TOKEN_A)))
-    await gateway.store.record_event(gateway.account, "5:1:0", _dm(1, date=seen), now=time.time())
+        monkeypatch.setattr(event_consumer, "read_dialog_history_since", history)
+        pool = _WaitingPool(
+            {PHONE: PHONE, OTHER: OTHER},
+            {PHONE: [{"channel_type": "dm", "dialog_id": 5, "channel_id": 5}],
+             OTHER: [{"channel_type": "dm", "dialog_id": 8, "channel_id": 8, "last_message_date": started}]},
+        )
+        pool.serving.add(PHONE)
+        consumer = GatewayEventConsumer(pool, db, TelegramGatewayClient(await gateway.connect(TOKEN_A)))
+        await gateway.store.record_event(gateway.account, "5:1:0", _dm(1, date=seen), now=time.time())
+        await consumer.consume()
+        await gateway.store.record_event(gateway.account, "5:2:0", _dm(2, date=newer), now=time.time() - 8 * 86400)
+        await gateway.store.record_event(gateway.other, "8:4:0", _dm(4, chat=8, date=started),
+                                         now=time.time() - 8 * 86400)
+
+        await consumer.consume()  # the first pass: PHONE is read, OTHER has no client yet
+
+        assert consumer.status()["resync_required"] is True
+        assert pool.sweeps == [PHONE]
+        assert await db.get_setting("gateway_event_cursor") == "1"
+        assert await _acknowledged(gateway.store, PROJECT_A) == 1
+
+        # One more event expires while the recovery waits: the journal floor moves to 4,
+        # past the floor the recovery took — a restore that re-took event_floor() would
+        # confirm 4 and jump over the boundary it started from.
+        await gateway.store.record_event(gateway.account, "5:6:0", _dm(6), now=time.time() - 8 * 86400)
+
+        if restart:
+            # The worker dies mid-recovery; a fresh one opens the same SQLite database.
+            await db.close()
+            db = Database(db_path, session_encryption_secret="test-session-encryption-key")
+            await db.initialize()
+            pool = _WaitingPool(pool.raw_clients, pool.dialogs)
+            pool.serving.update({PHONE, OTHER})
+            consumer = GatewayEventConsumer(pool, db, TelegramGatewayClient(await gateway.connect(TOKEN_A)))
+        else:
+            pool.serving.add(OTHER)
+
+        await consumer.consume()  # the retry sweeps the account that waited
+
+        assert pool.sweeps == ([OTHER] if restart else [PHONE, OTHER])
+        assert reads == [(PHONE, 5, 1, None), (PHONE, 5, 2, None), (OTHER, 8, 0, seen), (OTHER, 8, 4, None)]
+        assert await _rows(
+            db, "SELECT phone,chat_id,message_id FROM dm_messages ORDER BY phone,message_id"
+        ) == [(PHONE, 5, 1), (PHONE, 5, 2), (OTHER, 8, 4)]
+        assert consumer.status()["resync_required"] is False
+        # The boundary is the one taken before the first pass, not the journal's newer floor.
+        assert await db.get_setting("gateway_event_cursor") == "3"
+        assert await _acknowledged(gateway.store, PROJECT_A) == 3
+
+        await consumer.consume()  # the poll after: a fresh recovery from the moved floor
+
+        assert await _rows(
+            db, "SELECT phone,chat_id,message_id FROM dm_messages ORDER BY phone,message_id"
+        ) == [(PHONE, 5, 1), (PHONE, 5, 2), (OTHER, 8, 4)]
+        assert await db.get_setting("gateway_event_cursor") == "4"
+        assert await _acknowledged(gateway.store, PROJECT_A) == 4
+        # The recovery is over: no stored inputs survive it to resurrect a stale boundary.
+        assert await db.get_setting("gateway_recovery") is None
+    finally:
+        await db.close()
+
+
+async def test_a_pass_killed_after_archiving_keeps_its_boundary_for_the_restart(
+    gateway, tmp_path, monkeypatch
+):
+    """A pass that archived a message and died before its sweep stored the inputs must
+    not leave the restart to take newer ones: they were stored before anything was
+    read, and the restarted worker continues from that boundary (#2193)."""
+    db_path = str(tmp_path / "project.db")
+    db = Database(db_path, session_encryption_secret="test-session-encryption-key")
+    await db.initialize()
+    try:
+        await gateway.store.grant(PROJECT_A, gateway.other)
+        archive_date = datetime.now(timezone.utc) - timedelta(days=30)
+        newer = datetime.now(timezone.utc) - timedelta(days=1)
+        started = datetime.now(timezone.utc) - timedelta(days=5)
+        reads = []
+        dying = True
+
+        async def history(raw_client, *, api_id, api_hash, peer, min_id, limit, offset_date=None):
+            reads.append((raw_client, peer, min_id, offset_date))
+            page = {(PHONE, 5, 1): [_history_message(2, date=newer)],
+                    (OTHER, 8, 0): [_history_message(4, date=started)]}.get((raw_client, peer, min_id))
+            if page is None and dying:
+                raise RuntimeError("the worker dies mid-pass")
+            return page or []
+
+        monkeypatch.setattr(event_consumer, "read_dialog_history_since", history)
+        await db.repos.dm_messages.record(DmMessage(phone=PHONE, chat_id=5, message_id=1, out=False,
+                                                    text="known", message_date=archive_date))
+        pool = _WaitingPool(
+            {PHONE: PHONE, OTHER: OTHER},
+            {PHONE: [{"channel_type": "dm", "dialog_id": 5, "channel_id": 5}],
+             OTHER: [{"channel_type": "dm", "dialog_id": 8, "channel_id": 8, "last_message_date": started}]},
+        )
+        pool.serving.update({PHONE, OTHER})
+        consumer = GatewayEventConsumer(pool, db, TelegramGatewayClient(await gateway.connect(TOKEN_A)))
+        await _expire_the_event_cursor(gateway)
+
+        with pytest.raises(RuntimeError):  # PHONE's message is archived, then the pass dies
+            await consumer.consume()
+
+        assert await _rows(db, "SELECT message_id FROM dm_messages ORDER BY message_id") == [(1,), (2,)]
+        assert await db.get_setting("gateway_recovery") is not None
+
+        await db.close()
+        db = Database(db_path, session_encryption_secret="test-session-encryption-key")
+        await db.initialize()
+        dying = False
+        consumer = GatewayEventConsumer(pool, db, TelegramGatewayClient(await gateway.connect(TOKEN_A)))
+
+        await consumer.consume()
+
+        assert reads == [(PHONE, 5, 1, None), (PHONE, 5, 2, None), (PHONE, 5, 2, None),
+                         (OTHER, 8, 0, archive_date), (OTHER, 8, 4, None)]
+        assert await _rows(
+            db, "SELECT phone,chat_id,message_id FROM dm_messages ORDER BY phone,message_id"
+        ) == [(PHONE, 5, 1), (PHONE, 5, 2), (OTHER, 8, 4)]
+        assert consumer.status()["resync_required"] is False
+    finally:
+        await db.close()
+
+
+@pytest.mark.parametrize("state", ["{not json", '{"floor": 1, "seen_until": [], "newest": null}'],
+                         ids=["broken-json", "seen-until-not-an-object"])
+async def test_an_unreadable_recovery_state_is_started_over(gateway, db, monkeypatch, state):
+    """The stored inputs are written atomically and only ever by the consumer; a row
+    that cannot be parsed — and one whose shape does not survive the restore — is no
+    recovery to continue: fresh inputs are taken instead of failing every poll on it."""
+    monkeypatch.setattr(event_consumer, "read_dialog_history_since", _reads_nothing)
+    await _expire_the_event_cursor(gateway)
+    await _archive(db, 1)
+    await db.set_setting("gateway_recovery", state)
+    consumer = GatewayEventConsumer(_RecoveryPool(raw_client="relayed-client"), db,
+                                    TelegramGatewayClient(await gateway.connect(TOKEN_A)))
+
     await consumer.consume()
-    await gateway.store.record_event(gateway.account, "5:2:0", _dm(2, date=newer), now=time.time() - 8 * 86400)
-    await gateway.store.record_event(gateway.other, "8:4:0", _dm(4, chat=8, date=started),
-                                     now=time.time() - 8 * 86400)
 
-    await consumer.consume()  # the first pass: PHONE is read, OTHER has no client yet
-
-    assert consumer.status()["resync_required"] is True
-    assert pool.sweeps == [PHONE]
-
-    pool.serving.add(OTHER)
-    await consumer.consume()
-
-    assert pool.sweeps == [PHONE, OTHER]
-    assert reads == [(PHONE, 5, 1, None), (PHONE, 5, 2, None), (OTHER, 8, 0, seen), (OTHER, 8, 4, None)]
-    assert await _rows(
-        db, "SELECT phone,chat_id,message_id FROM dm_messages ORDER BY phone,message_id"
-    ) == [(PHONE, 5, 1), (PHONE, 5, 2), (OTHER, 8, 4)]
     assert consumer.status()["resync_required"] is False
+    assert await db.get_setting("gateway_recovery") is None
 
 
 async def test_a_waiting_recovery_confirms_the_boundary_it_started_from(gateway, db):
