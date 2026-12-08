@@ -84,16 +84,24 @@ class PipelineTaskHandler:
                 effective_mode = (run.metadata or {}).get(
                     "effective_publish_mode", pipeline.publish_mode.value
                 )
-                if effective_mode == PipelinePublishMode.AUTO.value and await withdraw_cancelled_draft(
-                    ctx, task.id, run
-                ):
+                auto_draft = effective_mode == PipelinePublishMode.AUTO.value
+                if auto_draft and await withdraw_cancelled_draft(ctx, task.id, run):
                     return
-                await ctx.tasks.update_collection_task(
+                updated = await ctx.tasks.update_collection_task(
                     task.id,
                     CollectionTaskStatus.COMPLETED,
                     messages_collected=run.result_count,
                     note=f"Pipeline run id={run_id}",
                 )
+                if updated == 0:
+                    # The #633 guard refused the write: a cancellation landed
+                    # between the gate's read and here (or the row is gone). The
+                    # gate once more on the refusal closes that window — once
+                    # this write lands, the task is terminal and a later cancel
+                    # is refused.
+                    if auto_draft:
+                        await withdraw_cancelled_draft(ctx, task.id, run)
+                    return
                 logger.info(
                     "PIPELINE_RUN completed: pipeline_id=%d run_id=%s result_count=%s dry_run=%s elapsed=%.1fs",
                     pipeline_id,
