@@ -1,25 +1,38 @@
 """A task and its steps share one recovery contract (#2141).
 
-Outbound Telegram commands on it. What counts is what reached Telegram and
-what the row holds after a restart — not an exit code. Photo items follow in
-the next PR of the epic.
+Outbound Telegram commands and photo items on it. What counts is what reached
+Telegram, which ids came back and what the rows hold after a restart — not an
+exit code.
 """
 
 from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from telethon import errors, types
+from telethon import TelegramClient, errors, types
+from telethon.tl.functions.messages import SendMultiMediaRequest
 from telethon_floodgate import FloodWaitInfo, HandledFloodWaitError, TelegramRateLimitedError
 
 from tests.helpers import FakeCliTelethonClient
+from tests.test_photo_task_lifecycle import _album_files
+from tests.test_scheduled_send import _TelethonBase
+from tg_agent.database.bundles import PhotoLoaderBundle
 from tg_agent.database.repositories import telegram_commands as commands_repo
-from tg_agent.models import TelegramCommand, TelegramCommandStatus
+from tg_agent.models import (
+    PhotoBatchStatus,
+    PhotoSendMode,
+    TelegramCommand,
+    TelegramCommandStatus,
+)
 from tg_agent.services.dispatcher import dialogs_mixin
+from tg_agent.services.photo_publish_service import PhotoPublishService
+from tg_agent.services.photo_task_service import PhotoTarget, PhotoTaskService
 from tg_agent.services.telegram_command_dispatcher import TelegramCommandDispatcher
 from tg_agent.telegram.backends import TelegramTransportSession
 from tg_agent.telegram.rpc_guard import OwnedRpcGuard
@@ -345,3 +358,336 @@ def test_what_a_failure_says_about_a_step_that_left(exc, expected):
     from tg_agent.telegram.delivery import delivery_of
 
     assert delivery_of(exc).value == expected
+
+
+# ── photo items and photo.send_now on the same contract (#2147) ───────────────
+
+_RECOVER_STAMP = "Sat Jan  1 00:00:00 2000"  # a start identity no process vouches for (#2125)
+_CHANNEL = types.PeerChannel(channel_id=1001)
+_PEER = types.InputPeerChannel(channel_id=1001, access_hash=1)
+_PHOTO_NOW = datetime.now(timezone.utc)
+
+
+class _Wire:
+    """What Telegram answers the requests of a photo item: one message per
+    file, ids distinct per request. ``hold`` is the request that reaches
+    Telegram and is never answered — the process goes down while it is out."""
+
+    def __init__(self, *, hold: int | None = None) -> None:
+        self.requests: list[Any] = []
+        self.hold = hold
+        self.out = asyncio.Event()
+
+    async def __call__(self, request: Any) -> Any:
+        self.requests.append(request)
+        if len(self.requests) == self.hold:
+            self.out.set()
+            await asyncio.sleep(3600)
+        count = len(request.multi_media) if isinstance(request, SendMultiMediaRequest) else 1
+        base = 1000 * len(self.requests)
+        messages = [
+            types.Message(id=base + offset, peer_id=_CHANNEL, message="", date=_PHOTO_NOW)
+            for offset in range(count)
+        ]
+        return types.Updates(
+            updates=[types.UpdateNewChannelMessage(message=message, pts=1, pts_count=1) for message in messages],
+            users=[], chats=[], date=None, seq=0,
+        )
+
+    def files_per_request(self) -> list[int]:
+        """The actual send attempts: how many files each request carried."""
+        return [len(r.multi_media) if isinstance(r, SendMultiMediaRequest) else 1 for r in self.requests]
+
+
+class _PhotoClient(_TelethonBase, FakeCliTelethonClient):
+    """The fake client running Telethon's own ``send_file``: every file is
+    uploaded, then the request leaves through ``self(request)``. The upload
+    number ``stop_at_upload`` parks — where a test stops the worker."""
+
+    send_file = TelegramClient.send_file  # pyright: ignore[reportAssignmentType]
+
+    def __init__(self, wire: _Wire) -> None:
+        FakeCliTelethonClient.__init__(self, input_entity_resolver=lambda peer: _CHANNEL)
+        self.send_file = TelegramClient.send_file.__get__(self)  # the double's recording mock yields to it
+        self.wire = wire
+        self.uploads: list[str] = []
+        self.stop_at_upload: int | None = None
+        self.parked = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def _file_to_media(self, file: str, **kwargs: Any) -> Any:
+        self.uploads.append(file)
+        if len(self.uploads) == self.stop_at_upload:
+            self.parked.set()
+            await self.release.wait()
+        return None, types.InputPhoto(id=1, access_hash=1, file_reference=b""), True
+
+    async def __call__(self, request: Any) -> Any:
+        return await self.wire(request)
+
+
+async def _photo_service(harness_factory, db, client: _PhotoClient) -> tuple[PhotoTaskService, Any]:
+    harness = harness_factory()
+    harness.queue_cli_client(phone="+7000", client=client)
+    await harness.add_account("+7000", session_string="s", is_primary=True)
+    await harness.initialize_connected_accounts()
+    tasks = PhotoTaskService(PhotoLoaderBundle.from_database(db), PhotoPublishService(harness.pool, db=db))
+    return tasks, harness.pool
+
+
+def _restarted(db, pool) -> PhotoTaskService:
+    """The worker after a restart: a new service over the same store."""
+    return PhotoTaskService(PhotoLoaderBundle.from_database(db), PhotoPublishService(pool, db=db))
+
+
+async def _due_album(service: PhotoTaskService, files: list[Path]) -> int:
+    overdue = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
+    batch_id = await service.create_batch(
+        phone="+7000",
+        target=PhotoTarget(dialog_id=-1001),
+        entries=[{"files": [str(path) for path in files], "at": overdue}],
+    )
+    assert await service.publish_batch(batch_id) == 1
+    item = (await service._bundle.list_items_for_batch(batch_id))[0]
+    assert item.id is not None
+    return item.id
+
+
+async def _goes_down(run: asyncio.Task, db) -> None:
+    """The process dies under ``run``; nothing of the run's own code follows,
+    and the rows it held read as a gone process's (#2125)."""
+    run.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await run
+    await db.execute_write(
+        "UPDATE photo_batch_items SET claim_start_identity = ? WHERE status = ?",
+        (_RECOVER_STAMP, PhotoBatchStatus.RUNNING.value),
+    )
+
+
+async def _settled(repo, command_id: int) -> TelegramCommand:
+    """The command's row once no run holds it."""
+    async with asyncio.timeout(10):
+        while True:
+            row = await repo.get_command(command_id)
+            if row is not None and row.status not in {TelegramCommandStatus.PENDING, TelegramCommandStatus.RUNNING}:
+                return row
+            await asyncio.sleep(0.01)
+
+
+@pytest.mark.anyio
+async def test_the_photo_marker_is_written_where_the_request_leaves():
+    """The step is marked after the upload and before the request that creates
+    the messages: a stop during the upload left nothing and is not "unknown"."""
+    trace: list[str] = []
+
+    class _MarkClient(_TelethonBase):
+        # Telethon's own ``send_file`` puts its request through ``self(request)``.
+        send_file = TelegramClient.send_file  # pyright: ignore[reportAssignmentType]
+
+        async def _file_to_media(self, file: str, **kwargs: Any) -> Any:
+            trace.append(f"upload {file}")
+            return None, types.InputPhoto(id=1, access_hash=1, file_reference=b""), True
+
+        async def __call__(self, request: Any) -> Any:
+            trace.append("request")
+            message = types.Message(id=1, peer_id=_CHANNEL, message="", date=_PHOTO_NOW)
+            return types.Updates(
+                updates=[types.UpdateNewChannelMessage(message=message, pts=1, pts_count=1)],
+                users=[], chats=[], date=None, seq=0,
+            )
+
+    async def mark() -> None:
+        trace.append("mark")
+
+    await TelegramTransportSession(_MarkClient()).publish_files(_PEER, ["a.png", "b.png"], before_send=mark)
+
+    assert trace == ["upload a.png", "upload b.png", "mark", "request"]
+
+
+@pytest.mark.anyio
+async def test_recovery_after_a_confirmed_album_group_keeps_its_ids_and_sends_only_the_rest(
+    db, tmp_path, real_pool_harness_factory
+):
+    """#2147, seen live: the worker stopped with its first album group already
+    confirmed, and the recovery sent that group again — the rerun's ids
+    replaced the ones Telegram had answered. Now the restart keeps the
+    confirmed ids and sends only the files nothing confirmed answers for,
+    exactly once."""
+    files = _album_files(tmp_path, 12)
+    wire = _Wire()
+    client = _PhotoClient(wire)
+    service, pool = await _photo_service(real_pool_harness_factory, db, client)
+    item_id = await _due_album(service, files)
+
+    client.stop_at_upload = 11  # the worker goes down while the second group uploads
+    async with asyncio.timeout(30):
+        run = asyncio.create_task(service.run_due())
+        await client.parked.wait()
+    item = await service._bundle.get_item(item_id)
+    assert item is not None and item.telegram_message_ids == list(range(1000, 1010))  # ten confirmed, on the row
+    await _goes_down(run, db)
+    assert wire.files_per_request() == [10]
+
+    restarted = _restarted(db, pool)
+    await restarted.recover_running()
+    client.release.set()
+    async with asyncio.timeout(30):
+        assert await restarted.run_due() == 1
+
+    assert wire.files_per_request() == [10, 2]  # the confirmed group was not sent again
+    item = await service._bundle.get_item(item_id)
+    assert item is not None and item.status is PhotoBatchStatus.COMPLETED
+    assert item.telegram_message_ids == [*range(1000, 1010), 2000, 2001]  # the ids are kept, not replaced
+
+
+@pytest.mark.anyio
+async def test_an_album_request_that_left_without_an_answer_is_not_sent_again(
+    db, tmp_path, real_pool_harness_factory
+):
+    """The request for the last two reached Telegram and the worker went down
+    before the answer: no blind second attempt and no success — the row says
+    the two may or may not be out and keeps the ten confirmed ids."""
+    files = _album_files(tmp_path, 12)
+    wire = _Wire(hold=2)
+    service, pool = await _photo_service(real_pool_harness_factory, db, _PhotoClient(wire))
+    item_id = await _due_album(service, files)
+
+    async with asyncio.timeout(30):
+        run = asyncio.create_task(service.run_due())
+        await wire.out.wait()
+    await _goes_down(run, db)
+
+    restarted = _restarted(db, pool)
+    await restarted.recover_running()
+    assert await restarted.run_due() == 0
+
+    assert wire.files_per_request() == [10, 2]
+    item = await service._bundle.get_item(item_id)
+    assert item is not None and item.status is PhotoBatchStatus.FAILED
+    assert item.telegram_message_ids == list(range(1000, 1010))
+    assert item.error is not None and "11.png, 12.png" in item.error and "may or may not be out" in item.error
+
+
+@pytest.mark.anyio
+async def test_an_item_cancelled_between_album_groups_sends_nothing_more(db, tmp_path, real_pool_harness_factory):
+    """A cancel that lands between two album groups stops the rest. The send
+    used to run on, write ``running`` over the cancel and deliver every file."""
+    files = _album_files(tmp_path, 12)
+    wire = _Wire()
+    client = _PhotoClient(wire)
+    service, _pool = await _photo_service(real_pool_harness_factory, db, client)
+
+    client.stop_at_upload = 11
+    send = asyncio.create_task(
+        service.send_now(
+            phone="+7000", target=PhotoTarget(dialog_id=-1001),
+            file_paths=[str(path) for path in files], mode=PhotoSendMode.ALBUM,
+        )
+    )
+    async with asyncio.timeout(30):
+        await client.parked.wait()
+    item = (await service._bundle.list_items(limit=1))[0]
+    assert item.id is not None and await service.cancel_item(item.id) is True
+    client.release.set()
+
+    from tg_agent.database.repositories.task_journal import TaskNotActiveError
+
+    with pytest.raises(TaskNotActiveError):
+        await send
+
+    assert wire.files_per_request() == [10]
+    item = await service._bundle.get_item(item.id)
+    assert item is not None and item.status is PhotoBatchStatus.CANCELLED
+    assert item.telegram_message_ids == list(range(1000, 1010))
+
+
+@pytest.mark.anyio
+async def test_a_repeated_send_now_continues_its_item_and_posts_only_the_rest(
+    db, tmp_path, real_pool_harness_factory
+):
+    """#2147, seen live: ``photo.send_now`` had delivered two of three photos,
+    and the same operation repeated after the restart posted the whole batch
+    again — both confirmed photos twice. Now the command's retry continues its
+    item: the two confirmed ids are kept and the third photo goes out exactly
+    once."""
+    files = _album_files(tmp_path, 3)
+    wire = _Wire()
+    client = _PhotoClient(wire)
+    service, pool = await _photo_service(real_pool_harness_factory, db, client)
+    repo = db.repos.telegram_commands
+    command_id = await repo.create_command(
+        TelegramCommand(
+            command_type="photo.send_now",
+            payload={
+                "phone": "+7000",
+                "target_dialog_id": -1001,
+                "file_paths": [str(path) for path in files],
+                "mode": PhotoSendMode.SEPARATE.value,
+            },
+        )
+    )
+
+    client.stop_at_upload = 3  # the worker goes down while the third file uploads
+    first = TelegramCommandDispatcher(db, pool)
+    await first.start()
+    async with asyncio.timeout(30):
+        await client.parked.wait()
+    await first.stop()
+    assert wire.files_per_request() == [1, 1]  # two of three delivered
+    await db.execute_write(  # the worker that held the item is gone
+        "UPDATE photo_batch_items SET claim_start_identity = ? WHERE status = ?",
+        (_RECOVER_STAMP, PhotoBatchStatus.RUNNING.value),
+    )
+
+    client.release.set()
+    restarted = _restarted(db, pool)
+    await restarted.recover_running()  # the worker's start: both recoveries, as the bootstrap runs them
+    await repo.reset_running_on_startup()
+    second = TelegramCommandDispatcher(db, pool)
+    await second.start()
+    try:
+        stored = await _settled(repo, command_id)
+    finally:
+        await second.stop()
+
+    assert wire.files_per_request() == [1, 1, 1]  # only the third photo was posted again
+    assert stored.status is TelegramCommandStatus.SUCCEEDED
+    items = await service._bundle.list_items()
+    assert len(items) == 1  # the same item continued, no second one created
+    assert items[0].status is PhotoBatchStatus.COMPLETED
+    assert items[0].telegram_message_ids == [1000, 2000, 3000]  # the confirmed ids are kept
+
+
+@pytest.mark.anyio
+async def test_a_new_send_now_command_still_posts_its_own_batch(db, tmp_path, real_pool_harness_factory):
+    """A deliberately separate publish is not suppressed: a new command — its
+    own row, its own journal — creates its own item and sends all the files,
+    even the ones an earlier command delivered."""
+    files = _album_files(tmp_path, 3)
+    wire = _Wire()
+    client = _PhotoClient(wire)
+    service, pool = await _photo_service(real_pool_harness_factory, db, client)
+    repo = db.repos.telegram_commands
+    payload = {
+        "phone": "+7000",
+        "target_dialog_id": -1001,
+        "file_paths": [str(path) for path in files],
+        "mode": PhotoSendMode.SEPARATE.value,
+    }
+
+    for _ in range(2):
+        command_id = await repo.create_command(TelegramCommand(command_type="photo.send_now", payload=payload))
+        worker = TelegramCommandDispatcher(db, pool)
+        await worker.start()
+        try:
+            stored = await _settled(repo, command_id)
+        finally:
+            await worker.stop()
+        assert stored.status is TelegramCommandStatus.SUCCEEDED
+
+    assert wire.files_per_request() == [1, 1, 1, 1, 1, 1]  # both batches went out whole
+    items = await service._bundle.list_items()
+    assert len(items) == 2
+    assert [item.status for item in items] == [PhotoBatchStatus.COMPLETED, PhotoBatchStatus.COMPLETED]
+    assert [item.telegram_message_ids for item in items] == [[4000, 5000, 6000], [1000, 2000, 3000]]
