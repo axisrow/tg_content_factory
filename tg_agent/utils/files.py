@@ -152,7 +152,7 @@ def _finish_interrupted(directory: Path) -> None:
     ordered for a killed process; a power loss that loses one leaves a set
     this refuses by name.
     """
-    for journal in sorted(directory.glob(f"{_JOURNAL_PREFIX}*")):
+    for journal in sorted(directory.glob(f"{_JOURNAL_PREFIX}*{_JOURNAL_SUFFIX}*")):
         text = journal.read_text(encoding="utf-8")
         triplets = json.loads(text) if text.endswith("\n") else []
         plan = [(Path(source), Path(target), Path(aside) if aside else None) for source, target, aside in triplets]

@@ -950,3 +950,16 @@ def test_a_journal_its_publisher_never_wrote_whole_is_removed(tmp_path):
 
     published = {name: text.encode() for name, text in old.items()}
     assert _published(tmp_path) == published | {"notes.txt": b"a", "more.txt": b"b"}
+
+
+def test_another_hidden_file_that_begins_like_a_journal_is_left_alone(tmp_path):
+    """A journal is one by its whole name. Another hidden file of the
+    directory that begins the same way is not read as one — neither removed
+    as a journal never written whole, nor allowed to fail every later commit."""
+    foreign = {".publish-notes": b"no final newline", ".publish-list.txt": b"a final newline\n"}
+    for name, content in foreign.items():
+        (tmp_path / name).write_bytes(content)
+
+    assert replace_files(tmp_path, [("notes.txt", "a"), ("more.txt", "b")]) == ["notes.txt", "more.txt"]
+
+    assert {name: (tmp_path / name).read_bytes() for name in foreign} == foreign
