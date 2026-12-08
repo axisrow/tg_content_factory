@@ -1037,12 +1037,12 @@ None of the four changes a run that is publishing or published: each names it
 stdout) and leaves it out of its count — `approve | reject` print no `Approved` /
 `Rejected` line for such a run (#2024).
 
-`scheduler task-cancel` on a still-generating CONTENT_GENERATE task also withdraws
-its AUTO draft (#2043, #2194): when the generation finishes, the run is flipped to
-`rejected` (`moderation_origin='human'`, journaled) — the text stays saved and
-`pipeline run-show` / `pipeline moderation-view` print it, but the task sends
-nothing and a queued `content_publish` batch skips it. To send that text after
-all, re-approve it (`pipeline approve <id>` then `pipeline publish <id>`);
+`scheduler task-cancel` on a still-generating CONTENT_GENERATE or PIPELINE_RUN task
+also withdraws its AUTO draft (#2043, #2194, #2208): when the generation finishes,
+the run is flipped to `rejected` (`moderation_origin='human'`, journaled) — the text
+stays saved and `pipeline run-show` / `pipeline moderation-view` print it, but the
+task sends nothing and a queued `content_publish` batch skips it. To send that text
+after all, re-approve it (`pipeline approve <id>` then `pipeline publish <id>`);
 `pipeline publish` on the withdrawn draft alone answers
 `Run is already being published` (exit 1 — the claim guard's wording, the run is
 not approved for publish), so `pipeline approve` comes first.
@@ -1078,9 +1078,10 @@ worker    # long-lived process: collection queue, scheduler, dispatchers — run
 each enqueues a telegram_command and acks with its id, and the worker acts on the
 live objects (`trigger` runs the enqueue-all collection; `task-cancel` interrupts a
 RUNNING collection at the collector's next check — and on a generic task such as
-CONTENT_GENERATE it flips the row to `cancelled`, which the content handler reads
-back before any AUTO publication: the cancelled generation sends nothing and
-withdraws its draft, see content pipelines above (#2043, #2194); `clear-pending`
+CONTENT_GENERATE or PIPELINE_RUN it flips the row to `cancelled`, which the
+handler reads back once its generation returns, before any AUTO publication: the
+cancelled generation sends nothing and its AUTO draft is withdrawn, see content
+pipelines above (#2043, #2194, #2208); `clear-pending`
 also drains the worker's in-memory queue and flood-wait timers). Without a daemon
 the DB effect is immediate; the command executes on the next worker start.
 

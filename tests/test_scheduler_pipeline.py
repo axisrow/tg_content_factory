@@ -4,6 +4,7 @@ from tg_agent.models import (
     CollectionTask,
     CollectionTaskStatus,
     CollectionTaskType,
+    PipelinePublishMode,
     PipelineRunTaskPayload,
 )
 from tg_agent.scheduler.service import SchedulerManager
@@ -15,6 +16,9 @@ class FakePipeline:
         self.id = id
         self.generate_interval_minutes = generate_interval_minutes
         self.is_active = is_active
+        # A real ContentPipeline always carries its publish mode: the
+        # PIPELINE_RUN handler reads it to tell an AUTO draft (#2208).
+        self.publish_mode = PipelinePublishMode.AUTO
 
 
 class FakePipelineBundle:
@@ -173,6 +177,11 @@ class FakeTasksRepo:
                 "note": note,
             }
         )
+
+    async def get_collection_task(self, task_id):
+        # The cancellation gate re-reads the row (#2208): this task stands
+        # there uncancelled.
+        return CollectionTask(id=task_id, task_type=CollectionTaskType.PIPELINE_RUN)
 
 
 class FakePipelineService:
