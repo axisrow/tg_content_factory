@@ -8,8 +8,10 @@ from __future__ import annotations
 import asyncio
 import json
 from datetime import datetime, timezone
+from unittest.mock import AsyncMock, patch
 
 import pytest
+import typer
 
 from tests.helpers import cli_add_channel as _add_channel
 from tests.helpers import cli_ns as _ns
@@ -82,13 +84,19 @@ def test_search_text_format_unchanged(cli_env, capsys):
     assert '"message_id"' not in out  # stays text, not json
 
 
-def test_search_date_window_rejected_for_windowless_live_modes(cli_env, caplog):
-    # my_chats/channel take no date bounds — must fail loudly BEFORE any pool
-    # init (no accounts here), not silently ignore the window (#1350 class).
-    # --mode telegram accepts the window since #1750 (client-side filter).
-    _run_search(mode="my_chats", date_from="2025-01-01")
+def test_search_date_window_rejected_for_windowless_live_modes(cli_env, capsys):
+    # my_chats/channel take no date bounds — refused BEFORE any pool init, not
+    # silently ignored (#1350 class): exit 1, the reason on stderr, nothing on
+    # stdout (#2240). --mode telegram accepts the window since #1750.
+    init_pool = AsyncMock(side_effect=AssertionError("a pool was opened"))
+    with patch("tg_agent.cli.runtime.init_pool", init_pool), pytest.raises(typer.Exit) as excinfo:
+        _run_search(mode="my_chats", date_from="2025-01-01")
 
-    assert "only supported" in caplog.text
+    assert excinfo.value.exit_code == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "only supported with modes" in captured.err
+    init_pool.assert_not_awaited()
 
 
 def test_search_batch_json_envelope_per_query(cli_env, capsys):
@@ -111,10 +119,14 @@ def test_search_batch_json_envelope_per_query(cli_env, capsys):
     assert [m["message_id"] for m in second["messages"]] == [1]
 
 
-def test_search_batch_requires_json_format(cli_env, caplog, capsys):
+def test_search_batch_requires_json_format(cli_env, capsys):
+    # A batch asked in another format is refused, not a silent exit 0 (#2240).
     _seed(cli_env)
 
-    _run_search(query=["нейросети", "OpenAI"])
+    with pytest.raises(typer.Exit) as excinfo:
+        _run_search(query=["нейросети", "OpenAI"])
 
-    assert "--format json" in caplog.text
-    assert '"queries"' not in capsys.readouterr().out
+    assert excinfo.value.exit_code == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "requires --format json" in captured.err
