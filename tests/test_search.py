@@ -398,6 +398,11 @@ async def test_search_telegram_rpc_timeout_returns_diagnostic_error_and_releases
 
 
 @pytest.mark.anyio
+# mutmut_skip: green in the normal lanes and in sandbox isolation, but the
+# serial sandbox stats run leaks the unmasked "Connected account" pool record
+# into this test's caplog (leaky-leftover class in [tool.mutmut]) and the
+# phone-not-in-caplog pin dies on a healthy code path.
+@pytest.mark.mutmut_skip
 async def test_search_telegram_success_logs_safe_diagnostics(
     db,
     real_pool_harness_factory,
