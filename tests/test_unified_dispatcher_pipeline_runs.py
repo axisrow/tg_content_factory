@@ -669,7 +669,7 @@ async def test_sq_stats_exception_during_stat_recording():
     """Exception during stat recording marks task as failed."""
     d = _make_dispatcher()
 
-    sq = MagicMock(query="test query")
+    sq = MagicMock(query="test query", is_regex=False, track_stats=True)
     sq_bundle = MagicMock()
     sq_bundle.get_by_id = AsyncMock(return_value=sq)
     sq_bundle.get_fts_daily_stats_for_query = AsyncMock(return_value=[])

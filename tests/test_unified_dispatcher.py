@@ -69,7 +69,9 @@ def mock_sq_bundle():
     """Mock SearchQueryBundle."""
     today = datetime.now(timezone.utc).date().isoformat()
     bundle = MagicMock()
-    bundle.get_by_id = AsyncMock(return_value=MagicMock(query="test query"))
+    bundle.get_by_id = AsyncMock(
+        return_value=MagicMock(query="test query", is_regex=False, track_stats=True)
+    )
     bundle.get_fts_daily_stats_for_query = AsyncMock(
         return_value=[MagicMock(day=today, count=42)]
     )
