@@ -209,6 +209,9 @@ class _LedgerStore:
         for mid in message_ids:
             self.recorded.add((query_id, channel_id, mid))
 
+    async def confirm(self, query_id, channel_id, message_ids):
+        return None
+
     async def has_any(self, channel_ids):
         cids = set(channel_ids)
         return bool(self._seeded & cids) or any(cid in cids for (_q, cid, _m) in self.recorded)

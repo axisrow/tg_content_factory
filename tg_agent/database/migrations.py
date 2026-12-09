@@ -126,6 +126,12 @@ SCHEMA_REPAIR_COLUMNS: Mapping[str, ColumnSpec] = {
     "telegram_commands": {
         "run_after": "run_after TEXT",
     },
+    # The delivery stamp (#2209 2b): NULL = a reservation whose send was never
+    # confirmed. Legacy rows are stamped by _grandfather_notification_reservations
+    # in the same startup that adds the column — never by a later one.
+    "notified_messages": {
+        "confirmed_at": "confirmed_at TEXT",
+    },
     # Nullable on purpose: ADD COLUMN ... NOT NULL is rejected on the existing
     # 6.8M-row table. Existing rows are filled by _backfill_message_reactions_date.
     "message_reactions": {
@@ -722,6 +728,26 @@ async def _backfill_linked_channel_sender_kind(db: aiosqlite.Connection) -> None
     )
 
 
+async def _grandfather_notification_reservations(db: aiosqlite.Connection, column_preexisted: bool) -> None:
+    """Stamp legacy ledger rows as delivered on the upgrade that adds the stamp (#2209 2b).
+
+    Runs only in the startup that added ``confirmed_at``; a later startup never
+    stamps — an unconfirmed row there is a post-upgrade reservation whose release
+    belongs to the worker-start recovery alone.
+    """
+    if column_preexisted:
+        return
+    if not await table_exists(db, "notified_messages"):
+        return
+    await db.execute(
+        "UPDATE notified_messages SET confirmed_at = notified_at WHERE confirmed_at IS NULL"
+    )
+    # The later pipeline_action_log rebuild opens BEGIN IMMEDIATE: the stamp must
+    # not ride in an open implicit transaction (test connections are not in
+    # autocommit; a production connection commits this as a no-op).
+    await db.commit()
+
+
 async def _backfill_message_reactions_date(db: aiosqlite.Connection) -> None:
     """Fill ``message_reactions.date`` from the parent message for legacy rows.
 
@@ -1187,6 +1213,7 @@ async def run_migrations(db: aiosqlite.Connection) -> bool:
         # The canonical schema below creates channels.username for a fresh DB.
         username_column_known = True
 
+    notified_columns_before_repair = await table_columns(db, "notified_messages")
     for table, columns in SCHEMA_REPAIR_COLUMNS.items():
         await ensure_columns(db, table, columns)
 
@@ -1205,6 +1232,16 @@ async def run_migrations(db: aiosqlite.Connection) -> bool:
 
     for table, columns in SCHEMA_REPAIR_COLUMNS.items():
         await ensure_columns(db, table, columns)
+
+    # One-off (#2209 2b): ledger rows that predate the confirmed-send stamp were
+    # all written under reserve-before-send with the release-on-failure rule, so
+    # a row that survived is a delivered alert (except for hard-kill losses, long
+    # gone). Stamp them delivered so the first restart after the upgrade does not
+    # redeliver old alerts; only later startup recoveries release unconfirmed
+    # reservations — written after the upgrade, never stamped here.
+    await _grandfather_notification_reservations(
+        db, "confirmed_at" in notified_columns_before_repair
+    )
 
     # The target-scoped dedup key requires a table rebuild on legacy DBs —
     # ALTER cannot change UNIQUE constraints. Runs after ensure_columns (so

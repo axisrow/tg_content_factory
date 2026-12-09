@@ -506,6 +506,18 @@ async def _recover_startup_state(
                 "command that may already have happened — failed, not run again (#2067)",
                 tc_recovered,
             )
+        # #2209 (2b): a process that died between the ledger reservation and the
+        # send left a row with no confirmed-delivery stamp — released here, so the
+        # quiet-pass rescan repeats the alert exactly once (a duplicate the owner
+        # accepted). Confirmed rows are delivery records and are never released.
+        ledger_released = await container.db.repos.notified_messages.release_unconfirmed()
+        if ledger_released:
+            logger.warning(
+                "Released %d unconfirmed notification reservations on startup: the process "
+                "died between the reserve and the send (#2209) — the quiet-pass rescan "
+                "redelivers them, a duplicate the owner accepted",
+                ledger_released,
+            )
         if container.seeding_publisher is not None:
             seed_stuck = await container.seeding_publisher.reconcile_on_startup()
             if seed_stuck:

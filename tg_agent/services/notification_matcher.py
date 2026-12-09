@@ -38,6 +38,8 @@ class NotifiedStore(Protocol):
 
     async def record(self, query_id: int, channel_id: int, message_ids: list[int]) -> None: ...
 
+    async def confirm(self, query_id: int, channel_id: int, message_ids: list[int]) -> None: ...
+
     async def unrecord(self, query_id: int, channel_id: int, message_ids: list[int]) -> None: ...
 
 
@@ -197,6 +199,7 @@ class NotificationMatcher:
                 await self._release(sq_id, reserved)
                 raise
             if sent:
+                await self._confirm(sq_id, reserved)
                 result[sq_id] = count
             else:
                 await self._release(sq_id, reserved)
@@ -207,6 +210,31 @@ class NotificationMatcher:
                 )
 
         return result
+
+    async def _confirm(self: "NotificationMatcher", sq_id: int, written: list[tuple[int, list[int]]]) -> None:
+        """Stamp the delivered send's reservation confirmed (#2209 2b).
+
+        The stamp is what keeps the row out of worker-start release: an unstamped
+        row reads as a hard kill at the reserve/send junction, and the next start
+        redelivers its alert — the duplicate risk the owner accepted. A stamp the
+        database refuses never turns a delivered send into a failure; it is
+        logged loudly and the row rides that same accepted risk.
+        """
+        if self._notified_store is None:
+            return
+        for channel_id, ids in written:
+            try:
+                await self._notified_store.confirm(sq_id, channel_id, ids)
+            except Exception:
+                logger.error(
+                    "Notification ledger confirm failed for query id=%s channel %s (%d matches): "
+                    "the delivery stands, but the row reads unconfirmed and worker-start "
+                    "release will redeliver it",
+                    sq_id,
+                    channel_id,
+                    len(ids),
+                    exc_info=True,
+                )
 
     async def _reserve(self: "NotificationMatcher", sq_id: int, messages: list[Message]) -> list[tuple[int, list[int]]]:
         """Write the ledger rows before the send (#2199).

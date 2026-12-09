@@ -39,6 +39,7 @@ def _make_container(db: Database) -> MagicMock:
     container.photo_task_service.recover_running = AsyncMock(return_value=0)
     container.db.repos.generation_runs.reset_running_on_startup = AsyncMock(return_value=0)
     container.db.repos.dm_reply_drafts.reset_sending_on_startup = AsyncMock(return_value=0)
+    container.db.repos.notified_messages.release_unconfirmed = AsyncMock(return_value=0)
     # Chat-seeding publisher (#1757): MagicMock-атрибут контейнера правдив,
     # но его методы не awaitable — ставим явный AsyncMock, как соседям выше.
     container.seeding_publisher = AsyncMock()
@@ -138,6 +139,7 @@ async def test_start_container_web_mode_skips_inflight_recovery(tmp_path):
         container.photo_task_service.recover_running.assert_not_called()
         container.db.repos.generation_runs.reset_running_on_startup.assert_not_called()
         container.db.repos.dm_reply_drafts.reset_sending_on_startup.assert_not_called()
+        container.db.repos.notified_messages.release_unconfirmed.assert_not_called()
     finally:
         await db.close()
 
@@ -158,6 +160,9 @@ async def test_start_container_worker_mode_runs_inflight_recovery(tmp_path):
         container.photo_task_service.recover_running.assert_awaited_once()
         container.db.repos.generation_runs.reset_running_on_startup.assert_awaited_once()
         container.db.repos.dm_reply_drafts.reset_sending_on_startup.assert_awaited_once()
+        # #2209 (2b): startup recovery releases ledger reservations whose send
+        # was never confirmed — the worker start is the hard-kill recovery point.
+        container.db.repos.notified_messages.release_unconfirmed.assert_awaited_once()
     finally:
         await db.close()
 

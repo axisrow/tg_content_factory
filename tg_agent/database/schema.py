@@ -369,11 +369,15 @@ CREATE TABLE IF NOT EXISTS notification_bots (
 -- Dedup ledger for sent notifications: decouples delivery from the collection
 -- cursor so a transient send failure is retried (and never double-notified) on a
 -- later pass instead of silently losing the matched lead (audit #838/1).
+-- confirmed_at is the delivery stamp (#2209 2b): NULL = a reservation whose send
+-- was never confirmed — a hard kill between reserve and send — released by the
+-- worker-start recovery so the alert repeats (the accepted duplicate).
 CREATE TABLE IF NOT EXISTS notified_messages (
     query_id    INTEGER NOT NULL,
     channel_id  INTEGER NOT NULL,
     message_id  INTEGER NOT NULL,
     notified_at TEXT NOT NULL DEFAULT (datetime('now')),
+    confirmed_at TEXT,
     PRIMARY KEY (query_id, channel_id, message_id)
 );
 

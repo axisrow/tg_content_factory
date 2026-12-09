@@ -159,6 +159,45 @@ async def test_notified_messages_unrecord_releases_reservation(tmp_path):
 
 
 @pytest.mark.anyio
+async def test_notified_messages_confirm_and_release_unconfirmed(tmp_path):
+    """#2209 (2b): a delivered send stamps the reservation confirmed; worker-start
+    recovery releases reservations without a confirmed send — the crashed alert is
+    redelivered (the duplicate risk the owner accepted) — and leaves confirmed
+    rows alone."""
+    db = Database(str(tmp_path / "test.db"))
+    await db.initialize()
+    try:
+        repo = db.repos.notified_messages
+        await repo.record(1, 100, [1, 2])  # the crash junction: reserved, never sent
+        await repo.record(1, 100, [3])  # sent and confirmed
+        await repo.confirm(1, 100, [3])
+        await repo.confirm(1, 100, [99])  # confirming an absent row is a no-op
+        await repo.confirm(1, 100, [])  # an empty list is a no-op
+
+        # Until release, the crashed reservation blocks the retry like any row:
+        # a send still in flight must not be raced by another pass.
+        assert await repo.filter_unnotified(1, 100, [1, 2, 3]) == set()
+
+        # confirm stamps only unconfirmed rows: re-stamping keeps the first stamp.
+        await db.execute_write(
+            "UPDATE notified_messages SET confirmed_at = '2000-01-01 00:00:00' WHERE message_id = 3"
+        )
+        await repo.confirm(1, 100, [3])
+        cursor = await db.execute("SELECT confirmed_at FROM notified_messages WHERE message_id = 3")
+        row = await cursor.fetchone()
+        assert row is not None and row["confirmed_at"] == "2000-01-01 00:00:00"
+
+        assert await repo.release_unconfirmed() == 2
+        # Released: the matches are eligible for the rescan again; the confirmed
+        # row survives as the delivery record it is.
+        assert await repo.filter_unnotified(1, 100, [1, 2, 3]) == {1, 2}
+        assert await repo.filter_unnotified(1, 100, [3]) == set()
+        assert await repo.release_unconfirmed() == 0
+    finally:
+        await db.close()
+
+
+@pytest.mark.anyio
 async def test_update_command_terminal_preserves_prior_result_payload(tmp_path):
     """A terminal update without a fresh result_payload must keep earlier
     diagnostics (e.g. flood-wait context) instead of wiping them (audit #835/15)."""

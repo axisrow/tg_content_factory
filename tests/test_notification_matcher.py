@@ -532,6 +532,7 @@ def test_fts_quoted_prefix_star():
 class _FakeNotifiedStore:
     def __init__(self):
         self.recorded: set[tuple[int, int, int]] = set()
+        self.confirmed: set[tuple[int, int, int]] = set()
 
     async def filter_unnotified(self, query_id, channel_id, message_ids):
         return {mid for mid in message_ids if (query_id, channel_id, mid) not in self.recorded}
@@ -539,6 +540,10 @@ class _FakeNotifiedStore:
     async def record(self, query_id, channel_id, message_ids):
         for mid in message_ids:
             self.recorded.add((query_id, channel_id, mid))
+
+    async def confirm(self, query_id, channel_id, message_ids):
+        for mid in message_ids:
+            self.confirmed.add((query_id, channel_id, mid))
 
     async def unrecord(self, query_id, channel_id, message_ids):
         for mid in message_ids:
@@ -730,6 +735,62 @@ async def test_a_partial_ledger_write_releases_what_it_wrote():
 
     notifier.notify.assert_not_called()
     assert store.recorded == set()
+
+
+# === a delivered send confirms the reservation (#2209 2b) ===
+
+
+@pytest.mark.anyio
+async def test_a_delivered_send_confirms_the_reservation():
+    """#2209 (2b): the send answered, so its reservation is stamped confirmed —
+    worker-start release leaves delivered rows alone. A reservation left without
+    the stamp (a hard kill at the junction) is what the release redelivers."""
+    notifier = AsyncMock()
+    notifier.notify = AsyncMock(return_value=True)
+    store = _FakeNotifiedStore()
+    matcher = NotificationMatcher(notifier, notified_store=store)
+
+    result = await matcher.match_and_notify([make_message("hello world", message_id=10)], [make_query("world")])
+
+    assert result == {1: 1}
+    assert store.confirmed == {(1, make_message("x").channel_id, 10)}
+
+
+@pytest.mark.anyio
+async def test_a_refused_send_confirms_nothing():
+    """A send the Bot API refused releases the reservation and confirms nothing:
+    the retry stays eligible, no row claims a delivery that did not happen."""
+    notifier = AsyncMock()
+    notifier.notify = AsyncMock(return_value=False)
+    store = _FakeNotifiedStore()
+    matcher = NotificationMatcher(notifier, notified_store=store)
+
+    result = await matcher.match_and_notify([make_message("hello world", message_id=10)], [make_query("world")])
+
+    assert result == {}
+    assert store.confirmed == set()
+
+
+@pytest.mark.anyio
+async def test_a_failed_confirm_is_logged_and_keeps_the_delivered_result(caplog):
+    """A confirm that the database refused must not turn a delivered send into
+    a failure: the delivery stands, the missing stamp is logged loudly — the row
+    is what worker-start release redelivers (the accepted duplicate)."""
+    notifier = AsyncMock()
+    notifier.notify = AsyncMock(return_value=True)
+    store = _FakeNotifiedStore()
+
+    async def _broken_confirm(query_id, channel_id, message_ids):
+        raise RuntimeError("database is busy")
+
+    store.confirm = _broken_confirm
+    matcher = NotificationMatcher(notifier, notified_store=store)
+
+    result = await matcher.match_and_notify([make_message("hello world", message_id=10)], [make_query("world")])
+
+    assert result == {1: 1}
+    assert (1, make_message("x").channel_id, 10) in store.recorded  # the row stays
+    assert any("confirm failed" in r.message for r in caplog.records)
 
 
 # === audit #838/3: dry-run uses production predicate, not FTS ===
