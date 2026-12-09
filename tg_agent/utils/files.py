@@ -7,7 +7,7 @@ import json
 import os
 import sys
 import time
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from uuid import uuid4
@@ -91,9 +91,10 @@ def _guard_destinations(staged: list[tuple[Path, Path]], directory: Path) -> Non
                 )
 
 
-def _journal(directory: Path, plan: list[tuple[Path, Path, Path | None]]) -> Path:
+def _journal(directory: Path, plan: Sequence[tuple[Path | None, Path, Path | None]]) -> Path:
     """Write *plan* — ``(source, target, backup)`` of a set — down before the
-    set's first rename (#2212).
+    set's first rename (#2212). A file of an earlier set, which goes out with
+    this one, has no source: its triple starts with ``None``.
 
     The names are stored absolute: the publisher that reads them is another
     process, started from anywhere. The file is on disk whole before the
@@ -116,17 +117,17 @@ def _journal(directory: Path, plan: list[tuple[Path, Path, Path | None]]) -> Pat
     return journal
 
 
-def _put_back(plan: list[tuple[Path, Path, Path | None]]) -> None:
+def _put_back(plan: Sequence[tuple[Path | None, Path, Path | None]]) -> None:
     """Put the old files of *plan* back over whatever of the set landed (#2197).
 
-    A backup still aside goes back; a file that had none and landed is
-    removed. Every step is one rename or one unlink that needs no memory of
-    the steps before, so a publisher that dies in here leaves the next one
-    the same work (#2212).
+    A backup still aside goes back — a replaced file and a file of an earlier
+    set alike; a file that had none and landed is removed. Every step is one
+    rename or one unlink that needs no memory of the steps before, so a
+    publisher that dies in here leaves the next one the same work (#2212).
     """
     for source, target, aside in plan:
         if aside is None:
-            if not source.exists():  # landed — its source went into the target
+            if source is not None and not source.exists():  # landed — its source went into the target
                 target.unlink(missing_ok=True)
         elif aside.exists():
             os.replace(aside, target)
@@ -146,7 +147,9 @@ def _finish_interrupted(directory: Path) -> None:
     dies in here is finished the same way. A file whose staged and published
     copies are both gone is refused by name with everything left as it lies:
     the backups are then the previous set's last copies. A journal not
-    written whole was never followed by a rename — it goes.
+    written whole was never followed by a rename — it goes. A file of an
+    earlier set (no source, #2220) goes by either name: still under its own
+    where the publisher died before setting it aside, else under its backup's.
 
     ponytail: the renames after the journal get no directory fsync. They are
     ordered for a killed process; a power loss that loses one leaves a set
@@ -155,11 +158,18 @@ def _finish_interrupted(directory: Path) -> None:
     for journal in sorted(directory.glob(f"{_JOURNAL_PREFIX}*{_JOURNAL_SUFFIX}*")):
         text = journal.read_text(encoding="utf-8")
         triplets = json.loads(text) if text.endswith("\n") else []
-        plan = [(Path(source), Path(target), Path(aside) if aside else None) for source, target, aside in triplets]
+        plan = [
+            (Path(source) if source else None, Path(target), Path(aside) if aside else None)
+            for source, target, aside in triplets
+        ]
         if journal.name.endswith(_ROLLBACK_SUFFIX):
             _put_back(plan)
         else:
-            gone = [target.name for source, target, _ in plan if not source.exists() and not target.exists()]
+            gone = [
+                target.name
+                for source, target, _ in plan
+                if source is not None and not source.exists() and not target.exists()
+            ]
             if gone:
                 raise FileNotFoundError(
                     errno.ENOENT,
@@ -170,7 +180,9 @@ def _finish_interrupted(directory: Path) -> None:
                     str(directory),
                 )
             for source, target, _ in plan:
-                if source.exists():
+                if source is None:
+                    target.unlink(missing_ok=True)
+                elif source.exists():
                     target.parent.mkdir(parents=True, exist_ok=True)
                     os.replace(source, target)
             for _, _, aside in plan:
@@ -190,15 +202,18 @@ def commit_files(
 
     A single file publishes in one atomic rename — it lands or raises with
     the target untouched, nothing to roll back; that step stays one
-    ``os.replace`` for the checkpoint and one-file publishers (#2073). A set
-    of several files guards every destination first, renames the present
-    files aside, renames the set into place, and only after that deletes
-    the asides. A rename that fails mid-set puts every aside back, so the
-    directory holds exactly what it held before. One publisher at a time
-    holds the directory while it commits, so the files of two sets never
-    interleave (#2092). *stale* names the files an earlier set left at the
-    top level; those this set does not contain are removed once it is in
-    place (#2019).
+    ``os.replace`` for the checkpoint and one-file publishers (#2073) — unless
+    a file of an earlier set goes out with it. A set of several files guards
+    every destination first, renames the present files aside, renames the set
+    into place, and only after that deletes the asides. A rename that fails
+    mid-set puts every aside back, so the directory holds exactly what it
+    held before. One publisher at a time holds the directory while it
+    commits, so the files of two sets never interleave (#2092). *stale* names
+    the files an earlier set left at the top level; those this set does not
+    contain go out with it (#2019): set aside before it lands, journaled
+    without a source, removed while every backup is still there — a removal
+    the disk refuses puts the set back too (#2220). The earlier set then
+    stands as it was, except for a stale file removed before a refused one.
 
     A publisher can die between those renames. Before the first one the set
     is written down in a journal of *directory*, and the next publisher into
@@ -214,15 +229,23 @@ def commit_files(
     with _one_publisher(directory) if len(staged) > 1 or stale is not None else nullcontext():
         _finish_interrupted(directory)
         _guard_destinations(staged, directory)
-        plan: list[tuple[Path, Path, Path | None]] = []
+        written = [target.name for _, target in staged if target.parent == directory]
+        removed: list[tuple[None, Path, Path]] = []
+        if stale is not None:
+            removed = [
+                (None, path, path.with_name(f"{path.name}.{uuid4().hex}.old"))
+                for path in sorted(directory.iterdir())
+                if path.name not in written and stale(path.name) and path.is_file()
+            ]
+        plan: Sequence[tuple[Path | None, Path, Path | None]] = ()
         journal: Path | None = None
         rollback: Path | None = None
-        if len(staged) > 1:
-            # The aside dance is the set's rollback; a one-file set has
-            # none to do — see the docstring.
+        if len(staged) > 1 or removed:
+            # The aside dance is the set's rollback; a one-file set has none
+            # to do — see the docstring. The stale files go first.
             present = [target for _, target in staged if target.exists()]
             asides = {target: target.with_name(f"{target.name}.{uuid4().hex}.old") for target in present}
-            plan = [(source, target, asides.get(target)) for source, target in staged]
+            plan = removed + [(source, target, asides.get(target)) for source, target in staged]
             journal = _journal(directory, plan)
         try:
             for _, target, aside in plan:
@@ -231,6 +254,11 @@ def commit_files(
             for source, target in staged:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 os.replace(source, target)
+            # Removed with every backup still there: one the disk refuses to
+            # let go puts the set back (#2220). ponytail: of several stale
+            # files, those removed before the refused one are not put back.
+            for _, _, aside in removed:
+                aside.unlink(missing_ok=True)
         except OSError:
             # The set is half in — put the old files back over whatever landed.
             # The journal is renamed first, by one rename: a publisher that
@@ -250,12 +278,7 @@ def commit_files(
                 aside.unlink(missing_ok=True)
         if journal is not None:
             journal.unlink(missing_ok=True)
-        if stale is not None:
-            written = {target.name for _, target in staged if target.parent == directory}
-            for path in directory.iterdir():
-                if path.name not in written and stale(path.name) and path.is_file():
-                    path.unlink()
-    return [target.name for _, target in staged if target.parent == directory]
+    return written
 
 
 def replace_files(
