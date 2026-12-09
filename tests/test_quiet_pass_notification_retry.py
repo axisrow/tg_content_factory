@@ -283,6 +283,95 @@ async def test_a_channel_without_an_archive_boundary_gets_the_quiet_retry_too(tm
         await db.close()
 
 
+class _CrashBotApi:
+    """A hard kill at the reserve/send junction: the process is gone before the
+    send answers, so nothing releases the reservation it already wrote."""
+
+    async def __call__(self, _token: str, _chat_id: int, _text: str) -> bool:
+        raise _ProcessCrashed
+
+
+class _ProcessCrashed(BaseException):
+    """Stands for SIGKILL: pierces every ``except Exception`` on the delivery
+    path, exactly like a dead process — no release, no confirmation."""
+
+
+@pytest.mark.anyio
+async def test_a_crashed_reservation_is_redelivered_exactly_once_at_recovery(tmp_path):
+    """#2209 (2b): a hard kill between the reservation and the send repeats the
+    alert at recovery (the owner accepted the duplicate risk).
+
+    The process dies after the matcher wrote the reservation and before the
+    Bot API answered: the row sits in the ledger with no holder, and before the
+    confirmed-send stamp it was indistinguishable from a delivered one — the
+    alert waited, lost, for ever. At recovery the worker releases reservations
+    without a confirmed send, and the first quiet pass delivers the alert
+    exactly once; a delivery already confirmed is never repeated, and once the
+    redelivery is confirmed, no later restart repeats it either.
+    """
+    db = Database(str(tmp_path / "crash.db"))
+    await db.initialize()
+    bot_api = _FakeBotApi()
+    try:
+        await db.add_channel(Channel(channel_id=_CHANNEL_ID, title="Crash"))
+        await db.update_channel_last_id(_CHANNEL_ID, 10)  # an ordinary channel, collected long ago
+        await db.repos.search_queries.add(SearchQuery(query=_RULE, notify_on_collect=True, interval_minutes=60))
+        history = [
+            make_mock_message(i, text=f"{_RULE} {i}", date=_ARCHIVE_DATE) for i in range(1, 11)
+        ]
+        collector, target_service = _collector(db, history)
+
+        # Post 11 matched, was delivered and is on record.
+        history.append(make_mock_message(11, text=f"{_RULE} 11", date=_ARCHIVE_DATE))
+        with patch("tg_agent.telegram.notifier._send_via_bot_api", bot_api):
+            assert await collector.collect_single_channel(await _stored(db), force=True) == 1
+        assert await _ledger(db) == [11]
+
+        # Post 12 is collected and stored, the matcher reserves its alert, and
+        # the process dies before the send answers.
+        history.append(make_mock_message(12, text=f"{_RULE} 12", date=datetime.now(timezone.utc)))
+        with pytest.raises(_ProcessCrashed):
+            with patch("tg_agent.telegram.notifier._send_via_bot_api", _CrashBotApi()):
+                await collector.collect_single_channel(await _stored(db), force=True)
+        # The junction state: the reservation for post 12, no delivery.
+        assert await _ledger(db) == [11, 12]
+        assert bot_api.texts == [_text_for(11)]
+
+        # The worker restarts on the same DB: startup recovery releases
+        # reservations without a confirmed send.
+        await db.close()
+        db = Database(str(tmp_path / "crash.db"))
+        await db.initialize()
+        assert await db.repos.notified_messages.release_unconfirmed() == 1
+
+        collector, target_service = _collector(db, history)
+        with patch("tg_agent.telegram.notifier._send_via_bot_api", bot_api):
+            # The first quiet pass delivers the lost alert exactly once.
+            assert await collector.collect_single_channel(await _stored(db), force=True) == 0
+            assert bot_api.texts == [_text_for(11), _text_for(12)]
+            assert await _ledger(db) == [11, 12]
+            # The confirmed delivery (post 11) is not repeated; a second quiet
+            # pass repeats nothing.
+            assert await collector.collect_single_channel(await _stored(db), force=True) == 0
+
+        assert bot_api.texts == [_text_for(11), _text_for(12)]
+
+        # Another restart on the now-confirmed ledger: nothing is released,
+        # nothing is redelivered — the alert went out exactly once more.
+        await db.close()
+        db = Database(str(tmp_path / "crash.db"))
+        await db.initialize()
+        assert await db.repos.notified_messages.release_unconfirmed() == 0
+        collector, target_service = _collector(db, history)
+        with patch("tg_agent.telegram.notifier._send_via_bot_api", bot_api):
+            assert await collector.collect_single_channel(await _stored(db), force=True) == 0
+        assert bot_api.texts == [_text_for(11), _text_for(12)]
+        # The Bot API fast path served every send: no Telegram client was ever used.
+        target_service.use_client.assert_not_called()
+    finally:
+        await db.close()
+
+
 @pytest.mark.anyio
 async def test_a_confirmed_send_whose_ledger_write_failed_is_not_sent_again(tmp_path, monkeypatch):
     """#2199: the ledger row is written before the send.

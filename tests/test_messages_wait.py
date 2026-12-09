@@ -622,6 +622,11 @@ def test_wait_without_a_mode_names_both_options():
     assert "--message-id" in result.output and "--chat" in result.output
 
 
+# mutmut_skip: the pins read the coroutine's frame locals (cr_frame.f_locals);
+# in the mutation sandbox the trampoline copies change what that frame holds
+# (the local is gone), so the stats phase dies on a healthy code path — the
+# documented structural-scan class in [tool.mutmut].
+@pytest.mark.mutmut_skip
 def test_wait_message_id_with_chat_is_deletion_with_filter():
     """--chat next to --message-id keeps its #1892 meaning: the deletion chat filter."""
     from tg_agent.cli.commands import messages as messages_cmd
@@ -643,6 +648,7 @@ def test_wait_deletion_mode_demands_a_numeric_chat():
     assert "numeric chat id" in result.output
 
 
+@pytest.mark.mutmut_skip
 def test_wait_incoming_mode_dispatches_with_defaults():
     from tg_agent.cli.commands import messages as messages_cmd
 

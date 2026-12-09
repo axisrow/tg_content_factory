@@ -72,6 +72,42 @@ class NotifiedMessagesRepository:
             [(query_id, channel_id, mid) for mid in message_ids],
         )
 
+    async def confirm(self, query_id: int, channel_id: int, message_ids: list[int]) -> None:
+        """Пометить резерв доставленной отправкой (#2209 2b).
+
+        Штамп ставится только строкам без него: повторное подтверждение не
+        перезаписывает первый. Пустой список и чужие id — no-op.
+        """
+        if not message_ids:
+            return
+        assert self._database is not None, "NotifiedMessagesRepository.confirm requires a Database"
+        placeholders = ",".join("?" * len(message_ids))
+        await self._database.execute_write(
+            f"""
+            UPDATE notified_messages
+            SET confirmed_at = datetime('now')
+            WHERE query_id = ? AND channel_id = ? AND message_id IN ({placeholders})
+              AND confirmed_at IS NULL
+            """,
+            (query_id, channel_id, *message_ids),
+        )
+
+    async def release_unconfirmed(self) -> int:
+        """Высвободить резервы без подтверждённой отправки (#2209 2b).
+
+        Точка восстановления воркера: процесс, умерший между записью резерва и
+        отправкой, оставляет строку без подтверждения — она неотличимо молчит
+        в леджере, и алерт потерян навсегда. Старт воркера снимает такие строки,
+        и тихий проход повторяет алерт ровно один раз (дубль владелец принял);
+        подтверждённая строка — запись состоявшейся доставки, её не трогаем.
+        Возвращает число высвобожденных строк.
+        """
+        assert self._database is not None, "NotifiedMessagesRepository.release_unconfirmed requires a Database"
+        cur = await self._database.execute_write(
+            "DELETE FROM notified_messages WHERE confirmed_at IS NULL",
+        )
+        return cur.rowcount
+
     async def unrecord(self, query_id: int, channel_id: int, message_ids: list[int]) -> None:
         """Убрать резерв леджера (#2199): строка пишется до отправки, и отправка,
         отказанная или не состоявшаяся, обязана вернуть строки — иначе тихий

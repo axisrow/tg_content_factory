@@ -674,6 +674,95 @@ async def test_legacy_data_migration_helpers_preserve_upgrade_contracts(tmp_path
         await conn.close()
 
 
+@pytest.mark.anyio
+@pytest.mark.aiosqlite_serial
+async def test_legacy_ledger_rows_are_grandfathered_as_confirmed(tmp_path):
+    """#2209 (2b): ledger rows that predate the confirmed-send stamp are legacy
+    deliveries — stamping them at the upgrade keeps the first restart after it
+    from redelivering old alerts (the accepted-duplicate semantics apply to
+    reservations written AFTER the upgrade, released by startup recovery). A
+    reservation written after the upgrade stays unconfirmed: re-running the
+    migrations must never stamp it — the worker-start release owns it."""
+    conn = await _connect(str(tmp_path / "legacy_ledger.db"))
+    try:
+        await conn.executescript("""
+            CREATE TABLE notified_messages (
+                query_id    INTEGER NOT NULL,
+                channel_id  INTEGER NOT NULL,
+                message_id  INTEGER NOT NULL,
+                notified_at TEXT NOT NULL DEFAULT (datetime('now')),
+                PRIMARY KEY (query_id, channel_id, message_id)
+            );
+        """)
+        await conn.execute(
+            "INSERT INTO notified_messages (query_id, channel_id, message_id, notified_at) "
+            "VALUES (1, 100, 1, '2026-01-01 00:00:00')"
+        )
+        await conn.commit()
+
+        await run_migrations(conn)
+
+        cur = await conn.execute("SELECT confirmed_at FROM notified_messages WHERE message_id = 1")
+        row = await _fetchone(cur)
+        assert row["confirmed_at"] == "2026-01-01 00:00:00"
+
+        # Idempotent: a post-upgrade reservation stays unconfirmed across
+        # re-runs, so only startup recovery releases it.
+        await conn.execute(
+            "INSERT INTO notified_messages (query_id, channel_id, message_id) VALUES (1, 100, 2)"
+        )
+        await conn.commit()
+        await run_migrations(conn)
+        cur = await conn.execute("SELECT confirmed_at FROM notified_messages WHERE message_id = 2")
+        row = await _fetchone(cur)
+        assert row["confirmed_at"] is None
+    finally:
+        await conn.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.aiosqlite_serial
+async def test_a_crashed_upgrade_still_stamps_legacy_rows(tmp_path):
+    """The crash window between the column's ALTER and the stamp (#2209 review).
+
+    The ALTER commits on its own (autocommit), so a crash after it and before
+    the stamp leaves the column in place with every legacy row unstamped — and
+    the worker-start release would then read each legacy delivery as an
+    unconfirmed reservation and redeliver the channel's whole 24 h window. The
+    stamp is therefore gated by its settings marker, not by the column's
+    presence: a crashed upgrade stamps on the next startup.
+    """
+    conn = await _connect(str(tmp_path / "crashed_upgrade.db"))
+    try:
+        await conn.executescript("""
+            CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE notified_messages (
+                query_id    INTEGER NOT NULL,
+                channel_id  INTEGER NOT NULL,
+                message_id  INTEGER NOT NULL,
+                notified_at TEXT NOT NULL DEFAULT (datetime('now')),
+                confirmed_at TEXT,
+                PRIMARY KEY (query_id, channel_id, message_id)
+            );
+        """)
+        await conn.execute(
+            "INSERT INTO notified_messages (query_id, channel_id, message_id, notified_at) "
+            "VALUES (1, 100, 1, '2026-01-01 00:00:00')"
+        )
+        await conn.commit()
+
+        await run_migrations(conn)
+
+        cur = await conn.execute("SELECT confirmed_at FROM notified_messages WHERE message_id = 1")
+        assert (await _fetchone(cur))["confirmed_at"] == "2026-01-01 00:00:00"
+        cur = await conn.execute(
+            "SELECT value FROM settings WHERE key = '_migration_notification_ledger_confirm_stamp_v1'"
+        )
+        assert await cur.fetchone() is not None
+    finally:
+        await conn.close()
+
+
 async def _fts_match_ids(conn: aiosqlite.Connection, query: str) -> list[int]:
     cur = await conn.execute(
         "SELECT rowid FROM messages_fts WHERE messages_fts MATCH ? ORDER BY rowid",

@@ -126,6 +126,12 @@ SCHEMA_REPAIR_COLUMNS: Mapping[str, ColumnSpec] = {
     "telegram_commands": {
         "run_after": "run_after TEXT",
     },
+    # The delivery stamp (#2209 2b): NULL = a reservation whose send was never
+    # confirmed. Legacy rows are stamped by _grandfather_notification_reservations
+    # in the same startup that adds the column — never by a later one.
+    "notified_messages": {
+        "confirmed_at": "confirmed_at TEXT",
+    },
     # Nullable on purpose: ADD COLUMN ... NOT NULL is rejected on the existing
     # 6.8M-row table. Existing rows are filled by _backfill_message_reactions_date.
     "message_reactions": {
@@ -722,6 +728,49 @@ async def _backfill_linked_channel_sender_kind(db: aiosqlite.Connection) -> None
     )
 
 
+_NOTIFICATION_LEDGER_CONFIRM_STAMP_MARKER = "_migration_notification_ledger_confirm_stamp_v1"
+
+
+async def _grandfather_notification_reservations(db: aiosqlite.Connection) -> None:
+    """Stamp legacy ledger rows as delivered, once, under one transaction (#2209 2b).
+
+    Rows that predate the ``confirmed_at`` stamp were all written under
+    reserve-before-send with the release-on-failure rule, so a row that survived
+    is a delivered alert (except for hard-kill losses, long gone). Only later
+    startup recoveries release unconfirmed reservations — written after the
+    upgrade, never stamped here.
+
+    The stamp and its settings marker ride one BEGIN IMMEDIATE and the gate is
+    the marker, not the column's presence: the ALTER of an upgrade can commit on
+    its own (autocommit) and a crash before the stamp must not leave legacy
+    deliveries reading as unconfirmed reservations — the worker-start release
+    would redeliver the channel's whole 24 h window on the first pass. The same
+    discipline as the channels.username repair below.
+    """
+    cur = await db.execute(
+        "SELECT value FROM settings WHERE key = ? LIMIT 1",
+        (_NOTIFICATION_LEDGER_CONFIRM_STAMP_MARKER,),
+    )
+    if await cur.fetchone():
+        return
+    await db.execute("BEGIN IMMEDIATE")
+    try:
+        await ensure_columns(
+            db, "notified_messages", {"confirmed_at": "confirmed_at TEXT"}
+        )
+        await db.execute(
+            "UPDATE notified_messages SET confirmed_at = notified_at WHERE confirmed_at IS NULL"
+        )
+        await db.execute(
+            "INSERT OR IGNORE INTO settings (key, value) VALUES (?, '1')",
+            (_NOTIFICATION_LEDGER_CONFIRM_STAMP_MARKER,),
+        )
+        await db.execute("COMMIT")
+    except Exception:
+        await db.execute("ROLLBACK")
+        raise
+
+
 async def _backfill_message_reactions_date(db: aiosqlite.Connection) -> None:
     """Fill ``message_reactions.date`` from the parent message for legacy rows.
 
@@ -1205,6 +1254,10 @@ async def run_migrations(db: aiosqlite.Connection) -> bool:
 
     for table, columns in SCHEMA_REPAIR_COLUMNS.items():
         await ensure_columns(db, table, columns)
+
+    # One-off (#2209 2b): stamped delivered under one transaction with its own
+    # settings marker — see _grandfather_notification_reservations.
+    await _grandfather_notification_reservations(db)
 
     # The target-scoped dedup key requires a table rebuild on legacy DBs —
     # ALTER cannot change UNIQUE constraints. Runs after ensure_columns (so

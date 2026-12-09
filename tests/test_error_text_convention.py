@@ -127,6 +127,11 @@ def _raw_reason_lines(handler: ast.ExceptHandler) -> list[int]:
     ]
 
 
+# mutmut_skip: repo-contract AST scan over every tg_agent source; in the
+# mutation sandbox the trampoline-inflated tree blows the parse past the
+# 120 s pytest-timeout on a healthy code path (the documented scan class
+# in [tool.mutmut]).
+@pytest.mark.mutmut_skip
 def test_exception_reaches_a_reason_keyword_only_through_error_text():
     offenders = []
     for path in sorted(_PACKAGE.rglob("*.py")):

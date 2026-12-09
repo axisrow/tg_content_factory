@@ -910,6 +910,10 @@ async def test_fetch_channel_meta_falls_back_to_available_client(pool, mock_db):
 
 
 @pytest.mark.anyio
+# mutmut_skip: green in the normal lanes and in sandbox isolation, but the
+# serial sandbox stats run loses the debug record (leaky-leftover logging
+# class in [tool.mutmut]) and the pin dies on a healthy code path.
+@pytest.mark.mutmut_skip
 async def test_fetch_channel_meta_unresolved_entity_logs_debug_not_warning(pool, caplog):
     session = TelegramTransportSession(AsyncMock(), disconnect_on_close=False)
     pool.clients["+7001"] = session
