@@ -652,26 +652,35 @@ async def schedule_impl(config_path: str, *, thread_id: int, days: int) -> int:
     ``planned_at`` всех тредов. Дедуп по типу задачи пропускал постановку, пока
     ждала задача другого треда с более поздним ``run_after``: ранний тред не
     уходил до того времени — и тогда залпом.
+
+    Переход статусов и задача — одна транзакция (#2244): отказ или смерть
+    процесса между двумя записями оставлял реплики ``scheduled`` без задачи,
+    которую ни ретрай (рельсы требуют ``approved``), ни reconcile старта
+    (дедуп по активной задаче более позднего срока) не восстанавливали.
+    Теперь отказ откатывает обе записи — чистый ретрай проходит как обычный
+    schedule; уже персистентный разрыв закрывает reconcile старта воркера.
     """
     _, db = await runtime.init_db(config_path)
     try:
         violations = await validate_schedule_rails(db, thread_id, days=days)
         if violations:
             _violations_error(violations)
-        scheduled = await db.repos.seeding.schedule_thread_messages(thread_id)
-        if scheduled == 0:
-            cli_error(
-                f"Тред #{thread_id}: ни одной реплики не поставлено в расписание "
-                "(approved без planned_at — расписание строит seeding add)."
+        async with db.transaction() as conn:
+            scheduled = await db.repos.seeding.schedule_thread_messages(thread_id, conn=conn)
+            if scheduled == 0:
+                cli_error(
+                    f"Тред #{thread_id}: ни одной реплики не поставлено в расписание "
+                    "(approved без planned_at — расписание строит seeding add)."
+                )
+            next_at = await db.repos.seeding.earliest_scheduled_planned_at(conn=conn)
+            task_id = await db.repos.tasks.create_generic_task(
+                CollectionTaskType.SEED_DUE,
+                title="Отправка посевных реплик (SEED_DUE)",
+                run_after=next_at,
+                conn=conn,
             )
         rows = await db.repos.seeding.list_messages_for_thread(thread_id)
         first_at = min(m.planned_at for m in rows if m.planned_at is not None)
-        next_at = await db.repos.seeding.earliest_scheduled_planned_at()
-        task_id = await db.repos.tasks.create_generic_task(
-            CollectionTaskType.SEED_DUE,
-            title="Отправка посевных реплик (SEED_DUE)",
-            run_after=next_at,
-        )
     finally:
         await db.close()
     when = first_at.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")

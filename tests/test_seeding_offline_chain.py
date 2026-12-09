@@ -517,3 +517,85 @@ def test_schedule_arms_its_own_run_next_to_a_thread_waiting_longer(stand):
 
     assert calls is not None and [c["text"] for c in calls] == [TEXTS[1]]
     assert _tick(stand, second + timedelta(seconds=1)) == []  # the second task runs and finds nothing due
+
+
+# --------------------------------------------------------------------------- #
+# Interrupted schedule write (#2244): the transition and the task commit together,
+# and a persisted gap is re-armed by the worker's startup reconcile
+# --------------------------------------------------------------------------- #
+
+
+def test_interrupted_schedule_write_rolls_back_and_a_retry_schedules(stand, monkeypatch):
+    """A fault at the queue-insert boundary leaves nothing behind: the rollback puts the
+    replicas back to approved, and a plain retry schedules the thread like any other."""
+    start = _next_utc(10)
+    planned = _planned(start)
+    thread_id = _approved(stand, start)
+
+    with monkeypatch.context() as fault:
+
+        async def boom(*args, **kwargs):
+            raise OSError("interrupted at the queue-insert boundary")
+
+        fault.setattr(stand.db.repos.tasks, "create_generic_task", boom)
+        failed = _schedule(stand, thread_id)
+
+    assert failed.exit_code != 0
+    assert [r.status.value for r in _rows(stand, thread_id)] == ["approved"] * 8  # rolled back
+    assert _seed_due_tasks(stand) == []
+
+    scheduled = _ok(_schedule(stand, thread_id))  # the retry: no recovery machinery involved
+
+    assert scheduled.startswith(f"Запланировано 8 реплик; первая отправка ~ {planned[0]:%Y-%m-%d %H:%M} UTC.\n")
+    assert [task["run_after"] for task in _seed_due_tasks(stand)] == [planned[0].isoformat()]
+    assert [r.status.value for r in _rows(stand, thread_id)] == ["scheduled"] * 8
+    assert [c["text"] for c in _tick(stand, planned[0] + timedelta(seconds=1)) or []] == [TEXTS[0]]
+
+
+def test_startup_reconcile_restores_an_earlier_schedule_a_later_task_hides(stand):
+    """The persisted gap of #2244: a thread's replicas are scheduled, its SEED_DUE task is
+    missing (the write died between the two writes), and the only pending SEED_DUE belongs
+    to a thread waiting for a later time. The worker's startup reconcile must arm the
+    earlier schedule instead of hiding behind the later task — and nothing sends twice."""
+    earlier = _next_utc(10)
+    later = earlier.replace(hour=20)
+    later_thread = _approved(stand, later)
+    _ok(_schedule(stand, later_thread))
+    broken_thread = _approved(stand, earlier)
+    # The surviving half of the interrupted write: replicas scheduled, no task armed.
+    asyncio.run(stand.db.repos.seeding.schedule_thread_messages(broken_thread))
+    first = _planned(earlier)[0]
+    assert first.isoformat() not in [t["run_after"] for t in _seed_due_tasks(stand)]
+
+    stuck = asyncio.run(SeedingPublisherService(stand.db, stand.transport).reconcile_on_startup())
+
+    assert stuck == 0
+    tasks = _seed_due_tasks(stand)
+    assert len(tasks) == 2 and all(t["status"] == "pending" for t in tasks)
+    later_first = _planned(later)[0]
+    assert sorted(t["run_after"] for t in tasks) == sorted([first.isoformat(), later_first.isoformat()])
+
+    # The recovered dialogue goes out on time, one replica per tick; the later thread follows on its own task.
+    second = _planned(earlier)[1]
+    assert [c["text"] for c in _tick(stand, first + timedelta(seconds=1)) or []] == [TEXTS[0]]
+    assert [c["text"] for c in _tick(stand, second + timedelta(seconds=1)) or []] == [TEXTS[1]]
+
+    end = _planned(later)[7] + timedelta(minutes=1)
+    _drain(stand, end)
+
+    assert len(stand.transport.calls) == 16  # every replica of both threads, exactly once
+    for thread_id in (broken_thread, later_thread):
+        assert [r.status.value for r in _rows(stand, thread_id)] == ["sent"] * 8
+
+
+def test_startup_reconcile_does_not_duplicate_an_already_armed_schedule(stand):
+    """Coverage dedup still holds: a pending SEED_DUE firing at the earliest planned time
+    covers the schedule — the reconcile arms nothing new."""
+    thread_id = _approved(stand, _next_utc(10))
+    _ok(_schedule(stand, thread_id))
+    before = _seed_due_tasks(stand)
+    assert len(before) == 1
+
+    asyncio.run(SeedingPublisherService(stand.db, stand.transport).reconcile_on_startup())
+
+    assert _seed_due_tasks(stand) == before

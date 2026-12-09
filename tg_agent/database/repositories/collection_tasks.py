@@ -936,12 +936,20 @@ class CollectionTasksRepository:
         run_after: datetime | None = None,
         parent_task_id: int | None = None,
         idempotency_key: str | None = None,
+        conn: aiosqlite.Connection | None = None,
     ) -> int:
         """Enqueue a generic task, or return the existing id for a supplied key.
 
         Keys are unique across task types and retained for the row's lifetime.
         The first request wins; replays never change the existing task.
         Omitting the key preserves the unconditional-create behavior.
+
+        ``conn`` — write inside the caller's open ``Database.transaction()``
+        block on its already-locked connection; the caller's COMMIT makes the
+        insert durable (``seeding schedule`` arms SEED_DUE in the same
+        transaction as the replica-state transition, #2244). ``execute_write``
+        there would deadlock the non-reentrant write lock. The wake still
+        fires before the commit — the consumers' poll is the safety net.
         """
         assert self._database is not None, (
             "CollectionTasksRepository.create_generic_task requires a Database reference"
@@ -950,24 +958,28 @@ class CollectionTasksRepository:
         task_type_value = tt.value if isinstance(tt, CollectionTaskType) else tt
         run_after_iso = run_after.astimezone(timezone.utc).isoformat() if run_after else None
         created_at = datetime.now(timezone.utc).isoformat()
-        cur = await self._database.execute_write(
+        sql = (
             "INSERT INTO collection_tasks "
             "(channel_id, channel_title, channel_username, task_type,"
             " run_after, payload, parent_task_id, created_at, idempotency_key) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
-            "ON CONFLICT(idempotency_key) DO NOTHING",
-            (
-                None,
-                title or task_type_value,
-                None,
-                task_type_value,
-                run_after_iso,
-                self._serialize_payload(payload),
-                parent_task_id,
-                created_at,
-                idempotency_key,
-            ),
+            "ON CONFLICT(idempotency_key) DO NOTHING"
         )
+        params = (
+            None,
+            title or task_type_value,
+            None,
+            task_type_value,
+            run_after_iso,
+            self._serialize_payload(payload),
+            parent_task_id,
+            created_at,
+            idempotency_key,
+        )
+        if conn is not None:
+            cur = await conn.execute(sql, params)
+        else:
+            cur = await self._database.execute_write(sql, params)
         if cur.rowcount == 0:
             cur = await self._db.execute(
                 "SELECT id FROM collection_tasks WHERE idempotency_key = ?", (idempotency_key,)
@@ -997,6 +1009,7 @@ class CollectionTasksRepository:
         payload_filter_key: str | None = None,
         payload_filter_value: str | int | None = None,
         run_after: datetime | None = None,
+        covered_by: datetime | None = None,
     ) -> int | None:
         """Atomically enqueue a task unless an active (pending/running) one exists.
 
@@ -1006,6 +1019,14 @@ class CollectionTasksRepository:
         (issue #1539) — SQLite serializes the single write across processes.
         Same payload-filter whitelist as has_active_task. Returns the new task
         id, or None when an active task already exists.
+
+        ``covered_by`` narrows the dedup to active tasks that fire at or before
+        that moment (``run_after IS NULL`` counts as firing now): such a task
+        covers the need — it claims the due work, and the run's own tail
+        re-arms what ripens later. An active task firing strictly LATER covers
+        nothing and does not suppress the insert (#2244): the startup reconcile
+        of the seeding chain arms the earliest persisted schedule even when a
+        later SEED_DUE task is already pending.
         """
         assert self._database is not None, (
             "CollectionTasksRepository.create_generic_task_if_inactive requires a Database reference"
@@ -1030,6 +1051,9 @@ class CollectionTasksRepository:
             CollectionTaskStatus.PENDING.value,
             CollectionTaskStatus.RUNNING.value,
         ]
+        if covered_by is not None:
+            sql += " AND (run_after IS NULL OR run_after <= ?)"
+            params.append(covered_by.astimezone(timezone.utc).isoformat())
         if payload_filter_key is not None and payload_filter_value is not None:
             if payload_filter_key not in _ALLOWED_PAYLOAD_FILTER_KEYS:
                 raise ValueError(f"Invalid payload filter key: {payload_filter_key!r}")

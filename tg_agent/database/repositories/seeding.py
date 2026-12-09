@@ -446,21 +446,34 @@ class SeedingRepository:
             claimed = await cur.fetchone()
         return self._to_message(claimed) if claimed else None
 
-    async def schedule_thread_messages(self, thread_id: int) -> int:
-        """approved → scheduled для всех реплик треда с ``planned_at``; вернуть число."""
+    async def schedule_thread_messages(
+        self, thread_id: int, *, conn: aiosqlite.Connection | None = None
+    ) -> int:
+        """approved → scheduled для всех реплик треда с ``planned_at``; вернуть число.
+
+        ``conn`` — запись внутри открытой транзакции вызывающего (``seeding
+        schedule``, #2244: переход статусов и SEED_DUE-задача одной
+        транзакцией); COMMIT делает её видимой. Без него — автокоммитный
+        ``execute_write``. ``execute_write`` внутри чужой транзакции дедлочил
+        бы нереентерабельный write-lock.
+        """
         assert self._database is not None, (
             "SeedingRepository.schedule_thread_messages requires a Database reference"
         )
-        cur = await self._database.execute_write(
+        sql = (
             "UPDATE seeding_messages SET status = ?, updated_at = ? "
-            "WHERE thread_id = ? AND status = ? AND planned_at IS NOT NULL",
-            (
-                SeedingMessageStatus.SCHEDULED.value,
-                datetime.now(timezone.utc).isoformat(),
-                thread_id,
-                SeedingMessageStatus.APPROVED.value,
-            ),
+            "WHERE thread_id = ? AND status = ? AND planned_at IS NOT NULL"
         )
+        params = (
+            SeedingMessageStatus.SCHEDULED.value,
+            datetime.now(timezone.utc).isoformat(),
+            thread_id,
+            SeedingMessageStatus.APPROVED.value,
+        )
+        if conn is not None:
+            cur = await conn.execute(sql, params)
+        else:
+            cur = await self._database.execute_write(sql, params)
         return cur.rowcount or 0
 
     async def count_account_messages_by_day(
@@ -512,12 +525,20 @@ class SeedingRepository:
         )
         return cur.rowcount or 0
 
-    async def earliest_scheduled_planned_at(self) -> datetime | None:
-        """Ближайший ``planned_at`` среди scheduled (глобально) — для цепочки SEED_DUE."""
-        cur = await self._db.execute(
-            "SELECT MIN(planned_at) AS next_at FROM seeding_messages WHERE status = ?",
-            (SeedingMessageStatus.SCHEDULED.value,),
-        )
+    async def earliest_scheduled_planned_at(
+        self, *, conn: aiosqlite.Connection | None = None
+    ) -> datetime | None:
+        """Ближайший ``planned_at`` среди scheduled (глобально) — для цепочки SEED_DUE.
+
+        ``conn`` — чтение внутри транзакции вызывающего: отдельный read-коннект
+        не видит её незакоммиченные переходы (#2244).
+        """
+        sql = "SELECT MIN(planned_at) AS next_at FROM seeding_messages WHERE status = ?"
+        params = (SeedingMessageStatus.SCHEDULED.value,)
+        if conn is not None:
+            cur = await conn.execute(sql, params)
+        else:
+            cur = await self._db.execute(sql, params)
         row = await cur.fetchone()
         return parse_datetime(row["next_at"]) if row and row["next_at"] else None
 
