@@ -104,10 +104,29 @@ def test_parse_numbered_response():
     assert result == {0: "Hello world", 1: "Good morning", 2: "How are you"}
 
 
-def test_parse_numbered_response_with_dots():
+def test_parse_numbered_response_dots_are_not_record_markers():
+    """A dot-prefixed numbered line is list content, not a record start (#2234)."""
     response = "1. Hello world\n2. Good morning"
     result = TranslationService._parse_numbered_response(response, 2)
-    assert result == {0: "Hello world", 1: "Good morning"}
+    assert result == {}
+
+
+def test_parse_numbered_response_preserves_embedded_numbered_list():
+    """#2234: a numbered checklist inside record 1 must not truncate it."""
+    response = "1: Travel checklist:\n1. Check your ticket.\n2. Take your passport.\n2: The train leaves at nine."
+    result = TranslationService._parse_numbered_response(response, 2)
+    assert result == {
+        0: "Travel checklist:\n1. Check your ticket.\n2. Take your passport.",
+        1: "The train leaves at nine.",
+    }
+
+
+def test_parse_numbered_response_repeated_record_is_ambiguous():
+    """#2234: a record number repeated inside a translation is indistinguishable
+    from list content — the whole answer is rejected, nothing parses."""
+    response = "1: Travel checklist:\n1: pack light.\n2: The train leaves at nine."
+    result = TranslationService._parse_numbered_response(response, 2)
+    assert result == {}
 
 
 def test_parse_numbered_response_multiline():
@@ -413,6 +432,37 @@ async def test_translate_batch_partial_answer_is_a_success():
     ]
     results = await svc.translate_batch(msgs, "en")
     assert results == [(1, "Hello")]
+    assert svc.last_error is None
+
+
+@pytest.mark.anyio
+async def test_translate_batch_keeps_numbered_list_inside_translation():
+    """#2234: an embedded numbered checklist survives the batch end to end."""
+    reply = (
+        "1: Travel checklist:\n1. Check your ticket.\n2. Take your passport.\n"
+        "2: The train leaves at nine."
+    )
+    mock_provider = AsyncMock(return_value=reply)
+    mock_ps = MagicMock()
+    mock_ps.get_provider_callable.return_value = mock_provider
+    mock_ps._registry = {}
+
+    svc = TranslationService(db=AsyncMock(), provider_service=mock_ps)
+    msgs = [
+        Message(
+            id=1, channel_id=100, message_id=1, text="Путевой чек-лист",
+            detected_lang="ru", date=datetime.now(timezone.utc),
+        ),
+        Message(
+            id=2, channel_id=100, message_id=2, text="Поезд отходит в девять.",
+            detected_lang="ru", date=datetime.now(timezone.utc),
+        ),
+    ]
+    results = await svc.translate_batch(msgs, "en")
+    assert results == [
+        (1, "Travel checklist:\n1. Check your ticket.\n2. Take your passport."),
+        (2, "The train leaves at nine."),
+    ]
     assert svc.last_error is None
 
 

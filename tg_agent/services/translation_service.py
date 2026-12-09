@@ -198,9 +198,15 @@ class TranslationService:
         """Parse '1: translated text' format into {0-based-index: text} dict.
 
         Accumulates multi-line translations: continuation lines (not starting
-        with a number prefix) are appended to the current translation block.
+        with a record marker) are appended to the current translation block.
+        A record marker is ``N:`` with a colon only (#2234): the prompt numbers
+        the input with ``N:``, and a dot-prefixed numbered list inside a
+        translation is content, not a record start. A record number that
+        repeats an already-opened record is indistinguishable from list
+        content, so the whole answer is rejected (nothing parses).
         """
         result: dict[int, str] = {}
+        opened: set[int] = set()
         current_idx: int | None = None
         current_lines: list[str] = []
 
@@ -210,17 +216,23 @@ class TranslationService:
                 if current_idx is not None:
                     current_lines.append("")
                 continue
-            match = re.match(r"^(\d+)\s*[:\.]\s*(.+)$", stripped)
+            match = re.match(r"^(\d+)\s*:\s*(.+)$", stripped)
             if match:
-                # Save previous block
-                if current_idx is not None:
-                    result[current_idx] = "\n".join(current_lines).strip()
                 num = int(match.group(1))
-                text = match.group(2).strip()
                 if 1 <= num <= expected_count:
-                    current_idx = num - 1
-                    current_lines = [text]
+                    idx = num - 1
+                    if idx in opened:
+                        return {}
+                    # Save previous block
+                    if current_idx is not None:
+                        result[current_idx] = "\n".join(current_lines).strip()
+                    opened.add(idx)
+                    current_idx = idx
+                    current_lines = [match.group(2).strip()]
                 else:
+                    # Save previous block
+                    if current_idx is not None:
+                        result[current_idx] = "\n".join(current_lines).strip()
                     current_idx = None
                     current_lines = []
             elif current_idx is not None:
