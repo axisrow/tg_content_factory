@@ -147,6 +147,20 @@ class TestMessagesLiveExitCodes:
             _run_live_impl(pool, phone="+19999999999")
         _assert_exit(excinfo, capsys, "Account +19999999999 not connected")
 
+    def test_connect_deferral_names_the_wait(self, cli_env, capsys):
+        """#2238: a connect the flood guard deferred is a wait with a deadline.
+
+        The requested phone never connected because its authorization probe
+        flood-waited (#2238) — the command re-raises the stored refusal (main()
+        renders the curated `Refused:` line) instead of "Account … not
+        connected.", which reads a throttled session as a dead one."""
+        pool = _live_pool(clients={"+19999999999": object()})
+        deferral = TelegramRateLimitedError(PHONE, "auth", 120.0)
+        pool._connect_deferrals = {PHONE: deferral}
+        with pytest.raises(TelegramRateLimitedError) as excinfo:
+            _run_live_impl(pool)
+        assert excinfo.value is deferral
+
     def test_client_unavailable(self, cli_env, capsys):
         pool = _live_pool(native=None)
         with pytest.raises(typer.Exit) as excinfo:
@@ -242,6 +256,17 @@ class TestDialogsExitCodes:
                 _resolve_phone(MagicMock(), _dlg_pool(clients=clients), _dlg_args(phone=phone))
             )
         _assert_exit(excinfo, capsys, fragment)
+
+    def test_resolve_phone_connect_deferral_names_the_wait(self, capsys):
+        """#2238: the dialogs choke point re-raises the stored connect refusal."""
+        from tg_agent.cli.commands.dialogs import _resolve_phone
+
+        pool = _dlg_pool(clients={"+19999999999": object()})
+        deferral = TelegramRateLimitedError(PHONE, "auth", 120.0)
+        pool._connect_deferrals = {PHONE: deferral}
+        with pytest.raises(TelegramRateLimitedError) as excinfo:
+            asyncio.run(_resolve_phone(MagicMock(), pool, _dlg_args(phone=PHONE)))
+        assert excinfo.value is deferral
 
     @pytest.mark.parametrize(
         ("side_effect", "fragment"),
@@ -460,6 +485,55 @@ class TestAccountExitCodes:
                 verify_code_impl("config.yaml", phone=PHONE, code="12345", api_id=0, api_hash=None)
             )
         _assert_exit(excinfo, capsys, "No pending auth")
+
+
+class TestAccountInfoExitCodes:
+    @staticmethod
+    def _info_pool(**kw):
+        pool = MagicMock()
+        pool.clients = kw.get("clients", {PHONE: object()})
+        pool.disconnect_all = AsyncMock()
+        pool.get_users_info = AsyncMock(**kw.get("users", {"return_value": []}))
+        return pool
+
+    @staticmethod
+    def _run_info_impl(pool, *, phone=PHONE):
+        async def fake_init_pool(_, __, phones=None):
+            return MagicMock(), pool
+
+        with patch("tg_agent.cli.runtime.init_pool", side_effect=fake_init_pool):
+            asyncio.run(account.info_impl("config.yaml", phone=phone))
+
+    def test_profile_fetch_timeout_fails_the_command(self, cli_env, capsys):
+        """#2239: only the profile RPC timed out — a failed probe, not a success.
+
+        Exit 1, the reason on stderr; the connected-account diagnostic (#537)
+        stays on stdout so a script can still see what the runtime holds."""
+        pool = self._info_pool(users={"side_effect": asyncio.TimeoutError()})
+        with pytest.raises(typer.Exit) as excinfo:
+            self._run_info_impl(pool)
+        assert excinfo.value.exit_code == 1
+        captured = capsys.readouterr()
+        assert "Runtime connected phones" in captured.out
+        assert "TimeoutError" in captured.err
+
+    def test_profile_fetch_timeout_fails_without_a_phone_filter(self, cli_env, capsys):
+        pool = self._info_pool(users={"side_effect": asyncio.TimeoutError()})
+        with pytest.raises(typer.Exit) as excinfo:
+            self._run_info_impl(pool, phone=None)
+        assert excinfo.value.exit_code == 1
+        captured = capsys.readouterr()
+        assert "Runtime connected phones" in captured.out
+        assert "TimeoutError" in captured.err
+
+    def test_empty_profiles_with_connected_phones_stay_exit_zero(self, cli_env, capsys):
+        """A fetch that succeeded and returned nothing is the #537 state report —
+        empty-but-valid, exit 0, not a failure."""
+        pool = self._info_pool(users={"return_value": []})
+        self._run_info_impl(pool)
+        captured = capsys.readouterr()
+        assert "profiles unavailable" in captured.out
+        assert "do not treat this as disconnected" in captured.out
 
 
 # ---------------------------------------------------------------------------

@@ -7,6 +7,7 @@ are all exercised.
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -997,6 +998,26 @@ class TestGetAccountInfoTool:
         assert "+79000000003" in text
         assert "+79000000004" not in text
         assert "profiles unavailable" in text
+
+    @pytest.mark.anyio
+    async def test_profile_fetch_failure_keeps_diagnostic_and_names_the_reason(self, mock_db):
+        """#2239: a raised profile fetch is a failed probe, not an empty answer —
+        the tool keeps the connected-account state text and names the reason."""
+        mock_pool = MagicMock()
+        mock_pool.clients = {"+79000000003": object()}
+        mock_pool.get_users_info = AsyncMock(side_effect=asyncio.TimeoutError())
+        mock_db.get_accounts = AsyncMock(return_value=[
+            SimpleNamespace(id=1, phone="+79000000003", is_active=True, is_primary=False, session_string="s"),
+        ])
+
+        handlers = _get_tool_handlers(mock_db, client_pool=mock_pool)
+        result = await handlers["get_account_info"]({"phone": "+79000000003"})
+        text = _text(result)
+
+        assert "Runtime connected phones" in text
+        assert "profiles unavailable" in text
+        assert "TimeoutError" in text
+        assert "Ошибка" not in text
 
 
 # ---------------------------------------------------------------------------

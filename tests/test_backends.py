@@ -667,6 +667,34 @@ async def test_native_backend_disables_flood_auto_sleep():
 
 
 @pytest.mark.anyio
+async def test_native_backend_translates_authorization_floodwait_into_a_refusal():
+    """A FloodWait on the saved-session probe is a wait, not a dead session (#2238).
+
+    The strict probe in tg_shared lets the FloodWait through; the backend hands
+    it to the shared refusal root so the pool's #2138 connect-deferral
+    machinery — and with it the CLI `Refused:` line — reports the retry
+    deadline instead of `Session is no longer valid`.
+    """
+    from telethon.errors import FloodWaitError
+    from telethon_floodgate import TelegramRateLimitedError
+
+    auth = MagicMock()
+    wait = FloodWaitError(request=None, capture=120)
+    auth.create_client_from_session = AsyncMock(side_effect=wait)
+    backend = NativeTelethonBackend(auth)
+
+    with pytest.raises(TelegramRateLimitedError) as excinfo:
+        await backend.acquire_client(
+            Account(phone="+70001112233", session_string="session-xyz")
+        )
+    refusal = excinfo.value
+    assert refusal.phone == "+70001112233"
+    assert refusal.category == "auth"
+    assert refusal.retry_after_sec == 120.0
+    assert excinfo.value.__cause__ is wait
+
+
+@pytest.mark.anyio
 async def test_telethon_cli_backend_disables_flood_auto_sleep(monkeypatch, tmp_path):
     """TelethonCliBackend.acquire_client must also set flood_sleep_threshold=0 (#495)."""
     fake_client = FakeCliTelethonClient()

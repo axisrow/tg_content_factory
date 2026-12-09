@@ -12,7 +12,7 @@ from types import SimpleNamespace
 from typing import Any, NamedTuple, cast
 
 from telethon import TelegramClient
-from telethon.errors import AuthKeyDuplicatedError
+from telethon.errors import AuthKeyDuplicatedError, FloodWaitError
 from telethon.tl.functions.channels import (
     GetAdminLogRequest,
     GetParticipantsRequest,
@@ -1915,6 +1915,14 @@ class NativeTelethonBackend(TelegramBackend):
             client = await self._auth.create_client_from_session(
                 account.session_string, base_logger=base_logger, **extra
             )
+        except FloodWaitError as exc:
+            # The saved-session probe's FloodWait propagates from tg_shared's
+            # strict authorization check (#2238) — a wait with a deadline, not
+            # a broken session. Translate it into the shared refusal root so
+            # the pool's #2138 connect-deferral machinery — and with it the
+            # CLI `Refused:` line — reports the retry deadline instead of the
+            # swallowed "Session is no longer valid".
+            raise TelegramRateLimitedError(account.phone, "auth", float(exc.seconds)) from exc
         except BaseException:
             for candidate in prepared:
                 await _disconnect_client_safely(candidate, phone=account.phone)

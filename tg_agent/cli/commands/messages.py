@@ -21,6 +21,7 @@ from tg_agent.cli.commands.common import (
     OutputFormat,
     apply_startup,
     cli_error,
+    raise_connect_deferral,
     resolve_channel,
     resolve_date_bounds,
     run_async,
@@ -311,6 +312,7 @@ async def messages_read_impl(
             if phone is None:
                 cli_error("No connected accounts.")
             if phone not in pool.clients:
+                raise_connect_deferral(pool, phone)
                 cli_error(f"Account {phone} not connected.")
             result = await pool.get_native_client_by_phone(phone)
             if result is None:
@@ -499,6 +501,7 @@ async def messages_wait_incoming_impl(
         if phone is None:
             cli_error("No connected accounts.")
         if phone not in pool.clients:
+            raise_connect_deferral(pool, phone)
             cli_error(f"Account {phone} not connected.")
         result = await pool.get_native_client_by_phone(phone)
         if result is None:

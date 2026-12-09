@@ -9,8 +9,13 @@ from datetime import datetime
 from typing import Any, TypeVar
 from uuid import uuid4
 
-from telethon import TelegramClient
-from telethon.errors import AuthKeyDuplicatedError, PasswordHashInvalidError, SessionPasswordNeededError
+from telethon import TelegramClient, functions
+from telethon.errors import (
+    AuthKeyDuplicatedError,
+    PasswordHashInvalidError,
+    SessionPasswordNeededError,
+    UnauthorizedError,
+)
 from telethon.sessions import StringSession
 from telethon.tl.functions.auth import ResendCodeRequest
 from telethon.tl.types.auth import (
@@ -160,6 +165,29 @@ def _log_auth_key_retry(phone: str, max_attempts: int) -> Callable[[RetryCallSta
         )
 
     return _log
+
+
+async def _probe_authorization(client: TelegramClient) -> bool:
+    """Strict saved-session authorization check (#2238).
+
+    Telethon's ``is_user_authorized()`` swallows every RPCError into a cached
+    ``False``, so a server FloodWait on its own ``updates.GetState`` probe
+    surfaced as ``Session is no longer valid``. This probe runs the same
+    request and classifies the answer: a FloodWait propagates as the original
+    ``FloodWaitError`` — a wait with a deadline, which the caller translates
+    into its own refusal — and the 401 family (invalid or revoked
+    authorization) returns ``False``. Anything else propagates too: a probe
+    refused for another reason is no invalid-session verdict either.
+    Telethon's ``_authorized`` cache is mirrored so later
+    ``is_user_authorized()`` calls on this client do not re-request.
+    """
+    try:
+        await client(functions.updates.GetStateRequest())
+    except UnauthorizedError:
+        client._authorized = False  # noqa: SLF001 - mirror of Telethon's own cache
+        return False
+    client._authorized = True  # noqa: SLF001 - mirror of Telethon's own cache
+    return True
 
 
 async def connect_with_auth_key_retry(
@@ -557,7 +585,7 @@ class TelegramAuth:
             if before_connect is not None:
                 before_connect(client)
             await connect_with_auth_key_retry(client)
-            if not await client.is_user_authorized():
+            if not await _probe_authorization(client):
                 raise ConnectionError("Session is no longer valid")
             return client
         except BaseException:

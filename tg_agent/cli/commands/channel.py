@@ -22,6 +22,7 @@ from tg_agent.cli.commands.common import (
     caller_path,
     cli_error,
     interrupted_collect_advice,
+    raise_connect_deferral,
     requested_ids,
     resolve_channel,
     run_async,
@@ -1161,6 +1162,7 @@ async def add_bulk_impl(config_path: str, *, phone: str, dialog_ids: str) -> Non
         if not pool.clients:
             cli_error(runtime.NO_ACCOUNTS_HINT)
         if phone not in pool.clients:
+            raise_connect_deferral(pool, phone)
             cli_error(f"Account {phone} not connected.")
         parsed_ids = requested_ids([dialog_ids], cast=int, what="dialog ID")
         svc = ChannelService(db, pool, None)  # type: ignore[arg-type]

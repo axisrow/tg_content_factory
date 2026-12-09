@@ -29,6 +29,7 @@ from tg_agent.cli.commands.common import (
     apply_startup,
     caller_path,
     cli_error,
+    raise_connect_deferral,
     run_async,
 )
 from tg_agent.database.bundles import PhotoLoaderBundle
@@ -186,6 +187,7 @@ async def dialogs_impl(config_path: str, *, phone: str) -> None:
             if not s.pool.clients:
                 cli_error("No connected accounts.")
             if phone not in s.pool.clients:
+                raise_connect_deferral(s.pool, phone)
                 cli_error(f"Account {phone} not connected.")
             # The list is the dialog cache, not a live read (#1923): empty means
             # the cache was never built for this account — silence with exit 0

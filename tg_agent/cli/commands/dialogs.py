@@ -22,6 +22,7 @@ from tg_agent.cli.commands.common import (
     cli_error,
     parse_bool,
     positive_id,
+    raise_connect_deferral,
     requested_ids,
     resolve_date_bounds,
     run_async,
@@ -75,6 +76,7 @@ async def _resolve_phone(db, pool, args) -> str | None:
         cli_error(f"Account {explicit} not connected." if explicit else "No connected accounts.")
     if explicit:
         if explicit not in pool.clients:
+            raise_connect_deferral(pool, explicit)
             cli_error(f"Account {explicit} not connected.")
         return explicit
     # pool.clients is non-empty here, and a non-empty `connected` set always
