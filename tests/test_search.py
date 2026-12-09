@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -14,6 +15,7 @@ from telethon.errors import FloodWaitError
 
 from tests.helpers import AsyncIterMessages, FakeCliTelethonClient
 from tg_agent.cli.commands.search import search_impl
+from tg_agent.cli.main import main
 from tg_agent.config import AppConfig
 from tg_agent.database import Database
 from tg_agent.models import Account, Message
@@ -1036,16 +1038,34 @@ async def _seed_cli_db(db_path: str, *accounts: Account, family_floods=()) -> No
         await db.close()
 
 
-def _run_search_cli(db_path: str, config: AppConfig, capsys, **options) -> tuple[int, str, str]:
-    """One real CLI run — its own SQLite connection and its own pool: (exit code, stdout, stderr)."""
+@contextmanager
+def _cli_db(db_path: str, config: AppConfig):
+    """``runtime.init_db`` hands the command its own connection to the disposable store.
+
+    A connection the command leaves open is closed on the way out: its aiosqlite
+    thread would keep the pytest process from exiting (a hang, not a failure).
+    """
+    opened: list[Database] = []
 
     async def _init_db(_config_path):
         db = Database(db_path, session_encryption_secret=_CLI_SECRET)
         await db.initialize()
+        opened.append(db)
         return config, db
 
-    code = 0
     with patch("tg_agent.cli.runtime.init_db", side_effect=_init_db):
+        try:
+            yield
+        finally:
+            for db in opened:
+                if db._connection.db is not None:
+                    asyncio.run(db.close())
+
+
+def _run_search_cli(db_path: str, config: AppConfig, capsys, **options) -> tuple[int, str, str]:
+    """One real CLI run — its own SQLite connection and its own pool: (exit code, stdout, stderr)."""
+    code = 0
+    with _cli_db(db_path, config):
         try:
             asyncio.run(search_impl("config.yaml", output_format="json", **options))
         except typer.Exit as exc:
@@ -1125,6 +1145,85 @@ def test_cli_my_chats_search_stays_on_the_primary_account(
         assert envelope["messages"] == [] and "history" in envelope["error"]
         assert 0 < envelope["flood_wait"] <= 300
         assert primary_client.iter_messages.call_count == 0
+
+
+# ---------------------------------------------------------------------------
+# A refused preflight is not an empty answer (#2240)
+#
+# Through ``main()``: the exit code a process gets, and the streams it reads.
+# ---------------------------------------------------------------------------
+
+CHANNEL_SEARCH = ("no matches", "--mode", "channel", "--channel-id", "123", "--format", "json")
+
+
+def _run_search_command(db_path: str, config: AppConfig, *argv: str) -> int:
+    """``tg-agent search …`` the way a process runs it: the exit code ``main()`` answers with."""
+    with _cli_db(db_path, config), patch("sys.argv", ["tg-agent", "search", *argv]):
+        try:
+            main()
+        except SystemExit as exc:
+            return int(exc.code or 0)
+    return 0
+
+
+def _authorized_store(db_path: str, telethon_cli_spy) -> FakeCliTelethonClient:
+    """One configured account whose transport answers a read with nothing — that client."""
+    client = FakeCliTelethonClient(dialogs=[])
+    telethon_cli_spy.bind(PRIMARY_PHONE, client)
+    asyncio.run(
+        _seed_cli_db(
+            db_path,
+            Account(phone=PRIMARY_PHONE, session_string="session-1", is_primary=True),
+        )
+    )
+    return client
+
+
+def test_cli_channel_search_with_no_matches_is_an_empty_answer(tmp_path, telethon_cli_spy, capsys):
+    """The control: the search ran on an authorized account and nothing matched — exit 0 and its envelope."""
+    db_path = str(tmp_path / "cli.db")
+    client = _authorized_store(db_path, telethon_cli_spy)
+
+    code = _run_search_command(db_path, _cli_config(tmp_path), *CHANNEL_SEARCH)
+
+    captured = capsys.readouterr()
+    assert code == 0
+    assert captured.err == ""
+    envelope = json.loads(captured.out)
+    assert envelope["total"] == 0
+    assert envelope["messages"] == []
+    assert envelope["error"] is None
+    assert client.iter_messages.call_count == 1  # asked, and answered with nothing
+
+
+def test_cli_search_refuses_a_date_window_before_any_account_is_asked(tmp_path, telethon_cli_spy, capsys):
+    """A window on a mode that has none is refused before a pool is built: no client, no request."""
+    db_path = str(tmp_path / "cli.db")
+    _authorized_store(db_path, telethon_cli_spy)
+
+    code = _run_search_command(db_path, _cli_config(tmp_path), *CHANNEL_SEARCH, "--date-from", "2026-12-01")
+
+    captured = capsys.readouterr()
+    assert code == 1
+    assert captured.out == ""
+    assert "--date-from/--date-to are only supported with modes:" in captured.err
+    assert "(got 'channel')." in captured.err
+    assert telethon_cli_spy.created == []
+
+
+@pytest.mark.parametrize("mode", ["channel", "my_chats", "telegram"])
+def test_cli_search_without_an_account_exits_nonzero(mode, tmp_path, telethon_cli_spy, capsys):
+    """A live mode with no configured account is a failure — never a silent success."""
+    db_path = str(tmp_path / "cli.db")
+    asyncio.run(_seed_cli_db(db_path))
+
+    code = _run_search_command(db_path, _cli_config(tmp_path), "no matches", "--mode", mode, "--format", "json")
+
+    captured = capsys.readouterr()
+    assert code == 1
+    assert captured.out == ""
+    assert "No connected accounts." in captured.err
+    assert telethon_cli_spy.created == []
 
 
 @pytest.mark.anyio

@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -62,25 +61,52 @@ def test_index_now_with_reset(capsys):
 # ---------------------------------------------------------------------------
 
 
-def test_no_query():
+def test_no_query(capsys):
+    # A search with no query is refused — exit 1 with the reason on stderr —
+    # not a silent success (#2240).
     db = make_cli_db()
     config = make_cli_config()
     with patch("tg_agent.cli.commands.search.runtime.init_db", AsyncMock(return_value=(config, db))), \
-         patch("asyncio.run", fake_asyncio_run):
+         patch("asyncio.run", fake_asyncio_run), \
+         pytest.raises(typer.Exit) as excinfo:
         run(_args(index_now=False, query=""))
 
+    assert excinfo.value.exit_code == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "Search query is required" in captured.err
 
-def test_empty_query_rejected_before_engine(caplog):
+
+def test_empty_query_rejected_before_engine(capsys):
     # Regression pin for the guard cf3bf0f0 silently dropped: an empty query
-    # must log the required-query error and never instantiate SearchEngine.
+    # is refused and never instantiates SearchEngine.
     db = make_cli_db()
     config = make_cli_config()
     with patch("tg_agent.cli.commands.search.runtime.init_db", AsyncMock(return_value=(config, db))), \
          patch("tg_agent.cli.commands.search.SearchEngine") as engine_cls, \
-         patch("asyncio.run", fake_asyncio_run):
+         patch("asyncio.run", fake_asyncio_run), \
+         pytest.raises(typer.Exit):
         run(_args(index_now=False, query=""))
-    assert "Search query is required" in caplog.text
+    assert "Search query is required" in capsys.readouterr().err
     engine_cls.assert_not_called()
+
+
+@pytest.mark.parametrize("query", ["", ["alpha", "beta"]])
+def test_purge_cache_requires_a_single_query(query, capsys):
+    # The side task asked wrongly is refused the same way — not a silent exit 0 (#2240).
+    db = make_cli_db()
+    config = make_cli_config()
+    with patch("tg_agent.cli.commands.search.runtime.init_db", AsyncMock(return_value=(config, db))), \
+         patch("asyncio.run", fake_asyncio_run), \
+         pytest.raises(typer.Exit) as excinfo:
+        run(_args(index_now=False, purge_cache=True, query=query))
+
+    assert excinfo.value.exit_code == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "--purge-cache requires a single query" in captured.err
+    db.repos.messages.delete_premium_search_results.assert_not_called()
+    db.close.assert_awaited_once()
 
 
 # ---------------------------------------------------------------------------
@@ -109,7 +135,9 @@ def test_local_search_with_results(capsys):
 # ---------------------------------------------------------------------------
 
 
-def test_telegram_search_no_clients():
+def test_telegram_search_no_clients(capsys):
+    # No account to search with is a failure: the hint on stderr, exit 1, and
+    # the empty pool is torn down on the way out (#2240).
     db = make_cli_db()
     config = make_cli_config()
     pool = MagicMock()
@@ -117,8 +145,16 @@ def test_telegram_search_no_clients():
     pool.disconnect_all = AsyncMock()
     with patch("tg_agent.cli.commands.search.runtime.init_db", AsyncMock(return_value=(config, db))), \
          patch("tg_agent.cli.commands.search.runtime.init_pool", AsyncMock(return_value=(MagicMock(), pool))), \
-         patch("asyncio.run", fake_asyncio_run):
+         patch("asyncio.run", fake_asyncio_run), \
+         pytest.raises(typer.Exit) as excinfo:
         run(_args(mode="telegram"))
+
+    assert excinfo.value.exit_code == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "No connected accounts" in captured.err
+    pool.disconnect_all.assert_awaited_once()
+    db.close.assert_awaited_once()
 
 
 def test_telegram_search_with_results(capsys):
@@ -155,7 +191,7 @@ def test_mode_tg_alias_dispatches_to_telegram(capsys):
     assert "TG result" in capsys.readouterr().out
 
 
-def test_telegram_search_with_dates_reaches_engine(caplog):
+def test_telegram_search_with_dates_reaches_engine(capsys):
     # #1750: --mode telegram accepts the date window and forwards the raw
     # strings to the engine (parsing happens in SearchEngine, not the CLI).
     db = make_cli_db()
@@ -164,8 +200,7 @@ def test_telegram_search_with_dates_reaches_engine(caplog):
     result = MagicMock(total=0, query="test", messages=[], error=None)
     mock_engine = MagicMock()
     mock_engine.search_telegram = AsyncMock(return_value=result)
-    with caplog.at_level(logging.ERROR), \
-         patch("tg_agent.cli.commands.search.runtime.init_db", AsyncMock(return_value=(config, db))), \
+    with patch("tg_agent.cli.commands.search.runtime.init_db", AsyncMock(return_value=(config, db))), \
          patch("tg_agent.cli.commands.search.runtime.init_pool", AsyncMock(return_value=(MagicMock(), pool))), \
          patch("tg_agent.cli.commands.search.SearchEngine", return_value=mock_engine), \
          patch("asyncio.run", fake_asyncio_run):
@@ -174,23 +209,29 @@ def test_telegram_search_with_dates_reaches_engine(caplog):
     kwargs = mock_engine.search_telegram.await_args.kwargs
     assert kwargs["date_from"] == "2026-10-19"
     assert kwargs["date_to"] == "2026-11-02"
-    assert "only supported with modes" not in caplog.text
+    assert "only supported with modes" not in capsys.readouterr().err
 
 
-def test_dates_rejected_on_windowless_live_mode(caplog):
-    # my_chats/channel have no window at all — the loud guard must stay.
+def test_dates_rejected_on_windowless_live_mode(capsys):
+    # my_chats/channel have no window at all — the loud guard must stay: exit 1
+    # with the reason on stderr, before the pool is touched (#2240).
     db = make_cli_db()
     config = make_cli_config()
-    pool = _make_pool()
+    init_pool = AsyncMock(side_effect=AssertionError("a pool was opened"))
     mock_engine = MagicMock()
     mock_engine.search_my_chats = AsyncMock()
-    with caplog.at_level(logging.ERROR), \
-         patch("tg_agent.cli.commands.search.runtime.init_db", AsyncMock(return_value=(config, db))), \
-         patch("tg_agent.cli.commands.search.runtime.init_pool", AsyncMock(return_value=(MagicMock(), pool))), \
+    with patch("tg_agent.cli.commands.search.runtime.init_db", AsyncMock(return_value=(config, db))), \
+         patch("tg_agent.cli.commands.search.runtime.init_pool", init_pool), \
          patch("tg_agent.cli.commands.search.SearchEngine", return_value=mock_engine), \
-         patch("asyncio.run", fake_asyncio_run):
+         patch("asyncio.run", fake_asyncio_run), \
+         pytest.raises(typer.Exit) as excinfo:
         run(_args(mode="my_chats", date_from="2026-10-19"))
-    assert "only supported with modes" in caplog.text
+    assert excinfo.value.exit_code == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "only supported with modes" in captured.err
+    init_pool.assert_not_awaited()
+    db.close.assert_awaited_once()
     mock_engine.search_my_chats.assert_not_awaited()
 
 
