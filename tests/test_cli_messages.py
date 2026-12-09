@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import typer
 from telethon.tl.types import Channel as TLChannel
-from telethon.tl.types import ChatPhotoEmpty
+from telethon.tl.types import ChatPhotoEmpty, PeerChannel
 from telethon.tl.types import User as TLUser
 
 from tests.helpers import cli_add_channel as _add_channel
@@ -347,6 +347,39 @@ def test_messages_read_live_resolve_failure_names_account_and_hints_phone(cli_db
     err = capsys.readouterr().err
     assert "Cannot resolve '@somedialog' via account +90000000009" in err
     assert "--phone" in err
+
+
+def test_messages_read_live_channel_pk_targets_the_channel(cli_db, capsys):
+    """#2249: a numeric identifier naming a local channel row is that channel in
+    --live — the same peer the marked-ID control addresses — never a bare
+    Telegram user id built from the local row pk."""
+    pk = _add_channel(cli_db, channel_id=9001, title="PkCh")
+
+    pool, out = _run_live(cli_db, str(pk), capsys=capsys)
+
+    target = pool.resolve_entity_with_warm.await_args.args[2]
+    assert isinstance(target, PeerChannel)
+    assert target.channel_id == 9001
+    assert "live hello" in out
+
+
+def test_messages_read_live_channel_id_targets_the_channel(cli_db, capsys):
+    """#2249 control: the channel_id spelling resolves to the same peer."""
+    _add_channel(cli_db, channel_id=9001, title="PkCh")
+
+    pool, out = _run_live(cli_db, "9001", capsys=capsys)
+
+    target = pool.resolve_entity_with_warm.await_args.args[2]
+    assert getattr(target, "channel_id", None) == 9001
+    assert getattr(target, "user_id", None) is None
+
+
+def test_messages_read_live_unknown_numeric_stays_a_dialog_id(cli_db, capsys):
+    """#2249 control: a numeric id naming no local row keeps the dialog-id path."""
+    pool, out = _run_live(cli_db, "555555", capsys=capsys)
+
+    assert pool.resolve_entity_with_warm.await_args.args[2] == 555555
+    assert "live hello" in out
 
 
 def test_messages_read_live_empty_phone_falls_back_to_default(cli_db, capsys):
