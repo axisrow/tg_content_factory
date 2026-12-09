@@ -169,8 +169,10 @@ tg-agent seeding cancel <thread-id>
 - `approve` is the owner's YES: thread `draft→scheduled`, messages
   `draft→approved` (atomic). It does NOT send anything.
 - `schedule` runs the safety rails and puts the scenario on the schedule +
-  enqueues a SEED_DUE worker task (earliest `planned_at`). The rails reject
-  the WHOLE scheduling on: any link in any text (spam-reportable), a gap < 20s
+  enqueues a SEED_DUE worker task of its own (armed at the earliest `planned_at`
+  across threads — a task already pending for a later time never stands in for
+  it) and names this thread's first send. The rails reject the WHOLE
+  scheduling on: any link in any text (spam-reportable), a gap < 20s
   between consecutive messages of different accounts, any message planned more
   than 5 minutes in the past (an overdue prefix would fire as one burst —
   re-record the scenario with a future `--start-at`), a per-account daily
@@ -190,6 +192,12 @@ tg-agent seeding cancel <thread-id>
   or already-sent are untouched).
 - Escalate `failed` replicas to the owner: check the chat, then decide —
   cancel the thread or re-record. There is no CLI reschedule verb (yet).
+
+Offline evidence of each gate in the chain, no Telegram: a worked synthetic
+example — an invented chat history, the personas file and a scenario for it
+(`tests/fixtures/seeding/`, nothing collected from a chat) — is walked through
+the commands above with a fake transport and a simulated clock by
+`pytest tests/test_seeding_offline_chain.py`.
 
 ## Safety
 

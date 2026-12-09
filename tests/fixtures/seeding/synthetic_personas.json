@@ -1,0 +1,32 @@
+[
+  {
+    "name": "Шурш",
+    "account_phone": "+79000000001",
+    "style": {
+      "vocab": ["потом", "значит", "вроде"],
+      "punctuation": "запятые на месте, точки в конце нет",
+      "activity_hours_utc": [8, 22],
+      "avg_len": 45
+    }
+  },
+  {
+    "name": "Мота",
+    "account_phone": "+79000000002",
+    "style": {
+      "vocab": ["в том и дело", "громко сказано"],
+      "punctuation": "запятые на месте, точки в конце нет",
+      "activity_hours_utc": [8, 22],
+      "avg_len": 42
+    }
+  },
+  {
+    "name": "Кант",
+    "account_phone": "+79000000003",
+    "style": {
+      "vocab": ["значит", "зато", "кстати"],
+      "punctuation": "короткие реплики, без знаков в конце",
+      "activity_hours_utc": [8, 22],
+      "avg_len": 38
+    }
+  }
+]
