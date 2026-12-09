@@ -29,10 +29,10 @@ class SchedulerCommandsMixin(_Base):
             await self._scheduler.stop()
             await self._scheduler.load_settings()
             return {"running": False}
-        if self._scheduler.is_running:
-            await self._scheduler.stop()
-        await self._scheduler.load_settings()
-        await self._scheduler.start()
+        # restart(), not stop+load+start: a fresh scheduler computes every
+        # deadline as now + interval, which postponed unchanged jobs by a full
+        # interval when one job was toggled (#2230).
+        await self._scheduler.restart()
         return {"running": True, "interval_minutes": self._scheduler.interval_minutes}
 
     async def _handle_scheduler_trigger_warm(self, payload: dict[str, Any]) -> dict[str, Any]:
