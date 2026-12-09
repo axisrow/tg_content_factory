@@ -691,10 +691,12 @@ search-query list | get | add | edit | delete | toggle | run | stats
   collector-maintained cache; an unknown/deleted topic renders without a title.
 - Commands with an optional `--phone` default to the **primary account** (DB flag);
   if the primary is not connected, the first connected account is used (#1480).
-  A command pinned by an explicit `--phone` initializes **only that account**:
-  an unrelated account's slow or stuck startup does not gate it, and the pinned
-  account's connect refusal is the command's failure reason — `Refused: …`
-  with its retry deadline, regardless of other configured accounts (#2237).
+  A pinned read — `messages read --live`, `messages wait`, and every `dialogs`
+  action — initializes **only the pinned account**: an unrelated account's slow
+  or stuck startup does not gate it, and the pinned account's connect refusal
+  is the command's failure reason — `Refused: …` with its retry deadline,
+  regardless of other configured accounts (#2237). The remaining `--phone`
+  commands still initialize the whole pool.
 - `search --mode` picks local DB (FTS5), direct Telegram API, or AI-powered search.
   `tg` is an accepted alias for the `telegram` mode (#1753); consumers see `telegram`
   semantics either way.

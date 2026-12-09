@@ -229,7 +229,7 @@ def _wait_incoming_pool(cli_db, *, relay=None):
 
         return AppConfig(), cli_db
 
-    async def fake_init_pool(_, __):
+    async def fake_init_pool(_, __, **_kwargs):
         return MagicMock(), pool
 
     return pool, wait_client, fake_init_db, fake_init_pool
@@ -293,6 +293,44 @@ async def test_three_rapid_messages_settle_into_one_burst(cli_db, capsys):
     assert record["first_message_id"] == 10
     assert record["last_message_id"] == 12
     assert record["texts"] == ["первое", None, "третье"]
+
+
+async def test_wait_pinned_phone_initializes_only_that_account(cli_db):
+    """#2237: an explicit --phone on `messages wait` initializes only that
+    account — the same one-line shape as the live read; an unrelated account's
+    stuck startup must not gate the wait."""
+    from tg_agent.cli.commands.messages import messages_wait_incoming_impl
+
+    pool, wait_client, fake_init_db, _fake_init_pool = _wait_incoming_pool(cli_db)
+    captured: dict = {}
+
+    async def capturing_init_pool(_, __, **kwargs):
+        captured.update(kwargs)
+        return MagicMock(), pool
+
+    async def feed(client, pool):
+        handler = await _attached(client)
+        await handler(_event(CHAT_ID, 21, "pinned wait"))
+
+    async def scenario():
+        task = asyncio.create_task(
+            messages_wait_incoming_impl(
+                "config.yaml",
+                chat=str(CHAT_ID),
+                phone=PHONE,
+                timeout=0.5,
+                settle_ms=50,
+                json_output=True,
+            )
+        )
+        await feed(wait_client, pool)
+        await asyncio.wait_for(task, timeout=10)
+
+    with patch("tg_agent.cli.runtime.init_db", side_effect=fake_init_db), \
+         patch("tg_agent.cli.runtime.init_pool", side_effect=capturing_init_pool):
+        await scenario()
+
+    assert captured.get("phones") == [PHONE]
 
 
 async def test_foreign_chat_and_own_messages_do_not_wake(cli_db, capsys):

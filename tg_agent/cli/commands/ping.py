@@ -9,6 +9,7 @@ CRUD мониторов — DB-only; ``run-due`` читает живую ист�
 
 from __future__ import annotations
 
+import asyncio
 import sqlite3
 
 import typer
@@ -17,6 +18,7 @@ from tg_agent.cli import runtime, worker_handoff
 from tg_agent.cli.commands.common import apply_startup, cli_error, run_async
 from tg_agent.models import CollectionTaskType, PingMonitor
 from tg_agent.services.task_enqueuer import TaskEnqueuer
+from tg_agent.utils.errors import error_text
 
 
 async def create_impl(
@@ -36,7 +38,13 @@ async def create_impl(
         resolved_title = title
         if dialog_id is None and username:
             _, pool = await runtime.init_pool(config, db)
-            info = await pool.resolve_any_entity(username, phone=phone)
+            try:
+                info = await pool.resolve_any_entity(username, phone=phone)
+            except (asyncio.TimeoutError, ConnectionError) as exc:
+                # #2236: the resolver no longer folds a failed lookup into None —
+                # a stalled warm-up/connection is the diagnostic (one curated line,
+                # the same prefix `dialogs resolve` prints), never a traceback.
+                cli_error(f"Error resolving entity: {error_text(exc)}")
             if not info:
                 cli_error(f"Error: could not resolve: {username}")
             dialog_id = int(info["channel_id"])
