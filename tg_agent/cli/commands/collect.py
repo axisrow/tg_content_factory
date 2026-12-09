@@ -20,6 +20,7 @@ from tg_agent.cli.commands.common import (
 )
 from tg_agent.database.bundles import ChannelBundle
 from tg_agent.services.collection_service import CollectionService
+from tg_agent.services.join_watch import follow_join_request
 from tg_agent.services.task_enqueuer import TaskEnqueuer
 from tg_agent.telegram.block_state import blocked_accounts_suffix
 from tg_agent.telegram.collector import (
@@ -123,6 +124,18 @@ async def collect_impl(
                 cli_error(f"Channel {channel_id} not found in DB")
             if channel.is_filtered:
                 cli_error(f"Channel {channel_id} is filtered and excluded from collection")
+            # The live queue gates a chat whose join request still waits for an admin
+            # before every pass (#2154); a one-shot collect without a daemon runs the
+            # same gate itself (#2187).
+            try:
+                verdict = await follow_join_request(pool, db.repos.join_log, channel_id=channel.channel_id)
+            except Exception as exc:
+                cli_error(f"Не удалось проверить заявку на вступление: {error_text(exc)}")
+            if verdict == "waiting":
+                cli_error(
+                    "Заявка на вступление в этот чат ждёт одобрения администратора — сбор отложен. "
+                    "Повторите после одобрения; статус заявки — `dialogs join-status --refresh`."
+                )
             try:
                 with stop_on_termination() as stop:
                     count = await collector.collect_single_channel(channel, full=full, cancel_event=stop)

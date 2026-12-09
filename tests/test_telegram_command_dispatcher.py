@@ -697,6 +697,26 @@ async def test_dialogs_join():
     }
 
 
+async def test_dialogs_join_carries_the_watch_verdict():
+    """(#2187) The queue's join asks the same watch the CLI does — the window rides the
+    funnel (#2188) — and the verdict lands on the command's row."""
+    pool = _mock_pool()
+    db = _mock_db()
+    d = _dispatcher(db=db, pool=pool)
+    verdict = SimpleNamespace(
+        line="challenge from @keeper_bot after 0 s — needs a human check; member", problems=("the standing lied",),
+    )
+    joined = JoinDialogResult("+1", "@chan", False, "joined", -1001, watch=verdict)
+    with patch.object(mod, "TelegramActionService") as svc_cls:
+        svc_cls.return_value.join_dialog = AsyncMock(return_value=joined)
+        result = await d._handle_dialogs_join({"phone": "+1", "target": "@chan"})
+
+    assert result["status"] == "joined"
+    assert "challenge from @keeper_bot after 0 s" in result["detail"] and "the standing lied" in result["detail"]
+    # The watch is on by default for the queue (50 s, #2187); a payload may turn it off.
+    assert svc_cls.return_value.join_dialog.await_args.kwargs["watch_sec"] == 50.0
+
+
 async def test_dialogs_resolve():
     pool = _mock_pool()
     pool.resolve_any_entity = AsyncMock(return_value={"id": 123, "type": "channel"})

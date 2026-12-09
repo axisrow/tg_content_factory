@@ -6,8 +6,7 @@ import csv
 import io
 import json
 import time
-from collections.abc import Awaitable, Callable, Sequence
-from datetime import datetime, timezone
+from collections.abc import Awaitable, Callable
 from enum import Enum
 
 import typer
@@ -33,10 +32,9 @@ from tg_agent.parsers import bare_channel_id, marked_channel_id, parse_identifie
 from tg_agent.services.account_service import resolve_default_phone
 from tg_agent.services.channel_service import ChannelService
 from tg_agent.services.chat_history_export import export_chat_history
-from tg_agent.services.join_watch import DEFAULT_WATCH_SEC, refresh_join_status, watch_join
+from tg_agent.services.join_watch import DEFAULT_WATCH_SEC, refresh_join_status
 from tg_agent.services.telegram_actions import (
     BROADCAST_STAT_FIELDS,
-    JoinDialogResult,
     JoinLimitExceededError,
     TelegramActionClientUnavailableError,
     TelegramActionMessageNotFoundError,
@@ -274,13 +272,14 @@ async def _dialogs_join(args, db, pool) -> None:
     if not _confirm_or_abort(args, f"Join/subscribe account {phone} to {args.target}"):
         return
 
-    joined_at = datetime.now(timezone.utc)
     try:
-        # One join funnel for every surface: the limit and the journal live in it (#2154).
+        # One join funnel for every surface: the limit, the journal and the watch live in
+        # it (#2154, #2187) — the window subscribes before the request leaves (#2188).
         result = await TelegramActionService(pool, db=db).join_dialog(
             phone=phone,
             target=args.target,
             force=getattr(args, "force", False),
+            watch_sec=getattr(args, "watch", DEFAULT_WATCH_SEC),
         )
     except JoinLimitExceededError as exc:
         cli_error(f"{error_text(exc)}\nNothing was sent to Telegram. Pass --force to join anyway.")
@@ -290,53 +289,32 @@ async def _dialogs_join(args, db, pool) -> None:
         cli_error(f"Error joining channel/group: {error_text(exc)}")
 
     mode = "invite" if result.via_invite else "public"
+    # The line below is true to Telegram whatever its record came to. What could not
+    # be kept goes to stderr and fails the command (#2173): exit 0 and the bare line
+    # read as a clean join while `join-status` stayed empty. A join that is not on
+    # record has nothing that follows it. One that is carries the watch's verdict —
+    # the command's last line — and the notes follow it on stderr.
+    notes = list(result.notes())
     if result.status == "requested":
         print(
             f"Join request sent to {result.target} as {result.phone} ({mode}) — it waits for an admin's "
             "approval; the collection daemon follows the request."
         )
-    else:
-        print(f"Joined/subscribed to {result.target} as {result.phone} ({mode}).")
-    # The line above is true to Telegram whatever its record came to. What could not
-    # be kept goes to stderr and fails the command (#2173): exit 0 and the bare line
-    # read as a clean join while `join-status` stayed empty. A join that is not on
-    # record has nothing that follows it. One that is runs the post-join check first —
-    # its window comes once — and the note follows the verdict.
-    notes = result.notes()
-    if result.status == "joined" and result.journal_error is None:
-        await _watch_joined(args, db, pool, result, joined_at, notes)
-    elif notes:
+        if notes:
+            cli_error("\n".join(notes))
+        return
+    print(f"Joined/subscribed to {result.target} as {result.phone} ({mode}).")
+    if result.watch is not None:
+        print(result.watch.line)
+        notes.extend(f"Join check: {problem}" for problem in result.watch.problems)
+    elif result.watch_error is not None:
+        # A daemon too old for the op answers this; it serves after one restart.
+        hint = " Restart it once: `tg-agent restart`." if "unknown relay operation" in result.watch_error else ""
+        notes.append(f"Joined, but the watch window failed: {result.watch_error}.{hint}")
+    elif getattr(args, "watch", DEFAULT_WATCH_SEC) > 0 and result.chat_id is None:
+        print("Watch skipped: the join's answer named no chat.")
+    if notes:
         cli_error("\n".join(notes))
-
-
-async def _watch_joined(
-    args, db, pool, result: JoinDialogResult, joined_at: datetime, notes: Sequence[str] = ()
-) -> None:
-    """The check after a join (#2154): ``--watch`` seconds of the chat's messages, then the
-    account's standing there. The verdict is the command's last line; a join that held is
-    still a join when the check could not complete — the exit code says it did not. The
-    notes of the join's own record (#2173) follow the verdict on stderr."""
-    problems = list(notes)
-    watch = getattr(args, "watch", DEFAULT_WATCH_SEC)
-    if watch > 0:
-        if result.chat_id is None:
-            print("Watch skipped: the join's answer named no chat.")
-        else:
-            try:
-                verdict = await watch_join(
-                    pool, db.repos.join_log, phone=result.phone, chat_id=result.chat_id,
-                    joined=joined_at, watch_sec=watch,
-                )
-            except Exception as exc:
-                reason = error_text(exc)
-                # A daemon too old for the op answers this; it serves after one restart.
-                hint = " Restart it once: `tg-agent restart`." if "unknown relay operation" in reason else ""
-                problems.append(f"Joined, but the watch window failed: {reason}.{hint}")
-            else:
-                print(verdict.line)
-                problems.extend(f"Join check: {problem}" for problem in verdict.problems)
-    if problems:
-        cli_error("\n".join(problems))
 
 
 async def _dialogs_topics(args, db, pool) -> None:
