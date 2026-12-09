@@ -586,6 +586,36 @@ async def test_the_journal_keeps_a_join_whose_cache_clear_was_cancelled(db):
     assert await _events(db) == ["joined"]
 
 
+@pytest.mark.anyio
+async def test_a_recorded_join_leaves_the_second_slot_free_while_its_cache_is_cleared(db):
+    """(#2219) One confirmed join is one slot throughout finalization: once its row
+    stands in the journal the reservation is gone, so while the join's dialog cache
+    clear is still in flight the account's second join reaches Telegram."""
+    cache_clearing = asyncio.Event()
+    pool = _pool(_Transport(), db)
+
+    async def _hold_the_clear(phone):
+        await cache_clearing.wait()
+
+    pool.invalidate_dialogs_cache = _hold_the_clear
+    service = TelegramActionService(pool, db)
+    first = asyncio.create_task(service.join_dialog(phone=PHONE, target="@first"))
+    # The journal row is the milestone the #2198 reservation ends at; the clear holds after it.
+    while await _events(db) != ["joined"] and not first.done():
+        await asyncio.sleep(0)
+    assert await _events(db) == ["joined"], "the first join must hold at its cache clear"
+
+    result = await TelegramActionService(_pool(_Transport()), db).join_dialog(
+        phone=PHONE, target="@second"
+    )
+    cache_clearing.set()
+    await first
+
+    assert result.status == "joined"
+    rows = await db.execute_fetchall("SELECT event FROM join_log WHERE phone = ?", (PHONE,))
+    assert [row["event"] for row in rows] == ["joined", "joined"]
+
+
 # --------------------------------------------------------------------------- #
 # dialogs join over the production app
 #
