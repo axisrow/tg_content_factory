@@ -725,8 +725,11 @@ class ChannelAnalyzer:
                     # по ним отчёт только что сказал своё.
                     old -= RECOMPUTED_FLAGS
                 merged = ",".join(sorted(old | fresh_flags.get(row["channel_id"], set()))) or None
+                # Человеческое решение (#1307) эскроу не снимает (#2233):
+                # keep-тег не отменяет более позднюю ручную блокировку канала.
                 await conn.execute(
-                    "UPDATE channels SET is_filtered = 0, filter_flags = ? WHERE id = ?",
+                    "UPDATE channels SET is_filtered = 0, filter_flags = ? "
+                    "WHERE id = ? AND NOT (is_filtered = 1 AND filtered_origin = 'human')",
                     (merged, row["pk"]),
                 )
         return count
