@@ -5,6 +5,8 @@ import ast
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import pytest
+
 from tg_agent.agent.tools import build_agent_tool_registry
 from tg_agent.services.telegram_action_inventory import TELEGRAM_ACTION_INVENTORY
 
@@ -118,6 +120,11 @@ def _is_telegram_action_service_receiver(node: ast.AST) -> bool:
     return False
 
 
+# mutmut_skip: repo-contract AST scans over every project source; in the
+# mutation sandbox the trampoline-inflated tree blows the parse past the
+# 120 s pytest-timeout on healthy code paths (the documented scan class
+# in [tool.mutmut]).
+@pytest.mark.mutmut_skip
 def test_raw_telethon_function_imports_stay_in_backend_allowlist():
     offenders: list[str] = []
     for path in _iter_sources():
@@ -135,6 +142,7 @@ def test_raw_telethon_function_imports_stay_in_backend_allowlist():
     assert offenders == []
 
 
+@pytest.mark.mutmut_skip
 def test_raw_telethon_request_constructors_stay_in_backend_allowlist():
     offenders: list[str] = []
     for path in _iter_sources():
@@ -150,6 +158,7 @@ def test_raw_telethon_request_constructors_stay_in_backend_allowlist():
     assert offenders == []
 
 
+@pytest.mark.mutmut_skip
 def test_entrypoints_delegate_telegram_actions_to_service_contract():
     offenders: list[str] = []
     for path in _iter_sources():
