@@ -212,8 +212,8 @@ def commit_files(
     the files an earlier set left at the top level; those this set does not
     contain go out with it (#2019): set aside before it lands, journaled
     without a source, removed while every backup is still there — a removal
-    the disk refuses puts the set back too, and the earlier set stands as it
-    was (#2220).
+    the disk refuses puts the set back too (#2220). The earlier set then
+    stands as it was, except for a stale file removed before a refused one.
 
     A publisher can die between those renames. Before the first one the set
     is written down in a journal of *directory*, and the next publisher into
