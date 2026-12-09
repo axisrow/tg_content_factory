@@ -23,6 +23,7 @@ from tg_agent.cli import runtime
 from tg_agent.cli.commands.common import (
     apply_startup,
     cli_error,
+    enqueue_scheduler_reconcile,
     run_async,
 )
 from tg_agent.database import Database
@@ -41,11 +42,7 @@ async def _enqueue_reconcile(db: Database, command: str) -> None:
     ``scheduler.reconcile`` after every mutation (audit #835/5 added the same
     for queue-pause/resume).
     """
-    await TelegramCommandService(db).enqueue(
-        "scheduler.reconcile",
-        payload={},
-        requested_by=f"cli:scheduler.{command}",
-    )
+    await enqueue_scheduler_reconcile(db, f"cli:scheduler.{command}")
 
 
 async def start_impl(config_path: str) -> None:

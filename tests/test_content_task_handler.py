@@ -131,6 +131,47 @@ async def test_auto_publish_success_marks_task_completed():
     assert _last_status(ctx.tasks) == CollectionTaskStatus.COMPLETED
 
 
+async def test_inactive_pipeline_completes_without_generation():
+    """A CONTENT_GENERATE task for a pipeline toggled off after enqueue does no work (#2229).
+
+    The stale scheduler job can enqueue one task in the window between the CLI
+    toggle and the worker's reconcile. The handler re-reads the pipeline and must
+    skip an inactive one instead of generating and publishing the draft.
+    """
+    ctx = _context()
+    handler = ContentTaskHandler(ctx)
+    task = CollectionTask(
+        id=1,
+        task_type=CollectionTaskType.CONTENT_GENERATE,
+        status=CollectionTaskStatus.RUNNING,
+        payload=ContentGenerateTaskPayload(pipeline_id=1),
+    )
+
+    pipeline = _make_pipeline(PipelinePublishMode.AUTO)
+    pipeline.is_active = False
+    gen = MagicMock()
+    gen.generate = AsyncMock(return_value=_make_run())
+
+    with (
+        patch("tg_agent.services.pipeline_service.PipelineService") as pipe_cls,
+        patch("tg_agent.services.publish_service.PublishService") as pub_cls,
+        patch(
+            "tg_agent.services.task_handlers.content.build_content_generation_service",
+            AsyncMock(return_value=gen),
+        ),
+    ):
+        pipe_cls.return_value.get = AsyncMock(return_value=pipeline)
+        pub_cls.return_value.publish_run = AsyncMock()
+
+        await handler.handle_content_generate(task)
+
+    assert _last_status(ctx.tasks) == CollectionTaskStatus.COMPLETED
+    note = ctx.tasks.update_collection_task.await_args.kwargs["note"]
+    assert "inactive" in note
+    gen.generate.assert_not_awaited()
+    pub_cls.return_value.publish_run.assert_not_awaited()
+
+
 # ----------------------------------------------------------------------------
 # 838#5 — CONTENT_PUBLISH must not count partial delivery as success
 # ----------------------------------------------------------------------------

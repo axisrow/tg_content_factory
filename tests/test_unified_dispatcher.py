@@ -1262,6 +1262,9 @@ async def test_handle_content_generate_with_auto_publish(dispatcher, mock_tasks_
     mock_pipeline.llm_model = "gpt-4"
     mock_pipeline.publish_mode = PipelinePublishMode.AUTO
     mock_pipeline.pipeline_json = None
+    # pydantic fields are not readable off a spec mock — set the active flag
+    # the handler vetoes on explicitly (#2229).
+    mock_pipeline.is_active = True
 
     mock_pipeline_bundle = MagicMock()
     mock_pipeline_bundle.get_by_id = AsyncMock(return_value=mock_pipeline)
@@ -1320,6 +1323,7 @@ async def test_handle_content_generate_without_auto_publish(
     mock_pipeline.llm_model = "gpt-4"
     mock_pipeline.publish_mode = PipelinePublishMode.MODERATED
     mock_pipeline.pipeline_json = None
+    mock_pipeline.is_active = True
 
     mock_pipeline_bundle = MagicMock()
     mock_pipeline_bundle.get_by_id = AsyncMock(return_value=mock_pipeline)

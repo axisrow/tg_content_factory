@@ -24,6 +24,7 @@ from tg_agent.cli.commands.common import (
     _NEG_ID_POSITIONAL,
     apply_startup,
     cli_error,
+    enqueue_scheduler_reconcile,
     run_async,
 )
 from tg_agent.database.bundles import SearchQueryBundle
@@ -152,6 +153,9 @@ async def add_impl(
         except ValueError as e:
             # e.g. invalid regex pattern (#1607)
             cli_error(f"Error: {error_text(e)}")
+        # The sq_<id> job must follow the row: a query saved while the worker
+        # runs gets its periodic job only via reconcile (#2229).
+        await enqueue_scheduler_reconcile(db, "cli:search_query.add")
         print(f"Added search query id={sq_id}: {query}")
         warning = await _chat_filter_warning(svc, chats)
         if warning:
@@ -214,6 +218,9 @@ async def edit_impl(
         except ValueError as e:
             # e.g. invalid regex pattern (#1607)
             cli_error(f"Error: {error_text(e)}")
+        # interval/is_active feed the registered sq_<id> job — the live
+        # scheduler re-reads them only on reconcile (#2229).
+        await enqueue_scheduler_reconcile(db, "cli:search_query.edit")
         print(f"Updated search query id={query_id}")
         warning = await _chat_filter_warning(
             svc,
@@ -232,6 +239,7 @@ async def delete_impl(config_path: str, *, query_id: int) -> None:
         svc = SearchQueryService(SearchQueryBundle.from_database(db))
         if not await svc.delete(query_id):
             cli_error(f"Search query id={query_id} not found")
+        await enqueue_scheduler_reconcile(db, "cli:search_query.delete")
         print(f"Deleted search query id={query_id}")
     finally:
         await db.close()
@@ -248,6 +256,7 @@ async def toggle_impl(config_path: str, *, query_id: int) -> None:
             print(f"Search query id={query_id} not found", file=sys.stderr)
             sys.exit(1)
         await svc.toggle(query_id)
+        await enqueue_scheduler_reconcile(db, "cli:search_query.toggle")
         print(f"Toggled search query id={query_id}")
     finally:
         await db.close()

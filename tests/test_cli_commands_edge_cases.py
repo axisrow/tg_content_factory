@@ -1560,6 +1560,7 @@ class TestSearchQueryAdd:
         bundle = MagicMock()
 
         with patch("tg_agent.cli.commands.search_query.runtime.init_db", side_effect=_make_coro((None, db))), \
+             patch("tg_agent.cli.commands.search_query.enqueue_scheduler_reconcile", new=AsyncMock()), \
              patch("tg_agent.cli.commands.search_query.SearchQueryService", return_value=svc_instance), \
              patch("tg_agent.cli.commands.search_query.SearchQueryBundle") as mock_bundle_cls:
             mock_bundle_cls.from_database.return_value = bundle
@@ -1626,6 +1627,7 @@ class TestSearchQueryAdd:
         bundle = MagicMock()
 
         with patch("tg_agent.cli.commands.search_query.runtime.init_db", side_effect=_make_coro((None, db))), \
+             patch("tg_agent.cli.commands.search_query.enqueue_scheduler_reconcile", new=AsyncMock()), \
              patch("tg_agent.cli.commands.search_query.SearchQueryService", return_value=svc_instance), \
              patch("tg_agent.cli.commands.search_query.SearchQueryBundle") as mock_bundle_cls:
             mock_bundle_cls.from_database.return_value = bundle
@@ -1658,6 +1660,7 @@ class TestSearchQueryDelete:
         bundle = MagicMock()
 
         with patch("tg_agent.cli.commands.search_query.runtime.init_db", side_effect=_make_coro((None, db))), \
+             patch("tg_agent.cli.commands.search_query.enqueue_scheduler_reconcile", new=AsyncMock()), \
              patch("tg_agent.cli.commands.search_query.SearchQueryService", return_value=svc_instance), \
              patch("tg_agent.cli.commands.search_query.SearchQueryBundle") as mock_bundle_cls:
             mock_bundle_cls.from_database.return_value = bundle
@@ -1681,6 +1684,7 @@ class TestSearchQueryToggle:
         bundle = MagicMock()
 
         with patch("tg_agent.cli.commands.search_query.runtime.init_db", side_effect=_make_coro((None, db))), \
+             patch("tg_agent.cli.commands.search_query.enqueue_scheduler_reconcile", new=AsyncMock()), \
              patch("tg_agent.cli.commands.search_query.SearchQueryService", return_value=svc_instance), \
              patch("tg_agent.cli.commands.search_query.SearchQueryBundle") as mock_bundle_cls:
             mock_bundle_cls.from_database.return_value = bundle
@@ -1819,6 +1823,7 @@ class TestSearchQueryEdit:
         bundle = MagicMock()
 
         with patch("tg_agent.cli.commands.search_query.runtime.init_db", side_effect=_make_coro((None, db))), \
+             patch("tg_agent.cli.commands.search_query.enqueue_scheduler_reconcile", new=AsyncMock()), \
              patch("tg_agent.cli.commands.search_query.SearchQueryService", return_value=svc_instance), \
              patch("tg_agent.cli.commands.search_query.SearchQueryBundle") as mock_bundle_cls:
             mock_bundle_cls.from_database.return_value = bundle
