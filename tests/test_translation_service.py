@@ -488,12 +488,17 @@ def test_parse_numbered_response_empty():
 
 
 def test_parse_numbered_response_out_of_range():
+    """An N: line outside the record range is content of the open record (#2234)."""
     response = "1: Hello\n5: Out of range"
     result = TranslationService._parse_numbered_response(response, 3)
-    assert 0 in result
-    assert result[0] == "Hello"
-    # 5 > expected_count(3) so it's ignored
-    assert 4 not in result
+    assert result == {0: "Hello\n5: Out of range"}
+
+
+def test_parse_numbered_response_time_line_does_not_close_record():
+    """A '12:00' line inside a translation must not truncate it (#2234 review)."""
+    response = "1: Agenda:\n12:00 opening\n2: X"
+    result = TranslationService._parse_numbered_response(response, 2)
+    assert result == {0: "Agenda:\n12:00 opening", 1: "X"}
 
 
 def test_parse_numbered_response_empty_lines_with_current_block():

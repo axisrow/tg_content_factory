@@ -199,11 +199,13 @@ class TranslationService:
 
         Accumulates multi-line translations: continuation lines (not starting
         with a record marker) are appended to the current translation block.
-        A record marker is ``N:`` with a colon only (#2234): the prompt numbers
-        the input with ``N:``, and a dot-prefixed numbered list inside a
-        translation is content, not a record start. A record number that
-        repeats an already-opened record is indistinguishable from list
-        content, so the whole answer is rejected (nothing parses).
+        A record marker is ``N:`` with a colon and a number the batch asked
+        for (#2234): the prompt numbers the input with ``N:``, so a
+        dot-prefixed numbered list inside a translation and a ``N:`` line
+        outside the record range (a "12:00" time) are content, not record
+        starts. A record number that repeats an already-opened record is
+        indistinguishable from list content, so the whole answer is rejected
+        (nothing parses).
         """
         result: dict[int, str] = {}
         opened: set[int] = set()
@@ -217,24 +219,16 @@ class TranslationService:
                     current_lines.append("")
                 continue
             match = re.match(r"^(\d+)\s*:\s*(.+)$", stripped)
-            if match:
-                num = int(match.group(1))
-                if 1 <= num <= expected_count:
-                    idx = num - 1
-                    if idx in opened:
-                        return {}
-                    # Save previous block
-                    if current_idx is not None:
-                        result[current_idx] = "\n".join(current_lines).strip()
-                    opened.add(idx)
-                    current_idx = idx
-                    current_lines = [match.group(2).strip()]
-                else:
-                    # Save previous block
-                    if current_idx is not None:
-                        result[current_idx] = "\n".join(current_lines).strip()
-                    current_idx = None
-                    current_lines = []
+            if match and 1 <= int(match.group(1)) <= expected_count:
+                idx = int(match.group(1)) - 1
+                if idx in opened:
+                    return {}
+                # Save previous block
+                if current_idx is not None:
+                    result[current_idx] = "\n".join(current_lines).strip()
+                opened.add(idx)
+                current_idx = idx
+                current_lines = [match.group(2).strip()]
             elif current_idx is not None:
                 current_lines.append(stripped)
 
