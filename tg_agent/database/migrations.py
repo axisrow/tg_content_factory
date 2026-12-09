@@ -728,24 +728,47 @@ async def _backfill_linked_channel_sender_kind(db: aiosqlite.Connection) -> None
     )
 
 
-async def _grandfather_notification_reservations(db: aiosqlite.Connection, column_preexisted: bool) -> None:
-    """Stamp legacy ledger rows as delivered on the upgrade that adds the stamp (#2209 2b).
+_NOTIFICATION_LEDGER_CONFIRM_STAMP_MARKER = "_migration_notification_ledger_confirm_stamp_v1"
 
-    Runs only in the startup that added ``confirmed_at``; a later startup never
-    stamps — an unconfirmed row there is a post-upgrade reservation whose release
-    belongs to the worker-start recovery alone.
+
+async def _grandfather_notification_reservations(db: aiosqlite.Connection) -> None:
+    """Stamp legacy ledger rows as delivered, once, under one transaction (#2209 2b).
+
+    Rows that predate the ``confirmed_at`` stamp were all written under
+    reserve-before-send with the release-on-failure rule, so a row that survived
+    is a delivered alert (except for hard-kill losses, long gone). Only later
+    startup recoveries release unconfirmed reservations — written after the
+    upgrade, never stamped here.
+
+    The stamp and its settings marker ride one BEGIN IMMEDIATE and the gate is
+    the marker, not the column's presence: the ALTER of an upgrade can commit on
+    its own (autocommit) and a crash before the stamp must not leave legacy
+    deliveries reading as unconfirmed reservations — the worker-start release
+    would redeliver the channel's whole 24 h window on the first pass. The same
+    discipline as the channels.username repair below.
     """
-    if column_preexisted:
-        return
-    if not await table_exists(db, "notified_messages"):
-        return
-    await db.execute(
-        "UPDATE notified_messages SET confirmed_at = notified_at WHERE confirmed_at IS NULL"
+    cur = await db.execute(
+        "SELECT value FROM settings WHERE key = ? LIMIT 1",
+        (_NOTIFICATION_LEDGER_CONFIRM_STAMP_MARKER,),
     )
-    # The later pipeline_action_log rebuild opens BEGIN IMMEDIATE: the stamp must
-    # not ride in an open implicit transaction (test connections are not in
-    # autocommit; a production connection commits this as a no-op).
-    await db.commit()
+    if await cur.fetchone():
+        return
+    await db.execute("BEGIN IMMEDIATE")
+    try:
+        await ensure_columns(
+            db, "notified_messages", {"confirmed_at": "confirmed_at TEXT"}
+        )
+        await db.execute(
+            "UPDATE notified_messages SET confirmed_at = notified_at WHERE confirmed_at IS NULL"
+        )
+        await db.execute(
+            "INSERT OR IGNORE INTO settings (key, value) VALUES (?, '1')",
+            (_NOTIFICATION_LEDGER_CONFIRM_STAMP_MARKER,),
+        )
+        await db.execute("COMMIT")
+    except Exception:
+        await db.execute("ROLLBACK")
+        raise
 
 
 async def _backfill_message_reactions_date(db: aiosqlite.Connection) -> None:
@@ -1213,7 +1236,6 @@ async def run_migrations(db: aiosqlite.Connection) -> bool:
         # The canonical schema below creates channels.username for a fresh DB.
         username_column_known = True
 
-    notified_columns_before_repair = await table_columns(db, "notified_messages")
     for table, columns in SCHEMA_REPAIR_COLUMNS.items():
         await ensure_columns(db, table, columns)
 
@@ -1233,15 +1255,9 @@ async def run_migrations(db: aiosqlite.Connection) -> bool:
     for table, columns in SCHEMA_REPAIR_COLUMNS.items():
         await ensure_columns(db, table, columns)
 
-    # One-off (#2209 2b): ledger rows that predate the confirmed-send stamp were
-    # all written under reserve-before-send with the release-on-failure rule, so
-    # a row that survived is a delivered alert (except for hard-kill losses, long
-    # gone). Stamp them delivered so the first restart after the upgrade does not
-    # redeliver old alerts; only later startup recoveries release unconfirmed
-    # reservations — written after the upgrade, never stamped here.
-    await _grandfather_notification_reservations(
-        db, "confirmed_at" in notified_columns_before_repair
-    )
+    # One-off (#2209 2b): stamped delivered under one transaction with its own
+    # settings marker — see _grandfather_notification_reservations.
+    await _grandfather_notification_reservations(db)
 
     # The target-scoped dedup key requires a table rebuild on legacy DBs —
     # ALTER cannot change UNIQUE constraints. Runs after ensure_columns (so
