@@ -4,7 +4,6 @@ import argparse
 import asyncio
 import csv
 import io
-import logging
 
 from tg_agent.cli import runtime
 from tg_agent.cli.commands.common import cli_error
@@ -174,6 +173,11 @@ async def search_impl(
     Batch mode: *query* as a list runs every keyword against the same shared
     filters and prints one JSON object ``{"queries": [envelope, ...]}``
     (JSON output only).
+
+    A request this body refuses before it searches — an unsupported date
+    window, no connected account, a missing query, a batch in another format
+    — is a failed command (#2240): the reason on stderr, exit 1, nothing on
+    stdout. A search that ran and found nothing is an answer: exit 0.
     """
     if mode == "tg":  # SearchMode.tg alias (#1753) — normalize before any dispatch
         mode = "telegram"
@@ -182,8 +186,7 @@ async def search_impl(
     if purge_cache:
         try:
             if isinstance(query, list) or not query:
-                logging.error("--purge-cache requires a single query (the Premium search text to purge).")
-                return
+                cli_error("--purge-cache requires a single query (the Premium search text to purge).")
             deleted = await db.repos.messages.delete_premium_search_results(query)
             print(f"Purged {deleted} cached message(s) from Premium search for '{query}'.")
         finally:
@@ -192,23 +195,20 @@ async def search_impl(
 
     # Date windows: DB modes filter in SQL; --mode telegram filters the live
     # output client-side (#1750 — the premium search RPC has no server-side
-    # date bounds). Other live modes have no window — fail loudly, not silently.
+    # date bounds). Other live modes have no window — refused here, before any
+    # pool is built.
     if (date_from or date_to) and mode not in DATE_BOUNDED_SEARCH_MODES:
-        logging.error(
-            "--date-from/--date-to are only supported with modes: %s (got '%s').",
-            ", ".join(sorted(DATE_BOUNDED_SEARCH_MODES)),
-            mode,
-        )
+        supported = ", ".join(sorted(DATE_BOUNDED_SEARCH_MODES))
         await db.close()
-        return
+        cli_error(f"--date-from/--date-to are only supported with modes: {supported} (got '{mode}').")
 
     pool = None
     if mode in TELEGRAM_SEARCH_MODES:
         _, pool = await runtime.init_pool(config, db)
         if not pool.clients:
-            logging.error(runtime.NO_ACCOUNTS_HINT)
+            await pool.disconnect_all()
             await db.close()
-            return
+            cli_error(runtime.NO_ACCOUNTS_HINT)
 
     try:
         if index_now:
@@ -221,8 +221,7 @@ async def search_impl(
         queries = [query] if isinstance(query, str) else list(query)
         queries = [q for q in queries if q]
         if not queries:
-            logging.error("Search query is required unless --index-now is used.")
-            return
+            cli_error("Search query is required unless --index-now is used.")
 
         engine = SearchEngine(db, pool, config=config)
 
@@ -256,8 +255,7 @@ async def search_impl(
         # Batch: one JSON object of per-query envelopes — the digest sweep needs
         # total/has_more/error per keyword without one CLI call per keyword.
         if output_format != "json":
-            logging.error("Batch search (multiple queries) requires --format json.")
-            return
+            cli_error("Batch search (multiple queries) requires --format json.")
         envelopes = [_search_envelope(await run_one(q)) for q in queries]
         print(safe_json_dumps({"queries": envelopes}, indent=2))
         failed = sum(1 for envelope in envelopes if envelope["error"])

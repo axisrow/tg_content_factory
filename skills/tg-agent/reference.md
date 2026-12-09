@@ -525,8 +525,11 @@ search-query list | get | add | edit | delete | toggle | run | stats
   `translate` included — and a delete or rename that changed nothing says so
   instead of printing success (#1933, #1951). So does a command with no
   connected account (`channel add|import|refresh-types|refresh-meta|refresh-card|
-  add-bulk|collect|probe`), a missing `photo-loader publish` batch or auto job,
-  and an unknown `scheduler job-toggle <job-id>` (#1965). In `channel`, a target
+  add-bulk|collect|probe`, and `search` in a live mode, #2240), a missing
+  `photo-loader publish` batch or auto job, and an unknown `scheduler
+  job-toggle <job-id>` (#1965). A `search` refused before it searches — a
+  date window on `my_chats`/`channel`, no query, a batch without
+  `--format json` — exits 1 the same way with nothing on stdout (#2240). In `channel`, a target
   that does not resolve, `reject` outside the approval queue, `stats` /
   `refresh-meta` / `refresh-card` without a target, an import or add-bulk that
   left requested ids undone (the table stays on stdout) and `collect --wait` on
@@ -674,8 +677,9 @@ search-query list | get | add | edit | delete | toggle | run | stats
   `tg` is an accepted alias for the `telegram` mode (#1753); consumers see `telegram`
   semantics either way.
   `--date-from`/`--date-to` constrain the window on the DB modes (`local`/`semantic`/
-  `hybrid`) and on `--mode telegram`; they are rejected with an error on `my_chats`/
-  `channel`; both take `YYYY-MM-DD` — a relaxed `YYYY-M-D` (`2026-10-5`) is normalized to
+  `hybrid`) and on `--mode telegram`; on `my_chats`/`channel` they are refused — exit 1
+  with the reason on stderr, nothing on stdout, no account connected (#2240); both take
+  `YYYY-MM-DD` — a relaxed `YYYY-M-D` (`2026-10-5`) is normalized to
   the canonical form, a full ISO datetime keeps exact precision and is
   normalized to UTC (an explicit offset like `2026-10-20T13:00:00+03:00` is
   converted to the same instant `2026-10-20T10:00:00+00:00`; naive datetimes
@@ -704,6 +708,13 @@ search-query list | get | add | edit | delete | toggle | run | stats
   "Found 0 results"; the JSON envelope still prints and carries `error` plus
   `flood_wait` (the wait in seconds, `null` otherwise). Batch exits non-zero
   when any envelope has an `error`.
+- **A refused search is not an empty answer either (#2240):** a request the command
+  refuses before it searches — a date window on `my_chats`/`channel`, a live mode with
+  no connected account, no query (except with `--index-now`), a batch without
+  `--format json`, `--purge-cache` without a single query — exits 1 with the reason on
+  stderr and prints nothing on stdout; no Telegram request is made. A search that ran
+  and found nothing is an answer: exit 0 and a JSON envelope with `total: 0`,
+  `messages: []`, `error: null`.
 - **A search of an account's own dialogs stays on that account (#2071):**
   `--mode my_chats` — and `--mode channel` without `--channel-id`, the same
   read — runs on the default account (the primary; the first connected one
