@@ -2248,6 +2248,61 @@ async def test_reaction_refresh_with_empty_list_clears_rows(db):
     assert row["cnt"] == 0
 
 
+@pytest.mark.anyio
+async def test_reaction_refresh_null_snapshot_clears_rows_single(db):
+    """Re-collecting a post whose reactions were all removed: the parser reports
+    the fresh full snapshot as reactions_json=None (#2232), and the refresh must
+    clear both the stored JSON and the normalized rows — the post leaves the
+    ranking instead of staying ranked by its stale count."""
+    await db.add_channel(Channel(channel_id=-100512, title="StaleNullSingle"))
+    base = dict(channel_id=-100512, message_id=1, text="msg", date=datetime(2025, 1, 1, tzinfo=timezone.utc))
+    await db.insert_message(Message(**base, reactions_json='[{"emoji": "👍", "count": 5}]'))
+    await db.insert_message(Message(**base, reactions_json=None))
+
+    assert await db.get_top_messages(limit=10) == []
+    cur = await db.execute(
+        "SELECT reactions_json FROM messages WHERE channel_id = ? AND message_id = ?",
+        (-100512, 1),
+    )
+    assert (await cur.fetchone())["reactions_json"] is None
+    cur = await db.execute(
+        "SELECT COUNT(*) AS cnt FROM message_reactions WHERE channel_id = ? AND message_id = ?",
+        (-100512, 1),
+    )
+    assert (await cur.fetchone())["cnt"] == 0
+
+
+@pytest.mark.anyio
+async def test_reaction_refresh_null_snapshot_clears_rows_batch(db):
+    """Batch refresh (full channel read, #2232): a message whose fresh snapshot
+    has no reactions drops its stale rows, while a neighbor recollected with a
+    real reaction list keeps refreshing as before."""
+    await db.add_channel(Channel(channel_id=-100513, title="StaleNullBatch"))
+    base = dict(channel_id=-100513, message_id=1, text="msg", date=datetime(2025, 1, 1, tzinfo=timezone.utc))
+    neighbor = dict(channel_id=-100513, message_id=2, text="nbr", date=datetime(2025, 1, 1, tzinfo=timezone.utc))
+    await db.insert_messages_batch(
+        [
+            Message(**base, reactions_json='[{"emoji": "👍", "count": 5}]'),
+            Message(**neighbor, reactions_json='[{"emoji": "🔥", "count": 2}]'),
+        ]
+    )
+    await db.insert_messages_batch(
+        [
+            Message(**base, reactions_json=None),
+            Message(**neighbor, reactions_json='[{"emoji": "🔥", "count": 4}]'),
+        ]
+    )
+
+    result = await db.get_top_messages(limit=10)
+    assert len(result) == 1
+    assert result[0]["total_reactions"] == 4
+    cur = await db.execute(
+        "SELECT COUNT(*) AS cnt FROM message_reactions WHERE channel_id = ? AND message_id = ?",
+        (-100513, 1),
+    )
+    assert (await cur.fetchone())["cnt"] == 0
+
+
 @pytest.mark.aiosqlite_serial
 @pytest.mark.anyio
 async def test_migration_creates_message_reactions_without_backfill(tmp_path):
