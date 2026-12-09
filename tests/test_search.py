@@ -1501,6 +1501,35 @@ async def test_search_posts_global_window_filter_and_pagination():
 
 
 @pytest.mark.anyio
+async def test_search_posts_global_short_page_with_next_rate_continues():
+    """A short page carrying next_rate is not the end of the feed (#2245).
+
+    The issue's shape: page 1 is short (1 post vs batch_limit=10), all of it
+    outside the date window, next_rate is set — the loop must request the
+    continuation where the matching posts live. limit is a maximum, so page
+    fullness never signals exhaustion; only an unset next_rate does.
+    """
+    from datetime import datetime
+    from datetime import timezone as tz
+
+    from tg_agent.search.telegram_search import TelegramSearch
+
+    def d(day, hour=0):
+        return datetime(2026, 11, day, hour, tzinfo=tz.utc)
+
+    session = _FakeSearchSession([
+        [_fake_post(7, d(5))],  # short page, fully out of the window
+        [_fake_post(73, d(10, 10)), _fake_post(72, d(10, 12))],
+    ])
+    search = TelegramSearch(None, None)
+    messages, _ = await search._search_posts_global(
+        session, "key", limit=10, min_date=d(10), max_date=d(11),
+    )
+    assert [m.message_id for m in messages] == [73, 72]
+    assert len(session.calls) == 2
+
+
+@pytest.mark.anyio
 async def test_search_posts_global_without_window_keeps_everything():
     from datetime import datetime
     from datetime import timezone as tz

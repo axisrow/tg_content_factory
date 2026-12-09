@@ -558,16 +558,19 @@ class TelegramSearch:
                 )
 
             next_rate = getattr(search_response, "next_rate", None)
-            if next_rate and len(search_response.messages) == batch_limit:
-                offset_rate = next_rate
-                last_msg = search_response.messages[-1]
-                offset_id = last_msg.id
-                if isinstance(last_msg.peer_id, PeerChannel):
-                    last_chat = chats_map.get(last_msg.peer_id.channel_id)
-                    if last_chat:
-                        offset_peer = get_input_peer(last_chat)
-                    else:
-                        break
+            # next_rate set = the server still has results; page fullness is
+            # not the exhaustion signal — limit is a maximum, so a short page
+            # with next_rate must be continued (#2245). Only an unset
+            # next_rate (or an unbuildable offset peer below) ends the loop.
+            if not next_rate:
+                break
+            offset_rate = next_rate
+            last_msg = search_response.messages[-1]
+            offset_id = last_msg.id
+            if isinstance(last_msg.peer_id, PeerChannel):
+                last_chat = chats_map.get(last_msg.peer_id.channel_id)
+                if last_chat:
+                    offset_peer = get_input_peer(last_chat)
                 else:
                     break
             else:
