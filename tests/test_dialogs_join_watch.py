@@ -891,6 +891,11 @@ def test_watch_zero_leaves_the_join_as_it_was(cli_env):
     assert [row["event"] for row in _journaled(cli_env)] == ["joined"]
 
 
+# mutmut_skip: the pin reads the coroutine's frame locals (cr_frame.f_locals);
+# in the mutation sandbox the trampoline copies change what that frame holds
+# (args arrives as a tuple), so the stats phase dies on a healthy code path —
+# the documented structural-scan class in [tool.mutmut].
+@pytest.mark.mutmut_skip
 def test_the_window_is_fifty_seconds_unless_asked_otherwise():
     """The default lives on the command (owner decision, #2154) — read off it, not waited out."""
     with patch.object(dialogs_cmd, "run_async") as run_async_mock:
