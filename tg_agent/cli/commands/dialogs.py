@@ -68,9 +68,11 @@ async def _resolve_phone(db, pool, args) -> str | None:
     there are no connected accounts or the requested account is not connected —
     a dialogs action that cannot run is a failure, not a silent no-op.
     """
-    if not pool.clients:
-        cli_error("No connected accounts.")
     explicit = getattr(args, "phone", None)
+    if not pool.clients:
+        # Under the #2237 phone filter an empty pool means THIS account did not
+        # connect — name it, not the project.
+        cli_error(f"Account {explicit} not connected." if explicit else "No connected accounts.")
     if explicit:
         if explicit not in pool.clients:
             cli_error(f"Account {explicit} not connected.")
@@ -1609,8 +1611,13 @@ async def _dispatch(
         return
 
     # With a live daemon the pool runs on the daemon's connections (#1868).
+    # An explicit --phone initializes only that account (#2237): an unrelated
+    # account's stuck startup must not gate the action, and the pinned
+    # account's connect refusal is the failure reason — init_pool re-raises it
+    # when the filtered pool comes back empty (#2138).
     try:
-        _, pool = await runtime_mod.init_pool(config, db)
+        pinned = getattr(args, "phone", None)
+        _, pool = await runtime_mod.init_pool(config, db, phones=[pinned] if pinned else None)
     except BaseException:
         await db.close()
         raise

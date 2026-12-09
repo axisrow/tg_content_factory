@@ -47,6 +47,59 @@ def _run(args, pool, cli_db):
         run_with_dependencies(args)
 
 
+def _run_capturing(args, pool, cli_db, captured):
+    """Run one dialogs action with an init_pool that records its kwargs (#2237)."""
+    config = AppConfig()
+
+    async def fake_init_db(_):
+        return config, cli_db
+
+    async def fake_init_pool(_, __, **kwargs):
+        captured.update(kwargs)
+        from tg_shared.auth import TelegramAuth
+        return TelegramAuth(0, ""), pool
+
+    with patch("tg_agent.cli.commands.dialogs.runtime.init_db", side_effect=fake_init_db), \
+         patch("tg_agent.cli.commands.dialogs.runtime.init_pool", side_effect=fake_init_pool):
+        run_with_dependencies(args)
+
+
+def test_cli_dialogs_pinned_phone_initializes_only_that_account(cli_db):
+    """#2237: a dialogs action with an explicit --phone initializes only that
+    account — an unrelated account's stuck startup must not gate it, and the
+    pinned account's connect refusal is the failure reason (init_pool #2138)."""
+    pool = _mock_pool()
+    pool.resolve_any_entity = AsyncMock(return_value={
+        "channel_id": 456, "title": "Resolved", "username": None, "channel_type": "channel",
+    })
+    captured: dict = {}
+
+    _run_capturing(
+        _ns(dialogs_action="resolve", identifier="-100456", phone="+1234567890"),
+        pool, cli_db, captured,
+    )
+
+    assert captured.get("phones") == ["+1234567890"]
+    assert pool.resolve_any_entity.await_count == 1
+
+
+def test_cli_dialogs_without_phone_initializes_all(cli_db):
+    """#2237 control: no --phone keeps the whole-pool initialization."""
+    pool = _mock_pool()
+    pool.resolve_any_entity = AsyncMock(return_value={
+        "channel_id": 456, "title": "Resolved", "username": None, "channel_type": "channel",
+    })
+    captured: dict = {}
+
+    _run_capturing(
+        _ns(dialogs_action="resolve", identifier="-100456", phone=None),
+        pool, cli_db, captured,
+    )
+
+    assert captured.get("phones") is None
+    assert pool.resolve_any_entity.await_count == 1
+
+
 def test_cli_dialogs_list(cli_db, capsys):
     """Test `dialogs list` command prints dialog table."""
     import asyncio

@@ -97,8 +97,8 @@ def _live_pool(**kw):
     return pool
 
 
-def _run_live_impl(pool, *, identifier="@dlg", phone=PHONE):
-    async def fake_init_pool(_, __):
+def _run_live_impl(pool, *, identifier="@dlg", phone: str | None = PHONE):
+    async def fake_init_pool(_, __, **_kwargs):
         return MagicMock(), pool
 
     from tg_agent.cli.commands.messages import messages_read_impl
@@ -129,8 +129,17 @@ class TestMessagesLiveExitCodes:
     def test_no_connected_accounts(self, cli_env, capsys):
         pool = _live_pool(clients={})
         with pytest.raises(typer.Exit) as excinfo:
-            _run_live_impl(pool)
+            _run_live_impl(pool, phone=None)
         _assert_exit(excinfo, capsys, "No connected accounts.")
+
+    def test_pinned_phone_empty_pool_names_the_account(self, cli_env, capsys):
+        """#2237: an explicit --phone on the (filtered) pool that came back
+        empty names the account — "No connected accounts." would read as the
+        project having none."""
+        pool = _live_pool(clients={})
+        with pytest.raises(typer.Exit) as excinfo:
+            _run_live_impl(pool)
+        _assert_exit(excinfo, capsys, f"Account {PHONE} not connected")
 
     def test_phone_not_connected(self, cli_env, capsys):
         pool = _live_pool(clients={PHONE: object()})
@@ -220,6 +229,9 @@ class TestDialogsExitCodes:
         [
             ({}, None, "No connected accounts."),
             ({PHONE: object()}, "+19999999999", "Account +19999999999 not connected"),
+            # #2237: under the phone filter an empty pool means THIS account
+            # did not connect — name it, not the project.
+            ({}, "+19999999999", "Account +19999999999 not connected"),
         ],
     )
     def test_resolve_phone_choke_point(self, clients, phone, fragment, capsys):
@@ -288,6 +300,27 @@ class TestDialogsExitCodes:
             assert err.startswith("Resolve refused (family default): ")
         else:
             assert err.startswith("Resolve refused: ")
+
+    @pytest.mark.parametrize(
+        ("failure", "fragment"),
+        [
+            (ConnectionError("offline GetDialogs request timed out"), "offline GetDialogs request timed out"),
+            (asyncio.TimeoutError(), "TimeoutError"),
+        ],
+        ids=["connection-error", "timeout"],
+    )
+    def test_resolve_entity_transport_failure_is_not_a_miss(self, failure, fragment, capsys):
+        """#2236: a warm-up that could not finish is a failed lookup, never
+        "not found" — the connection/timeout is the command's diagnostic."""
+        from tg_agent.cli.commands.dialogs import _dialogs_resolve
+
+        pool = _dlg_pool(resolve_any=failure)
+        with pytest.raises(typer.Exit) as excinfo:
+            asyncio.run(_dialogs_resolve(_dlg_args(identifier="-100456"), MagicMock(), pool))
+        assert excinfo.value.exit_code == 1
+        err = capsys.readouterr().err
+        assert fragment in err
+        assert "not found" not in err
 
     @pytest.mark.parametrize(
         ("exc", "fragment"),

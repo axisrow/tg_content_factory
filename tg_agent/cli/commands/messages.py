@@ -298,10 +298,14 @@ async def messages_read_impl(
                 raise typer.Exit(1)
 
         if live:
-            # Live mode: read from Telegram
-            _, pool = await runtime.init_pool(config, db)
+            # Live mode: read from Telegram. An explicit --phone initializes only
+            # that account (#2237): an unrelated account's stuck startup must not
+            # gate the read, and this account's connect refusal is the command's
+            # failure reason — init_pool re-raises it when the filtered pool
+            # comes back empty (#2138).
+            _, pool = await runtime.init_pool(config, db, phones=[phone] if phone else None)
             if not pool.clients:
-                cli_error("No connected accounts.")
+                cli_error(f"Account {phone} not connected." if phone else "No connected accounts.")
             if not phone:
                 phone = await resolve_default_phone(db, connected=set(pool.clients))
             if phone is None:

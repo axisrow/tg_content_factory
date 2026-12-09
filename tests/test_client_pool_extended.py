@@ -561,6 +561,55 @@ async def test_resolve_any_entity_warms_cache_on_cold_lookup(mock_db, mock_auth)
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    "warm_failure",
+    [
+        ConnectionError("offline GetDialogs request timed out"),
+        asyncio.TimeoutError(),
+    ],
+    ids=["connection-error", "timeout"],
+)
+async def test_resolve_any_entity_warm_failure_is_not_a_miss(mock_db, mock_auth, warm_failure):
+    """#2236: a warm-up that could not finish is not a definitive miss — the
+    transport failure leaves as itself, so the CLI surfaces it; a retry after
+    recovery resolves the same id."""
+    session = MagicMock()
+    session.resolve_entity = AsyncMock(side_effect=ValueError("no entity"))
+    session.warm_dialog_cache = AsyncMock(side_effect=warm_failure)
+
+    pool = ClientPool(mock_auth, mock_db)
+    pool.get_client_by_phone = AsyncMock(return_value=(session, "+7001"))
+    pool.release_client = AsyncMock()
+
+    with patch(
+        "tg_agent.telegram.pool_dialogs.adapt_transport_session",
+        side_effect=lambda candidate, **_kwargs: candidate,
+    ):
+        with pytest.raises(type(warm_failure)):
+            await pool.resolve_any_entity("-100456", phone="+7001")
+
+
+@pytest.mark.anyio
+async def test_resolve_any_entity_completed_warm_miss_stays_none(mock_db, mock_auth):
+    """#2236 control: a warm that completed and still finds nothing is the
+    definitive miss — `None`, and the CLI keeps its not-found message."""
+    session = MagicMock()
+    session.resolve_entity = AsyncMock(side_effect=ValueError("Cannot find any entity"))
+    session.warm_dialog_cache = AsyncMock(return_value=None)
+
+    pool = ClientPool(mock_auth, mock_db)
+    pool.get_client_by_phone = AsyncMock(return_value=(session, "+7001"))
+    pool.release_client = AsyncMock()
+    pool.mark_dialogs_fetched = MagicMock()
+
+    with patch(
+        "tg_agent.telegram.pool_dialogs.adapt_transport_session",
+        side_effect=lambda candidate, **_kwargs: candidate,
+    ):
+        assert await pool.resolve_any_entity("-100999", phone="+7001") is None
+
+
+@pytest.mark.anyio
 async def test_resolve_any_entity_no_warm_on_direct_hit(mock_db, mock_auth):
     """When the entity resolves immediately, the cache is not warmed (regression)."""
     entity = _make_group_entity(888, "already-cached")
