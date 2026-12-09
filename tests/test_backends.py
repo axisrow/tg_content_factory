@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from telethon import TelegramClient
 from telethon.crypto import AuthKey
-from telethon.errors import FloodWaitError, TypeNotFoundError
+from telethon.errors import FloodWaitError, TypeNotFoundError, UnauthorizedError
 from telethon.sessions import StringSession
 from telethon_cli import runtime as telethon_cli_runtime
 from telethon_floodgate import HandledFloodWaitError, TelegramRateLimitGate
@@ -737,8 +737,7 @@ async def test_telethon_cli_backend_applies_proxy_before_connect(monkeypatch, tm
 
 @pytest.mark.anyio
 async def test_telethon_cli_backend_disconnects_partial_client_on_acquire_error(monkeypatch, tmp_path):
-    fake_client = FakeCliTelethonClient()
-    fake_client.is_user_authorized = AsyncMock(side_effect=sqlite3.OperationalError("database is locked"))
+    fake_client = FakeCliTelethonClient(probe_result=sqlite3.OperationalError("database is locked"))
     monkeypatch.setattr(
         "tg_agent.telegram.backends.telethon_cli_runtime.create_client",
         lambda namespace: fake_client,
@@ -751,6 +750,57 @@ async def test_telethon_cli_backend_disconnects_partial_client_on_acquire_error(
             Account(phone="+70001112233", session_string="session-xyz")
         )
 
+    fake_client.disconnect.assert_awaited_once()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("probe_result", "expected"),
+    [
+        (
+            FloodWaitError(request=None, capture=120),
+            None,
+        ),
+        (
+            UnauthorizedError(request=None, message="AUTH_KEY_UNREGISTERED"),
+            "Session is no longer valid for +70001112233",
+        ),
+    ],
+    ids=["floodwait_is_a_refusal", "unauthorized_keeps_the_verdict"],
+)
+async def test_telethon_cli_backend_probe_verdicts_are_separate(
+    monkeypatch, tmp_path, probe_result, expected
+):
+    """#2238 on the telethon-cli path: a probe FloodWait is a wait with a
+    deadline (the shared refusal root the pool defers on), never the
+    invalid-session verdict — that stays reserved for revoked authorization."""
+    from telethon_floodgate import TelegramRateLimitedError
+
+    from tg_agent.telegram.backends import BackendAcquireError
+
+    fake_client = FakeCliTelethonClient(probe_result=probe_result)
+    monkeypatch.setattr(
+        "tg_agent.telegram.backends.telethon_cli_runtime.create_client",
+        lambda namespace: fake_client,
+    )
+
+    backend = TelethonCliBackend(TelegramAuth(1, "hash"), _FakeMaterializer(tmp_path))
+
+    if expected is None:
+        with pytest.raises(TelegramRateLimitedError) as excinfo:
+            await backend.acquire_client(
+                Account(phone="+70001112233", session_string="session-xyz")
+            )
+        assert excinfo.value.phone == "+70001112233"
+        assert excinfo.value.category == "auth"
+        assert excinfo.value.retry_after_sec == 120.0
+        assert excinfo.value.__cause__ is probe_result
+        assert not isinstance(excinfo.value, BackendAcquireError)
+    else:
+        with pytest.raises(BackendAcquireError, match="Session is no longer valid"):
+            await backend.acquire_client(
+                Account(phone="+70001112233", session_string="session-xyz")
+            )
     fake_client.disconnect.assert_awaited_once()
 
 
@@ -1101,8 +1151,12 @@ async def _acquire_real_client(monkeypatch, tmp_path, *, base_logger=None):
         return _REAL_CREATE_CLIENT(namespace)
 
     monkeypatch.setattr(telethon_cli_runtime, "create_client", _create_client)
-    monkeypatch.setattr(backends_module, "connect_with_auth_key_retry", AsyncMock())
-    monkeypatch.setattr(TelegramClient, "is_user_authorized", AsyncMock(return_value=True))
+    # The connect+authorize funnel stubbed as a whole (#2238): the strict probe
+    # replaces the Telethon is_user_authorized swallow, and the real stack must
+    # not touch the network.
+    monkeypatch.setattr(
+        TelegramAuth, "connect_and_authorize_saved_session", AsyncMock(return_value=True)
+    )
     backend = TelethonCliBackend(
         TelegramAuth(12345, "test_hash"),
         SessionMaterializer(tmp_path / "sessions"),
@@ -1181,6 +1235,10 @@ class _PrivateWriteSpy:
         if name.startswith("_"):
             self.private_writes.append(name)
         object.__setattr__(self, name, value)
+
+    async def __call__(self, request):
+        """The strict saved-session probe calls the client with its RPC (#2238)."""
+        return None
 
 
 @pytest.mark.anyio

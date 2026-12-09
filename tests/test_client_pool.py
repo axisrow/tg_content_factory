@@ -57,6 +57,9 @@ async def test_pool_initialize_with_mixed_degraded_and_good_connects_good(teleth
     db.get_accounts = AsyncMock(side_effect=AccountSessionDecryptError(phone="+bad", status="key_mismatch"))
     db.update_account_premium = AsyncMock()
     auth = MagicMock(api_id=12345, api_hash="hash")
+    # The strict connect funnel (#2238): the mock auth answers it authorized,
+    # like the fake client's is_user_authorized=True did before the funnel.
+    auth.connect_and_authorize_saved_session = AsyncMock(return_value=True)
     telethon_cli_spy.bind("+70000000001", FakeCliTelethonClient())
 
     pool = ClientPool(auth, db)

@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from telethon import TelegramClient, errors, types
 from telethon.tl.functions.messages import SendMultiMediaRequest
+from telethon.tl.functions.updates import GetStateRequest
 from telethon_floodgate import FloodWaitInfo, HandledFloodWaitError, TelegramRateLimitedError
 
 from tests.helpers import FakeCliTelethonClient
@@ -423,6 +424,10 @@ class _PhotoClient(_TelethonBase, FakeCliTelethonClient):
         return None, types.InputPhoto(id=1, access_hash=1, file_reference=b""), True
 
     async def __call__(self, request: Any) -> Any:
+        if isinstance(request, GetStateRequest):
+            # The connect-time saved-session probe (#2238) is the fake's to
+            # answer, not a photo request for the wire to count.
+            return await FakeCliTelethonClient.__call__(self, request)
         return await self.wire(request)
 
 

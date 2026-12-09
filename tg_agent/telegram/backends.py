@@ -61,7 +61,7 @@ from tg_agent.telegram.rpc_guard import (
 )
 from tg_agent.telegram.schema_drift import translate_schema_drift
 from tg_agent.telegram.session_lock import acquire_session_lock
-from tg_shared.auth import TelegramAuth, connect_with_auth_key_retry
+from tg_shared.auth import TelegramAuth
 from tg_shared.session_materializer import SessionMaterializer
 
 logger = logging.getLogger(__name__)
@@ -1998,8 +1998,15 @@ class TelethonCliBackend(TelegramBackend):
                 bind_telethon_base_logger(
                     client, self.client_logger_provider(account.phone)
                 )
-            await connect_with_auth_key_retry(client, phone=account.phone)
-            if not await client.is_user_authorized():
+            # The strict saved-session funnel (#2238): Telethon's own
+            # is_user_authorized swallows a probe FloodWait into a cached
+            # False, which ended a throttled connect as "Session is no longer
+            # valid". The funnel raises no verdict for a wait — the FloodWait
+            # propagates and the handler below translates it. No private
+            # client writes beyond the logger rebind above (the #1681 pin).
+            if not await self._auth.connect_and_authorize_saved_session(
+                client, phone=account.phone
+            ):
                 await _disconnect_client_safely(client, phone=account.phone)
                 client = None
                 raise BackendAcquireError(f"Session is no longer valid for {account.phone}")
@@ -2012,6 +2019,14 @@ class TelethonCliBackend(TelegramBackend):
             if client is not None:
                 await _disconnect_client_safely(client, phone=account.phone)
             raise BackendAcquireError(str(exc)) from exc
+        except FloodWaitError as exc:
+            # The saved-session probe's FloodWait propagates from the strict
+            # funnel (#2238) — a wait with a deadline, not a broken session.
+            # Same translation as the native backend so the pool defers with
+            # the retry deadline instead of a dead-session verdict.
+            if client is not None:
+                await _disconnect_client_safely(client, phone=account.phone)
+            raise TelegramRateLimitedError(account.phone, "auth", float(exc.seconds)) from exc
         except Exception:
             if client is not None:
                 await _disconnect_client_safely(client, phone=account.phone)

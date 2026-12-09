@@ -19,6 +19,7 @@ from types import ModuleType, SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from telethon.tl.functions.updates import GetStateRequest
 from telethon_floodgate import ResolveRateLimiter
 
 from tg_agent.config import AppConfig, TelegramRuntimeConfig
@@ -370,6 +371,7 @@ class FakeCliTelethonClient:
         takeout_side_effect=None,
         end_takeout_side_effect=None,
         authorized=True,
+        probe_result=None,
     ):
         self._me = me or SimpleNamespace(
             first_name="",
@@ -421,6 +423,10 @@ class FakeCliTelethonClient:
         self._build_reply_markup_side_effect = build_reply_markup_side_effect
         self._takeout_side_effect = takeout_side_effect
         self._end_takeout_side_effect = end_takeout_side_effect
+        # What the strict saved-session probe's updates.GetState answers (#2238):
+        # None → an authorized state; an Exception → raised (a FloodWait, the
+        # 401 family); a callable → invoked with the request.
+        self._probe_result = probe_result
 
         self.flood_sleep_threshold = 60
         self.connect = AsyncMock()
@@ -563,6 +569,23 @@ class FakeCliTelethonClient:
         return self._invoke_side_effect
 
     async def __call__(self, request):
+        if isinstance(request, GetStateRequest):
+            # The strict saved-session probe (#2238) reaches the fake as a real
+            # request now. The double answers the authorization state itself,
+            # on the client-call surface and never through ``invoke``: an
+            # invoke side effect models a specific send/read flow (and tests
+            # pin its await count), so it must not see the connect-time probe.
+            probe = self._probe_result
+            if callable(probe):
+                result = probe(request)
+                if isinstance(result, Exception):
+                    raise result
+                return result
+            if isinstance(probe, Exception):
+                raise probe
+            if probe is not None:
+                return probe
+            return SimpleNamespace(pts=0, qts=0, date=None, seq=0, unread_count=0)
         return await self.invoke(request)
 
 

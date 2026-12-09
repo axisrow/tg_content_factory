@@ -48,7 +48,7 @@ async def test_saved_session_preparer_runs_before_connection_and_authorization()
         assert actual is client
         phases.append("guard")
 
-    async def connect(actual):
+    async def connect(actual, *, phone: str = ""):
         assert actual is client
         assert phases == ["guard"]
         phases.append("connect")
