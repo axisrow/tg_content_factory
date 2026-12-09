@@ -170,13 +170,15 @@ async def test_notified_messages_confirm_and_release_unconfirmed(tmp_path):
         repo = db.repos.notified_messages
         await repo.record(1, 100, [1, 2])  # the crash junction: reserved, never sent
         await repo.record(1, 100, [3])  # sent and confirmed
+        await repo.record(1, 100, [4, 5])  # a two-message alert, confirmed in one stamp
         await repo.confirm(1, 100, [3])
+        await repo.confirm(1, 100, [4, 5])
         await repo.confirm(1, 100, [99])  # confirming an absent row is a no-op
         await repo.confirm(1, 100, [])  # an empty list is a no-op
 
         # Until release, the crashed reservation blocks the retry like any row:
         # a send still in flight must not be raced by another pass.
-        assert await repo.filter_unnotified(1, 100, [1, 2, 3]) == set()
+        assert await repo.filter_unnotified(1, 100, [1, 2, 3, 4, 5]) == set()
 
         # confirm stamps only unconfirmed rows: re-stamping keeps the first stamp.
         await db.execute_write(
@@ -189,9 +191,9 @@ async def test_notified_messages_confirm_and_release_unconfirmed(tmp_path):
 
         assert await repo.release_unconfirmed() == 2
         # Released: the matches are eligible for the rescan again; the confirmed
-        # row survives as the delivery record it is.
-        assert await repo.filter_unnotified(1, 100, [1, 2, 3]) == {1, 2}
-        assert await repo.filter_unnotified(1, 100, [3]) == set()
+        # rows survive as the delivery records they are.
+        assert await repo.filter_unnotified(1, 100, [1, 2]) == {1, 2}
+        assert await repo.filter_unnotified(1, 100, [3, 4, 5]) == set()
         assert await repo.release_unconfirmed() == 0
     finally:
         await db.close()

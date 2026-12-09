@@ -790,7 +790,13 @@ async def test_a_failed_confirm_is_logged_and_keeps_the_delivered_result(caplog)
 
     assert result == {1: 1}
     assert (1, make_message("x").channel_id, 10) in store.recorded  # the row stays
-    assert any("confirm failed" in r.message for r in caplog.records)
+    # The full formatted line: the pinned wording names the query and the channel
+    # a redelivery would repeat — not a bare "something failed".
+    assert (
+        "Notification ledger confirm failed for query id=1 "
+        f"channel {make_message('x').channel_id} (1 matches): the delivery stands, "
+        "but the row reads unconfirmed and worker-start release will redeliver it"
+    ) in caplog.text
 
 
 # === audit #838/3: dry-run uses production predicate, not FTS ===
