@@ -48,9 +48,18 @@ def _due_item(item_id: int) -> SimpleNamespace:
     )
 
 
+def _mock_bundle() -> MagicMock:
+    """A bundle double for the due path: the item's step journal is empty —
+    nothing of it has left (#2141)."""
+    bundle = MagicMock()
+    bundle.photo_loader.task_journal = AsyncMock(return_value=None)
+    bundle.photo_loader.confirm_item_steps = AsyncMock()
+    return bundle
+
+
 @pytest.mark.anyio
 async def test_run_due_reports_progress_after_each_item():
-    bundle = MagicMock()
+    bundle = _mock_bundle()
     bundle.count_due_items = AsyncMock(return_value=2)
     bundle.claim_next_due_item = AsyncMock(side_effect=[_due_item(1), _due_item(2), None])
     bundle.update_item = AsyncMock()
@@ -67,7 +76,7 @@ async def test_run_due_reports_progress_after_each_item():
 
 @pytest.mark.anyio
 async def test_run_due_without_progress_callback_still_processes():
-    bundle = MagicMock()
+    bundle = _mock_bundle()
     bundle.count_due_items = AsyncMock(return_value=1)
     bundle.claim_next_due_item = AsyncMock(side_effect=[_due_item(1), None])
     bundle.update_item = AsyncMock()
@@ -81,7 +90,7 @@ async def test_run_due_without_progress_callback_still_processes():
 
 
 def _service_whose_second_send_fails():
-    bundle = MagicMock()
+    bundle = _mock_bundle()
     bundle.count_due_items = AsyncMock(return_value=2)
     bundle.claim_next_due_item = AsyncMock(side_effect=[_due_item(1), _due_item(2), None])
     bundle.update_item = AsyncMock()
@@ -107,7 +116,7 @@ async def test_run_due_remembers_an_item_that_was_not_sent():
 @pytest.mark.anyio
 async def test_run_due_single_item_that_was_not_sent():
     """#1969: `--item-id` path — the same accounting, the reason never empty."""
-    bundle = MagicMock()
+    bundle = _mock_bundle()
     bundle.count_due_items = AsyncMock(return_value=1)
     bundle.claim_next_due_item = AsyncMock(return_value=_due_item(7))
     bundle.update_item = AsyncMock()
@@ -1055,7 +1064,7 @@ async def test_run_due_item_refused_after_part_went_out_is_not_run_again():
     (#835/4): a local refusal is a deferral only while nothing left."""
     from telethon_floodgate import TelegramRateLimitedError
 
-    bundle = MagicMock()
+    bundle = _mock_bundle()
     bundle.count_due_items = AsyncMock(return_value=1)
     bundle.claim_next_due_item = AsyncMock(side_effect=[_due_item(3), None])
     bundle.update_item = AsyncMock()
@@ -1074,12 +1083,8 @@ async def test_run_due_item_refused_after_part_went_out_is_not_run_again():
     assert svc.last_run_deferred == 0
     failed = bundle.update_item.await_args.kwargs
     assert failed["status"] is PhotoBatchStatus.FAILED
-    # What is out went on the row as it went out, before the refusal (#2080)
-    persisted = [
-        call.kwargs["telegram_message_ids"]
-        for call in bundle.update_item.await_args_list
-        if "telegram_message_ids" in call.kwargs
-    ]
+    # What is out went on the row with its step as it went out, before the refusal (#2080)
+    persisted = [call.args[1].ids for call in bundle.photo_loader.confirm_item_steps.await_args_list]
     assert persisted == [[301]]
     assert svc.last_run_errors[0].startswith(
         "item #3: 1 of 1 file(s) published, message ids [301]; the rest were not sent: "
@@ -1373,6 +1378,7 @@ async def test_a_worker_start_leaves_the_item_a_live_manual_run_is_sending(db):
     tick_sends: list[int] = []
 
     async def _manual_send(item_id, **kwargs):
+        await kwargs["on_file_sent"]("/tmp/repro/one.jpg", [601])  # the ids are what Telegram confirmed
         sending.set()
         await release.wait()
         return [601]
@@ -1419,6 +1425,7 @@ async def test_the_tick_claims_nothing_while_a_manual_run_holds_its_item(db):
     tick_sends: list[int] = []
 
     async def _manual_send(item_id, **kwargs):
+        await kwargs["on_file_sent"]("/tmp/repro/one.jpg", [601])  # the ids are what Telegram confirmed
         sending.set()
         await release.wait()
         return [601]

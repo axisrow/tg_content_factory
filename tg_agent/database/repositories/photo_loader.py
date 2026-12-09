@@ -17,6 +17,14 @@ from typing import TYPE_CHECKING
 import aiosqlite
 
 from tg_agent.database.pool import ReadConnection
+from tg_agent.database.repositories.task_journal import (
+    COMMAND,
+    CONFIRMED,
+    PHOTO_ITEM,
+    Journal,
+    Step,
+    TaskJournalMixin,
+)
 from tg_agent.models import (
     PhotoAutoUploadJob,
     PhotoBatch,
@@ -50,8 +58,17 @@ if TYPE_CHECKING:
     from tg_agent.database.facade import Database
 
 
-class PhotoLoaderRepository:
+_ITEM_IDS_SQL = "UPDATE photo_batch_items SET telegram_message_ids = ? WHERE id = ?"
+#: The end of an item; its step journal goes with a clean one.
+_ITEM_DONE = (PhotoBatchStatus.COMPLETED, PhotoBatchStatus.FAILED, PhotoBatchStatus.CANCELLED)
+
+
+class PhotoLoaderRepository(TaskJournalMixin):
     """CRUD фото-батчей, их элементов и заданий авто-загрузки из папки."""
+
+    JOURNAL_OWNER = PHOTO_ITEM
+    JOURNAL_TABLE = "photo_batch_items"
+    JOURNAL_ACTIVE = (PhotoBatchStatus.RUNNING.value, PhotoBatchStatus.SCHEDULED.value)
 
     def __init__(
         self,
@@ -277,13 +294,17 @@ class PhotoLoaderRepository:
             safe_json_dumps(item.telegram_message_ids),
         )
 
-    async def create_item(self, item: PhotoBatchItem) -> int:
+    async def create_item(self, item: PhotoBatchItem, *, command_id: int | None = None) -> int:
         """Создать элемент батча (одна отправка с файлами и опциональным расписанием); вернуть id.
 
         Элемент, созданный сразу RUNNING (ад-хок отправка), сразу же отправляется
         этим процессом — как и захват, строка хранит его pid и время старта,
         чтобы старт воркера не вернул элемент в PENDING под живой отправкой
-        (#2125). Элементы в отложенных статусах ничьих не считаются."""
+        (#2125). Элементы в отложенных статусах ничьих не считаются.
+
+        ``command_id`` — команда ``photo.*``, заказавшая элемент: журнал шагов
+        команды получает id элемента той же транзакцией, и стоп между двумя
+        записями не оставляет элемент, который никто не продолжит (#2147)."""
         assert self._database is not None, (
             "PhotoLoaderRepository.create_item requires a Database reference"
         )
@@ -292,17 +313,23 @@ class PhotoLoaderRepository:
             if item.status == PhotoBatchStatus.RUNNING
             else (None, None)
         )
-        cur = await self._database.execute_write(
-            """
-            INSERT INTO photo_batch_items (
-                batch_id, phone, target_dialog_id, target_title, target_type,
-                file_paths, send_mode, caption, schedule_at, status, error, telegram_message_ids,
-                claim_pid, claim_start_identity
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (item.batch_id, *self._item_insert_params(item), *holder),
-        )
-        return cur.lastrowid or 0
+        async with self._database.transaction() as conn:
+            cur = await conn.execute(
+                """
+                INSERT INTO photo_batch_items (
+                    batch_id, phone, target_dialog_id, target_title, target_type,
+                    file_paths, send_mode, caption, schedule_at, status, error, telegram_message_ids,
+                    claim_pid, claim_start_identity
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (item.batch_id, *self._item_insert_params(item), *holder),
+            )
+            item_id = cur.lastrowid or 0
+            if command_id is not None:
+                await self._write_journal(
+                    conn, command_id, Journal({"item": Step(CONFIRMED, ref=item_id)}), owner=COMMAND
+                )
+        return item_id
 
     async def get_item(self, item_id: int) -> PhotoBatchItem | None:
         """Один элемент батча по id, либо ``None``."""
@@ -417,10 +444,26 @@ class PhotoLoaderRepository:
         if not sets:
             return
         params.append(item_id)
-        await self._database.execute_write(
-            f"UPDATE photo_batch_items SET {', '.join(sets)} WHERE id = ?",
-            tuple(params),
+        sql = f"UPDATE photo_batch_items SET {', '.join(sets)} WHERE id = ?"
+        if status in _ITEM_DONE and error is None:
+            # A clean end takes the step journal with it; an item that ended
+            # with an error keeps it — what was confirmed, what got no answer (#2147).
+            async with self._database.transaction() as conn:
+                await conn.execute(sql, tuple(params))
+                await self._write_journal(conn, item_id, None)
+            return
+        await self._database.execute_write(sql, tuple(params))
+
+    async def confirm_item_steps(self, item_id: int, journal: Journal) -> None:
+        """Группа файлов подтверждена: id из журнала и сам журнал доходят до строки
+        одной транзакцией (#2147). Строка, отменённая тем временем, берёт id того,
+        что успело уйти, но журнал не держит."""
+        assert self._database is not None, (
+            "PhotoLoaderRepository.confirm_item_steps requires a Database reference"
         )
+        async with self._database.transaction() as conn:
+            await conn.execute(_ITEM_IDS_SQL, (safe_json_dumps(journal.ids), item_id))
+            await self._write_journal(conn, item_id, journal, only_if_active=True)
 
     async def cancel_item(self, item_id: int, *, clear_error: bool = False) -> bool:
         """Отменить ещё не завершённый элемент (held/pending/scheduled/running); вернуть ``True``, если отменили.
@@ -431,24 +474,27 @@ class PhotoLoaderRepository:
         assert self._database is not None, (
             "PhotoLoaderRepository.cancel_item requires a Database reference"
         )
-        cur = await self._database.execute_write(
-            """
-            UPDATE photo_batch_items
-            SET status = ?, completed_at = ?, error = CASE WHEN ? THEN NULL ELSE error END
-            WHERE id = ? AND status IN (?, ?, ?, ?)
-            """,
-            (
-                PhotoBatchStatus.CANCELLED.value,
-                datetime.now(timezone.utc).isoformat(),
-                clear_error,
-                item_id,
-                PhotoBatchStatus.HELD.value,
-                PhotoBatchStatus.PENDING.value,
-                PhotoBatchStatus.SCHEDULED.value,
-                PhotoBatchStatus.RUNNING.value,
-            ),
-        )
-        return (cur.rowcount or 0) > 0
+        async with self._database.transaction() as conn:
+            cur = await conn.execute(
+                """
+                UPDATE photo_batch_items
+                SET status = ?, completed_at = ?, error = CASE WHEN ? THEN NULL ELSE error END
+                WHERE id = ? AND status IN (?, ?, ?, ?)
+                """,
+                (
+                    PhotoBatchStatus.CANCELLED.value,
+                    datetime.now(timezone.utc).isoformat(),
+                    clear_error,
+                    item_id,
+                    PhotoBatchStatus.HELD.value,
+                    PhotoBatchStatus.PENDING.value,
+                    PhotoBatchStatus.SCHEDULED.value,
+                    PhotoBatchStatus.RUNNING.value,
+                ),
+            )
+            if cur.rowcount:
+                await self._write_journal(conn, item_id, None)  # a cancelled item carries no journal
+        return bool(cur.rowcount)
 
     async def defer_item(self, item_id: int, *, run_after: datetime, error: str) -> None:
         """RUNNING → PENDING с новым сроком: отправка не состоялась, ничего не ушло (#2054)."""

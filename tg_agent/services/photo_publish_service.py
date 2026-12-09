@@ -5,6 +5,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import datetime
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from telethon_floodgate import run_with_flood_wait
@@ -71,7 +72,11 @@ class PhotoPublishService:
         schedule_at: datetime | None = None,
         on_file_sent: Callable[[str, list[int]], Awaitable[None]] | None = None,
         ref: str | None = None,
+        before_send: Callable[[list[str]], Awaitable[None]] | None = None,
     ) -> list[int]:
+        """Publish ``file_paths``. ``before_send`` gets each group's files where
+        its request leaves — the step journal's marker (#2141); ``on_file_sent``
+        each file with the ids Telegram answered."""
         async with self._acquire_client_and_resolve(
             phone, target_dialog_id, target_type
         ) as (session, acquired_phone, entity):
@@ -79,6 +84,9 @@ class PhotoPublishService:
             # id lives in the scheduled id space, and the delivered message will
             # carry another one. The registry holds delivered messages only (#1944).
             register = schedule_at is None
+
+            def _mark(group: list[str]) -> Callable[[], Awaitable[None]] | None:
+                return partial(before_send, group) if before_send is not None else None
 
             async def _publish(awaitable: Awaitable[Any], operation: str) -> Any:
                 try:
@@ -116,6 +124,7 @@ class PhotoPublishService:
                             # the caption reads on the first album, as it did
                             caption=caption if start == 0 else None,
                             schedule=schedule_at,
+                            before_send=_mark(group),
                         ),
                         "photo_publish_album",
                     )
@@ -140,7 +149,9 @@ class PhotoPublishService:
             message_ids: list[int] = []
             for path in file_paths:
                 sent = await _publish(
-                    session.publish_files(entity, path, caption=caption, schedule=schedule_at),
+                    session.publish_files(
+                        entity, path, caption=caption, schedule=schedule_at, before_send=_mark([path])
+                    ),
                     "photo_publish_single",
                 )
                 msg_id = int(sent.id)

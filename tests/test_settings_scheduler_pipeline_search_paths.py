@@ -858,6 +858,9 @@ class TestPhotoTaskServiceValidateFiles:
         from tg_agent.services.photo_task_service import PhotoTaskService
 
         bundle = MagicMock()
+        # The item's step journal is empty — nothing of it has left (#2141).
+        bundle.photo_loader.task_journal = AsyncMock(return_value=None)
+        bundle.photo_loader.confirm_item_steps = AsyncMock()
         publish = MagicMock()
         return PhotoTaskService(bundle, publish)
 
@@ -928,6 +931,9 @@ class TestPhotoTaskServiceSendNow:
         img.write_bytes(b"\xff\xd8\xff")
 
         bundle = MagicMock()
+        # The item's step journal is empty — nothing of it has left (#2141).
+        bundle.photo_loader.task_journal = AsyncMock(return_value=None)
+        bundle.photo_loader.confirm_item_steps = AsyncMock()
         bundle.create_batch = AsyncMock(return_value=1)
         bundle.create_item = AsyncMock(return_value=10)
         bundle.update_item = AsyncMock()
@@ -961,6 +967,9 @@ class TestPhotoTaskServiceSendNow:
         img.write_bytes(b"\xff\xd8\xff")
 
         bundle = MagicMock()
+        # The item's step journal is empty — nothing of it has left (#2141).
+        bundle.photo_loader.task_journal = AsyncMock(return_value=None)
+        bundle.photo_loader.confirm_item_steps = AsyncMock()
         bundle.create_batch = AsyncMock(return_value=2)
         bundle.create_item = AsyncMock(return_value=20)
         bundle.update_item = AsyncMock()
@@ -1003,6 +1012,9 @@ class TestPhotoTaskServiceSendNow:
         img2.write_bytes(b"\xff\xd8\xff")
 
         bundle = MagicMock()
+        # The item's step journal is empty — nothing of it has left (#2141).
+        bundle.photo_loader.task_journal = AsyncMock(return_value=None)
+        bundle.photo_loader.confirm_item_steps = AsyncMock()
         bundle.create_batch = AsyncMock(return_value=6)
         bundle.create_item = AsyncMock(return_value=60)
         bundle.update_item = AsyncMock()
@@ -1053,6 +1065,9 @@ class TestPhotoTaskServiceScheduleSend:
         img2.write_bytes(b"\xff\xd8\xff")
 
         bundle = MagicMock()
+        # The item's step journal is empty — nothing of it has left (#2141).
+        bundle.photo_loader.task_journal = AsyncMock(return_value=None)
+        bundle.photo_loader.confirm_item_steps = AsyncMock()
         bundle.create_batch = AsyncMock(return_value=3)
         bundle.create_item = AsyncMock(return_value=30)
         bundle.update_item = AsyncMock()
@@ -1084,6 +1099,9 @@ class TestPhotoTaskServiceScheduleSend:
         img.write_bytes(b"\xff\xd8\xff")
 
         bundle = MagicMock()
+        # The item's step journal is empty — nothing of it has left (#2141).
+        bundle.photo_loader.task_journal = AsyncMock(return_value=None)
+        bundle.photo_loader.confirm_item_steps = AsyncMock()
         bundle.create_batch = AsyncMock(return_value=4)
         bundle.create_item = AsyncMock(return_value=40)
         bundle.update_item = AsyncMock()
@@ -1124,6 +1142,9 @@ class TestPhotoTaskServiceScheduleSend:
         img2.write_bytes(b"\xff\xd8\xff")
 
         bundle = MagicMock()
+        # The item's step journal is empty — nothing of it has left (#2141).
+        bundle.photo_loader.task_journal = AsyncMock(return_value=None)
+        bundle.photo_loader.confirm_item_steps = AsyncMock()
         bundle.create_batch = AsyncMock(return_value=5)
         bundle.create_item = AsyncMock(return_value=50)
         bundle.update_item = AsyncMock()
@@ -1173,6 +1194,9 @@ class TestPhotoTaskServiceCancelItem:
         from tg_agent.services.photo_task_service import PhotoTaskService
 
         bundle = MagicMock()
+        # The item's step journal is empty — nothing of it has left (#2141).
+        bundle.photo_loader.task_journal = AsyncMock(return_value=None)
+        bundle.photo_loader.confirm_item_steps = AsyncMock()
         # A non-SCHEDULED item with no batch: cancel_item skips the Telegram
         # unschedule precondition and the batch-status sync, delegating straight
         # to the repository (#864 changed cancel_item to look up the item first).
@@ -1191,6 +1215,9 @@ class TestPhotoTaskServiceCancelItem:
         from tg_agent.services.photo_task_service import PhotoTaskService
 
         bundle = MagicMock()
+        # The item's step journal is empty — nothing of it has left (#2141).
+        bundle.photo_loader.task_journal = AsyncMock(return_value=None)
+        bundle.photo_loader.confirm_item_steps = AsyncMock()
         bundle.get_item = AsyncMock(return_value=None)
         bundle.cancel_item = AsyncMock(return_value=False)
         svc = PhotoTaskService(bundle, MagicMock())
@@ -1204,6 +1231,9 @@ class TestPhotoTaskServiceRunDue:
         from tg_agent.services.photo_task_service import PhotoTaskService
 
         bundle = MagicMock()
+        # The item's step journal is empty — nothing of it has left (#2141).
+        bundle.photo_loader.task_journal = AsyncMock(return_value=None)
+        bundle.photo_loader.confirm_item_steps = AsyncMock()
         bundle.claim_next_due_item = AsyncMock(return_value=None)
         bundle.count_due_items = AsyncMock(return_value=0)
         svc = PhotoTaskService(bundle, MagicMock())
@@ -1232,6 +1262,9 @@ class TestPhotoTaskServiceRunDue:
         completed_item.status = PhotoBatchStatus.COMPLETED
 
         bundle = MagicMock()
+        # The item's step journal is empty — nothing of it has left (#2141).
+        bundle.photo_loader.task_journal = AsyncMock(return_value=None)
+        bundle.photo_loader.confirm_item_steps = AsyncMock()
         bundle.claim_next_due_item = AsyncMock(side_effect=[item, None])
         bundle.count_due_items = AsyncMock(return_value=1)
         bundle.update_item = AsyncMock()
@@ -1266,6 +1299,9 @@ class TestPhotoTaskServiceRunDue:
         completed_item.status = PhotoBatchStatus.COMPLETED
 
         bundle = MagicMock()
+        # The item's step journal is empty — nothing of it has left (#2141).
+        bundle.photo_loader.task_journal = AsyncMock(return_value=None)
+        bundle.photo_loader.confirm_item_steps = AsyncMock()
         bundle.claim_next_due_item = AsyncMock(return_value=item)
         bundle.count_due_items = AsyncMock(return_value=1)
         bundle.update_item = AsyncMock()
@@ -1304,6 +1340,9 @@ class TestPhotoTaskServiceRunDue:
         failed_item.status = PhotoBatchStatus.FAILED
 
         bundle = MagicMock()
+        # The item's step journal is empty — nothing of it has left (#2141).
+        bundle.photo_loader.task_journal = AsyncMock(return_value=None)
+        bundle.photo_loader.confirm_item_steps = AsyncMock()
         bundle.claim_next_due_item = AsyncMock(side_effect=[item, None])
         bundle.count_due_items = AsyncMock(return_value=1)
         bundle.update_item = AsyncMock()
@@ -1339,6 +1378,9 @@ class TestPhotoTaskServiceCreateBatch:
         img.write_bytes(b"\xff\xd8\xff")
 
         bundle = MagicMock()
+        # The item's step journal is empty — nothing of it has left (#2141).
+        bundle.photo_loader.task_journal = AsyncMock(return_value=None)
+        bundle.photo_loader.confirm_item_steps = AsyncMock()
         bundle.photo_loader.create_batch_with_items = AsyncMock(return_value=10)
 
         svc = PhotoTaskService(bundle, MagicMock())

@@ -9,11 +9,29 @@ from typing import TYPE_CHECKING, Any
 import aiosqlite
 
 from tg_agent.database.pool import ReadConnection
-from tg_agent.database.repositories.task_journal import COMMAND, Journal, TaskJournalMixin
-from tg_agent.models import TelegramCommand, TelegramCommandStatus
+from tg_agent.database.repositories.task_journal import COMMAND, PHOTO_ITEM, Journal, TaskJournalMixin
+from tg_agent.models import PhotoBatchStatus, TelegramCommand, TelegramCommandStatus, photo_batch_status_for
 from tg_agent.runtime import wake
 from tg_agent.utils.datetime import parse_datetime
 from tg_agent.utils.json import safe_json_dumps
+
+#: A photo item a cancelled photo.send_now still owned goes with it: the tick
+#: must not send the rest after the operator cancelled the command. The ids of
+#: what went out before the cancel stay on the row. No SCHEDULED here: a
+#: scheduled post needs the Telegram-side unschedule first (#835/3, #2076) —
+#: that is the funnel's precondition, not a bulk UPDATE's. RETURNING names the
+#: rows this call cancelled — only they lose their journals and only their
+#: batches get re-summed (#2147).
+_CANCEL_OWNED_ITEM = """
+    UPDATE photo_batch_items
+    SET status = ?, completed_at = ?
+    WHERE status IN (?, ?, ?)
+      AND id IN (
+        SELECT json_extract(j.journal, '$.item.ref') FROM task_journals j
+        WHERE j.owner_kind = ? AND j.owner_id IN ({ids})
+      )
+    RETURNING id, batch_id
+"""
 
 
 def _parse_json(raw: str | None) -> dict[str, Any] | None:
@@ -47,7 +65,9 @@ INTERRUPTED_ONCE_ONLY_RESULT = {"state": "interrupted", "delivery_state": "uncer
 #: a step that left without an answer — failed, not run again. A row of one of
 #: these types that holds no journal was left by the older version and keeps
 #: the rule of ``ONCE_ONLY_COMMAND_TYPES``.
-STEP_JOURNALED_COMMAND_TYPES = frozenset({"dialogs.send", "dialogs.forward_messages", "dialogs.create_channel"})
+STEP_JOURNALED_COMMAND_TYPES = frozenset(
+    {"dialogs.send", "dialogs.forward_messages", "dialogs.create_channel", "photo.send_now"}
+)
 
 _TERMINAL = (TelegramCommandStatus.SUCCEEDED, TelegramCommandStatus.FAILED, TelegramCommandStatus.CANCELLED)
 
@@ -304,8 +324,52 @@ class TelegramCommandsRepository(TaskJournalMixin):
             )
             if not cur.rowcount:
                 return False
+            await self._cancel_owned_items(conn, [command_id])
             await self._write_journal(conn, command_id, None)  # a cancelled command carries no journal
             return True
+
+    async def _cancel_owned_items(self, conn: aiosqlite.Connection, command_ids: list[int]) -> None:
+        """The photo items these commands own by their journal's ``item`` step are
+        cancelled here, before the journals go — a pending ``photo.send_now``
+        can hold a live item while it waits for another run's, and the due tick
+        would send its rest after the cancel (#2036's shape; the review of 2211).
+
+        The funnel's rules hold: only the rows this call cancelled lose their
+        journals — a failed item keeps its record of what got no answer — and
+        each cancelled item's batch is re-summed (#837/11), or a cancelled item
+        would leave a phantom ``running`` batch behind."""
+        if not command_ids:
+            return
+        marks = ",".join("?" * len(command_ids))
+        now = datetime.now(timezone.utc).isoformat()
+        cur = await conn.execute(
+            _CANCEL_OWNED_ITEM.format(ids=marks),
+            (
+                PhotoBatchStatus.CANCELLED.value,
+                now,
+                PhotoBatchStatus.HELD.value,
+                PhotoBatchStatus.PENDING.value,
+                PhotoBatchStatus.RUNNING.value,
+                COMMAND,
+                *command_ids,
+            ),
+        )
+        cancelled = await cur.fetchall()
+        batch_ids: set[int] = set()
+        for row in cancelled:
+            await self._write_journal(conn, row["id"], None, owner=PHOTO_ITEM)
+            if row["batch_id"] is not None:
+                batch_ids.add(row["batch_id"])
+        for batch_id in batch_ids:
+            items = await conn.execute(
+                "SELECT status FROM photo_batch_items WHERE batch_id = ?",
+                (batch_id,),
+            )
+            status = photo_batch_status_for(row["status"] for row in await items.fetchall())
+            await conn.execute(
+                "UPDATE photo_batches SET status = ?, last_run_at = ? WHERE id = ?",
+                (status.value, now, batch_id),
+            )
 
     async def cancel_pending_commands(
         self,
@@ -347,6 +411,13 @@ class TelegramCommandsRepository(TaskJournalMixin):
                     *params,
                 ),
             )
+            cancelled = await conn.execute(
+                # the rows this call cancelled (same stamp)
+                "SELECT id FROM telegram_commands WHERE status = ? AND finished_at = ?",
+                (TelegramCommandStatus.CANCELLED.value, finished_at),
+            )
+            ids = [row["id"] for row in await cancelled.fetchall()]
+            await self._cancel_owned_items(conn, ids)
             await conn.execute(
                 # the journals of the rows this call cancelled (same stamp)
                 "DELETE FROM task_journals WHERE owner_kind = ? AND owner_id IN "
@@ -374,6 +445,10 @@ class TelegramCommandsRepository(TaskJournalMixin):
             "TelegramCommandsRepository.reset_running_on_startup requires a Database reference"
         )
         finished_at = datetime.now(timezone.utc).isoformat()
+        no_journal = (
+            "AND NOT EXISTS (SELECT 1 FROM task_journals j "
+            "WHERE j.owner_kind = ? AND j.owner_id = telegram_commands.id)"
+        )
         async with self._database.transaction() as conn:
             journaled = await conn.execute(
                 "SELECT j.owner_id, j.journal FROM task_journals j WHERE j.owner_kind = ? AND EXISTS "
@@ -383,32 +458,33 @@ class TelegramCommandsRepository(TaskJournalMixin):
             settled = [
                 (row["owner_id"], Journal.load(row["journal"]).unsettled()) for row in await journaled.fetchall()
             ]
-            await conn.executemany(
-                "UPDATE telegram_commands SET status = ?, error = ?, result_payload = ?, finished_at = ?, "
-                "run_after = NULL WHERE id = ?",
-                [
-                    (
-                        TelegramCommandStatus.FAILED.value,
-                        INTERRUPTED_ONCE_ONLY_ERROR,
-                        safe_json_dumps(INTERRUPTED_ONCE_ONLY_RESULT),
-                        finished_at,
-                        owner_id,
-                    )
-                    for owner_id, unsettled in settled
-                    if unsettled
-                ],
-            )
+            unknown = [
+                (
+                    TelegramCommandStatus.FAILED.value,
+                    INTERRUPTED_ONCE_ONLY_ERROR,
+                    safe_json_dumps(INTERRUPTED_ONCE_ONLY_RESULT),
+                    finished_at,
+                    owner_id,
+                )
+                for owner_id, unsettled in settled
+                if unsettled
+            ]
+            if unknown:
+                await conn.executemany(
+                    "UPDATE telegram_commands SET status = ?, error = ?, result_payload = ?, finished_at = ?, "
+                    "run_after = NULL WHERE id = ?",
+                    unknown,
+                )
             await conn.executemany(
                 "UPDATE telegram_commands SET status = ?, started_at = NULL WHERE id = ?",
                 [(TelegramCommandStatus.PENDING.value, owner_id) for owner_id, unsettled in settled if not unsettled],
             )
-            # What is still RUNNING holds no journal — a row of the older
-            # version: the once-only rule.
             failed = await conn.execute(
                 f"""
                 UPDATE telegram_commands
                 SET status = ?, error = ?, result_payload = ?, finished_at = ?, run_after = NULL
                 WHERE status = ? AND command_type IN ({','.join('?' * len(ONCE_ONLY_COMMAND_TYPES))})
+                  {no_journal}
                 """,
                 (
                     TelegramCommandStatus.FAILED.value,
@@ -417,15 +493,16 @@ class TelegramCommandsRepository(TaskJournalMixin):
                     finished_at,
                     TelegramCommandStatus.RUNNING.value,
                     *sorted(ONCE_ONLY_COMMAND_TYPES),
+                    COMMAND,
                 ),
             )
             requeued = await conn.execute(
-                """
+                f"""
                 UPDATE telegram_commands
                 SET status = ?, started_at = NULL
-                WHERE status = ?
+                WHERE status = ? {no_journal}
                 """,
-                (TelegramCommandStatus.PENDING.value, TelegramCommandStatus.RUNNING.value),
+                (TelegramCommandStatus.PENDING.value, TelegramCommandStatus.RUNNING.value, COMMAND),
             )
             return len(settled) + (failed.rowcount or 0) + (requeued.rowcount or 0)
 

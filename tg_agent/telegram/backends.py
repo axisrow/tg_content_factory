@@ -164,6 +164,12 @@ def _is_native_telethon_method(client: Any, name: str, native: Any) -> bool:
     return isinstance(client, TelegramClient) and getattr(getattr(client, name), "__func__", None) is native
 
 
+def _is_telethons_own(client: Any, name: str) -> bool:
+    """True when ``client.<name>`` is Telethon's own method, on whatever client
+    carries it: such a method puts its request through ``client(request)``."""
+    return getattr(getattr(client, name, None), "__func__", None) is getattr(TelegramClient, name)
+
+
 class _PageGateClient:
     """Proxy a Telethon client so paginated requests pass transport gating.
 
@@ -396,15 +402,17 @@ def schedule_time_reached(schedule_date: Any) -> bool:
 
 
 class _ScheduleDispatch:
-    """Stands in for the client while its ``send_file`` schedules.
+    """Stands in for the client while its ``send_file`` schedules — or, given
+    ``before_send``, while a send on the step journal goes out.
 
     Telethon's ``send_file`` — and the helper that sends an album — put their
     request on the wire through ``self(request)``; everything else they use
     is the client's own.
     """
 
-    def __init__(self, client: Any) -> None:
+    def __init__(self, client: Any, *, before_send: Callable[[], Awaitable[None]] | None = None) -> None:
         self._client = client
+        self._before_send = before_send
 
     def __getattr__(self, name: str) -> Any:
         attr = getattr(self._client, name)
@@ -414,8 +422,14 @@ class _ScheduleDispatch:
         return attr
 
     async def __call__(self, request: Any) -> Any:
-        if isinstance(request, _SCHEDULED_SENDS) and request.schedule_date:
+        creating = isinstance(request, _SCHEDULED_SENDS)
+        if creating and request.schedule_date:
             require_schedule_lead(request.schedule_date)
+        if creating and self._before_send is not None:
+            # Where the request that creates the messages leaves, after the
+            # upload: a stop before it sent nothing (#2141).
+            await self._before_send()
+        if creating and request.schedule_date:
             result = await self._client(request)
             published = published_at_once(result)
             if published:
@@ -428,16 +442,19 @@ def scheduled_send_file(client: Any, entity: Any, files: Any, **kwargs: Any) -> 
     """The awaitable of ``client.send_file(entity, files, **kwargs)``, its ``schedule`` guarded.
 
     The lead is checked here, so a time that is already too close costs no
-    upload, and again where the request leaves.
+    upload, and again where the request leaves. ``before_send`` is awaited
+    there too, before the request that creates the messages.
     """
-    require_schedule_lead(kwargs["schedule"])
+    before_send = kwargs.pop("before_send", None)
+    if kwargs.get("schedule") is not None:
+        require_schedule_lead(kwargs["schedule"])
     send = getattr(type(client), "send_file", None)
     if not inspect.isfunction(send):
         raise TypeError(
             f"{type(client).__name__}.send_file is not a method of its class: "
             "a schedule cannot be checked where its request leaves"
         )
-    return send(_ScheduleDispatch(client), entity, files, **kwargs)
+    return send(_ScheduleDispatch(client, before_send=before_send), entity, files, **kwargs)
 
 
 async def fetch_message_reaction_users_raw(client: Any, peer: Any, message_id: int, *, limit: int) -> Any:
@@ -1231,7 +1248,12 @@ class TelegramTransportSession:
         reply_to: int | None = None,
         force_document: bool = False,
         silent: bool = False,
+        before_send: Callable[[], Awaitable[None]] | None = None,
     ) -> Any:
+        """Send ``files``; ``before_send`` is awaited where the request that creates
+        the messages leaves (#2141) — after the upload, on Telethon's own
+        ``send_file``. A double whose send does not pass through itself is
+        marked before the whole call."""
         peer = peer_key(entity)
         options = {}
         if reply_to is not None:
@@ -1240,12 +1262,15 @@ class TelegramTransportSession:
             options["force_document"] = True
         if silent:
             options["silent"] = True
-        if schedule is not None:
+        marked_there = before_send if _is_telethons_own(self._client, "send_file") else None
+        if before_send is not None and marked_there is None:
+            await before_send()
+        if schedule is not None or marked_there is not None:
             # A schedule is checked where its request leaves (#2077): the upload and
             # the gate waits before it can eat the lead, and Telegram publishes a
             # schedule less than ten seconds ahead at once.
             awaitable = scheduled_send_file(
-                self._client, entity, files, caption=caption, schedule=schedule, **options
+                self._client, entity, files, caption=caption, schedule=schedule, before_send=marked_there, **options
             )
         else:
             awaitable = self._client.send_file(entity, files, caption=caption, schedule=schedule, **options)
