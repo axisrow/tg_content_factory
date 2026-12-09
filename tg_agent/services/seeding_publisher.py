@@ -303,10 +303,13 @@ class SeedingPublisherService:
         """Цепочка уже апрувнутого расписания: следующий SEED_DUE на ближайший
         planned_at (без крона и без участия планировщика).
 
-        ``dedup_active=True`` (reconcile старта: активной задачи быть не может)
-        идёт через create_generic_task_if_inactive; ``False`` (хвост рана —
-        задача этого рана ещё RUNNING, дедуп по активности подавил бы вставку)
-        — через idempotency_key.
+        ``dedup_active=True`` (reconcile старта воркера) дедуплицирует по
+        ПОКРЫТИЮ (#2244): активная задача, стреляющая не позже ближайшего
+        ``planned_at``, расписание обслужит (due-реплики заберёт, дозревший
+        хвост перевзведёт цепочкой) — а активная задача более позднего срока
+        ничего не скрывает: прерванный ``schedule`` без своей задачи получает
+        её обратно. ``False`` (хвост рана — задача этого рана ещё RUNNING,
+        дедуп по активности подавил бы вставку) — через idempotency_key.
 
         ponytail: ключ ``seed_due_chain:<ts>`` переживает завершённую задачу —
         перепланировка ровно на тот же момент не перезакинет задачу; дыру
@@ -320,6 +323,7 @@ class SeedingPublisherService:
                 CollectionTaskType.SEED_DUE,
                 title="Отправка посевных реплик (SEED_DUE)",
                 run_after=next_at,
+                covered_by=next_at,
             )
         return await self._db.repos.tasks.create_generic_task(
             CollectionTaskType.SEED_DUE,
