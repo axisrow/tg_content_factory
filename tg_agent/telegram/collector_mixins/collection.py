@@ -1754,17 +1754,19 @@ class CollectionMixin:
                 except Exception:
                     logger.warning("notification ledger has_any check failed", exc_info=True)
                     ledger_seeded = False
-            # #2192: an empty ledger is not "nothing to retry" when every involved
-            # channel wrote its archive boundary at its initial collection: the
-            # boundary keeps the archive out of the rescan (#2159), so a match
-            # above it without a ledger row is a refused delivery — exactly what
-            # the rescan retries (#2025). A channel with neither rows nor a
-            # boundary keeps the gate closed: its 24h window may hold pre-ledger
-            # deliveries. The fallback runs on a quiet pass alone (#2025: the
-            # rescan is the quiet pass's job) — on a pass with fresh candidates
-            # it would re-present posts a silent `full` backfill read to the top
-            # and merged into the fresh notification.
-            if not ledger_seeded and not messages and channel_ids and channel_ids <= boundaries.keys():
+            # #2192, #2209: an empty ledger is not "nothing to retry" on a quiet
+            # pass (#2025: the rescan is the quiet pass's job). A channel that
+            # wrote its archive boundary at its initial collection (#2130) has
+            # the archive kept out of the rescan (#2159), so a match above it
+            # without a ledger row is a refused delivery; a channel without a
+            # boundary — one collected before #2130, `_begin_channel_archive`
+            # writes it only on an empty cursor — has no pre-ledger delivery in
+            # its 24h window either (the ledger shipped 2026-06-15, #850), and
+            # its whole window is re-presented. The fallback runs on a quiet
+            # pass alone: on a pass with fresh candidates it would re-present
+            # posts a silent `full` backfill read to the top and merged into
+            # the fresh notification.
+            if not ledger_seeded and not messages and channel_ids:
                 ledger_seeded = True
             if ledger_seeded and channel_ids and callable(get_recent):
                 try:

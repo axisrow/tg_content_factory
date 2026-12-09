@@ -224,6 +224,66 @@ async def test_the_first_alert_survives_a_quiet_restart(tmp_path, first_send):
 
 
 @pytest.mark.anyio
+async def test_a_channel_without_an_archive_boundary_gets_the_quiet_retry_too(tmp_path):
+    """#2209 (2a): the same retry for a channel added before #2130.
+
+    `_begin_channel_archive` writes the archive boundary only on an empty
+    cursor, so a channel collected before #2130 keeps a cursor and never gets
+    one. The quiet-pass rescan opened for an empty ledger only through a
+    boundary (#2192), so this channel's first refused alert waited for an
+    unrelated post — seen live on 2026-12-08 (DAY-QUEUE-1208, case 2: one 401
+    in the log, a quiet pass without a second attempt, the ledger empty). A
+    legacy channel's 24 h window holds no pre-ledger delivery either (the
+    ledger shipped 2026-06-15, #850), so the quiet pass retries it too.
+    """
+    db = Database(str(tmp_path / "legacy.db"))
+    await db.initialize()
+    bot_api = _FakeBotApi()
+    bot_api.access_down = True
+    try:
+        await db.add_channel(Channel(channel_id=_CHANNEL_ID, title="Legacy"))
+        # The shape of a channel collected before #2130: a cursor, no boundary.
+        await db.update_channel_last_id(_CHANNEL_ID, 10)
+        legacy = await _stored(db)
+        assert legacy.last_collected_id == 10
+        assert legacy.archive_until is None
+        await db.repos.search_queries.add(SearchQuery(query=_RULE, notify_on_collect=True, interval_minutes=60))
+        history = [
+            make_mock_message(i, text=f"{_RULE} {i}", date=_ARCHIVE_DATE) for i in range(1, 11)
+        ]
+        collector, target_service = _collector(db, history)
+
+        # The channel's first alert: post 11 matches, the Bot API refuses it.
+        history.append(make_mock_message(11, text=f"{_RULE} 11", date=datetime.now(timezone.utc)))
+        with patch("tg_agent.telegram.notifier._send_via_bot_api", bot_api):
+            assert await collector.collect_single_channel(await _stored(db), force=True) == 1
+        assert bot_api.texts == [_text_for(11)]
+        assert await _ledger(db) == []
+
+        # Access recovered; the worker restarts on the same DB — a fresh process
+        # over the same file. The channel still has no boundary and stays quiet.
+        bot_api.access_down = False
+        await db.close()
+        db = Database(str(tmp_path / "legacy.db"))
+        await db.initialize()
+        assert (await _stored(db)).archive_until is None
+        collector, target_service = _collector(db, history)
+        with patch("tg_agent.telegram.notifier._send_via_bot_api", bot_api):
+            # The first quiet pass delivers the refused alert exactly once.
+            assert await collector.collect_single_channel(await _stored(db), force=True) == 0
+            assert bot_api.texts == [_text_for(11), _text_for(11)]
+            assert await _ledger(db) == [11]
+            # A second quiet pass must not repeat the delivery.
+            assert await collector.collect_single_channel(await _stored(db), force=True) == 0
+
+        assert bot_api.texts == [_text_for(11), _text_for(11)]
+        # The Bot API fast path served every send: no Telegram client was ever used.
+        target_service.use_client.assert_not_called()
+    finally:
+        await db.close()
+
+
+@pytest.mark.anyio
 async def test_a_confirmed_send_whose_ledger_write_failed_is_not_sent_again(tmp_path, monkeypatch):
     """#2199: the ledger row is written before the send.
 
