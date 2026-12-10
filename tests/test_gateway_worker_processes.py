@@ -14,6 +14,7 @@ import sys
 import threading
 import time
 from contextlib import closing
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -55,6 +56,45 @@ def spawn(command, cwd, env, log):
 def rows(path, sql):
     with closing(sqlite3.connect(path)) as db, db:
         return db.execute(sql).fetchall()
+
+
+async def _add_waiting_task(path: Path) -> int:
+    db = Database(str(path), session_encryption_secret="worker-test-key")
+    await db.initialize()
+    try:
+        return await db.repos.tasks.create_collection_task(
+            123, "source", run_after=datetime.now(timezone.utc) + timedelta(hours=1),
+        )
+    finally:
+        await db.close()
+
+
+def _assert_cancel_reaches_only_the_configured_worker(tmp_path, env, project_a, project_b):
+    db_a, db_b = project_a / "project.db", project_b / "project.db"
+    task_id = asyncio.run(_add_waiting_task(db_a))
+    assert asyncio.run(_add_waiting_task(db_b)) == task_id
+
+    invocation_dir = tmp_path / "invocation"
+    invocation_dir.mkdir()
+    result = subprocess.run(
+        [sys.executable, "-m", "tg_agent.main", "--config", str(project_b / "config.yaml"),
+         "scheduler", "task-cancel", str(task_id)],
+        cwd=invocation_dir, env={**env, "TG_AGENT_ROOT": str(project_a)},
+        capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert f"Task {task_id} cancelled" in result.stdout
+
+    task_state = f"SELECT status FROM collection_tasks WHERE id = {task_id}"
+    cancel_state = "SELECT status FROM telegram_commands WHERE command_type = 'collection.cancel_task'"
+    deadline = time.monotonic() + 20
+    while rows(db_b, cancel_state) != [("succeeded",)] and time.monotonic() < deadline:
+        time.sleep(0.1)
+
+    assert rows(db_b, cancel_state) == [("succeeded",)], (project_b / "worker.log").read_text()[-5000:]
+    assert rows(db_b, task_state) == [("cancelled",)]
+    assert rows(db_a, cancel_state) == []
+    assert rows(db_a, task_state) == [("pending",)]
 
 
 @pytest.mark.parametrize("filtered_a", [False, True])
@@ -120,6 +160,7 @@ def test_two_cli_workers_share_gateway_and_keep_project_databases(tmp_path, filt
             assert rows(project / "project.db", "SELECT session_string FROM accounts") == [("",)]
         assert len(json.loads((shared / "test-connections.json").read_text())) == 1
         assert not (shared / "test-unknown.json").exists(), (shared / "test-unknown.json").read_text()
+        _assert_cancel_reaches_only_the_configured_worker(tmp_path, env, projects[0][0], projects[1][0])
         stopped = subprocess.run([sys.executable, "-m", "tg_agent.main", "stop"], cwd=projects[0][0],
                                  env={**env, "TG_AGENT_ROOT": str(projects[0][0])},
                                  capture_output=True, text=True, timeout=20)

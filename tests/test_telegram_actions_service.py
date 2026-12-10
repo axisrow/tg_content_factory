@@ -1,6 +1,7 @@
 """Tests for the shared TelegramActionService contract."""
 from __future__ import annotations
 
+from contextlib import suppress
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
@@ -12,6 +13,7 @@ from telethon.tl.types import InputPeerChannel
 
 from tg_agent.services.telegram_actions import (
     TelegramActionClientUnavailableError,
+    TelegramActionForeignMessageError,
     TelegramActionMessageNotFoundError,
     TelegramActionService,
 )
@@ -917,6 +919,30 @@ async def test_delete_messages_in_saved_messages_journals_the_deletion(db):
     assert [tuple(row) for row in rows] == [("+1", None, 9), ("+1", None, 10)]
     found = await db.repos.observed_deletions.lookup_deletion(9, phone="+1")
     assert found is not None and found[:2] == ("+1", None)
+
+
+@pytest.mark.anyio
+@pytest.mark.xfail(
+    strict=True, raises=AssertionError, reason="#2214: profile-read failure falls back to an unverified delete",
+)
+async def test_a_saved_messages_delete_keeps_foreign_messages_when_the_profile_read_fails(db):
+    client = _client_deleting_self([])
+    client.get_me.side_effect = TimeoutError("profile read timed out")
+    foreign_messages = {9}
+
+    async def delete_account_wide(_peer, ids):
+        foreign_messages.difference_update(ids)
+
+    client.delete_messages.side_effect = delete_account_wide
+    receipt = None
+    with suppress(TimeoutError, TelegramActionForeignMessageError):
+        receipt = await TelegramActionService(_pool_with_client(client), db=db).delete_messages(
+            phone="+1", chat_id="me", message_ids=[9],
+        )
+
+    assert foreign_messages == {9}
+    assert receipt is None
+    assert await db.repos.observed_deletions.lookup_deletion(9, phone="+1") is None
 
 
 @pytest.mark.anyio

@@ -8,6 +8,7 @@ import json
 import logging
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -25,6 +26,7 @@ from tg_agent.models import (
 )
 from tg_agent.services.task_handlers.base import TaskHandlerContext
 from tg_agent.services.task_handlers.export import ExportTaskHandler
+from tg_agent.utils import files
 
 
 async def _seed(db, channel_id=900, *, with_media_msg=False, username="chan", **channel_kw):
@@ -441,6 +443,46 @@ async def test_a_cancelled_export_preserves_another_projects_completed_export(db
     assert photos[0].read_bytes() == b"export B picture"
     data = json.loads((tmp_path / "result.json").read_text(encoding="utf-8"))
     assert data["messages"][0]["photo"] == "photos/same.jpg"
+
+
+@pytest.mark.xfail(
+    strict=True, raises=AssertionError, reason="#2215: publication can proceed after a cancellation in the lock wait",
+)
+async def test_an_export_cancelled_while_waiting_to_publish_preserves_the_current_tree(db, tmp_path, monkeypatch):
+    await _seed_photos(db, 920, count=1)
+    await _seed_photos(db, 921, count=1)
+    prior = await _make_task(db, ExportTaskPayload(channel_id=920, with_media=True, out_dir=str(tmp_path)))
+    await ExportTaskHandler(_context(db, client_pool=_media_pool(
+        _same_name_media_client([b"published photo"]),
+    ))).handle(prior)
+    task = await _make_task(db, ExportTaskPayload(channel_id=921, with_media=True, out_dir=str(tmp_path)))
+    handler = ExportTaskHandler(_context(db, client_pool=_media_pool(_same_name_media_client([b"cancelled photo"]))))
+
+    before = {path.relative_to(tmp_path): path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+    assert before[Path("photos/same.jpg")] == b"published photo"
+    real_lock = files._one_publisher
+    waiting, release = Event(), Event()
+
+    @contextlib.contextmanager
+    def held_publish_lock(directory):
+        if directory == tmp_path:
+            waiting.set()
+            if not release.wait(5):
+                raise TimeoutError("test did not release the publish lock")
+        with real_lock(directory):
+            yield
+
+    monkeypatch.setattr(files, "_one_publisher", held_publish_lock)
+    export = asyncio.create_task(handler.handle(task))
+    try:
+        assert await asyncio.to_thread(waiting.wait, 5)
+        assert await db.repos.tasks.cancel_collection_task(task.id)
+    finally:
+        release.set()
+        await asyncio.wait_for(export, 5)
+
+    assert (await _export_task(db, task.id)).status == CollectionTaskStatus.CANCELLED
+    assert {path.relative_to(tmp_path): path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()} == before
 
 
 async def test_the_last_committed_export_leaves_a_self_consistent_tree(db, tmp_path):

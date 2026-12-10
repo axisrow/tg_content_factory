@@ -450,6 +450,42 @@ async def test_two_concurrent_joins_cannot_take_the_last_slot_together(db):
 
 
 @pytest.mark.anyio
+@pytest.mark.xfail(
+    strict=True, raises=AssertionError, reason="#2219: a recorded join and its live reservation both consume a slot",
+)
+async def test_a_recorded_join_leaves_the_second_slot_free_while_its_cache_is_cleared(db, monkeypatch):
+    from tg_agent.services.telegram_actions import JoinLimitExceededError
+
+    other_chat = _Transport()
+    other_chat.peer = PeerChannel(NEWS)
+    first_service = TelegramActionService(_pool(_Transport()), db)
+    second_service = TelegramActionService(_pool(other_chat), db)
+    clearing, release = asyncio.Event(), asyncio.Event()
+
+    async def slow_cache_clear(_phone):
+        clearing.set()
+        await release.wait()
+
+    monkeypatch.setattr(first_service, "_clear_dialog_cache", slow_cache_clear)
+    first = asyncio.create_task(first_service.join_dialog(phone=PHONE, target="@first"))
+    second = None
+    try:
+        async with asyncio.timeout(5):
+            await clearing.wait()
+        assert await _events(db) == ["joined"]
+        try:
+            second = await second_service.join_dialog(phone=PHONE, target="@second")
+        except JoinLimitExceededError:
+            pass
+    finally:
+        release.set()
+        await first
+
+    assert second is not None and second.status == "joined"
+    assert await _events(db) == ["joined", "joined"]
+
+
+@pytest.mark.anyio
 async def test_a_fresh_reservation_of_a_join_in_flight_counts_as_a_join(db):
     """(#2198) A slot another join of the account holds right now is not free:
     the racing join is refused while the reservation is fresh."""
