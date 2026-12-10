@@ -26,7 +26,7 @@ from tests.test_relay import FakeOwnerClient
 from tests.test_rpc_guard_integration import make_pool, make_session
 from tg_agent.database import Database
 from tg_agent.gateway import event_consumer
-from tg_agent.gateway.catalog import GatewayAdministrator
+from tg_agent.gateway.catalog import GatewayAdministrator, ProjectAccountCatalog
 from tg_agent.gateway.client import GatewayRequestError, TelegramGatewayClient
 from tg_agent.gateway.event_consumer import GatewayEventConsumer
 from tg_agent.gateway.server import GatewayHub
@@ -185,6 +185,19 @@ async def test_a_projects_own_switch_stops_only_its_requests_and_the_shared_swit
     with pytest.raises(RelayAccountUnavailableError):
         await telegram_b(functions.updates.GetStateRequest())
     assert len(owner.calls) == served + 1
+
+
+async def test_a_toggle_of_an_account_the_gateway_deleted_meanwhile_names_it(gateway, db):
+    """An administrator delete the project's mirror has not caught up with (a toggle queued
+    before the next periodic refresh): the read names the missing account."""
+    project = TelegramGatewayClient(await gateway.connect(TOKEN_A))
+    await ProjectAccountCatalog(db, project).refresh()
+    local_id = (await db.get_account_summaries(active_only=False))[0].id
+    admin = GatewayAdministrator(await gateway.connect(gateway.admin_token))
+    await admin.call("accounts.update", {"phone": PHONE, "delete": True})
+
+    with pytest.raises(ValueError, match="Project account not found"):
+        await ProjectAccountCatalog(db, project).toggle(local_id)
 
 
 async def _switches(client: TelegramGatewayClient, phone: str) -> dict:

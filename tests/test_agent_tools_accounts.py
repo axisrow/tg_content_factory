@@ -134,6 +134,19 @@ _GATEWAY_PROJECT = SimpleNamespace(
 )
 
 
+def _catalog_double(monkeypatch, **methods) -> SimpleNamespace:
+    """A project catalog double answering each method with a fixed value, installed where
+    the account tools import the catalog."""
+    catalog = SimpleNamespace(**{name: AsyncMock(return_value=value) for name, value in methods.items()})
+
+    @asynccontextmanager
+    async def project_catalog(config, db):
+        yield catalog
+
+    monkeypatch.setattr("tg_agent.gateway.catalog.project_catalog", project_catalog)
+    return catalog
+
+
 class TestToggleAccountToolInAGatewayProject:
     """#2242: a gateway project's tool flips this project's own switch on the shared account."""
 
@@ -142,16 +155,8 @@ class TestToggleAccountToolInAGatewayProject:
         acc = _make_account(acc_id=1, phone="+71111111111", is_active=False)  # the shared switch is off
         mock_db.get_accounts = AsyncMock(return_value=[acc])
         off_everywhere = {"project": True, "shared": False, "active": False}
-        catalog = SimpleNamespace(
-            switches=AsyncMock(return_value=off_everywhere),
-            toggle=AsyncMock(return_value=(off_everywhere, {**off_everywhere, "project": False})),
-        )
-
-        @asynccontextmanager
-        async def project_catalog(config, db):
-            yield catalog
-
-        monkeypatch.setattr("tg_agent.gateway.catalog.project_catalog", project_catalog)
+        catalog = _catalog_double(monkeypatch, switches=off_everywhere,
+                                  toggle=(off_everywhere, {**off_everywhere, "project": False}))
         handlers = _get_tool_handlers(mock_db, config=_GATEWAY_PROJECT)
 
         result = await handlers["toggle_account"](
@@ -170,18 +175,40 @@ class TestToggleAccountToolInAGatewayProject:
         )
 
     @pytest.mark.anyio
+    @pytest.mark.parametrize(("before", "after", "reply"), [
+        pytest.param({"project": False, "shared": True, "active": False},
+                     {"project": False, "shared": True, "active": False},
+                     "Аккаунт +71111111111: переключатель этого проекта выключен "
+                     "(project=False, shared=True, active=False).",
+                     id="a-racing-toggle-switched-it-off-again"),
+        pytest.param({"project": None, "shared": None, "active": False},
+                     {"project": None, "shared": None, "active": True},
+                     "Аккаунт +71111111111: переключатель этого проекта включён "
+                     "(project=None, shared=None, active=True).",
+                     id="gateway-of-an-older-build"),
+    ])
+    async def test_the_reply_names_the_state_the_gateway_answered(self, mock_db, monkeypatch, before, after,
+                                                                  reply):
+        """The verb and the parenthesis read one source — the gateway's answer: not what this
+        call wrote (a racing toggle may have switched it again), nor a switch a gateway of an
+        older build does not report."""
+        mock_db.get_accounts = AsyncMock(return_value=[_make_account(acc_id=1, phone="+71111111111")])
+        _catalog_double(monkeypatch, switches=before, toggle=(before, after))
+        handlers = _get_tool_handlers(mock_db, config=_GATEWAY_PROJECT)
+
+        result = await handlers["toggle_account"](
+            {"account_id": 1, "confirm": True, "on_behalf_of_user": True}
+        )
+
+        assert _text(result) == reply
+
+    @pytest.mark.anyio
     @pytest.mark.parametrize("claimed", [False, True], ids=["agent-own-will", "unconfirmed-owner-claim"])
     async def test_without_the_owners_decision_nothing_is_written(self, mock_db, monkeypatch, claimed):
         mock_db.get_accounts = AsyncMock(return_value=[_make_account(acc_id=1, phone="+71111111111")])
         mock_db.repos.decisions.record = AsyncMock()
-        on = {"project": True, "shared": True, "active": True}
-        catalog = SimpleNamespace(switches=AsyncMock(return_value=on), toggle=AsyncMock())
-
-        @asynccontextmanager
-        async def project_catalog(config, db):
-            yield catalog
-
-        monkeypatch.setattr("tg_agent.gateway.catalog.project_catalog", project_catalog)
+        catalog = _catalog_double(monkeypatch, switches={"project": True, "shared": True, "active": True},
+                                  toggle=None)
         handlers = _get_tool_handlers(mock_db, config=_GATEWAY_PROJECT)
 
         result = await handlers["toggle_account"](
