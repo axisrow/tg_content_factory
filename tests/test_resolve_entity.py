@@ -307,7 +307,9 @@ class TestResolveAnyEntityClientPool:
         assert result is None
 
     @pytest.mark.anyio
-    async def test_timeout_returns_none(self):
+    async def test_timeout_is_not_a_miss(self):
+        """#2236: a stalled lookup leaves as itself — never a None that the CLI
+        would read as `Entity not found`."""
         pool = _make_pool()
         mock_session = AsyncMock()
         pool.get_available_client = AsyncMock(return_value=(mock_session, "+1"))
@@ -318,9 +320,8 @@ class TestResolveAnyEntityClientPool:
 
         with patch("tg_agent.telegram.pool_dialogs.adapt_transport_session", return_value=mock_session), \
              patch("tg_agent.telegram.pool_dialogs.run_with_flood_wait", side_effect=raise_timeout):
-            result = await pool.resolve_any_entity("@alxz500")
-
-        assert result is None
+            with pytest.raises(asyncio.TimeoutError):
+                await pool.resolve_any_entity("@alxz500")
 
     @pytest.mark.anyio
     async def test_no_available_client_raises(self):

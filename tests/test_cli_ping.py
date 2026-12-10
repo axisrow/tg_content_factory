@@ -166,6 +166,50 @@ def test_cli_create_username_refused_is_not_could_not_resolve(cli_db, capsys):
     pool.disconnect_all.assert_awaited_once()
 
 
+@pytest.mark.parametrize(
+    "failure",
+    [
+        ConnectionError("offline GetDialogs request timed out"),
+        asyncio.TimeoutError(),
+    ],
+    ids=["connection-error", "timeout"],
+)
+def test_cli_create_username_transport_failure_is_curated(cli_db, capsys, failure):
+    """#2236: a lookup the transport could not complete raises out of the
+    resolver — create prints one curated line (the prefix `dialogs resolve`
+    uses), exit 1, no traceback, no monitor. A refusal keeps its own receipt
+    (the test above); a miss stays `could not resolve`."""
+    pool = MagicMock()
+    pool.resolve_any_entity = AsyncMock(side_effect=failure)
+    pool.disconnect_all = AsyncMock()
+
+    async def fake_init_db(_):
+        return None, cli_db
+
+    async def fake_init_pool(_config, _db):
+        return None, pool
+
+    _reopen(cli_db)
+    with (
+        patch("tg_agent.cli.commands.ping.runtime.init_db", side_effect=fake_init_db),
+        patch("tg_agent.cli.commands.ping.runtime.init_pool", side_effect=fake_init_pool),
+        pytest.raises(typer.Exit) as excinfo,
+    ):
+        ping_cli.run_async(
+            ping_cli.create_impl(
+                "cfg", phone="+1234", dialog_id=None, username="@friend",
+                text="ping", days=30, title=None,
+            )
+        )
+
+    assert excinfo.value.exit_code == 1
+    err = capsys.readouterr().err
+    assert "Error resolving entity" in err
+    assert "could not resolve" not in err
+    assert _monitors(cli_db) == []
+    pool.disconnect_all.assert_awaited_once()
+
+
 def test_cli_list_prints_monitors(cli_db, capsys):
     _run_ping_impl(
         lambda: ping_cli.create_impl(

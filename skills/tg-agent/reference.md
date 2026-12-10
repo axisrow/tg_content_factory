@@ -691,6 +691,12 @@ search-query list | get | add | edit | delete | toggle | run | stats
   collector-maintained cache; an unknown/deleted topic renders without a title.
 - Commands with an optional `--phone` default to the **primary account** (DB flag);
   if the primary is not connected, the first connected account is used (#1480).
+  A pinned read — `messages read --live`, `messages wait`, and every `dialogs`
+  action — initializes **only the pinned account**: an unrelated account's slow
+  or stuck startup does not gate it, and the pinned account's connect refusal
+  is the command's failure reason — `Refused: …` with its retry deadline,
+  regardless of other configured accounts (#2237). The remaining `--phone`
+  commands still initialize the whole pool.
 - `search --mode` picks local DB (FTS5), direct Telegram API, or AI-powered search.
   `tg` is an accepted alias for the `telegram` mode (#1753); consumers see `telegram`
   semantics either way.
@@ -782,11 +788,12 @@ guard or a flood wait held back is a refusal, never a miss: one stderr line,
 exit 1 — wait for the deadline it names. A refusal by a local guard is
 `Resolve refused (family <name>): <the curated line of the flood/throttle
 bullet above>`; a Telegram flood wait is the same line under the bare lead
-`Resolve refused:`. `Entity '<identifier>' not found.` (exit 1) is what the
-command prints when no guard refused the lookup and nothing was resolved: a
-name nobody holds, an entity this account cannot see, or a lookup that failed
-— a timeout or an RPC error, named in the log at WARNING. It is not proof
-that the identifier is wrong (#2150).
+`Resolve refused:`. A lookup the transport could not complete — a stalled
+cache warm-up, a connection failure — is also not a miss: exit 1 with
+`Error resolving entity: <the timeout/connection>`; a retry after recovery
+resolves the same id (#2236). `Entity '<identifier>' not found.` (exit 1)
+remains what a definitive miss prints: a name nobody holds or an entity this
+account cannot see. It is not proof that the identifier is wrong (#2150).
 `dialogs send` posts a message to a chat by identifier (links render without a
 Telegram web preview); `--parse-mode plain|md|html` picks the text markup — the
 default is `md`, Telethon's Markdown (`**bold**`, `` `code` ``, `__italic__`,

@@ -308,7 +308,7 @@ def _run_live(cli_db, identifier, *, capsys, resolve_side_effect=None):
     async def fake_init_db(_):
         return AppConfig(), cli_db
 
-    async def fake_init_pool(_, __):
+    async def fake_init_pool(_, __, **_kwargs):
         return MagicMock(), pool
 
     with patch("tg_agent.cli.runtime.init_db", side_effect=fake_init_db), \
@@ -370,7 +370,7 @@ def test_messages_read_live_empty_phone_falls_back_to_default(cli_db, capsys):
     async def fake_init_db(_):
         return AppConfig(), cli_db
 
-    async def fake_init_pool(_, __):
+    async def fake_init_pool(_, __, **_kwargs):
         return MagicMock(), pool
 
     with patch("tg_agent.cli.runtime.init_db", side_effect=fake_init_db), \
@@ -382,6 +382,57 @@ def test_messages_read_live_empty_phone_falls_back_to_default(cli_db, capsys):
     out = capsys.readouterr().out
     assert "empty phone ok" in out
     assert "not connected" not in out
+
+
+def _run_live_capturing(cli_db, *, phone):
+    """Run one pinned live read with an init_pool that records its kwargs (#2237)."""
+    from tg_agent.cli.commands.messages import messages_read_impl
+
+    pool = MagicMock()
+    pool.clients = {"+90000000009": object()}
+    fake_client = MagicMock()
+    fake_client.iter_messages = MagicMock(
+        return_value=_fake_iter([SimpleNamespace(id=7, date=NOW_ISO, sender=None,
+                                                 text="pinned read ok", media=None)])
+    )
+    pool.get_native_client_by_phone = AsyncMock(return_value=(fake_client, "+90000000009"))
+    pool.resolve_entity_with_warm = AsyncMock(return_value=SimpleNamespace(id=1))
+    pool.disconnect_all = AsyncMock()
+
+    captured: dict = {}
+
+    async def fake_init_db(_):
+        return AppConfig(), cli_db
+
+    async def fake_init_pool(_, __, **kwargs):
+        captured.update(kwargs)
+        return MagicMock(), pool
+
+    with patch("tg_agent.cli.runtime.init_db", side_effect=fake_init_db), \
+         patch("tg_agent.cli.runtime.init_pool", side_effect=fake_init_pool):
+        asyncio.run(messages_read_impl(
+            "config.yaml", identifier="@somedialog", limit=10, live=True, phone=phone,
+        ))
+    return captured, pool
+
+
+def test_messages_read_live_pinned_phone_initializes_only_that_account(cli_db):
+    """#2237: an explicit --phone initializes only that account — an unrelated
+    account's stuck startup must not gate the read, and this account's connect
+    refusal is the command's failure reason (init_pool re-raises it on the
+    filtered empty pool, #2138)."""
+    captured, pool = _run_live_capturing(cli_db, phone="+90000000009")
+
+    assert captured.get("phones") == ["+90000000009"]
+    assert pool.resolve_entity_with_warm.await_args.args[1] == "+90000000009"
+
+
+def test_messages_read_live_without_phone_initializes_all(cli_db):
+    """#2237 control: no --phone keeps the whole-pool initialization — the
+    default-account pick needs the connected set."""
+    captured, _pool = _run_live_capturing(cli_db, phone=None)
+
+    assert captured.get("phones") is None
 
 
 # ---------------------------------------------------------------------------
@@ -511,7 +562,7 @@ def _run_live_read(cli_db, identifier, *, capsys, messages, entity, output_forma
     async def fake_init_db(_):
         return AppConfig(), cli_db
 
-    async def fake_init_pool(_, __):
+    async def fake_init_pool(_, __, **_kwargs):
         return MagicMock(), pool
 
     with patch("tg_agent.cli.runtime.init_db", side_effect=fake_init_db), \

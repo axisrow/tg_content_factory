@@ -577,7 +577,9 @@ async def test_resolve_any_entity_no_client_raises(mock_auth, mock_db):
 
 
 @pytest.mark.anyio
-async def test_resolve_any_entity_timeout(mock_auth, mock_db):
+async def test_resolve_any_entity_timeout_is_not_a_miss(mock_auth, mock_db):
+    """#2236: a timed-out lookup raises instead of returning None — the CLI
+    surfaces the timeout, `Entity not found` stays for a definitive miss."""
     acc = Account(phone="+7001", is_active=True, session_string="s1")
     mock_db.get_accounts.return_value = [acc]
 
@@ -588,8 +590,8 @@ async def test_resolve_any_entity_timeout(mock_auth, mock_db):
     pool = ClientPool(mock_auth, mock_db)
     pool.clients["+7001"] = TelegramTransportSession(client, disconnect_on_close=False)
 
-    result = await pool.resolve_any_entity("@test")
-    assert result is None
+    with pytest.raises(asyncio.TimeoutError):
+        await pool.resolve_any_entity("@test")
 
 
 @pytest.mark.anyio

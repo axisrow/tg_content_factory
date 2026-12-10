@@ -157,7 +157,10 @@ class TestMyTelegramActions:
                 self._run_action("list", pool=pool)
         err = capsys.readouterr().err
 
-        assert "No connected" in err
+        # The action's Namespace pins --phone +1111 (#2237): an empty (filtered)
+        # pool names that account, not the project. The project-wide line is
+        # `test_list_phone_not_connected`'s sibling for an unpinned run.
+        assert "Account +1111 not connected" in err
 
     def test_list_phone_not_connected(self, capsys):
         pool = _make_pool_with_clients(["+2222"])

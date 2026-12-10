@@ -1352,6 +1352,9 @@ class DialogsMixin:
             HandledFloodWaitError, TelegramRateLimitedError — every attempt was refused
                 (a local guard or Telegram's flood wait). A refusal is not a miss: it
                 leaves as itself, with its deadline (#2150).
+            asyncio.TimeoutError, ConnectionError — the lookup could not complete (a
+                stalled warm-up, a serialized transport failure). A failed lookup is
+                not a miss either: it leaves as itself (#2236).
             RuntimeError("no_client") — no connected/available Telegram account.
         """
         identifier = normalize_post_link(identifier)
@@ -1394,9 +1397,12 @@ class DialogsMixin:
                 if isinstance(entity, ChannelForbidden):
                     return None
                 return self._entity_to_dict(entity)
-            except asyncio.TimeoutError:
-                logger.warning("resolve_any_entity: timed out for '%s'", identifier)
-                return None
+            except (asyncio.TimeoutError, ConnectionError) as exc:
+                # A warm-up or resolve that could not finish is not a miss (#2236):
+                # the transport failure leaves as itself and the caller surfaces it
+                # as the diagnostic — a retry after recovery resolves the same id.
+                logger.warning("resolve_any_entity: %s for '%s'", error_text(exc), identifier)
+                raise
             except HandledFloodWaitError as exc:
                 last_refusal = exc
                 continue
