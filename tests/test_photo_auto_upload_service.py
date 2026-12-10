@@ -741,11 +741,16 @@ async def _job(stand: _AutoStand, job_id: int) -> PhotoAutoUploadJob:
 
 async def _tick_holding(stand: _AutoStand, job_id: int) -> asyncio.Task[int | list[PhotoAutoPreview]]:
     """Start a tick and wait until the upload of job ``job_id`` began; the tick
-    stays inside that upload until ``publisher.release`` is set."""
+    stays inside that upload until ``publisher.release`` is set. A tick that
+    ended before it reached the publisher says why."""
     stand.publisher.hold = job_id
     tick = asyncio.create_task(stand.worker.run_due())
-    async with asyncio.timeout(10):
-        await stand.publisher.started.wait()
+    waiter = asyncio.create_task(stand.publisher.started.wait())
+    done, _pending = await asyncio.wait({tick, waiter}, timeout=10, return_when=asyncio.FIRST_COMPLETED)
+    waiter.cancel()
+    if tick in done:
+        tick.result()
+    assert waiter in done, "the tick never reached the publisher"
     return tick
 
 

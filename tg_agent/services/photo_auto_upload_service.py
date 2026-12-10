@@ -136,7 +136,7 @@ class PhotoAutoUploadService:
         if not dry_run and not job.is_active:
             # Listed as due before the pause was confirmed (#2181): the pause is
             # the end of the job's turn — its folder is not even read.
-            logger.info("Photo auto upload job %s was skipped: paused before its run", job.id)
+            logger.info("Photo auto upload job %s was skipped: paused before its files were claimed", job.id)
             return None
         try:
             self._validate_folder(job.folder_path)
@@ -176,6 +176,9 @@ class PhotoAutoUploadService:
             # interval restarted; one paused since the reload above did not run.
             current = await self._bundle.get_auto_job(job.id or 0)
             if current is not None and not current.is_active:
+                logger.info(
+                    "Photo auto upload job %s was skipped: paused before its files were claimed", job.id
+                )
                 return None
             await self._bundle.update_auto_job(job.id or 0, error="", last_run_at=now)
             return 0

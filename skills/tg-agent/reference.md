@@ -600,8 +600,11 @@ search-query list | get | add | edit | delete | toggle | run | stats
   (#2114): the worker's start frees only the claims of a run whose process is
   gone. The same holds for the due item that run is sending (#2125): the start
   requeues only the `running` items of a process that is gone, so the tick does
-  not send the live run's item a second time. A relative file path in a
-  `batch-create` manifest is
+  not send the live run's item a second time. A pause confirmed before the
+  files of a job are taken ends its turn (#2181): the job is not run — nothing
+  is sent, `last_run_at` is not stamped, and it is not counted in `auto_jobs=`
+  (`Progress` can read 1/2 on an exit-0 run); an upload whose files are already
+  taken is not cancelled. A relative file path in a `batch-create` manifest is
   read from the manifest's own directory and stored absolute (#2090, anchored
   since #1959) — the item is sent from the worker's directory.
   A photo schedule needs lead (#2077): Telegram publishes a time less than ten
