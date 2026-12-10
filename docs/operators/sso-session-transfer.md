@@ -54,8 +54,9 @@ export SESSION_ENCRYPTION_KEY="<один-и-тот-же-секрет>"
 
 ### Export
 
-Выполняется CLI-командой `export-session` из группы `account` (точный синтаксис и
-флаги — в [CLI Reference → `account`](../reference/cli.md)):
+Выполняется CLI-командой `export-session` из группы `account`; форму вызова и
+флаги команда печатает через `--help`, а её описание —
+в [CLI Reference → `account`](../reference/cli.md):
 
 - вызов по id или по телефону — ровно один из вариантов;
 - опциональный машиночитаемый вывод `{phone, session_string}` для скриптов.
@@ -71,8 +72,8 @@ full access to the account» — в **stderr**. Подтверждения не 
 
 ### Import
 
-Выполняется CLI-командой `import` из той же группы (точный синтаксис —
-в [CLI Reference → `account`](../reference/cli.md)):
+Выполняется CLI-командой `import` из той же группы: форма вызова и флаги — в её
+`--help`, описание — в [CLI Reference → `account`](../reference/cli.md):
 
 - **предпочтительно** — секрет со stdin (не попадает в argv / историю shell);
 - допустима передача строкой-аргументом (⚠️ попадёт в историю shell);
