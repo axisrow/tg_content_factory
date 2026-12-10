@@ -13,20 +13,36 @@ from tg_agent.cli.commands import account as account_cli
 from tg_agent.cli.commands.filter import _parse_pks, _print_result
 from tg_agent.gateway.client import TelegramGatewayClient
 
+PHONE = "+10000000001"
 
-def test_gateway_toggle_inverts_the_live_state_not_a_stale_mirror(cli_db, monkeypatch):
-    """The account was disabled on the gateway since the mirror was taken: toggle enables it."""
-    row = {"id": "acc-p", "phone": "+10000000001", "active": True, "flood_until": 0, "is_primary": True}
-    asyncio.run(cli_db.repos.accounts.sync_gateway_catalog([row]))  # the mirror: still active
-    local_id = asyncio.run(cli_db.get_account_summaries(active_only=False))[0].id
-    updates = []
+
+def _row(phone=PHONE, *, project_active, shared_active, is_primary=True):
+    """One live catalog row: the two switches (#2242) and their conjunction."""
+    return {"id": "acc-" + phone, "phone": phone, "active": project_active and shared_active,
+            "project_active": project_active, "shared_active": shared_active, "flood_until": 0,
+            "is_primary": is_primary}
+
+
+def _gateway_over(cli_db, monkeypatch, *rows, reports_switches=True):
+    """A gateway double over live catalog rows, kept the way the real store keeps them;
+    returns what a toggle wrote. A gateway not restarted since #2242 reports no switches."""
+    state = [dict(row) for row in rows]
+    writes = []
 
     class Gateway:
         async def accounts(self):
-            return [{**row, "active": False}]  # `gateway account disable --shared`
+            live = [dict(row) for row in state]
+            if not reports_switches:
+                for row in live:
+                    for key in ("project_active", "shared_active"):
+                        row.pop(key, None)
+            return live
 
         async def update_account(self, account_id, *, active=None, primary=False):
-            updates.append((account_id, active))
+            writes.append((account_id, active))
+            row = next(row for row in state if row["id"] == account_id)
+            row["project_active"] = active
+            row["active"] = active and row["shared_active"]
 
         async def close(self):
             pass
@@ -39,10 +55,91 @@ def test_gateway_toggle_inverts_the_live_state_not_a_stale_mirror(cli_db, monkey
 
     monkeypatch.setattr(TelegramGatewayClient, "from_config", classmethod(from_config))
     monkeypatch.setattr(runtime, "init_db", init_db)
+    return writes
+
+
+def test_gateway_toggle_flips_the_projects_own_switch_read_off_the_live_catalog(cli_db, monkeypatch, capsys):
+    """Another process switched the account off for this project after the mirror was
+    taken: the next state comes from the gateway, never from the mirror (#2242)."""
+    asyncio.run(cli_db.repos.accounts.sync_gateway_catalog([_row(project_active=True, shared_active=True)]))
+    local_id = asyncio.run(cli_db.get_account_summaries(active_only=False))[0].id
+    writes = _gateway_over(cli_db, monkeypatch, _row(project_active=False, shared_active=True))
 
     asyncio.run(account_cli.toggle_impl("cfg", account_id=local_id))
 
-    assert updates == [("acc-p", True)]
+    assert writes == [("acc-" + PHONE, True)]
+    assert capsys.readouterr().out == (
+        f"Project account id={local_id} ({PHONE}): project=False -> True, shared=True, active=True\n"
+    )
+
+
+def test_gateway_toggle_under_a_shared_disable_flips_the_project_switch_and_says_so(cli_db, monkeypatch, capsys):
+    """The limitation #2242 was filed for: the gateway switched the account off everywhere.
+    This project's own switch was on, the account read inactive, and the toggle wrote "on"
+    again — a no-op that printed ``active=True`` over an account that stayed off."""
+    asyncio.run(cli_db.repos.accounts.sync_gateway_catalog([_row(project_active=True, shared_active=False)]))
+    writes = _gateway_over(cli_db, monkeypatch, _row(project_active=True, shared_active=False))
+    local_id = asyncio.run(cli_db.get_account_summaries(active_only=False))[0].id
+
+    asyncio.run(account_cli.toggle_impl("cfg", account_id=local_id))
+
+    assert writes == [("acc-" + PHONE, False)]
+    assert capsys.readouterr().out.splitlines() == [
+        f"Project account id={local_id} ({PHONE}): project=True -> False, shared=False, active=False",
+        "The shared switch (the gateway's master switch) is off: the account is off in every project, "
+        "this one included.",
+        "tg-agent gateway account enable --shared " + PHONE + " — turns it on in every attached project "
+        "whose own switch is on.",
+        "For this project alone: switch it off in the other projects first (account toggle there), then "
+        "enable the shared switch.",
+    ]
+
+
+def test_gateway_toggle_on_an_older_gateway_flips_the_state_it_reports(cli_db, monkeypatch, capsys):
+    """A gateway not restarted since the upgrade reports no switches, only ``active``: the
+    toggle flips that, as it always did, instead of failing on a missing key."""
+    row = {"id": "acc-p", "phone": PHONE, "active": True, "flood_until": 0, "is_primary": True}
+    asyncio.run(cli_db.repos.accounts.sync_gateway_catalog([row]))
+    local_id = asyncio.run(cli_db.get_account_summaries(active_only=False))[0].id
+    writes = _gateway_over(cli_db, monkeypatch, row, reports_switches=False)
+
+    asyncio.run(account_cli.toggle_impl("cfg", account_id=local_id))
+
+    assert writes == [("acc-p", False)]
+    assert capsys.readouterr().out == f"Project account id={local_id}: active=False\n"
+
+
+@pytest.mark.parametrize("gateway_up", [True, False], ids=["gateway-up", "gateway-down"])
+def test_gateway_account_list_names_both_switches(cli_db, monkeypatch, capsys, gateway_up):
+    """``Active`` alone could not tell an account off here alone from one the gateway
+    switched off everywhere; the cached mirror names neither switch."""
+    rows = [_row("+10000000001", project_active=True, shared_active=False),
+            _row("+10000000002", project_active=False, shared_active=True, is_primary=False),
+            _row("+10000000003", project_active=True, shared_active=True, is_primary=False)]
+    asyncio.run(cli_db.repos.accounts.sync_gateway_catalog(rows))
+    if gateway_up:
+        _gateway_over(cli_db, monkeypatch, *rows)
+    else:
+
+        async def from_config(cls, config):
+            raise RuntimeError("gateway down")
+
+        async def init_db(_path):
+            return SimpleNamespace(gateway={"project_id": "project-a"}), cli_db
+
+        monkeypatch.setattr(TelegramGatewayClient, "from_config", classmethod(from_config))
+        monkeypatch.setattr(runtime, "init_db", init_db)
+
+    asyncio.run(account_cli.list_impl("cfg"))
+
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0].split() == ["ID", "Phone", "Primary", "Active", "Premium", "Project", "Shared"]
+    unknown = ["-", "-"] if not gateway_up else []
+    assert [line.split() for line in lines[2:]] == [
+        ["1", "+10000000001", "Yes", "No", "No", *(["Yes", "No"] if gateway_up else unknown)],
+        ["2", "+10000000002", "No", "No", "No", *(["No", "Yes"] if gateway_up else unknown)],
+        ["3", "+10000000003", "No", "Yes", "No", *(["Yes", "Yes"] if gateway_up else unknown)],
+    ]
 
 
 def test_parse_pks_single():

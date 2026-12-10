@@ -212,6 +212,48 @@ async def test_accounts_connect_raises_for_unknown_phone(tmp_path):
 
 
 @pytest.mark.anyio
+async def test_gateway_accounts_toggle_flips_the_projects_own_switch(tmp_path):
+    """#2242: the web panel's toggle (``accounts.toggle`` through the queue) flips this
+    project's own switch in a gateway project — the switch the CLI flips, never the
+    conjunction the mirror shows — and reports both switches."""
+    db = Database(str(tmp_path / "test.db"), session_encryption_secret="test-session-encryption-key")
+    await db.initialize()
+    try:
+        live = {"id": "acc-g", "phone": "+777", "active": False, "project_active": True, "shared_active": False,
+                "flood_until": 0, "is_primary": True}
+        await db.repos.accounts.sync_gateway_catalog([live])  # the account reads inactive: shared switch off
+        local_id = (await db.get_account_summaries(active_only=False))[0].id
+        writes = []
+
+        class Gateway:
+            async def accounts(self):
+                return [dict(live)]
+
+            async def update_account(self, account_id, *, active=None, primary=False):
+                writes.append((account_id, active))
+                live["project_active"], live["active"] = active, active and live["shared_active"]
+
+        pool = _mock_pool()
+        pool.initialize = AsyncMock()
+        dispatcher = TelegramCommandDispatcher(db, pool, gateway=Gateway())
+
+        result = await dispatcher._dispatch("accounts.toggle", {"account_id": local_id})
+
+        assert writes == [("acc-g", False)]
+        assert result == {"account_id": local_id, "is_active": False, "project_active": False,
+                          "shared_active": False}
+        assert (await db.get_account_summaries(active_only=False))[0].is_active is False
+
+        result = await dispatcher._dispatch("accounts.toggle", {"account_id": local_id})
+
+        assert writes == [("acc-g", False), ("acc-g", True)]
+        assert result == {"account_id": local_id, "is_active": False, "project_active": True,
+                          "shared_active": False}  # on here, off by the master switch
+    finally:
+        await db.close()
+
+
+@pytest.mark.anyio
 async def test_notification_service_uses_config_prefixes(tmp_path):
     """dispatcher._notification_service must propagate bot prefixes from AppConfig."""
     from tg_agent.config import AppConfig

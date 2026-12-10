@@ -43,14 +43,35 @@ class GatewayAdministrator:
         await self.connection.close()
 
 
+def switches(row: dict) -> dict[str, bool | None]:
+    """The two switches of a project catalog row (#2242).
+
+    ``project`` is this project's own (``grants.active``), ``shared`` the gateway's master
+    switch on the account (``accounts.active``) and ``active`` their conjunction — the
+    account is usable here only while both are on. A gateway of an older build reports
+    neither switch: both read ``None``.
+    """
+    reported = {name: row.get(key) for name, key in (("project", "project_active"), ("shared", "shared_active"))}
+    return {name: None if value is None else bool(value) for name, value in reported.items()} | {
+        "active": bool(row["active"])}
+
+
+def flipped(state: dict) -> bool:
+    """What a toggle writes for this project: the opposite of its own switch (of ``active``
+    alone on a gateway of an older build, which reports no switches)."""
+    return not (state["active"] if state["project"] is None else state["project"])
+
+
 class ProjectAccountCatalog:
     def __init__(self, db, client: TelegramGatewayClient):
         self.db = db
         self.client = client
 
-    async def refresh(self) -> None:
+    async def refresh(self) -> list[dict]:
+        """Mirror the live catalog; the rows are what the gateway answered."""
         rows = await self.client.accounts()
         await self.db.repos.accounts.sync_gateway_catalog(rows)
+        return rows
 
     async def reference(self, local_id: int) -> str:
         cursor = await self.db.db.execute("SELECT account_id FROM gateway_account_refs WHERE local_id=?",
@@ -60,8 +81,28 @@ class ProjectAccountCatalog:
             raise ValueError("Project account not found")
         return row[0]
 
-    async def update(self, local_id: int, *, active=None, primary=False):
-        await self.client.update_account(await self.reference(local_id), active=active, primary=primary)
+    async def switches(self, local_id: int) -> dict:
+        """Both switches as the gateway holds them now — never the mirror's ``active`` alone."""
+        reference = await self.reference(local_id)
+        row = next((row for row in await self.refresh() if row["id"] == reference), None)
+        if row is None:  # the account left the catalog while the mirror still held it
+            raise ValueError("Project account not found")
+        return switches(row)
+
+    async def toggle(self, local_id: int) -> tuple[dict, dict]:
+        """Flip this project's own switch on the account (#2242); the switches before and after.
+
+        The next state is read off the gateway, never off the effective ``active``: with the
+        master switch off the account reads inactive in every project, and a toggle derived
+        from that wrote "on" over an own switch already on — nothing moved, while the line
+        said ``active=True`` over an account that stayed off.
+        """
+        before = await self.switches(local_id)
+        await self.client.update_account(await self.reference(local_id), active=flipped(before))
+        return before, await self.switches(local_id)
+
+    async def update(self, local_id: int, *, primary=False):
+        await self.client.update_account(await self.reference(local_id), primary=primary)
         await self.refresh()
 
     async def detach(self, local_id: int):

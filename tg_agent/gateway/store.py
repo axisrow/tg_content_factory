@@ -217,11 +217,16 @@ class GatewayStore:
                 return [dict(row) for row in await cur.fetchall()]
 
     async def catalog(self, project: str | None = None) -> list[dict]:
+        """The shared accounts (``project=None``: the administrator's view, ``active`` is the
+        master switch) or one project's grants, each naming both switches (#2242):
+        ``project_active`` is the project's own, ``shared_active`` the gateway's master switch
+        on the account, and ``active`` — the usable state here — their conjunction."""
         async with self.transaction() as db:
             if project is None:
                 sql, params = "SELECT id,phone,active,flood_until FROM accounts ORDER BY phone", ()
             else:
                 sql = ("SELECT a.id,a.phone,(a.active AND g.active) AS active,a.flood_until,g.is_primary,"
+                       "g.active AS project_active,a.active AS shared_active,"
                        "COALESCE((SELECT value='1' FROM settings WHERE key='premium:'||a.id),0) AS is_premium "
                        "FROM accounts a JOIN grants g ON g.account_id=a.id WHERE g.project_id=? ORDER BY a.phone")
                 params = (project,)

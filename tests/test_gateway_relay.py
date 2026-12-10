@@ -26,7 +26,7 @@ from tests.test_relay import FakeOwnerClient
 from tests.test_rpc_guard_integration import make_pool, make_session
 from tg_agent.database import Database
 from tg_agent.gateway import event_consumer
-from tg_agent.gateway.catalog import GatewayAdministrator
+from tg_agent.gateway.catalog import GatewayAdministrator, ProjectAccountCatalog
 from tg_agent.gateway.client import GatewayRequestError, TelegramGatewayClient
 from tg_agent.gateway.event_consumer import GatewayEventConsumer
 from tg_agent.gateway.server import GatewayHub
@@ -147,6 +147,64 @@ async def test_a_disabled_grant_stops_requests_at_once(gateway):
 
     with pytest.raises(RelayAccountUnavailableError):
         await telegram(functions.updates.GetStateRequest())
+
+
+async def test_a_projects_own_switch_stops_only_its_requests_and_the_shared_switch_stops_all(gateway):
+    """#2242: one shared account, two projects. The switch a project flips is its own —
+    the other project keeps reading and the gateway's master switch does not move. The
+    master switch off stops every project, whatever its own switch says."""
+    await gateway.store.grant(PROJECT_B, gateway.account)
+    project_a = TelegramGatewayClient(await gateway.connect(TOKEN_A))
+    project_b = TelegramGatewayClient(await gateway.connect(TOKEN_B))
+    admin = GatewayAdministrator(await gateway.connect(gateway.admin_token))
+    telegram_a = await _telegram(project_a.connection, PHONE)
+    telegram_b = await _telegram(project_b.connection, PHONE)
+    await telegram_a(functions.updates.GetStateRequest())
+    await telegram_b(functions.updates.GetStateRequest())
+    owner = gateway.access.clients[gateway.account]
+    served = len(owner.calls)
+
+    await project_a.update_account(gateway.account, active=False)  # what `account toggle` sends
+
+    with pytest.raises(RelayAccountUnavailableError):
+        await telegram_a(functions.updates.GetStateRequest())
+    await telegram_b(functions.updates.GetStateRequest())
+    assert len(owner.calls) == served + 1
+    assert await _switches(project_a, PHONE) == {"project": 0, "shared": 1, "active": 0}
+    assert await _switches(project_b, PHONE) == {"project": 1, "shared": 1, "active": 1}
+    listing = await admin.call("accounts.list")  # `gateway account list`: the master switch alone
+    assert [(row["phone"], row["active"]) for row in listing if row["phone"] == PHONE] == [(PHONE, 1)]
+
+    await admin.call("accounts.update", {"phone": PHONE, "active": False})  # `account disable --shared`
+
+    with pytest.raises(RelayAccountUnavailableError):
+        await telegram_b(functions.updates.GetStateRequest())
+    assert len(owner.calls) == served + 1
+    await project_b.update_account(gateway.account, active=True)  # a project's own "on" cannot override it
+    assert await _switches(project_b, PHONE) == {"project": 1, "shared": 0, "active": 0}
+    with pytest.raises(RelayAccountUnavailableError):
+        await telegram_b(functions.updates.GetStateRequest())
+    assert len(owner.calls) == served + 1
+
+
+async def test_a_toggle_of_an_account_the_gateway_deleted_meanwhile_names_it(gateway, db):
+    """An administrator delete the project's mirror has not caught up with (a toggle queued
+    before the next periodic refresh): the read names the missing account."""
+    project = TelegramGatewayClient(await gateway.connect(TOKEN_A))
+    await ProjectAccountCatalog(db, project).refresh()
+    local_id = (await db.get_account_summaries(active_only=False))[0].id
+    admin = GatewayAdministrator(await gateway.connect(gateway.admin_token))
+    await admin.call("accounts.update", {"phone": PHONE, "delete": True})
+
+    with pytest.raises(ValueError, match="Project account not found"):
+        await ProjectAccountCatalog(db, project).toggle(local_id)
+
+
+async def _switches(client: TelegramGatewayClient, phone: str) -> dict:
+    """The two switches of one account in this project's catalog, with their conjunction."""
+    row = next(row for row in await client.accounts() if row["phone"] == phone)
+    return {name: row[key] for name, key in (("project", "project_active"), ("shared", "shared_active"),
+                                              ("active", "active"))}
 
 
 async def test_unknown_tokens_are_refused_at_handshake(gateway):

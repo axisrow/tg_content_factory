@@ -1315,3 +1315,13 @@ runs these and types the code; agents must not drive them unattended.
 `account toggle` is an operator decision (`active_origin='human'`, journaled): a later
 re-auth (`verify-code`, QR, `import --force`) refreshes the session but keeps a
 disabled account disabled and out of the pool; re-enable it with `account toggle` (#1315).
+
+In a gateway project (`global enable`) a shared account has two switches (#2242): this
+project's own and the gateway's master switch. The account is usable here while both are
+on. `account list` shows both (`Project`, `Shared`) beside their conjunction (`Active`).
+`account toggle` flips THIS project's own switch alone — the other projects and the master
+switch are not touched — and prints `project=<before> -> <after>, shared=..., active=...`.
+The master switch is the administrator's: `tg-agent gateway account enable|disable --shared
+PHONE` (every attached project). Under a switched-off master switch the toggle still flips
+the project switch and says the account stays off; to have the account on in one project
+alone, switch it off in the other projects first, then enable the master switch.
