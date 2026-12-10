@@ -69,6 +69,17 @@ class ContentTaskHandler:
                     note=f"Pipeline id={pipeline_id} not found",
                 )
                 return
+            if not pipeline.is_active:
+                # A stale content_generate_<id> job can enqueue one task in the
+                # window between a CLI toggle and the worker's scheduler
+                # reconcile (#2229): never generate or publish for an inactive
+                # pipeline — the same read the task was born from must veto it.
+                await ctx.tasks.update_collection_task(
+                    task.id,
+                    CollectionTaskStatus.COMPLETED,
+                    note=f"Pipeline id={pipeline_id} is inactive; generation skipped",
+                )
+                return
 
             db = ctx.db
             gen = await build_content_generation_service(ctx)

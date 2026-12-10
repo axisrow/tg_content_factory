@@ -6,7 +6,7 @@ import asyncio
 import os
 from typing import cast
 
-from tg_agent.cli.commands.common import cli_error
+from tg_agent.cli.commands.common import cli_error, enqueue_scheduler_reconcile
 from tg_agent.cli.pipeline import requests, responses
 from tg_agent.services.pipeline_refs import parse_pipeline_target_refs
 from tg_agent.services.pipeline_service import (
@@ -224,6 +224,9 @@ async def _pipeline_add(args: requests.PipelineAddCommand, db, config, svc: Pipe
     except PipelineValidationError as exc:
         cli_error(error_text(exc))
 
+    # The scheduler-registered job set must follow the row (add/edit/toggle/
+    # delete all move what sync_pipeline_jobs consumes — #2229).
+    await enqueue_scheduler_reconcile(db, "cli:pipeline.add")
     print(f"Added pipeline id={pipeline_id}: {args.name}")
     if getattr(args, "run_after", False):
         # The pipeline row is committed by now. Whatever keeps its run from being
@@ -277,6 +280,7 @@ async def _pipeline_edit(args: requests.PipelineEditCommand, db, config, svc: Pi
         cli_error(error_text(exc))
     if not ok:
         cli_error(f"Pipeline id={args.id} not found")
+    await enqueue_scheduler_reconcile(db, "cli:pipeline.edit")
     print(f"Updated pipeline id={args.id}")
 
 
@@ -284,12 +288,17 @@ async def _pipeline_toggle(args: requests.PipelineToggleCommand, db, config, svc
     ok = await svc.toggle(args.id)
     if not ok:
         cli_error(f"Pipeline id={args.id} not found")
+    # Without this the live scheduler keeps firing content_generate_<id> for a
+    # pipeline the operator just disabled (#2229): the handler runs the stale
+    # task through generation and AUTO publish.
+    await enqueue_scheduler_reconcile(db, "cli:pipeline.toggle")
     print(f"Toggled pipeline id={args.id}")
 
 
 async def _pipeline_delete(args: requests.PipelineDeleteCommand, db, config, svc: PipelineService) -> None:
     if not await svc.delete(args.id):
         cli_error(f"Pipeline id={args.id} not found")
+    await enqueue_scheduler_reconcile(db, "cli:pipeline.delete")
     print(f"Deleted pipeline id={args.id}")
 
 
@@ -349,6 +358,7 @@ async def _pipeline_import(args: requests.PipelineImportCommand, db, config, svc
         data = json.load(fh)
     try:
         pipeline_id = await svc.import_json(data, name_override=getattr(args, "name", None))
+        await enqueue_scheduler_reconcile(db, "cli:pipeline.import")
         print(f"Imported pipeline (id={pipeline_id})")
     except PipelineValidationError as exc:
         cli_error(f"Validation error: {error_text(exc)}")
@@ -371,6 +381,7 @@ async def _pipeline_from_template(args: requests.PipelineFromTemplateCommand, db
             source_ids=source_ids,
             target_refs=target_refs,
         )
+        await enqueue_scheduler_reconcile(db, "cli:pipeline.from_template")
         print(f"Created pipeline from template (id={pipeline_id})")
     except PipelineValidationError as exc:
         cli_error(f"Validation error: {error_text(exc)}")

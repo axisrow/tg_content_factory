@@ -20,6 +20,8 @@ _PIPELINE_INIT_DB_TARGET = "tg_agent.cli.commands.pipeline.runtime.init_db"
 
 @pytest.mark.anyio
 async def test_pipeline_edit_passes_explicit_dag_refs():
+    from unittest.mock import AsyncMock, patch
+
     from tg_agent.cli.commands.pipeline import _pipeline_edit
     from tg_agent.cli.pipeline import requests as pipeline_requests
     from tg_agent.models import ContentPipeline
@@ -31,7 +33,9 @@ async def test_pipeline_edit_passes_explicit_dag_refs():
     svc.update = AsyncMock(return_value=True)
     # The typed command the dispatcher hands over; its A/B fields are left unset.
     args = pipeline_requests.PipelineEditCommand(id=1, source=[1002], target=["+100|78"])
-    await _pipeline_edit(args, None, None, svc)
+    # This test is about the update kwargs alone; db is None here.
+    with patch("tg_agent.cli.pipeline.crud.enqueue_scheduler_reconcile", new=AsyncMock()):
+        await _pipeline_edit(args, None, None, svc)
     kwargs = svc.update.call_args.kwargs
     assert kwargs["dag_source_channel_ids"] == [1002]
     assert kwargs["dag_target_refs"] == [PipelineTargetRef(phone="+100", dialog_id=78)]

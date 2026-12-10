@@ -12,6 +12,7 @@ import typer
 
 from tg_agent.cli.typer_app import apply_startup as _apply_startup
 from tg_agent.cli.typer_app import run_async as _run_async
+from tg_agent.services.telegram_command_service import TelegramCommandService
 from tg_agent.utils.datetime import parse_date_bound, parse_datetime_bound
 from tg_agent.utils.errors import error_text
 
@@ -244,6 +245,21 @@ def cli_error(message: str, *, code: int = 1) -> NoReturn:
     """
     print(message, file=sys.stderr)
     raise typer.Exit(code)
+
+
+async def enqueue_scheduler_reconcile(db, requested_by: str) -> None:
+    """Tell the live worker to re-read scheduler state after a CLI mutation.
+
+    The running APScheduler registers jobs from ``content_pipelines`` /
+    ``search_queries`` / settings only at start; without this command the live
+    scheduler keeps the old state until a worker restart (#2229, parity with
+    ``scheduler start/stop/job-toggle/set-interval`` and the web routes).
+    """
+    await TelegramCommandService(db).enqueue(
+        "scheduler.reconcile",
+        payload={},
+        requested_by=requested_by,
+    )
 
 
 def interrupted_collect_advice(*, full: bool, collected: int) -> str:
