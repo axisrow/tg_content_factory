@@ -17,6 +17,7 @@ from tg_agent.models import (
     SqStatsTaskPayload,
     StatsAllTaskPayload,
 )
+from tg_agent.services.search_query_service import SearchQueryService
 from tg_agent.services.task_handlers.base import TaskHandlerContext
 from tg_agent.telegram.collector import AllStatsClientsFloodedError, NoActiveStatsClientsError
 from tg_agent.utils.errors import error_text
@@ -384,23 +385,28 @@ class StatsTaskHandler:
             return
 
         try:
-            today = datetime.now(timezone.utc).date().isoformat()
-            daily = await ctx.sq_bundle.get_fts_daily_stats_for_query(sq, days=1)
-            today_count = 0
-            for d in daily:
-                if d.day == today:
-                    today_count = d.count
-                    break
-            await ctx.sq_bundle.record_stat(payload.sq_id, today_count)
-            await ctx.tasks.update_collection_task(
-                task_id,
-                CollectionTaskStatus.COMPLETED,
-                messages_collected=today_count,
-                note=f"sq={sq.query}",
-            )
+            # The service owns the count-and-record rule (#1607): a regex query
+            # has no FTS count — run_once records nothing and returns None.
+            # The scheduled task used to count via FTS here directly and wrote
+            # a literal 0 for regex queries (#2231).
+            count = await SearchQueryService(ctx.sq_bundle).run_once(payload.sq_id)
         except Exception as exc:
             await ctx.tasks.update_collection_task(
                 task_id,
                 CollectionTaskStatus.FAILED,
                 error=error_text(exc),
             )
+            return
+        if count is None:
+            await ctx.tasks.update_collection_task(
+                task_id,
+                CollectionTaskStatus.COMPLETED,
+                note=f"sq={sq.query}: regex match count not tracked",
+            )
+            return
+        await ctx.tasks.update_collection_task(
+            task_id,
+            CollectionTaskStatus.COMPLETED,
+            messages_collected=count,
+            note=f"sq={sq.query}",
+        )

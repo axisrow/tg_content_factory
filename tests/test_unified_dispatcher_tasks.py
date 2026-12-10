@@ -159,7 +159,7 @@ async def test_sq_stats_query_not_found():
 
 @pytest.mark.anyio
 async def test_sq_stats_records_stat():
-    sq = MagicMock(query="test query")
+    sq = MagicMock(query="test query", is_regex=False, track_stats=True)
     sq_bundle = MagicMock()
     sq_bundle.get_by_id = AsyncMock(return_value=sq)
     sq_bundle.get_fts_daily_stats_for_query = AsyncMock(return_value=[])
@@ -168,6 +168,26 @@ async def test_sq_stats_records_stat():
     p = SqStatsTaskPayload(sq_id=1)
     await d._handle_sq_stats(_task(CollectionTaskType.SQ_STATS, payload=p))
     assert d._tasks.update_collection_task.call_args[0][1] == CollectionTaskStatus.COMPLETED
+    sq_bundle.record_stat.assert_called_once()
+
+
+@pytest.mark.anyio
+async def test_sq_stats_regex_records_nothing():
+    """SQ_STATS for a regex query completes without recording an FTS count (#2231):
+    regex has no FTS count, and the scheduled answer must match the manual
+    run's "unavailable" (#1607) — a stored 0 would read as a genuine no-match."""
+    sq = MagicMock(query="^digest [0-9]+$", is_regex=True, track_stats=True)
+    sq_bundle = MagicMock()
+    sq_bundle.get_by_id = AsyncMock(return_value=sq)
+    sq_bundle.get_fts_daily_stats_for_query = AsyncMock(return_value=[])
+    sq_bundle.record_stat = AsyncMock()
+    d = _dispatcher(sq_bundle=sq_bundle)
+    p = SqStatsTaskPayload(sq_id=1)
+    await d._handle_sq_stats(_task(CollectionTaskType.SQ_STATS, payload=p))
+    call = d._tasks.update_collection_task.call_args
+    assert call[0][1] == CollectionTaskStatus.COMPLETED
+    sq_bundle.record_stat.assert_not_called()
+    assert "regex" in call[1].get("note", "")
 
 
 @pytest.mark.anyio
