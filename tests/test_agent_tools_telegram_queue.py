@@ -30,7 +30,7 @@ async def _create_reaction(
     command_id = await db.repos.telegram_commands.create_command(
         TelegramCommand(
             command_type="dialogs.react",
-            payload={"phone": phone, "chat_id": "5832576119", "message_id": message_id, "emoji": emoji},
+            payload={"phone": phone, "chat_id": "5900000001", "message_id": message_id, "emoji": emoji},
             status=TelegramCommandStatus.PENDING,
             requested_by="test",
             run_after=run_after,
@@ -41,7 +41,7 @@ async def _create_reaction(
         await db.repos.telegram_commands.update_command(
             command_id,
             status=status,
-            payload={"phone": phone, "chat_id": "5832576119", "message_id": message_id, "emoji": emoji},
+            payload={"phone": phone, "chat_id": "5900000001", "message_id": message_id, "emoji": emoji},
             result_payload=result_payload,
             error=error,
             run_after=run_after,
@@ -66,7 +66,7 @@ async def test_get_telegram_queue_status_shows_reaction_summary(tmp_path):
         assert "Выполнено: 1" in text
         assert "Выполняется: 1" in text
         assert "Ждёт: 1" in text
-        assert "reaction 🎉 в чат 5832576119, сообщение 3" in text
+        assert "reaction 🎉 в чат 5900000001, сообщение 3" in text
     finally:
         await db.close()
 

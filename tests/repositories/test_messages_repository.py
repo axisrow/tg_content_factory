@@ -916,28 +916,28 @@ async def test_get_recent_for_channels_joins_on_channel_id_not_pk(
     from tg_agent.models import Channel
 
     # Seed a few dummy channels first so the target channel gets pk > 1,
-    # making the bug deterministic (pk 3 ≠ channel_id 2694960513).
+    # making the bug deterministic (pk 3 ≠ channel_id 2900000103).
     await channels_repo.add_channel(Channel(channel_id=1001, title="Dummy 1"))
     await channels_repo.add_channel(Channel(channel_id=1002, title="Dummy 2"))
     target_pk = await channels_repo.add_channel(
-        Channel(channel_id=2694960513, title="Claude Code Community")
+        Channel(channel_id=2900000103, title="Example Community")
     )
-    assert target_pk != 2694960513  # pk ≠ channel_id → the bug's trigger
+    assert target_pk != 2900000103  # pk ≠ channel_id → the bug's trigger
 
     now = datetime.now(timezone.utc)
     await messages_repo.insert_message(
-        make_message(channel_id=2694960513, message_id=1, text="fresh", date=now)
+        make_message(channel_id=2900000103, message_id=1, text="fresh", date=now)
     )
     await messages_repo.insert_message(
         make_message(
-            channel_id=2694960513,
+            channel_id=2900000103,
             message_id=2,
             text="old",
             date=now - timedelta(hours=48),
         )
     )
 
-    rows = await messages_repo.get_recent_for_channels([2694960513], since_hours=24)
+    rows = await messages_repo.get_recent_for_channels([2900000103], since_hours=24)
     assert len(rows) == 1
     assert rows[0].text == "fresh"
 
@@ -954,14 +954,14 @@ async def test_has_messages_since_counts_what_the_collector_read_past(messages_r
     since = datetime(2026, 6, 1, tzinfo=timezone.utc)
     await messages_repo.insert_messages_batch(
         [
-            make_message(channel_id=2694960513, message_id=1, text="before", date=since - timedelta(seconds=1)),
-            make_message(channel_id=2694960513, message_id=2, text="at", date=since),
+            make_message(channel_id=2900000103, message_id=1, text="before", date=since - timedelta(seconds=1)),
+            make_message(channel_id=2900000103, message_id=2, text="at", date=since),
         ]
     )
 
-    assert not await messages_repo.has_messages_since(2694960513, since, up_to=1)
-    assert await messages_repo.has_messages_since(2694960513, since, up_to=2)
-    assert not await messages_repo.has_messages_since(2694960513, since + timedelta(seconds=1), up_to=2)
+    assert not await messages_repo.has_messages_since(2900000103, since, up_to=1)
+    assert await messages_repo.has_messages_since(2900000103, since, up_to=2)
+    assert not await messages_repo.has_messages_since(2900000103, since + timedelta(seconds=1), up_to=2)
     assert not await messages_repo.has_messages_since(99999, since, up_to=2)
 
 

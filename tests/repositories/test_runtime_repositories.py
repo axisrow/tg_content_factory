@@ -346,7 +346,7 @@ async def test_command_service_queues_distinct_reactions_and_deduplicates_exact_
                     "dialogs.react",
                     payload={
                         "phone": "+1",
-                        "chat_id": "5832576119",
+                        "chat_id": "5900000001",
                         "message_id": message_id,
                         "emoji": "👍",
                     },
@@ -357,7 +357,7 @@ async def test_command_service_queues_distinct_reactions_and_deduplicates_exact_
             "dialogs.react",
             payload={
                 "phone": "+1",
-                "chat_id": "5832576119",
+                "chat_id": "5900000001",
                 "message_id": 3,
                 "emoji": "👍",
             },
@@ -379,12 +379,12 @@ async def test_command_service_lists_and_summarizes_with_filters(tmp_path):
         service = TelegramCommandService(db)
         react_id = await service.enqueue(
             "dialogs.react",
-            payload={"phone": "+1", "chat_id": "5832576119", "message_id": 1, "emoji": "👍"},
+            payload={"phone": "+1", "chat_id": "5900000001", "message_id": 1, "emoji": "👍"},
             requested_by="test",
         )
         await service.enqueue(
             "dialogs.react",
-            payload={"phone": "+2", "chat_id": "5832576119", "message_id": 2, "emoji": "🔥"},
+            payload={"phone": "+2", "chat_id": "5900000001", "message_id": 2, "emoji": "🔥"},
             requested_by="test",
         )
         send_id = await service.enqueue(
@@ -401,7 +401,7 @@ async def test_command_service_lists_and_summarizes_with_filters(tmp_path):
         await db.repos.telegram_commands.update_command(
             react_id,
             status=TelegramCommandStatus.PENDING,
-            payload={"phone": "+1", "chat_id": "5832576119", "message_id": 1, "emoji": "👍"},
+            payload={"phone": "+1", "chat_id": "5900000001", "message_id": 1, "emoji": "👍"},
             result_payload={"state": "waiting_flood_wait"},
             run_after=datetime.now(timezone.utc) + timedelta(minutes=1),
         )

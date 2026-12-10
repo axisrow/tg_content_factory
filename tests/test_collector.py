@@ -170,7 +170,7 @@ async def test_collect_single_channel_skips_filtered(db):
 @pytest.mark.anyio
 async def test_collect_channel_uses_peer_channel_without_username(db):
     """_collect_channel falls back to PeerChannel when no username."""
-    ch = Channel(channel_id=1970788983, title="Test Channel")
+    ch = Channel(channel_id=1900000000, title="Test Channel")
     await db.add_channel(ch)
 
     mock_client = AsyncMock()
@@ -184,16 +184,16 @@ async def test_collect_channel_uses_peer_channel_without_username(db):
 
     call_arg = mock_client.get_entity.call_args[0][0]
     assert isinstance(call_arg, PeerChannel)
-    assert call_arg.channel_id == 1970788983
+    assert call_arg.channel_id == 1900000000
 
 
 @pytest.mark.anyio
 async def test_collect_channel_uses_username_when_available(db):
     """_collect_channel uses cache-only PeerChannel before live username resolve."""
-    ch = Channel(channel_id=1970788983, title="Test Channel", username="test_chan")
+    ch = Channel(channel_id=1900000000, title="Test Channel", username="test_chan")
     await db.add_channel(ch)
 
-    input_peer = InputPeerChannel(channel_id=1970788983, access_hash=123)
+    input_peer = InputPeerChannel(channel_id=1900000000, access_hash=123)
     mock_client = FakeTelethonClient(cached_input_entity_resolver=lambda _arg: input_peer)
 
     pool = make_mock_pool(get_available_client=AsyncMock(return_value=(mock_client, "+7000")))
@@ -203,7 +203,7 @@ async def test_collect_channel_uses_username_when_available(db):
 
     call_arg = mock_client.session.get_input_entity.call_args[0][0]
     assert isinstance(call_arg, PeerChannel)
-    assert call_arg.channel_id == 1970788983
+    assert call_arg.channel_id == 1900000000
     mock_client.get_entity.assert_not_awaited()
     mock_client.get_input_entity.assert_not_awaited()
 
@@ -211,10 +211,10 @@ async def test_collect_channel_uses_username_when_available(db):
 @pytest.mark.anyio
 async def test_collect_positive_id_end_to_end(db):
     """End-to-end: collect_all_channels falls back to live InputPeer username resolve."""
-    ch = Channel(channel_id=1970788983, title="Positive ID Channel", username="my_chan")
+    ch = Channel(channel_id=1900000000, title="Positive ID Channel", username="my_chan")
     await db.add_channel(ch)
 
-    input_peer = InputPeerChannel(channel_id=1970788983, access_hash=123)
+    input_peer = InputPeerChannel(channel_id=1900000000, access_hash=123)
     mock_client = FakeTelethonClient(
         input_entity_resolver=lambda arg: input_peer if arg == "my_chan" else ValueError("cache miss"),
         cached_input_entity_resolver=lambda _arg: ValueError("cache miss"),
@@ -235,7 +235,7 @@ async def test_collect_channel_long_resolve_flood_rotates_to_free_account(db):
     """#790: a long resolve flood backs off only the flooded phone; the channel
     is retried within the same pass on another connected account."""
     ch = Channel(
-        channel_id=1970788984,
+        channel_id=1900000001,
         title="Long Username Flood",
         username="long_flood",
         last_collected_id=5,
@@ -293,7 +293,7 @@ async def test_collect_channel_long_resolve_flood_defers_when_no_other_account(d
     """#790: with a single connected account, a long resolve flood still defers
     the channel for the full window — there is nobody to rotate to."""
     ch = Channel(
-        channel_id=1970788984,
+        channel_id=1900000001,
         title="Long Username Flood Single",
         username="long_flood_single",
         last_collected_id=5,
@@ -330,7 +330,7 @@ async def test_collect_channel_long_resolve_flood_defers_when_no_other_account(d
 @pytest.mark.anyio
 async def test_collect_channel_username_resolve_flood_does_not_rotate(db):
     ch = Channel(
-        channel_id=1970788985,
+        channel_id=1900000002,
         title="Short Username Flood",
         username="short_flood",
         last_collected_id=5,
@@ -387,7 +387,7 @@ async def test_collect_channel_defers_when_resolve_rate_limited(db):
     from telethon_floodgate import ResolveRateLimiter
 
     ch = Channel(
-        channel_id=1970788990,
+        channel_id=1900000007,
         title="Rate Limited",
         username="rate_limited",
         last_collected_id=5,
@@ -428,7 +428,7 @@ async def test_collect_channel_cache_only_defers_on_backoff_miss(db):
     account is free, a channel whose InputPeer is not cached runs in cache-only
     mode — it raises a defer signal without ever calling the live resolve API."""
     ch = Channel(
-        channel_id=1970788986,
+        channel_id=1900000003,
         title="Backoff Active",
         username="backoff_active",
         last_collected_id=5,
@@ -460,7 +460,7 @@ async def test_collect_channel_rotates_on_cache_miss_during_backoff(db):
     another connected account is free — the channel rotates to it and resolves
     live instead of being deferred."""
     ch = Channel(
-        channel_id=1970788986,
+        channel_id=1900000003,
         title="Backoff Rotate",
         username="backoff_rotate",
         last_collected_id=5,
@@ -496,7 +496,7 @@ async def test_collect_channel_defers_when_only_other_account_is_flooded(db):
     the run by rotating into a dead end.
     """
     ch = Channel(
-        channel_id=1970788987,
+        channel_id=1900000004,
         title="Flooded Neighbor",
         username="flooded_neighbor",
         last_collected_id=5,
@@ -533,7 +533,7 @@ async def test_collect_channel_defer_uses_aggregate_backoff_window(db):
     window.
     """
     ch = Channel(
-        channel_id=1970788988,
+        channel_id=1900000005,
         title="Aggregate Defer",
         username="aggregate_defer",
         last_collected_id=5,
@@ -567,10 +567,10 @@ async def test_collect_all_channels_continues_cache_only_during_backoff(db):
     that miss the cache are deferred while the run continues — cache-resolvable
     channels keep collecting on subsequent accounts."""
     await db.add_channel(
-        Channel(channel_id=1970788987, title="Backoff Active 1", username="backoff_active_1")
+        Channel(channel_id=1900000004, title="Backoff Active 1", username="backoff_active_1")
     )
     await db.add_channel(
-        Channel(channel_id=1970788988, title="Backoff Active 2", username="backoff_active_2")
+        Channel(channel_id=1900000005, title="Backoff Active 2", username="backoff_active_2")
     )
 
     raw1 = FakeTelethonClient(entity_resolver=lambda _arg: SimpleNamespace())
@@ -599,7 +599,7 @@ async def test_collect_all_channels_continues_cache_only_during_backoff(db):
 @pytest.mark.anyio
 async def test_collect_all_channels_unknown_tl_type_warns_not_error(db, caplog):
     """Telegram schema newer than Telethon: one clear warning with the constructor id, no ERROR."""
-    await db.add_channel(Channel(channel_id=1970788993, title="New TL", username="new_tl"))
+    await db.add_channel(Channel(channel_id=1900000010, title="New TL", username="new_tl"))
     pool = make_mock_pool(clients={"+7001": object()})
     collector = Collector(pool, db, SchedulerConfig(delay_between_requests_sec=0))
     collector._collect_channel = AsyncMock(side_effect=TypeNotFoundError(0x1C32B11C, b"\x1c\xb12\x1c"))
@@ -796,10 +796,10 @@ async def test_collect_all_channels_continues_after_mid_run_resolve_flood(db):
     mid-run, the run must NOT abort. The backoff applies only to the flooded
     phone, so subsequent channels served by other accounts keep resolving live."""
     await db.add_channel(
-        Channel(channel_id=1970788991, title="Trigger Flood", username="trigger_flood")
+        Channel(channel_id=1900000008, title="Trigger Flood", username="trigger_flood")
     )
     await db.add_channel(
-        Channel(channel_id=1970788992, title="After Flood", username="after_flood")
+        Channel(channel_id=1900000009, title="After Flood", username="after_flood")
     )
 
     # Channel 1's live resolve raises a 7200s flood (> 300s threshold) → sets a
@@ -847,7 +847,7 @@ async def test_collect_all_channels_rotates_flooded_channel_mid_run(db):
     triggered a long resolve flood is retried on the free account within the
     same run instead of being deferred."""
     await db.add_channel(
-        Channel(channel_id=1970788993, title="Rotate Flood", username="rotate_flood")
+        Channel(channel_id=1900000010, title="Rotate Flood", username="rotate_flood")
     )
 
     flood_err = FloodWaitError(request=None, capture=7200)
@@ -879,7 +879,7 @@ async def test_deferred_error_wait_seconds_matches_aggregate_deadline(db):
     (the aggregate min across accounts), not the triggering phone's own flood —
     the stats path and ``str(exc)`` surface both fields."""
     ch_id = await db.add_channel(
-        Channel(channel_id=1970788996, title="Agg Defer", username="agg_defer")
+        Channel(channel_id=1900000013, title="Agg Defer", username="agg_defer")
     )
     stored = await db.get_channel_by_pk(ch_id)
     assert stored is not None
@@ -914,7 +914,7 @@ async def test_rate_limited_defer_uses_pool_capable_deadline_in_mixed_state(db):
     the deferred error must carry the pool-wide capable-again deadline, not
     this phone's own resolve window."""
     ch_id = await db.add_channel(
-        Channel(channel_id=1970788997, title="Mixed Defer", username="mixed_defer")
+        Channel(channel_id=1900000014, title="Mixed Defer", username="mixed_defer")
     )
     stored = await db.get_channel_by_pk(ch_id)
     assert stored is not None
@@ -959,7 +959,7 @@ async def test_collect_channel_defensive_backoff_when_guard_returns_none(db):
     where ``_record_resolve_username_flood`` runs but the backoff is already
     expired/cleared by the time the collector reads it back."""
     ch = Channel(
-        channel_id=1970788995,
+        channel_id=1900000012,
         title="Defensive Backoff",
         username="defensive_backoff",
         last_collected_id=5,
@@ -1037,12 +1037,12 @@ async def test_collect_no_username_channel_reads_no_dialog_list(db):
 @pytest.mark.anyio
 async def test_collect_channel_falls_back_to_username_on_cache_miss(db):
     """When cache-only lookups fail, fall back to live username InputPeer."""
-    ch = Channel(channel_id=1970788983, title="Test", username="agipdoom")
+    ch = Channel(channel_id=1900000000, title="Test", username="old_chan")
     await db.add_channel(ch)
 
-    input_peer = InputPeerChannel(channel_id=1970788983, access_hash=123)
+    input_peer = InputPeerChannel(channel_id=1900000000, access_hash=123)
     mock_client = FakeTelethonClient(
-        input_entity_resolver=lambda arg: input_peer if arg == "agipdoom" else ValueError("cache miss"),
+        input_entity_resolver=lambda arg: input_peer if arg == "old_chan" else ValueError("cache miss"),
         cached_input_entity_resolver=lambda _arg: ValueError("cache miss"),
     )
 
@@ -1051,27 +1051,27 @@ async def test_collect_channel_falls_back_to_username_on_cache_miss(db):
     collector = Collector(pool, db, SchedulerConfig())
     await collector._collect_channel(ch)
 
-    mock_client.get_input_entity.assert_awaited_once_with("agipdoom")
+    mock_client.get_input_entity.assert_awaited_once_with("old_chan")
     mock_client.get_entity.assert_not_awaited()
 
 
 @pytest.mark.anyio
 async def test_collect_channel_uses_cached_username_only_when_channel_id_matches(db):
-    ch = Channel(channel_id=1970788983, title="Test", username="agipdoom")
+    ch = Channel(channel_id=1900000000, title="Test", username="old_chan")
     await db.add_channel(ch)
 
     wrong_cached_peer = InputPeerChannel(channel_id=111, access_hash=1)
-    live_peer = InputPeerChannel(channel_id=1970788983, access_hash=2)
+    live_peer = InputPeerChannel(channel_id=1900000000, access_hash=2)
 
     def _cached(arg):
         if isinstance(arg, PeerChannel):
             raise ValueError("numeric cache miss")
-        if arg == "agipdoom":
+        if arg == "old_chan":
             return wrong_cached_peer
         raise ValueError("cache miss")
 
     mock_client = FakeTelethonClient(
-        input_entity_resolver=lambda arg: live_peer if arg == "agipdoom" else ValueError("live miss"),
+        input_entity_resolver=lambda arg: live_peer if arg == "old_chan" else ValueError("live miss"),
         cached_input_entity_resolver=_cached,
     )
 
@@ -1081,12 +1081,12 @@ async def test_collect_channel_uses_cached_username_only_when_channel_id_matches
     await collector._collect_channel(ch)
 
     assert mock_client.session.get_input_entity.call_count == 2
-    mock_client.get_input_entity.assert_awaited_once_with("agipdoom")
+    mock_client.get_input_entity.assert_awaited_once_with("old_chan")
 
 
 @pytest.mark.anyio
 async def test_collect_channel_marks_username_changed_when_numeric_fallback_succeeds(db):
-    ch = Channel(channel_id=1970788983, title="Old Title", username="old_name")
+    ch = Channel(channel_id=1900000000, title="Old Title", username="old_name")
     channel_id = await db.add_channel(ch)
     stored = await db.get_channel_by_pk(channel_id)
     assert stored is not None
@@ -1115,7 +1115,7 @@ async def test_collect_channel_marks_username_changed_when_numeric_fallback_succ
 @pytest.mark.anyio
 async def test_collect_channel_no_username_no_cache_skips_without_error(db):
     """Channel with no username and empty cache -> skipped for review, 0 messages."""
-    ch = Channel(channel_id=1970788983, title="Private Group")
+    ch = Channel(channel_id=1900000000, title="Private Group")
     await db.add_channel(ch)
 
     mock_client = AsyncMock()
@@ -1137,7 +1137,7 @@ async def test_collect_channel_no_username_no_cache_skips_without_error(db):
 @pytest.mark.anyio
 async def test_collect_private_group_uses_map_phone(db):
     """When channel→phone map has an entry, get_client_by_phone is used directly."""
-    ch = Channel(channel_id=1877929309, title="Private Group")
+    ch = Channel(channel_id=1900000101, title="Private Group")
     await db.add_channel(ch)
 
     mock_client = AsyncMock()
@@ -1148,7 +1148,7 @@ async def test_collect_private_group_uses_map_phone(db):
         clients={"+7001": object()},
         get_client_by_phone=AsyncMock(return_value=(mock_client, "+7001")),
     )
-    pool._channel_phone_map[1877929309] = "+7001"
+    pool._channel_phone_map[1900000101] = "+7001"
 
     collector = Collector(pool, db, SchedulerConfig(delay_between_channels_sec=0, delay_between_requests_sec=0))
     stats = await collector.collect_all_channels()
@@ -1162,7 +1162,7 @@ async def test_collect_private_group_uses_map_phone(db):
 async def test_collect_private_group_discovers_access_phone(db):
     """When channel not in map, _discover_phone_for_channel finds the right phone
     and registers it so the next iteration uses it directly."""
-    ch = Channel(channel_id=1877929309, title="Private Group")
+    ch = Channel(channel_id=1900000101, title="Private Group")
     await db.add_channel(ch)
 
     # Phone "+7000" doesn't have access; "+7001" does.
@@ -1194,12 +1194,12 @@ async def test_collect_private_group_discovers_access_phone(db):
 
     assert stats["errors"] == 0
     # "+7001" must have been registered into the map
-    assert pool._channel_phone_map.get(1877929309) == "+7001"
+    assert pool._channel_phone_map.get(1900000101) == "+7001"
 
 
 @pytest.mark.anyio
 async def test_collect_private_group_without_resolvable_entity_skips_for_review_without_error(db):
-    ch = Channel(channel_id=1877929309, title="Private Group")
+    ch = Channel(channel_id=1900000101, title="Private Group")
     await db.add_channel(ch)
 
     mock_client = AsyncMock()
@@ -1215,7 +1215,7 @@ async def test_collect_private_group_without_resolvable_entity_skips_for_review_
     stats = await collector.collect_all_channels()
 
     assert stats["errors"] == 0
-    channel = await db.get_channel_by_channel_id(1877929309)
+    channel = await db.get_channel_by_channel_id(1900000101)
     assert channel is not None
     assert channel.is_active is True
     assert channel.needs_review is True
@@ -3336,8 +3336,8 @@ async def test_collect_all_stats_skips_filtered(db):
 async def test_collect_all_stats_defers_when_resolve_rate_limited(db):
     from telethon_floodgate import ResolveRateLimiter
 
-    await db.add_channel(Channel(channel_id=1970788993, title="Stats Resolve 1", username="stats_1"))
-    await db.add_channel(Channel(channel_id=1970788994, title="Stats Resolve 2", username="stats_2"))
+    await db.add_channel(Channel(channel_id=1900000010, title="Stats Resolve 1", username="stats_1"))
+    await db.add_channel(Channel(channel_id=1900000011, title="Stats Resolve 2", username="stats_2"))
 
     raw_client = FakeTelethonClient(entity_resolver=lambda _arg: SimpleNamespace())
     pool = make_mock_pool()
@@ -3889,7 +3889,7 @@ async def test_precheck_detects_cross_channel_spam(db):
 @pytest.mark.anyio
 async def test_username_changed_marks_filtered(db):
     """Username lookup fails, PeerChannel fallback succeeds → filtered with username_changed."""
-    ch = Channel(channel_id=3645212410, title="Old Title", username="raketa_nanobanana4")
+    ch = Channel(channel_id=2900000102, title="Old Title", username="renamed_chan")
     await db.add_channel(ch)
     ch = (await db.get_channels())[0]
 
@@ -3901,7 +3901,7 @@ async def test_username_changed_marks_filtered(db):
     mock_client = AsyncMock()
     mock_client.get_entity = AsyncMock(side_effect=_get_entity)
     mock_client.get_input_entity = AsyncMock(
-        side_effect=ValueError('No user has "raketa_nanobanana4" as username')
+        side_effect=ValueError('No user has "renamed_chan" as username')
     )
 
     pool = make_mock_pool(get_available_client=AsyncMock(return_value=(mock_client, "+7000")))
@@ -3910,7 +3910,7 @@ async def test_username_changed_marks_filtered(db):
     result = await collector._collect_channel(ch)
 
     assert result == 0
-    stored = await db.get_channel_by_channel_id(3645212410)
+    stored = await db.get_channel_by_channel_id(2900000102)
     assert stored is not None
     assert stored.username == "new_username"
     assert stored.title == "New Title"
@@ -3921,7 +3921,7 @@ async def test_username_changed_marks_filtered(db):
 @pytest.mark.anyio
 async def test_username_not_found_marks_for_review(db):
     """Both username and PeerChannel lookups fail → channel is reviewed, returns 0."""
-    ch = Channel(channel_id=3645212410, title="Old Title", username="gone_username")
+    ch = Channel(channel_id=2900000102, title="Old Title", username="gone_username")
     await db.add_channel(ch)
     ch = (await db.get_channels())[0]
 

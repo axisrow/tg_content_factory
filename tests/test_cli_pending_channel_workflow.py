@@ -102,16 +102,16 @@ class TestChannelAddPending:
         """Re-adding a discovery-pending channel is an explicit operator decision:
         it must lift the approval gate (journaled, human origin) instead of
         silently keeping the row invisible."""
-        pk = cli_add_channel(cli_env, channel_id=2629366839, title="PendMe", approval_state="pending")
+        pk = cli_add_channel(cli_env, channel_id=2900000105, title="PendMe", approval_state="pending")
         pool = _fake_pool(
-            {"channel_id": 2629366839, "title": "PendMe", "username": None, "channel_type": "channel"}
+            {"channel_id": 2900000105, "title": "PendMe", "username": None, "channel_type": "channel"}
         )
 
         with (
             patch("tg_agent.cli.commands.channel.runtime.init_pool", side_effect=_auth_pool_pair(pool)),
             patch("tg_agent.cli.commands.channel.worker_handoff.serve_is_running", return_value=False),
         ):
-            run(cli_ns(channel_action="add", identifier="2629366839"))
+            run(cli_ns(channel_action="add", identifier="2900000105"))
 
         out = capsys.readouterr().out
         assert "pending approval" in out, f"add stayed silent about the pending row: {out}"
@@ -121,7 +121,7 @@ class TestChannelAddPending:
         assert row.approval_state == "approved", "add left the channel pending"
         assert row.active_origin == "human", "approval by add must carry human origin"
         decisions = asyncio.run(
-            cli_env.repos.decisions.history("channel", 2629366839, field="approval_state")
+            cli_env.repos.decisions.history("channel", 2900000105, field="approval_state")
         )
         assert decisions, "approval by add must journal the decision"
         assert decisions[0].old_value == "pending" and decisions[0].new_value == "approved"

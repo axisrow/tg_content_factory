@@ -20,11 +20,11 @@ class TestBareChannelId:
             # Bare-positive storage convention — used verbatim.
             (1234567890, 1234567890),
             # Regression #633-9: a bare id starting with 100 must NOT be truncated.
-            (1005551782, 1005551782),
-            (1001079551, 1001079551),
+            (1001900182, 1001900182),
+            (1001900183, 1001900183),
             # Telethon marked form -100<bare> is normalised to the bare id.
             (-1001234567890, 1234567890),
-            (-1001005551782, 1005551782),
+            (-1001001900182, 1001900182),
             # A plain negative id without the -100 marker just loses the sign.
             (-1234567890, 1234567890),
         ],
@@ -39,7 +39,7 @@ class TestMarkedChannelId:
         [
             # A bare-positive id is the bare channel id (#1926) — marked form.
             (1234567890, -1001234567890),
-            (1525693788, -1001525693788),
+            (1900000107, -1001900000107),
             # Already-marked and plain-negative ids pass through untouched.
             (-1001234567890, -1001234567890),
             (-123, -123),
@@ -48,7 +48,7 @@ class TestMarkedChannelId:
     def test_marked_channel_id(self, channel_id, expected):
         assert marked_channel_id(channel_id) == expected
 
-    @pytest.mark.parametrize("channel_id", [1234567890, 1005551782, 1525693788])
+    @pytest.mark.parametrize("channel_id", [1234567890, 1001900182, 1900000107])
     def test_round_trip_with_bare_channel_id(self, channel_id):
         assert bare_channel_id(marked_channel_id(channel_id)) == channel_id
 
@@ -287,13 +287,13 @@ class TestParseFile:
     # #2039: a line holding exactly one value is a list row and is read like the
     # text argument of the same command — a bare username used to vanish here.
     def test_txt_list_keeps_a_bare_username(self):
-        content = b"@machine_learning_aws\ndevspotting"
-        assert parse_file(content, "channels.txt") == ["@machine_learning_aws", "devspotting"]
+        content = b"@ml_notes_example\ndev_spot_example"
+        assert parse_file(content, "channels.txt") == ["@ml_notes_example", "dev_spot_example"]
 
     def test_txt_list_keeps_the_forms_the_text_argument_accepts(self):
-        content = "devspotting\n123456789\nt.me/durov/456\n\"@quoted_chan\"\n".encode()
+        content = "dev_spot_example\n123456789\nt.me/durov/456\n\"@quoted_chan\"\n".encode()
         assert parse_file(content, "list.txt") == [
-            "devspotting",
+            "dev_spot_example",
             "123456789",
             "t.me/durov/456",
             "@quoted_chan",
@@ -301,13 +301,13 @@ class TestParseFile:
 
     def test_comment_line_is_skipped_like_for_the_text_argument(self):
         """A commented-out channel stays commented out, as when the text is the argument."""
-        content = b"@foo\n# @barred\n# https://t.me/baz\n#TODO\ndevspotting"
-        assert parse_file(content, "channels.txt") == ["@foo", "devspotting"]
+        content = b"@foo\n# @barred\n# https://t.me/baz\n#TODO\ndev_spot_example"
+        assert parse_file(content, "channels.txt") == ["@foo", "dev_spot_example"]
         assert parse_file(content, "channels.txt") == parse_identifiers(content.decode())
 
     def test_list_rows_and_scanned_rows_share_a_file(self):
-        content = b"@machine_learning_aws\ndevspotting\n\"Test\",\"https://t.me/ch1\"\n# a comment"
-        assert parse_file(content) == ["@machine_learning_aws", "devspotting", "https://t.me/ch1"]
+        content = b"@ml_notes_example\ndev_spot_example\n\"Test\",\"https://t.me/ch1\"\n# a comment"
+        assert parse_file(content) == ["@ml_notes_example", "dev_spot_example", "https://t.me/ch1"]
 
     # Everything that is not a list row keeps the scan: a title or a header
     # looks exactly like a bare username.

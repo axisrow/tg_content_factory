@@ -136,13 +136,13 @@ async def test_resolve_dialog_entity_uses_cached_dm_type_before_warm(pool, mock_
     client.get_input_entity = AsyncMock(return_value="dm-entity")
     client.get_dialogs = AsyncMock(return_value=[])
     mock_db.repos.dialog_cache.get_dialog.return_value = {
-        "channel_id": 5832576119,
-        "title": "Work1nw",
-        "username": "Work1nw",
+        "channel_id": 5900000001,
+        "title": "Example User",
+        "username": "example_user",
         "channel_type": "dm",
     }
 
-    result = await pool.resolve_dialog_entity(client, "+1", 5832576119)
+    result = await pool.resolve_dialog_entity(client, "+1", 5900000001)
 
     assert result == "dm-entity"
     peer = client.get_input_entity.await_args.args[0]

@@ -46,23 +46,23 @@ def test_an_unrecorded_message_stays_alive_and_exits_one(cli_env, cli_db, capsys
 
 
 def test_a_chat_filter_matches_that_chat(cli_env, cli_db, capsys):
-    _seed(cli_db, "+7001", -1001525693788, 5)
+    _seed(cli_db, "+7001", -1001900000107, 5)
 
     # The chat id arrives in the form Telegram reports (marked -100…).
-    _wait(5, chat=-1001525693788)
+    _wait(5, chat=-1001900000107)
     assert "Deleted: message_id=5" in capsys.readouterr().out
 
 
 def test_a_bare_channel_id_matches_a_marked_deletion(cli_env, cli_db, capsys):
     """#1926: the bare id `messages read` prints must find the -100… store row."""
-    _seed(cli_db, "+7001", -1001525693788, 5)
+    _seed(cli_db, "+7001", -1001900000107, 5)
 
-    _wait(5, chat=1525693788)
-    assert "Deleted: message_id=5 chat=-1001525693788" in capsys.readouterr().out
+    _wait(5, chat=1900000107)
+    assert "Deleted: message_id=5 chat=-1001900000107" in capsys.readouterr().out
 
 
 def test_a_wrong_chat_never_matches(cli_env, cli_db, capsys):
-    _seed(cli_db, "+7001", -1001525693788, 5)
+    _seed(cli_db, "+7001", -1001900000107, 5)
 
     with pytest.raises(typer.Exit) as excinfo:
         _wait(5, chat=-1009999999999)
@@ -71,7 +71,7 @@ def test_a_wrong_chat_never_matches(cli_env, cli_db, capsys):
 
 def test_a_phone_without_a_chat_demands_the_dm_shape(cli_env, cli_db, capsys):
     # Only a channel row exists; a DM-shaped lookup (phone, no --chat) must not see it.
-    _seed(cli_db, "+7001", -1001525693788, 5)
+    _seed(cli_db, "+7001", -1001900000107, 5)
 
     with pytest.raises(typer.Exit) as excinfo:
         _wait(5, phone="+7001")
@@ -79,7 +79,7 @@ def test_a_phone_without_a_chat_demands_the_dm_shape(cli_env, cli_db, capsys):
 
 
 def test_without_phone_or_chat_any_row_matches(cli_env, cli_db, capsys):
-    _seed(cli_db, "+7002", -1001525693788, 7)
+    _seed(cli_db, "+7002", -1001900000107, 7)
 
     _wait(7)
     out = capsys.readouterr().out
@@ -101,19 +101,19 @@ def _register(db, phone: str, chat_id: int | None, message_id: int):
 
 def test_a_registered_channel_send_is_judged_in_its_own_chat(cli_env, cli_db, capsys):
     """#1919: `--message-id N --phone <sender>` — the recipe printed next to `dialogs send`."""
-    _register(cli_db, "+7001", -1001525693788, 5)
+    _register(cli_db, "+7001", -1001900000107, 5)
     # A peer account saw the deletion — the sender did not.
-    _seed(cli_db, "+7002", -1001525693788, 5)
+    _seed(cli_db, "+7002", -1001900000107, 5)
 
     _wait(5, phone="+7001")
 
     out = capsys.readouterr().out
-    assert "Deleted: message_id=5 chat=-1001525693788 via=+7002" in out
+    assert "Deleted: message_id=5 chat=-1001900000107 via=+7002" in out
 
 
 def test_another_chats_deletion_of_the_same_id_never_lands_on_a_registered_send(cli_env, cli_db, capsys):
     """#1919: message ids are per-chat; a bare id used to match any chat's row."""
-    _register(cli_db, "+7001", -1001525693788, 5)
+    _register(cli_db, "+7001", -1001900000107, 5)
     _seed(cli_db, "+7002", -1009999999999, 5)  # another chat, same number
 
     with pytest.raises(typer.Exit) as excinfo:
@@ -134,7 +134,7 @@ def test_a_registered_dm_send_still_matches_by_the_senders_phone(cli_env, cli_db
 def test_a_registered_comment_is_judged_in_the_discussion_group(cli_env, cli_db, capsys):
     """#1946: a comment's id lives in the channel's discussion group — the row's
     chat is the group, and no `--chat` is needed to watch it."""
-    group, channel = -1001525693788, -1001525693799
+    group, channel = -1001900000107, -1001900000199
     asyncio.run(
         cli_db.repos.sent_messages.record_many(
             "+7001", group, [777], chat_type="comment", source="dialogs_send",
@@ -146,7 +146,7 @@ def test_a_registered_comment_is_judged_in_the_discussion_group(cli_env, cli_db,
     _wait(777, phone="+7001")
 
     out = capsys.readouterr().out
-    assert "Deleted: message_id=777 chat=-1001525693788 via=+7002" in out
+    assert "Deleted: message_id=777 chat=-1001900000107 via=+7002" in out
 
 
 # --------------------------------------------------------------------------- #
@@ -167,7 +167,7 @@ from tg_agent.telegram.incoming_wait import (  # noqa: E402
 )
 
 PHONE = "+10000000001"
-CHAT_ID = -1001525693788
+CHAT_ID = -1001900000107
 NOW = datetime(2026, 11, 25, 12, 0, 0, tzinfo=timezone.utc)
 
 
@@ -221,7 +221,7 @@ def _wait_incoming_pool(cli_db, *, relay=None):
     pool.get_native_client_by_phone = AsyncMock(return_value=(wait_client, PHONE))
     # A real TL peer: marked_peer_id() runs the actual telethon mapping, so the
     # resolved -100… id equals the event chat ids the tests feed.
-    pool.resolve_entity_with_warm = AsyncMock(return_value=PeerChannel(channel_id=1525693788))
+    pool.resolve_entity_with_warm = AsyncMock(return_value=PeerChannel(channel_id=1900000107))
     pool.disconnect_all = AsyncMock()
 
     async def fake_init_db(_):

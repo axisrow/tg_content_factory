@@ -341,14 +341,14 @@ async def test_resolve_channel_without_hint_keeps_peerchannel(real_pool_harness_
 
     def resolver(peer):
         seen_peers.append(peer)
-        return SimpleNamespace(id=1970788983, title="Chan", username="chan", date=None)
+        return SimpleNamespace(id=1900000000, title="Chan", username="chan", date=None)
 
     harness.queue_cli_client(phone="+70000000001", client=FakeCliTelethonClient(entity_resolver=resolver))
     await harness.add_account("+70000000001", session_string="s1", is_primary=True)
     await harness.initialize_connected_accounts()
 
     result = await harness.pool.resolve_channel(
-        "1970788983", signal_gone=True, numeric_fallback="1970788983"
+        "1900000000", signal_gone=True, numeric_fallback="1900000000"
     )
 
     assert result is not None

@@ -102,7 +102,7 @@ def _channel_entity(channel_id: int, title: str = "Test Channel", username: str 
 
 
 def _user_entity(user_id: int, first_name: str = "First", last_name: str = "Last",
-                 username: str = "alxz500", bot: bool = False) -> MagicMock:
+                 username: str = "user_500", bot: bool = False) -> MagicMock:
     """Build a MagicMock that looks like a Telethon User entity (no title attr)."""
     e = MagicMock(spec=["id", "first_name", "last_name", "username", "bot"])
     e.id = user_id
@@ -139,20 +139,20 @@ class TestResolveAnyEntityClientPool:
     @pytest.mark.anyio
     async def test_resolve_user_by_username(self):
         pool = _make_pool()
-        entity = _user_entity(111, "Alex", "Z", "alxz500")
+        entity = _user_entity(111, "Alex", "Z", "user_500")
         mock_session = AsyncMock()
         mock_session.resolve_entity = AsyncMock(return_value=entity)
         pool.get_available_client = AsyncMock(return_value=(mock_session, "+1"))
 
         with patch("tg_agent.telegram.pool_dialogs.adapt_transport_session", return_value=mock_session), \
              patch("tg_agent.telegram.pool_dialogs.run_with_flood_wait", side_effect=_fake_flood_wait):
-            result = await pool.resolve_any_entity("@alxz500")
+            result = await pool.resolve_any_entity("@user_500")
 
         assert result is not None
         assert result["channel_id"] == 111
         assert result["channel_type"] == "dm"
         assert result["title"] == "Alex Z"
-        assert result["username"] == "alxz500"
+        assert result["username"] == "user_500"
 
     @pytest.mark.anyio
     async def test_resolve_bot_by_username(self):
@@ -203,14 +203,14 @@ class TestResolveAnyEntityClientPool:
     @pytest.mark.anyio
     async def test_resolve_by_tme_link(self):
         pool = _make_pool()
-        entity = _user_entity(555, "Alex", "", "alxz500")
+        entity = _user_entity(555, "Alex", "", "user_500")
         mock_session = AsyncMock()
         mock_session.resolve_entity = AsyncMock(return_value=entity)
         pool.get_available_client = AsyncMock(return_value=(mock_session, "+1"))
 
         with patch("tg_agent.telegram.pool_dialogs.adapt_transport_session", return_value=mock_session), \
              patch("tg_agent.telegram.pool_dialogs.run_with_flood_wait", side_effect=_fake_flood_wait):
-            result = await pool.resolve_any_entity("https://t.me/alxz500")
+            result = await pool.resolve_any_entity("https://t.me/user_500")
 
         assert result is not None
         assert result["channel_id"] == 555
@@ -321,7 +321,7 @@ class TestResolveAnyEntityClientPool:
         with patch("tg_agent.telegram.pool_dialogs.adapt_transport_session", return_value=mock_session), \
              patch("tg_agent.telegram.pool_dialogs.run_with_flood_wait", side_effect=raise_timeout):
             with pytest.raises(asyncio.TimeoutError):
-                await pool.resolve_any_entity("@alxz500")
+                await pool.resolve_any_entity("@user_500")
 
     @pytest.mark.anyio
     async def test_no_available_client_raises(self):
@@ -329,7 +329,7 @@ class TestResolveAnyEntityClientPool:
         pool.get_available_client = AsyncMock(return_value=None)
 
         with pytest.raises(RuntimeError, match="no_client"):
-            await pool.resolve_any_entity("@alxz500")
+            await pool.resolve_any_entity("@user_500")
 
     @pytest.mark.anyio
     async def test_channel_forbidden_returns_none(self):
@@ -359,7 +359,7 @@ class TestResolveAnyEntityClientPool:
 
         with patch("tg_agent.telegram.pool_dialogs.adapt_transport_session", return_value=mock_session), \
              patch("tg_agent.telegram.pool_dialogs.run_with_flood_wait", side_effect=_fake_flood_wait):
-            await pool.resolve_any_entity("@alxz500", phone="+123")
+            await pool.resolve_any_entity("@user_500", phone="+123")
 
         pool.get_client_by_phone.assert_called_once_with("+123")
         pool.get_available_client.assert_not_called()
@@ -376,7 +376,7 @@ class TestResolveAnyEntityClientPool:
 
         with patch("tg_agent.telegram.pool_dialogs.adapt_transport_session", return_value=mock_session), \
              patch("tg_agent.telegram.pool_dialogs.run_with_flood_wait", side_effect=_fake_flood_wait):
-            result = await pool.resolve_any_entity("@alxz500", phone="+123")
+            result = await pool.resolve_any_entity("@user_500", phone="+123")
 
         assert result is not None
         pool.get_available_client.assert_called()
@@ -385,14 +385,14 @@ class TestResolveAnyEntityClientPool:
     async def test_user_with_no_last_name(self):
         """User with only first_name → title is just first_name."""
         pool = _make_pool()
-        entity = _user_entity(999, "Alex", "", "alxz500")
+        entity = _user_entity(999, "Alex", "", "user_500")
         mock_session = AsyncMock()
         mock_session.resolve_entity = AsyncMock(return_value=entity)
         pool.get_available_client = AsyncMock(return_value=(mock_session, "+1"))
 
         with patch("tg_agent.telegram.pool_dialogs.adapt_transport_session", return_value=mock_session), \
              patch("tg_agent.telegram.pool_dialogs.run_with_flood_wait", side_effect=_fake_flood_wait):
-            result = await pool.resolve_any_entity("@alxz500")
+            result = await pool.resolve_any_entity("@user_500")
 
         assert result is not None
         assert result["title"] == "Alex"
@@ -448,18 +448,18 @@ class TestResolveEntityTool:
             "channel_id": 111,
             "title": "Alex Z",
             "channel_type": "dm",
-            "username": "alxz500",
+            "username": "user_500",
         })
         mock_db.repos.settings.get = AsyncMock(return_value=None)
         handlers = _get_tool_handlers(mock_db, client_pool=pool)
 
-        result = await handlers["resolve_entity"]({"identifier": "@alxz500"})
+        result = await handlers["resolve_entity"]({"identifier": "@user_500"})
         text = _text(result)
 
         assert "Alex Z" in text
         assert "dm" in text
         assert "111" in text
-        assert "@alxz500" in text
+        assert "@user_500" in text
 
     @pytest.mark.anyio
     async def test_resolve_bot_shows_bot_type(self, mock_db):
@@ -509,7 +509,7 @@ class TestResolveEntityTool:
     async def test_no_pool_returns_gate(self, mock_db):
         handlers = _get_tool_handlers(mock_db, client_pool=None)
 
-        result = await handlers["resolve_entity"]({"identifier": "@alxz500"})
+        result = await handlers["resolve_entity"]({"identifier": "@user_500"})
         # require_pool returns a message about Telegram client not available
         assert "telegram" in _text(result).lower() or "cli" in _text(result).lower()
 
@@ -575,7 +575,7 @@ class TestResolveEntityTool:
         pool.resolve_any_entity = AsyncMock(side_effect=RuntimeError("no_client"))
         handlers = _get_tool_handlers(mock_db, client_pool=pool)
 
-        result = await handlers["resolve_entity"]({"identifier": "@alxz500"})
+        result = await handlers["resolve_entity"]({"identifier": "@user_500"})
         assert "аккаунт" in _text(result).lower()
 
     @pytest.mark.anyio
@@ -584,7 +584,7 @@ class TestResolveEntityTool:
         pool.resolve_any_entity = AsyncMock(side_effect=Exception("network error"))
         handlers = _get_tool_handlers(mock_db, client_pool=pool)
 
-        result = await handlers["resolve_entity"]({"identifier": "@alxz500"})
+        result = await handlers["resolve_entity"]({"identifier": "@user_500"})
         assert "Ошибка resolve" in _text(result)
 
     @pytest.mark.anyio
@@ -668,7 +668,7 @@ class TestResolveEntityTool:
         mock_db.repos.settings.get = AsyncMock(return_value=None)
         handlers = _get_tool_handlers(mock_db, client_pool=pool)
 
-        await handlers["resolve_entity"]({"identifier": "@alxz500", "phone": "+79000000001"})
+        await handlers["resolve_entity"]({"identifier": "@user_500", "phone": "+79000000001"})
 
         call_kwargs = pool.resolve_any_entity.call_args
         assert call_kwargs is not None

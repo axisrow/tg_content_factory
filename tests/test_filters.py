@@ -318,7 +318,7 @@ class TestAnalyzerSubscriberRatio:
 
     async def test_null_type_broadcast_threshold(self, db, raw_db):
         # NULL-тип судится по broadcast-порогу (0.1 < 1.0 → флаг), а не по
-        # chat-порогу 0.02. Реальный кейс: ферма ai_for_dev, ratio 0.30 —
+        # chat-порогу 0.02. Реальный кейс: одна из ферм калибровки, ratio 0.30 —
         # со старым whitelist-гейтом она молча проходила.
         await _insert_channel(raw_db, 203, channel_type=None)
         await _insert_messages(raw_db, 203, [f"msg{i}" for i in range(100)])
@@ -730,14 +730,14 @@ class TestAnalyzerChatNoise:
 
 class TestAnalyzerSuspiciousUsername:
     async def test_random_alnum_username_flagged(self, db, raw_db):
-        await _insert_channel(raw_db, 700, username="S0IMD1EDUAW")
+        await _insert_channel(raw_db, 700, username="V5KQT2ZMRX")
         await _insert_messages(raw_db, 700, ["any"])
         analyzer = ChannelAnalyzer(db)
         result = await analyzer.analyze_channel(700)
         assert "suspicious_username" in result.flags
 
     async def test_random_alnum_username_longer_flagged(self, db, raw_db):
-        await _insert_channel(raw_db, 701, username="EXF74CHE3RZ1")
+        await _insert_channel(raw_db, 701, username="YKW83BST6QC4")
         await _insert_messages(raw_db, 701, ["any"])
         analyzer = ChannelAnalyzer(db)
         result = await analyzer.analyze_channel(701)
@@ -746,15 +746,15 @@ class TestAnalyzerSuspiciousUsername:
     @pytest.mark.parametrize(
         "username",
         [
-            "UB1JH44UM",
-            "RRE1MQD0A",
-            "EO4ULAEW",
-            "HIFP7WAU",
-            "EZ7BNQ8ZL",
-            "K66CING9V",
-            "C81WJ13F",
-            "F0ZJJD3Y",
-            "OYO8R9JT",
+            "QZ7RM55XW",
+            "TTK4PZG2X",
+            "NV6IRCXS",
+            "DLQS3YEM",
+            "WT9CFH4RV",
+            "B44TORD7X",
+            "M53QBV1R",
+            "Y6NKLG0U",
+            "PXS2V5MR",
         ],
     )
     async def test_short_farm_username_flagged(self, db, raw_db, username):
@@ -781,17 +781,17 @@ class TestAnalyzerSuspiciousUsername:
         assert "suspicious_username" not in result.flags
 
     async def test_all_caps_no_digits_ok(self, db, raw_db):
-        # "NASDAQNEWS" — all caps but no digits → not flagged.
-        await _insert_channel(raw_db, 704, username="NASDAQNEWS")
+        # "MARKETNEWS" — all caps but no digits → not flagged.
+        await _insert_channel(raw_db, 704, username="MARKETNEWS")
         await _insert_messages(raw_db, 704, ["any"])
         analyzer = ChannelAnalyzer(db)
         result = await analyzer.analyze_channel(704)
         assert "suspicious_username" not in result.flags
 
     async def test_short_alnum_ok(self, db, raw_db):
-        # "BITCOIN24" — 9 chars (short-farm shape), but its only digits sit in
+        # "SILVERN24" — 9 chars (short-farm shape), but its only digits sit in
         # the tail (positions 7-8, outside the first-6 window) → not flagged.
-        await _insert_channel(raw_db, 705, username="BITCOIN24")
+        await _insert_channel(raw_db, 705, username="SILVERN24")
         await _insert_messages(raw_db, 705, ["any"])
         analyzer = ChannelAnalyzer(db)
         result = await analyzer.analyze_channel(705)
@@ -842,8 +842,8 @@ class TestAnalyzerSuspiciousUsername:
 
     async def test_lowercase_only_digit_tail_ok(self, db, raw_db):
         # lowercase-only farms are deliberately out of scope: too many legit
-        # usernames share the shape ("haberkanal724").
-        await _insert_channel(raw_db, 710, username="haberkanal724")
+        # usernames share the shape ("newsfeed724").
+        await _insert_channel(raw_db, 710, username="newsfeed724")
         await _insert_messages(raw_db, 710, ["any"])
         analyzer = ChannelAnalyzer(db)
         result = await analyzer.analyze_channel(710)
@@ -1272,10 +1272,10 @@ class TestChannelAnalyzer:
         assert (row["is_filtered"], row["filtered_origin"]) == (0, "human")
 
     async def test_precheck_supergroup_healthy_ratio(self, db, raw_db):
-        # @PattayaVse: subscriber_count=7039, message_count=100 -> 70.39 > 0.02 -> NOT filtered
+        # @SampleChatName: subscriber_count=7039, message_count=100 -> 70.39 > 0.02 -> NOT filtered
         await raw_db.execute(
             "INSERT INTO channels (channel_id, title, channel_type, is_active) VALUES (?, ?, ?, 1)",
-            (1003, "PattayaVse", "supergroup"),
+            (1003, "SampleChatName", "supergroup"),
         )
         await raw_db.commit()
         await _insert_messages(raw_db, 1003, [f"msg {i}" for i in range(100)])
@@ -1364,7 +1364,7 @@ class TestApplyFiltersKeepTag:
         from tg_agent.filters.criteria import KEEP_TAG
 
         # 900: keep-канал со спам-username — флаг ставится меткой, сбор не блокирует.
-        await _insert_channel(raw_db, 900, username="S0IMD1EDUAW")
+        await _insert_channel(raw_db, 900, username="V5KQT2ZMRX")
         await _insert_messages(raw_db, 900, ["hello world", "another text"])
         await raw_db.execute(
             "UPDATE channels SET is_filtered = 1, filter_flags = 'low_subscriber_ratio' "
@@ -1372,7 +1372,7 @@ class TestApplyFiltersKeepTag:
         )
         await self._tag_channel(raw_db, 900, KEEP_TAG)
         # 901: тот же спам-username без тега — обычный авто-фильтр.
-        await _insert_channel(raw_db, 901, username="EXF74CHE3RZ1")
+        await _insert_channel(raw_db, 901, username="YKW83BST6QC4")
         await _insert_messages(raw_db, 901, ["hello world", "another text"])
 
         analyzer = ChannelAnalyzer(db)
@@ -1511,7 +1511,7 @@ class TestApplyFiltersLabelOnly:
 
     async def test_label_only_with_blocking_flag_filters(self, db, raw_db):
         # non_cyrillic + блокирующий suspicious_username → блокировка и оба флага.
-        await _insert_channel(raw_db, 922, username="S0IMD1EDUAW")
+        await _insert_channel(raw_db, 922, username="V5KQT2ZMRX")
         await _insert_messages(raw_db, 922, _ENGLISH_TEXTS)
 
         analyzer = ChannelAnalyzer(db)
@@ -1608,7 +1608,7 @@ class TestPrecheckKeepTag:
 class TestAnalyzerLowEngagement:
     """«Мёртвое вовлечение»: views/подписчик < 10% в окне последних 100 постов.
 
-    Калибровка 15.10.26 на живой БД: ферма ai_for_dev — 7.8% (flag), зомби с
+    Калибровка 15.10.26 на живой БД: одна из ферм — 7.8% (flag), зомби с
     живым ratio — 0.1% (flag), живые каналы — 23–76% (чист). Порог и окно — в
     criteria.py (LOW_ENGAGEMENT_*). Решение владельца: конъюнкции с
     subs/посты НЕТ — одиночная views-метрика ловит и ферму, и зомби-когорту.
@@ -1722,7 +1722,7 @@ class TestAnalyzerLowEngagement:
     async def test_null_channel_type_still_checked(self, db, raw_db):
         # NULL channel_type (legacy-импорт, 354 канала на живой БД 15.10.26):
         # судим по данным, а не по типу — гейт «не чат», а не «в broadcast».
-        # Реальный кейс: ферма ai_for_dev имеет channel_type IS NULL.
+        # Реальный кейс: одна из ферм калибровки имеет channel_type IS NULL.
         await _insert_channel(raw_db, 4210, channel_type=None)
         await _insert_messages_with_views(raw_db, 4210, [70] * 40)
         await _insert_stats(raw_db, 4210, 941)
@@ -1882,7 +1882,7 @@ class TestAnalyzerWater:
     async def test_water_with_blocking_flag_keeps_the_block(self, db, raw_db):
         from tg_agent.services.collection_service import CollectionService
 
-        await _insert_channel(raw_db, 4404, username="S0IMD1EDUAW")
+        await _insert_channel(raw_db, 4404, username="V5KQT2ZMRX")
         await _insert_rated_posts(raw_db, 4404, stamped=40, plain=0)
         await self._apply(db)
         # Блокирующий флаг на месте, метка рядом: water ничего не снимает.
@@ -2009,9 +2009,9 @@ class TestAnalyzerWater:
             if "water" in flags:
                 flagged.add(row["channel_id"])
         assert flagged == {
-            1610126983, 1698167203, 1727243060, 1846601423, 1874113080, 1997217439,
-            2055446553, 2077616731, 2139004015, 2146394514, 2147773294, 2201302010,
-            2294772081, 2298309511, 2453800600,
+            1900000310, 1900000312, 1900000313, 1900000316, 1900000318, 1900000321,
+            1900000325, 1900000328, 1900000330, 1900000331, 1900000332, 1900000333,
+            1900000334, 1900000335, 1900000337,
         }
         assert flagged == {
             r["channel_id"] for r in labeled if r["judge_water"] >= USEFULNESS_TIER_WATER_SCORE
@@ -2044,7 +2044,7 @@ class TestApplyWhitelist:
         assert rows[5002] == (1, WHITELIST_FLAG)
 
     async def test_tagged_channel_trusted_despite_flags(self, db, raw_db):
-        await _insert_channel(raw_db, 5011, username="S0IMD1EDUAW")
+        await _insert_channel(raw_db, 5011, username="V5KQT2ZMRX")
         await raw_db.execute(
             "UPDATE channels SET is_filtered = 1, "
             "filter_flags = 'low_uniqueness,suspicious_username' WHERE channel_id = 5011"
