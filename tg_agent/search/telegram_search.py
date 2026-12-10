@@ -15,6 +15,7 @@ from tg_agent.search.persistence import SearchPersistence
 from tg_agent.search.transformers import TelegramMessageTransformer
 from tg_agent.telegram.backends import adapt_transport_session
 from tg_agent.telegram.client_pool import ClientPool, StatsClientAvailability
+from tg_agent.telegram.collector_resolve import _username_owner_mismatch
 from tg_agent.telegram.flood_scope import OWN_DIALOGS_FAMILIES
 from tg_agent.utils.datetime import normalize_utc
 from tg_agent.utils.errors import error_text
@@ -684,6 +685,19 @@ class TelegramSearch:
                                 )
                                 return self._error_result(
                                     query, f"Не удалось найти канал {channel_id}: {exc2}"
+                                )
+                            # The fallback resolved something — but a vacated
+                            # username belongs to whoever claimed it next
+                            # (#1769's verification, one rule): searching it
+                            # would return and cache that owner's posts under
+                            # this channel's name (#2248).
+                            mismatch = _username_owner_mismatch(entity, channel_id)
+                            if mismatch:
+                                return self._error_result(
+                                    query,
+                                    f"Канал {channel_id} недоступен: @{username} теперь "
+                                    f"принадлежит {mismatch}. Обновите канал "
+                                    "(channel refresh-meta) и повторите поиск.",
                                 )
                         else:
                             return self._error_result(

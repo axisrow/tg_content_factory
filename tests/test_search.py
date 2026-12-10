@@ -1297,6 +1297,106 @@ async def test_search_in_channel_entity_not_found(db, real_pool_harness_factory)
 
 
 @pytest.mark.anyio
+async def test_search_in_channel_username_fallback_rejects_owner_mismatch(
+    db,
+    real_pool_harness_factory,
+):
+    """#2248: the stored username moved to another channel — the search refuses
+    instead of returning and caching that other channel's posts."""
+    from telethon.tl.types import PeerChannel
+
+    from tg_agent.models import Channel
+
+    async def _seed():
+        await db.add_channel(
+            Channel(channel_id=9001, title="Audit News", username="audit_news")
+        )
+
+    await _seed()
+
+    def _resolver(peer):
+        # Cold cache miss on the numeric lookup; the vacated username now
+        # belongs to channel 9002.
+        if isinstance(peer, PeerChannel):
+            raise ValueError("entity not found")
+        if peer == "audit_news":
+            return SimpleNamespace(id=9002, title="Hijacked Name", username="audit_news")
+        raise ValueError(f"unexpected peer {peer!r}")
+
+    client = FakeCliTelethonClient(
+        dialogs=[],
+        entity_resolver=_resolver,
+        iter_messages_factory=lambda *args, **kwargs: AsyncIterMessages([]),
+    )
+    harness = real_pool_harness_factory()
+    await _connect_search_account(
+        harness,
+        phone="+1234567890",
+        session_string="session-1",
+        client=client,
+    )
+
+    engine = SearchEngine(db, pool=harness.pool)
+    result = await engine.search_in_channel(9001, "fixture", limit=1)
+
+    assert result.total == 0
+    assert result.error is not None
+    assert "9001" in result.error
+    assert "9002" in result.error
+    client.iter_messages.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_search_in_channel_username_fallback_owner_match_searches(
+    db,
+    real_pool_harness_factory,
+):
+    """#2248 control: a fallback whose username still resolves to the requested
+    channel searches and returns that channel's post."""
+    from telethon.tl.types import PeerChannel
+
+    from tg_agent.models import Channel
+
+    async def _seed():
+        await db.add_channel(
+            Channel(channel_id=9001, title="Audit News", username="audit_news")
+        )
+
+    await _seed()
+
+    def _resolver(peer):
+        if isinstance(peer, PeerChannel):
+            raise ValueError("entity not found")
+        if peer == "audit_news":
+            return SimpleNamespace(id=9001, title="Audit News", username="audit_news")
+        raise ValueError(f"unexpected peer {peer!r}")
+
+    mock_msg = _make_resolved_message(
+        chat_id=9001, chat_title="Audit News", chat_username="audit_news", msg_id=701
+    )
+    client = FakeCliTelethonClient(
+        dialogs=[],
+        entity_resolver=_resolver,
+        iter_messages_factory=lambda *args, **kwargs: AsyncIterMessages([mock_msg]),
+    )
+    harness = real_pool_harness_factory()
+    await _connect_search_account(
+        harness,
+        phone="+1234567890",
+        session_string="session-1",
+        client=client,
+    )
+
+    engine = SearchEngine(db, pool=harness.pool)
+    result = await engine.search_in_channel(9001, "fixture", limit=1)
+
+    assert result.total == 1
+    assert result.error is None
+    assert result.messages[0].channel_id == 9001
+    assert result.messages[0].message_id == 701
+
+
+@pytest.mark.anyio
 async def test_search_in_channel_runtime_error_returns_search_result(
     db,
     real_pool_harness_factory,

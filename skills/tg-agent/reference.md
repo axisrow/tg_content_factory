@@ -314,7 +314,10 @@ search-query list | get | add | edit | delete | toggle | run | stats
 ```
 
 - `messages read` accepts t.me links, @usernames or internal ids as `<identifier>`;
-  `--live` reads directly from Telegram instead of the local DB. A filtered
+  `--live` reads directly from Telegram instead of the local DB. A numeric id that
+  names a stored channel — its pk or its Telegram channel_id, the same precedence
+  the DB read uses — addresses that channel in `--live` too (#2249); a numeric id
+  naming no stored row stays a dialog id. A filtered
   channel's stored history is read like any other (#1917) — the filter flag
   hides a channel from cross-channel `search`, not from its own read.
 - **Store rows name the author (#1914):** JSON and CSV carry `sender_id`,
@@ -746,6 +749,12 @@ search-query list | get | add | edit | delete | toggle | run | stats
   a FloodWait on username lookups leaves the account searchable, and no other
   account's dialogs are read in its place. When the account itself is paused,
   the envelope carries `error` and `flood_wait` and the command exits 1.
+- **A pinned channel search verifies the stored username's owner (#2248):**
+  `--mode channel --channel-id N` whose numeric lookup misses a cold cache falls
+  back to the stored username; if that username now resolves to a different
+  channel (a vacated name was re-claimed), the command reports the mismatch
+  naming both ids and exits 1 — it searches and caches nothing from the other
+  channel. Refresh the channel (`channel refresh-meta`) or fix the row, then retry.
 - **The Premium search pause outlives the process (#2053):** a FloodWait on
   `--mode telegram` is stored per account (family `premium_search`) and every
   later run honours it until the deadline, a restarted daemon and a new CLI

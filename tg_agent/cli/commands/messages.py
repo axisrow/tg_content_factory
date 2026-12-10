@@ -28,6 +28,7 @@ from tg_agent.cli.commands.common import (
 from tg_agent.models import Message
 from tg_agent.parsers import marked_channel_id
 from tg_agent.services.account_service import resolve_default_phone
+from tg_agent.telegram.collector_resolve import _channel_peer
 from tg_agent.telegram.incoming_wait import DEFAULT_SETTLE_MS, DEFAULT_WAIT_TIMEOUT_SEC
 from tg_agent.telegram.reactions import (
     fetch_message_reaction_users,
@@ -325,6 +326,15 @@ async def messages_read_impl(
                 except ValueError:
                     entity_id = None
                 resolve_target = entity_id if entity_id is not None else identifier
+                if entity_id is not None:
+                    # A numeric identifier that names a local channel row
+                    # (pk first, then channel_id — resolve_channel's DB-mode
+                    # precedence) is that channel, not a bare Telegram user
+                    # id (#2249): the live read addresses the same peer the
+                    # DB read of the same identifier does.
+                    local = resolve_channel(await db.get_channels(), identifier)
+                    if local is not None:
+                        resolve_target = _channel_peer(local, local.channel_id)
                 try:
                     entity = await pool.resolve_entity_with_warm(
                         client, phone, resolve_target, operation="cli_messages_read_resolve"
