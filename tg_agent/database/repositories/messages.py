@@ -137,6 +137,10 @@ class MessagesRepository(MessageEmbeddingsMixin, MessageSearchMixin, MessageAnal
                 await self._upsert_reactions(
                     msg.channel_id, msg.message_id, msg.reactions_json, msg.date.isoformat()
                 )
+            elif not inserted:
+                # Re-collected snapshot with no reactions: drop the stale rows so
+                # the post leaves the reaction ranking (#2232).
+                await self._replace_reactions(msg.channel_id, msg.message_id, [], msg.date.isoformat())
             return inserted
         except DatabaseBusyError:
             # Transient lock — propagate instead of masking it as a persistence
@@ -231,22 +235,22 @@ class MessagesRepository(MessageEmbeddingsMixin, MessageSearchMixin, MessageAnal
             if self._strict_writes:
                 raise
 
-    async def _upsert_reactions(
-        self, channel_id: int, message_id: int, reactions_json: str, message_date: str
+    async def _replace_reactions(
+        self, channel_id: int, message_id: int, items: list[dict], message_date: str
     ) -> None:
-        """Replace message_reactions rows for the message with reactions_json contents.
+        """Replace message_reactions rows with ``items`` (delete-then-insert).
 
         Delete-then-insert (not bare INSERT OR REPLACE) so emoji that vanished
         from the refreshed JSON don't linger and inflate the analytics
-        aggregates built on this table (#826/#827 review).
+        aggregates built on this table (#826/#827 review). An empty ``items``
+        clears the rows — a fresh snapshot with no reactions (#2232).
 
         ``message_date`` is the parent message's ISO date, stored on each reaction
         row so analytics can filter by recency without joining messages (#760).
         """
         assert self._database is not None, (
-            "MessagesRepository._upsert_reactions requires a Database reference"
+            "MessagesRepository._replace_reactions requires a Database reference"
         )
-        items = _parse_reactions_json(reactions_json)
         data = [(channel_id, message_id, r["emoji"], r.get("count", 0), message_date) for r in items]
         try:
             async with self._database.transaction() as conn:
@@ -266,6 +270,15 @@ class MessagesRepository(MessageEmbeddingsMixin, MessageSearchMixin, MessageAnal
                 channel_id,
                 message_id,
             )
+            if self._strict_writes:
+                raise
+
+    async def _upsert_reactions(
+        self, channel_id: int, message_id: int, reactions_json: str, message_date: str
+    ) -> None:
+        await self._replace_reactions(
+            channel_id, message_id, _parse_reactions_json(reactions_json), message_date
+        )
 
     async def insert_messages_batch(
         self, messages: list[Message], premium_search_query: str | None = None
@@ -371,8 +384,16 @@ class MessagesRepository(MessageEmbeddingsMixin, MessageSearchMixin, MessageAnal
 
         # Replace, not append: drop the messages' old rows first so emoji that
         # vanished from a refreshed reactions_json don't linger and inflate the
-        # analytics aggregates built on this table (#826/#827 review).
-        reaction_keys = list({(m.channel_id, m.message_id) for m in messages if m.reactions_json})
+        # analytics aggregates built on this table (#826/#827 review). Refreshed
+        # duplicates whose snapshot now has no reactions join the keys too
+        # (#2232): the parser reports "none" as NULL, and skipping those keys
+        # left the old rows in place — the post stayed ranked by its stale count.
+        # Fresh rows need no clearing (nothing to be stale), only refreshed ones.
+        reaction_keys = list({
+            (m.channel_id, m.message_id)
+            for m in messages
+            if m.reactions_json or (m.channel_id, m.message_id) in existing_keys
+        })
         # Carry each message's date onto its reaction rows so reaction analytics
         # filter by recency without joining messages (#760). isoformat() is computed
         # once per message, not once per reaction.
@@ -430,7 +451,15 @@ class MessagesRepository(MessageEmbeddingsMixin, MessageSearchMixin, MessageAnal
         *,
         clear_premium_search_query: bool = False,
     ) -> None:
-        """Refresh mutable fields for already-known Telegram messages."""
+        """Refresh mutable fields for already-known Telegram messages.
+
+        ``reactions_json`` is overwritten unconditionally, unlike views/forwards:
+        every Message reaching the insert paths is a fresh full snapshot from the
+        shared parser, where ``None`` means "no reactions now" — keeping the old
+        JSON left a post ranked by reactions it no longer has (#2232). The other
+        fields keep their guards: Telethon omits views/forwards/replies on posts
+        that never had them, so None there is "not applicable", not a change.
+        """
         assert self._database is not None, (
             "MessagesRepository._refresh_existing_messages requires a Database reference"
         )
@@ -444,7 +473,6 @@ class MessagesRepository(MessageEmbeddingsMixin, MessageSearchMixin, MessageAnal
                 m.forwards,
                 m.reply_count,
                 m.reply_count,
-                m.reactions_json,
                 m.reactions_json,
                 m.detected_lang,
                 m.detected_lang,
@@ -460,7 +488,7 @@ class MessagesRepository(MessageEmbeddingsMixin, MessageSearchMixin, MessageAnal
                    SET views = CASE WHEN ? IS NOT NULL THEN ? ELSE views END,
                        forwards = CASE WHEN ? IS NOT NULL THEN ? ELSE forwards END,
                        reply_count = CASE WHEN ? IS NOT NULL THEN ? ELSE reply_count END,
-                       reactions_json = CASE WHEN ? IS NOT NULL THEN ? ELSE reactions_json END,
+                       reactions_json = ?,
                        detected_lang = CASE WHEN ? IS NOT NULL THEN ? ELSE detected_lang END,
                        premium_search_query = CASE WHEN ? = 1 THEN NULL ELSE premium_search_query END
                    WHERE channel_id = ? AND message_id = ?""",
