@@ -84,7 +84,10 @@ class ProjectAccountCatalog:
     async def switches(self, local_id: int) -> dict:
         """Both switches as the gateway holds them now — never the mirror's ``active`` alone."""
         reference = await self.reference(local_id)
-        return switches(next(row for row in await self.refresh() if row["id"] == reference))
+        row = next((row for row in await self.refresh() if row["id"] == reference), None)
+        if row is None:  # the account left the catalog while the mirror still held it
+            raise ValueError("Project account not found")
+        return switches(row)
 
     async def toggle(self, local_id: int) -> tuple[dict, dict]:
         """Flip this project's own switch on the account (#2242); the switches before and after.

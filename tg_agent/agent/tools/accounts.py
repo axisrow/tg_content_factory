@@ -221,8 +221,11 @@ async def _toggle_shared_account(db, config, account_id: int, phone: str, args: 
         if origin != "human":
             return "Изменение доступа к общему аккаунту требует решения владельца."
         after = (await catalog.toggle(account_id))[1]
+    # One source for the verb and the parenthesis: the gateway's answer. A gateway of an
+    # older build names no project switch; there the account's own state stands in.
+    own = after["active"] if after["project"] is None else after["project"]
     text = (
-        f"Аккаунт {phone}: переключатель этого проекта {'включён' if target else 'выключен'} "
+        f"Аккаунт {phone}: переключатель этого проекта {'включён' if own else 'выключен'} "
         f"(project={after['project']}, shared={after['shared']}, active={after['active']})."
     )
     if after["shared"] is False:
