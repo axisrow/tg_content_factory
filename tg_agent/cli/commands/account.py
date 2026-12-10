@@ -421,9 +421,21 @@ async def info_impl(config_path: str, *, phone: str | None = None) -> None:
         ctx = AgentRuntimeContext.build(db=db, config=config, client_pool=pool)
         # Lazy: importing the agent-tools package eagerly pulls the whole tool
         # registry (claude_agent_sdk + mcp + telethon) into every CLI startup.
-        from tg_agent.agent.tools.accounts import get_live_account_info_text
+        from tg_agent.agent.tools.accounts import (
+            ProfileFetchUnavailableError,
+            get_live_account_info_text,
+        )
 
-        print(await get_live_account_info_text(ctx, phone_filter or ""))
+        try:
+            text = await get_live_account_info_text(ctx, phone_filter or "")
+        except ProfileFetchUnavailableError as exc:
+            # A failed profile probe is a failed command (#2239): the state
+            # diagnostic (#537) still goes out on stdout, the reason on stderr,
+            # and the exit status names the failure — a monitoring that checks
+            # the status alone must not read this as success.
+            print(exc.diagnostic)
+            cli_error(f"Profile fetch failed: {error_text(exc.cause)}")
+        print(text)
     finally:
         if pool is not None:
             await pool.disconnect_all()

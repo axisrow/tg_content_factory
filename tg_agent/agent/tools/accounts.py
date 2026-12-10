@@ -30,6 +30,7 @@ from tg_agent.models import Account, AccountSummary
 from tg_agent.services.account_availability import compute_account_availability
 from tg_agent.services.notification_target_service import NotificationTargetService
 from tg_agent.services.runtime_diagnostics import evaluate_worker_heartbeat
+from tg_agent.utils.errors import error_text
 from tg_shared.auth import validate_session_string
 
 if TYPE_CHECKING:
@@ -38,6 +39,23 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _NO_LIVE_RUNTIME = "live Telegram runtime unavailable"
+
+
+class ProfileFetchUnavailableError(Exception):
+    """The live profile fetch raised: a failed probe, not an empty answer (#2239).
+
+    A monitoring that checks the exit status alone must not read a timed-out
+    ``account info`` as success, and the text that says "profiles unavailable"
+    must not stand in for the reason. ``diagnostic`` is the state text (DB
+    accounts, connected phones — #537) that still goes to stdout; the cause
+    carries the reason for stderr. The CLI exits non-zero on this; the agent
+    tool returns the diagnostic plus the reason.
+    """
+
+    def __init__(self, diagnostic: str, cause: BaseException) -> None:
+        super().__init__(f"live profile fetch failed: {error_text(cause)}")
+        self.diagnostic = diagnostic
+        self.cause = cause
 
 # Human guidance per availability state (#529). Critically distinguishes a
 # saved-session reconnect (no SMS/2FA) from interactive Telegram login.
@@ -130,9 +148,13 @@ async def get_live_account_info_text(runtime: AgentRuntimeContext, phone: object
         return "\n".join(details)
 
     client_pool = cast("ClientPool", runtime.client_pool)
+    # A raised fetch is a failed probe (#2239), an empty result is a state
+    # report — the two must not collapse into the same "unavailable" text.
+    fetch_error: Exception | None = None
     try:
         users = await client_pool.get_users_info(include_avatar=False)
-    except Exception:
+    except Exception as exc:
+        fetch_error = exc
         users = []
     if phone_filter:
         users = [u for u in users if _matches_phone(str(u.phone), phone_filter)]
@@ -147,7 +169,13 @@ async def get_live_account_info_text(runtime: AgentRuntimeContext, phone: object
                 f"Runtime connected phones: {_format_phones(connected)}.",
                 "Telegram profile fetch returned no profiles; do not treat this as disconnected.",
             ]
+            if fetch_error is not None:
+                raise ProfileFetchUnavailableError("\n".join(lines), fetch_error)
             return "\n".join(lines)
+        if fetch_error is not None:
+            raise ProfileFetchUnavailableError(
+                "Live Telegram accounts not found for this request: не найдены.", fetch_error
+            )
         return "Live Telegram accounts not found for this request: не найдены."
 
     lines = [f"Live Telegram accounts ({len(users)}):"]
@@ -609,6 +637,10 @@ def register(db, client_pool, embedding_service, **kwargs):
     async def get_account_info(args):
         try:
             return _text_response(await get_live_account_info_text(runtime, args.get("phone", "")))
+        except ProfileFetchUnavailableError as e:
+            # The state diagnostic stays useful to the caller; the reason rides
+            # with it instead of the generic error line (#2239).
+            return _text_response(f"{e.diagnostic}\n{e}")
         except Exception as e:
             return _text_response(f"Ошибка получения информации об аккаунтах: {e}")
 

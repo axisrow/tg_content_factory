@@ -262,6 +262,26 @@ async def enqueue_scheduler_reconcile(db, requested_by: str) -> None:
     )
 
 
+def raise_connect_deferral(pool: object, phone: str | None) -> None:
+    """A requested phone whose connect the flood guard deferred is a wait (#2238).
+
+    ``pool._connect_deferrals`` (#2138) names why a phone never connected and
+    when it may retry. When the command reaches a "not connected" check with a
+    deferral on record for that phone, re-raise the refusal — ``main()``
+    renders the curated ``Refused:`` line with the retry deadline and exits 1 —
+    instead of ``Account … not connected.``, which reads a throttled
+    authorization as a dead session. An empty pool never reaches here with a
+    deferral: ``init_pool`` re-raises the deferrals itself.
+    """
+    if not phone:
+        return
+    deferrals = getattr(pool, "_connect_deferrals", None)
+    if isinstance(deferrals, dict):
+        deferral = deferrals.get(phone)
+        if deferral is not None:
+            raise deferral
+
+
 def interrupted_collect_advice(*, full: bool, collected: int) -> str:
     """What to do after a read was stopped before its end (#2015, #2171).
 

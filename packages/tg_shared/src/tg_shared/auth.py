@@ -9,8 +9,13 @@ from datetime import datetime
 from typing import Any, TypeVar
 from uuid import uuid4
 
-from telethon import TelegramClient
-from telethon.errors import AuthKeyDuplicatedError, PasswordHashInvalidError, SessionPasswordNeededError
+from telethon import TelegramClient, functions
+from telethon.errors import (
+    AuthKeyDuplicatedError,
+    PasswordHashInvalidError,
+    SessionPasswordNeededError,
+    UnauthorizedError,
+)
 from telethon.sessions import StringSession
 from telethon.tl.functions.auth import ResendCodeRequest
 from telethon.tl.types.auth import (
@@ -160,6 +165,25 @@ def _log_auth_key_retry(phone: str, max_attempts: int) -> Callable[[RetryCallSta
         )
 
     return _log
+
+
+async def _probe_authorization(client: TelegramClient) -> bool:
+    """Strict saved-session authorization check (#2238).
+
+    Telethon's ``is_user_authorized()`` swallows every RPCError into a cached
+    ``False``, so a server FloodWait on its own ``updates.GetState`` probe
+    surfaced as ``Session is no longer valid``. This probe runs the same
+    request and classifies the answer: the 401 family (invalid or revoked
+    authorization) returns ``False``, and everything else — a FloodWait, a
+    transport drop — propagates: a probe refused for another reason is no
+    invalid-session verdict either. No private writes: the client keeps
+    Telethon's own authorization cache untouched (the #1681 pin).
+    """
+    try:
+        await client(functions.updates.GetStateRequest())
+    except UnauthorizedError:
+        return False
+    return True
 
 
 async def connect_with_auth_key_retry(
@@ -529,6 +553,23 @@ class TelegramAuth:
         logger.info("auth.sign_in_fresh success phone=%s duration_ms=%d", phone, duration_ms)
         return session_string
 
+    async def connect_and_authorize_saved_session(
+        self, client: TelegramClient, *, phone: str = ""
+    ) -> bool:
+        """Connect a saved-session client and run the strict authorization check (#2238).
+
+        The one connect+authorize funnel both live backends run — the native
+        path inside :meth:`create_client_from_session` and the telethon-cli
+        path behind ``telethon_cli.runtime.create_client`` — so a throttled
+        probe cannot end as "Session is no longer valid" on either. Returns
+        ``False`` for invalid or revoked authorization; the caller renders its
+        own invalid-session verdict. A FloodWait on the probe propagates as
+        ``FloodWaitError`` — a wait with a deadline for the caller to
+        translate into its own refusal — and so does any other probe error.
+        """
+        await connect_with_auth_key_retry(client, phone=phone)
+        return await _probe_authorization(client)
+
     async def create_client_from_session(
         self,
         session_string: str,
@@ -556,8 +597,7 @@ class TelegramAuth:
         try:
             if before_connect is not None:
                 before_connect(client)
-            await connect_with_auth_key_retry(client)
-            if not await client.is_user_authorized():
+            if not await self.connect_and_authorize_saved_session(client):
                 raise ConnectionError("Session is no longer valid")
             return client
         except BaseException:

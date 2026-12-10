@@ -12,7 +12,7 @@ from types import SimpleNamespace
 from typing import Any, NamedTuple, cast
 
 from telethon import TelegramClient
-from telethon.errors import AuthKeyDuplicatedError
+from telethon.errors import AuthKeyDuplicatedError, FloodWaitError
 from telethon.tl.functions.channels import (
     GetAdminLogRequest,
     GetParticipantsRequest,
@@ -61,7 +61,7 @@ from tg_agent.telegram.rpc_guard import (
 )
 from tg_agent.telegram.schema_drift import translate_schema_drift
 from tg_agent.telegram.session_lock import acquire_session_lock
-from tg_shared.auth import TelegramAuth, connect_with_auth_key_retry
+from tg_shared.auth import TelegramAuth
 from tg_shared.session_materializer import SessionMaterializer
 
 logger = logging.getLogger(__name__)
@@ -1915,6 +1915,14 @@ class NativeTelethonBackend(TelegramBackend):
             client = await self._auth.create_client_from_session(
                 account.session_string, base_logger=base_logger, **extra
             )
+        except FloodWaitError as exc:
+            # The saved-session probe's FloodWait propagates from tg_shared's
+            # strict authorization check (#2238) — a wait with a deadline, not
+            # a broken session. Translate it into the shared refusal root so
+            # the pool's #2138 connect-deferral machinery — and with it the
+            # CLI `Refused:` line — reports the retry deadline instead of the
+            # swallowed "Session is no longer valid".
+            raise TelegramRateLimitedError(account.phone, "auth", float(exc.seconds)) from exc
         except BaseException:
             for candidate in prepared:
                 await _disconnect_client_safely(candidate, phone=account.phone)
@@ -1990,8 +1998,15 @@ class TelethonCliBackend(TelegramBackend):
                 bind_telethon_base_logger(
                     client, self.client_logger_provider(account.phone)
                 )
-            await connect_with_auth_key_retry(client, phone=account.phone)
-            if not await client.is_user_authorized():
+            # The strict saved-session funnel (#2238): Telethon's own
+            # is_user_authorized swallows a probe FloodWait into a cached
+            # False, which ended a throttled connect as "Session is no longer
+            # valid". The funnel raises no verdict for a wait — the FloodWait
+            # propagates and the handler below translates it. No private
+            # client writes beyond the logger rebind above (the #1681 pin).
+            if not await self._auth.connect_and_authorize_saved_session(
+                client, phone=account.phone
+            ):
                 await _disconnect_client_safely(client, phone=account.phone)
                 client = None
                 raise BackendAcquireError(f"Session is no longer valid for {account.phone}")
@@ -2004,6 +2019,14 @@ class TelethonCliBackend(TelegramBackend):
             if client is not None:
                 await _disconnect_client_safely(client, phone=account.phone)
             raise BackendAcquireError(str(exc)) from exc
+        except FloodWaitError as exc:
+            # The saved-session probe's FloodWait propagates from the strict
+            # funnel (#2238) — a wait with a deadline, not a broken session.
+            # Same translation as the native backend so the pool defers with
+            # the retry deadline instead of a dead-session verdict.
+            if client is not None:
+                await _disconnect_client_safely(client, phone=account.phone)
+            raise TelegramRateLimitedError(account.phone, "auth", float(exc.seconds)) from exc
         except Exception:
             if client is not None:
                 await _disconnect_client_safely(client, phone=account.phone)

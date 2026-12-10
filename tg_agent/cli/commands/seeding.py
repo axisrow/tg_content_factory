@@ -36,6 +36,7 @@ from tg_agent.cli.commands.common import (
     apply_startup,
     caller_path,
     cli_error,
+    raise_connect_deferral,
     run_async,
 )
 from tg_agent.models import (
@@ -173,6 +174,7 @@ async def _fetch_live_chat_messages(
         if phone is None:
             cli_error("No connected accounts.")
         if phone not in pool.clients:
+            raise_connect_deferral(pool, phone)
             cli_error(f"Account {phone} not connected.")
         result = await pool.get_native_client_by_phone(phone)
         if result is None:

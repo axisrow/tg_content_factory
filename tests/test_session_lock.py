@@ -323,6 +323,11 @@ class TestCliBackendRetryWiring:
             async def is_user_authorized(self) -> bool:
                 return True
 
+            async def __call__(self, request):
+                # The strict saved-session probe (#2238) reaches the client as
+                # a real updates.GetState request.
+                return None
+
         client = _Client()
         monkeypatch.setattr(
             backends_module.telethon_cli_runtime, "create_client", lambda ns: client

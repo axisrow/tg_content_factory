@@ -6,7 +6,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from telethon.errors import SessionPasswordNeededError
+from telethon.errors import FloodWaitError, SessionPasswordNeededError, UnauthorizedError
+from telethon.tl.functions.updates import GetStateRequest
 
 from tg_shared.auth import (
     TelegramAuth,
@@ -18,17 +19,36 @@ from tg_shared.auth import (
 pytestmark = pytest.mark.native_backend_allowed
 
 
+def _fake_client(probe):
+    """A stand-in for the fresh client whose authorization check is strict.
+
+    ``create_client_from_session`` probes ``updates.GetState`` on the client
+    itself (#2238), so the double must be callable and forward the request.
+    """
+    client = MagicMock()
+    client.side_effect = probe
+    client.disconnect = AsyncMock()
+    return client
+
+
 @pytest.mark.anyio
 async def test_saved_session_preparer_runs_before_connection_and_authorization():
     auth = TelegramAuth(api_id=123, api_hash="offline")
     phases = []
-    client = SimpleNamespace(is_user_authorized=AsyncMock(return_value=True))
+
+    async def probe(request):
+        assert isinstance(request, GetStateRequest)
+        assert phases == ["guard", "connect"]
+        phases.append("authorize")
+        return SimpleNamespace()
+
+    client = _fake_client(probe)
 
     def prepare(actual):
         assert actual is client
         phases.append("guard")
 
-    async def connect(actual):
+    async def connect(actual, *, phone: str = ""):
         assert actual is client
         assert phases == ["guard"]
         phases.append("connect")
@@ -40,16 +60,20 @@ async def test_saved_session_preparer_runs_before_connection_and_authorization()
     ), patch("tg_shared.auth.connect_with_auth_key_retry", side_effect=connect):
         result = await auth.create_client_from_session("offline", before_connect=prepare)
     assert result is client
-    assert phases == ["guard", "connect"]
-    client.is_user_authorized.assert_awaited_once()
+    assert phases == ["guard", "connect", "authorize"]
 
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("failure", ["prepare", "connect", "authorization", "cancel"])
 async def test_saved_session_failure_disconnects_the_partial_client(failure):
     auth = TelegramAuth(api_id=123, api_hash="offline")
-    client = SimpleNamespace(is_user_authorized=AsyncMock(return_value=failure != "authorization"),
-                             disconnect=AsyncMock())
+
+    async def probe(request):
+        if failure == "authorization":
+            raise UnauthorizedError(request=request, message="AUTH_KEY_UNREGISTERED")
+        return SimpleNamespace()
+
+    client = _fake_client(probe)
 
     def prepare(actual):
         if failure == "prepare":
@@ -68,6 +92,62 @@ async def test_saved_session_failure_disconnects_the_partial_client(failure):
     client.disconnect.assert_awaited_once()
     if failure == "prepare":
         connect.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_saved_session_authorization_floodwait_propagates_as_a_wait():
+    """#2238: a FloodWait on the saved-session probe propagates, never becomes
+    an invalid-session verdict.
+
+    Telethon's ``is_user_authorized`` swallowed every RPCError into a cached
+    ``False``, so a throttled probe surfaced as ``Session is no longer valid``.
+    The strict probe lets the FloodWait through — a wait with a deadline the
+    caller (the backend) translates into its own refusal."""
+    auth = TelegramAuth(api_id=123, api_hash="offline")
+
+    async def probe(request):
+        raise FloodWaitError(request=request, capture=120)
+
+    client = _fake_client(probe)
+    with patch("tg_shared.auth.TelegramClient", return_value=client), patch(
+        "tg_shared.auth.FreshEntityStringSession", return_value=object()
+    ), patch("tg_shared.auth.connect_with_auth_key_retry", AsyncMock()):
+        with pytest.raises(FloodWaitError) as excinfo:
+            await auth.create_client_from_session("offline")
+    assert excinfo.value.seconds == 120
+    assert not isinstance(excinfo.value, ConnectionError)
+    client.disconnect.assert_awaited_once()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "probe_error",
+    [
+        UnauthorizedError(request=None, message="AUTH_KEY_UNREGISTERED"),
+        ConnectionError("transport dropped mid-probe"),
+    ],
+    ids=["unauthorized", "other_rpc_and_transport"],
+)
+async def test_saved_session_probe_verdicts_are_kept_separate(probe_error):
+    """Invalid/revoked authorization keeps the invalid-session diagnostic; a
+    probe refused for any other reason propagates instead of becoming one."""
+    auth = TelegramAuth(api_id=123, api_hash="offline")
+
+    async def probe(request):
+        raise probe_error
+
+    client = _fake_client(probe)
+    with patch("tg_shared.auth.TelegramClient", return_value=client), patch(
+        "tg_shared.auth.FreshEntityStringSession", return_value=object()
+    ), patch("tg_shared.auth.connect_with_auth_key_retry", AsyncMock()):
+        if isinstance(probe_error, UnauthorizedError):
+            with pytest.raises(ConnectionError, match="Session is no longer valid"):
+                await auth.create_client_from_session("offline")
+        else:
+            with pytest.raises(type(probe_error)) as excinfo:
+                await auth.create_client_from_session("offline")
+            assert excinfo.value is probe_error
+    client.disconnect.assert_awaited_once()
 
 
 class FakeSentCodeTypeApp:

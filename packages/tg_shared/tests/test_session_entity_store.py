@@ -47,7 +47,10 @@ def _channel(channel_id: int, username: str | None, title: str = "chat") -> Chan
 async def store(monkeypatch):
     """The session object of a client built by the production factory."""
     monkeypatch.setattr("tg_shared.auth.connect_with_auth_key_retry", AsyncMock())
-    monkeypatch.setattr(TelegramClient, "is_user_authorized", AsyncMock(return_value=True))
+    # The strict saved-session probe runs updates.GetState on the client
+    # (#2238) — answer it without a network; the authorization verdict it
+    # drives is not what these tests pin.
+    monkeypatch.setattr(TelegramClient, "__call__", AsyncMock(return_value=object()))
     client = await TelegramAuth(1, "x").create_client_from_session(_session_string())
     return client.session
 
