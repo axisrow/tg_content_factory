@@ -1588,10 +1588,12 @@ class TelegramActionService:
                 result = JoinDialogResult(acquired_phone, str(target), bool(invite_hash), status, chat_id)
                 # The journal first: the cache is a convenience, the row is the limit's memory.
                 journal_error = await self._journal_join(result)
-                cache_error = await self._clear_dialog_cache(acquired_phone)
                 # The real row stands in the journal now (or its refusal is on the
-                # result): the reservation's job is done either way.
+                # result): the reservation's job is done either way — drop it before
+                # the cache clear (#2219), else the window counts the row and the
+                # reservation together and holds the account's second slot hostage.
                 await self._release_reservation(reservation)
+                cache_error = await self._clear_dialog_cache(acquired_phone)
                 return replace(result, journal_error=journal_error, cache_error=cache_error)
         except BaseException:
             # Nothing happened: the slot goes back before the refusal travels on.
