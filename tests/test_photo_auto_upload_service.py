@@ -1,13 +1,20 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from tg_agent.config import AppConfig
+from tg_agent.database import Database
+from tg_agent.database.bundles import PhotoLoaderBundle
 from tg_agent.models import PhotoAutoUploadJob, PhotoSendMode
 from tg_agent.services.photo_auto_upload_service import PhotoAutoPreview, PhotoAutoUploadService
 
@@ -621,3 +628,201 @@ async def test_recurring_cycle_dedup_and_timing(tmp_path):
     assert len(sent_at_step4) == 0, f"t0+2*interval: файлов для отправки нет, получили {sent_at_step4}"
     assert bundle._job.last_run_at == t2, "t0+2*interval: last_run_at должен сдвинуться до t2"
     assert len(publish.sent_paths) == 2, "Итого отправлено ровно 2 файла за все 4 шага"
+
+
+# ---------------------------------------------------------------------------
+# #2181: a pause the CLI confirmed ends the job's turn
+# ---------------------------------------------------------------------------
+# The real service, bundle and repository on a temporary SQLite file. The pause
+# is `photo-loader auto-update --paused` — the CLI's own handler, on a
+# connection of its own, as a CLI process has one. The publisher is a fake that
+# answers at once but for the one upload a test holds open. Events order the
+# steps; nothing sleeps, nothing reaches Telegram.
+
+
+class _HeldPublisher:
+    """Answers at once, but holds the upload of ``hold`` until ``release`` is set."""
+
+    def __init__(self) -> None:
+        self.begun: list[int] = []  # the jobs whose upload began, in that order
+        self.hold: int | None = None
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def send_now(
+        self,
+        *,
+        ref: str,
+        file_paths: list[str],
+        on_file_sent: Callable[[str, list[int]], Awaitable[None]],
+        **_kwargs: object,
+    ) -> list[int]:
+        job_id = int(ref.partition(":")[2])
+        self.begun.append(job_id)
+        if job_id == self.hold:
+            self.started.set()
+            await self.release.wait()
+        for file_path in file_paths:
+            await on_file_sent(file_path, [1])
+        return [1] * len(file_paths)
+
+
+@dataclass
+class _AutoStand:
+    db: Database
+    db_path: str
+    bundle: PhotoLoaderBundle
+    worker: PhotoAutoUploadService
+    publisher: _HeldPublisher
+    paused_id: int
+    earlier_id: int
+    files: dict[str, Path]
+
+
+@asynccontextmanager
+async def _two_due_jobs(tmp_path: Path) -> AsyncIterator[_AutoStand]:
+    """Two due jobs with a fresh file each. The tick lists the newest job first,
+    so ``earlier_id`` is the one it uploads before ``paused_id``."""
+    db = Database(str(tmp_path / "auto_jobs.db"))
+    await db.initialize()
+    try:
+        bundle = PhotoLoaderBundle.from_database(db)
+        publisher = _HeldPublisher()
+        worker = PhotoAutoUploadService(bundle, publisher)  # type: ignore[arg-type]
+        ids: dict[str, int] = {}
+        files: dict[str, Path] = {}
+        for name in ("paused", "earlier"):
+            folder = tmp_path / name
+            folder.mkdir()
+            files[name] = folder / "photo.jpg"
+            files[name].write_bytes(b"\xff\xd8\xff\xe0")
+            ids[name] = await worker.create_job(
+                PhotoAutoUploadJob(
+                    phone="+79000000001",
+                    target_dialog_id=1900000107,
+                    folder_path=str(folder),
+                    interval_minutes=60,
+                )
+            )
+        yield _AutoStand(
+            db, str(tmp_path / "auto_jobs.db"), bundle, worker, publisher, ids["paused"], ids["earlier"], files
+        )
+    finally:
+        await db.close()
+
+
+async def _pause_from_cli(stand: _AutoStand, job_id: int) -> None:
+    """`photo-loader auto-update <id> --paused` as the CLI runs it: its handler
+    on a connection of its own."""
+    from tg_agent.cli.commands.photo_loader import auto_update_impl
+
+    async def fake_init_db(_config_path: str) -> tuple[AppConfig, Database]:
+        cli_db = Database(stand.db_path, session_encryption_secret=stand.db._session_encryption_secret)
+        await cli_db.initialize()
+        return AppConfig(), cli_db
+
+    async def fake_init_pool(_config, _db):
+        pool = MagicMock()
+        pool.disconnect_all = AsyncMock()
+        return MagicMock(), pool
+
+    with (
+        patch("tg_agent.cli.commands.photo_loader.runtime.init_db", side_effect=fake_init_db),
+        patch("tg_agent.cli.commands.photo_loader.runtime.init_pool", side_effect=fake_init_pool),
+    ):
+        await auto_update_impl("config.yaml", job_id=job_id, paused=True)
+
+
+async def _job(stand: _AutoStand, job_id: int) -> PhotoAutoUploadJob:
+    job = await stand.bundle.get_auto_job(job_id)
+    assert job is not None
+    return job
+
+
+async def _tick_holding(stand: _AutoStand, job_id: int) -> asyncio.Task[int | list[PhotoAutoPreview]]:
+    """Start a tick and wait until the upload of job ``job_id`` began; the tick
+    stays inside that upload until ``publisher.release`` is set."""
+    stand.publisher.hold = job_id
+    tick = asyncio.create_task(stand.worker.run_due())
+    async with asyncio.timeout(10):
+        await stand.publisher.started.wait()
+    return tick
+
+
+async def test_a_pause_confirmed_while_another_job_uploads_begins_no_new_upload(tmp_path, capsys):
+    """#2181: the tick listed the job as due and is busy with another job's
+    upload when the CLI confirms the pause. That is the end of its turn: the
+    other upload finishes and no upload of the paused job begins — no send, no
+    ledger row, no last-run stamp, and it is not among the jobs processed."""
+    async with _two_due_jobs(tmp_path) as stand:
+        tick = await _tick_holding(stand, stand.earlier_id)
+        await _pause_from_cli(stand, stand.paused_id)
+
+        assert f"Updated auto job #{stand.paused_id}" in capsys.readouterr().out
+        assert not (await _job(stand, stand.paused_id)).is_active  # the pause is committed
+        stand.publisher.release.set()
+        assert await tick == 1
+
+        assert stand.publisher.begun == [stand.earlier_id]
+        paused = await _job(stand, stand.paused_id)
+        assert (paused.last_run_at, paused.error) == (None, None)
+        assert not await stand.bundle.has_sent_auto_file(stand.paused_id, str(stand.files["paused"]))
+
+
+async def test_a_pause_confirmed_spares_the_jobs_folder(tmp_path, capsys):
+    """The pause ends the job's turn before its folder is read: one paused with
+    its folder gone is skipped — not failed on its row, and not a failed run."""
+    async with _two_due_jobs(tmp_path) as stand:
+        stand.files["paused"].unlink()
+        stand.files["paused"].parent.rmdir()
+        tick = await _tick_holding(stand, stand.earlier_id)
+        await _pause_from_cli(stand, stand.paused_id)
+        stand.publisher.release.set()
+
+        assert await tick == 1
+        assert stand.publisher.begun == [stand.earlier_id]
+        paused = await _job(stand, stand.paused_id)
+        assert (paused.last_run_at, paused.error) == (None, None)
+
+
+async def test_a_pause_confirmed_before_the_claim_begins_no_upload(tmp_path, capsys, monkeypatch):
+    """#2181: the pause lands after the job was reloaded for its run and before
+    its files were claimed. The claim is where an upload begins, and it takes
+    nothing of a job paused by then."""
+    async with _two_due_jobs(tmp_path) as stand:
+        read_folder = stand.worker._collect_new_files
+
+        async def _read_folder_then_pause(job: PhotoAutoUploadJob) -> list[str]:
+            files = await read_folder(job)
+            await _pause_from_cli(stand, stand.paused_id)
+            return files
+
+        monkeypatch.setattr(stand.worker, "_collect_new_files", _read_folder_then_pause)
+
+        assert await stand.worker.run_job(stand.paused_id) is None
+
+        assert f"Updated auto job #{stand.paused_id}" in capsys.readouterr().out
+        assert stand.publisher.begun == []
+        paused = await _job(stand, stand.paused_id)
+        assert (paused.last_run_at, paused.error) == (None, None)
+        assert not await stand.bundle.has_sent_auto_file(stand.paused_id, str(stand.files["paused"]))
+
+
+async def test_a_pause_confirmed_during_the_jobs_own_upload_changes_nothing(tmp_path, capsys):
+    """The boundary of #2181: the job's files are claimed and its upload is in
+    flight when the pause is confirmed. A confirmed pause is no cancel — the
+    upload ends as it would have, and its file is recorded as sent."""
+    async with _two_due_jobs(tmp_path) as stand:
+        tick = await _tick_holding(stand, stand.paused_id)
+        await _pause_from_cli(stand, stand.paused_id)
+        stand.publisher.release.set()
+
+        assert f"Updated auto job #{stand.paused_id}" in capsys.readouterr().out
+        assert await tick == 2
+        assert stand.publisher.begun == [stand.earlier_id, stand.paused_id]
+        paused = await _job(stand, stand.paused_id)
+        assert paused.last_run_at is not None
+        rows = await stand.db.execute_fetchall(
+            "SELECT sent_at FROM photo_auto_upload_files WHERE job_id = ?", (stand.paused_id,)
+        )
+        assert len(rows) == 1 and rows[0]["sent_at"] is not None

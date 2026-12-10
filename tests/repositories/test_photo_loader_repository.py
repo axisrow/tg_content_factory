@@ -544,6 +544,23 @@ async def test_auto_file_is_taken_before_it_is_sent(db):
     assert [row["file_path"] for row in rows] == ["/tmp/a.jpg", "/tmp/c.jpg", "/tmp/d.jpg"]
 
 
+@pytest.mark.anyio
+async def test_a_paused_job_claims_nothing(db):
+    """#2181: a claim is where an upload begins, and it takes nothing of a job
+    that is paused by then; one that is active again claims as before."""
+    repo = db.repos.photo_loader
+    job_id = await repo.create_auto_job(
+        PhotoAutoUploadJob(phone="+1", target_dialog_id=100, folder_path="/tmp/p", interval_minutes=60)
+    )
+    await repo.update_auto_job(job_id, is_active=False)
+
+    assert await repo.claim_auto_files(job_id, ["/tmp/a.jpg"]) == []
+    assert await repo.has_sent_auto_file(job_id, "/tmp/a.jpg") is False
+
+    await repo.update_auto_job(job_id, is_active=True)
+    assert await repo.claim_auto_files(job_id, ["/tmp/a.jpg"]) == ["/tmp/a.jpg"]
+
+
 async def _held_by(db, file_path: str, pid: int | None, started: str | None, job_id: int) -> None:
     """The claim of ``file_path`` was made by the process ``pid`` started at ``started``."""
     await db.execute_write(
