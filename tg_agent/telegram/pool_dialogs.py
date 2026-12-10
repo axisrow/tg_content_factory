@@ -69,6 +69,19 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# One public-post-link normalizer for every entity-resolution entry point
+# (#2251): Telethon's parse_username accepts t.me/<user> but returns no
+# username for t.me/<user>/<post>, so a post URL must be stripped to its
+# channel before it reaches get_entity. resolve_channel, resolve_any_entity
+# and resolve_entity_with_warm all route through this one rule.
+_POST_LINK_RE = re.compile(r"(t\.me/[^/\s]+)/\d+$")
+
+
+def normalize_post_link(identifier: str) -> str:
+    """Strip a trailing post id: ``https://t.me/channel/123`` → ``https://t.me/channel``."""
+    return _POST_LINK_RE.sub(r"\1", identifier)
+
+
 WARM_ALL_PHONES_TOTAL_SEC = 150.0
 WARM_STAGGER_DELAY_SEC = 1.0
 # The startup skip counts a completed sweep as fresh for as long as the periodic
@@ -825,6 +838,10 @@ class DialogsMixin:
         (resolve_input_entity) instead of a full entity.
         """
         session = adapt_transport_session(session, disconnect_on_close=False, phone=phone, pool=self)
+        if isinstance(peer, str):
+            # A public post URL resolves its containing channel (#2251):
+            # Telethon's parse_username accepts no t.me/<user>/<post> form.
+            peer = normalize_post_link(peer)
         if use_input_entity:
             # Cache first (#1842): a known peer costs no request, so it skips
             # the username budget and the resolve-family flood check below.
@@ -1134,7 +1151,7 @@ class DialogsMixin:
             else None
         )
         # Normalize post links: https://t.me/channel/123 → https://t.me/channel
-        identifier = re.sub(r"(t\.me/[^/\s]+)/\d+$", r"\1", identifier)
+        identifier = normalize_post_link(identifier)
 
         # Use PeerChannel for numeric IDs so Telethon treats them as channels, not users.
         # Strip the Bot-API -100 prefix for negative ids (mirror resolve_any_entity) so a
@@ -1337,7 +1354,7 @@ class DialogsMixin:
                 leaves as itself, with its deadline (#2150).
             RuntimeError("no_client") — no connected/available Telegram account.
         """
-        identifier = re.sub(r"(t\.me/[^/\s]+)/\d+$", r"\1", identifier)
+        identifier = normalize_post_link(identifier)
         if identifier.lstrip("-").isdigit():
             raw_id = int(identifier)
             if raw_id > 0:

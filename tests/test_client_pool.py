@@ -574,6 +574,45 @@ async def test_resolve_channel_strips_post_id_from_url(real_pool_harness_factory
     client.get_entity.assert_awaited_with("https://t.me/ruarms_com")
 
 
+def _post_url_resolver(peer: object) -> object:
+    """Mirror the installed Telethon parse_username (1.46): a bare
+    ``t.me/<user>`` resolves, a post URL ``t.me/<user>/<id>`` returns no
+    username and get_entity raises (issue #2251)."""
+    from telethon import utils as tg_utils
+
+    username, _ = tg_utils.parse_username(str(peer))
+    if username is None:
+        raise ValueError(f"Could not find the input entity for {peer!r}")
+    return _channel_entity(555, title="News Channel", username=username)
+
+
+@pytest.mark.anyio
+async def test_resolve_entity_with_warm_resolves_public_post_url(real_pool_harness_factory):
+    """#2251: messages read --live forwards a public post URL through the
+    resolve_entity_with_warm funnel. Telethon's own parser accepts no post
+    URL, so the funnel must strip the post id like resolve_channel and
+    resolve_any_entity already do — the URL and the username then read the
+    same page."""
+    harness = real_pool_harness_factory()
+    fake = FakeCliTelethonClient(entity_resolver=_post_url_resolver)
+    harness.queue_cli_client(
+        phone="+71234567890",
+        client=fake,
+    )
+    await harness.add_account("+71234567890", session_string="session1", is_primary=True)
+    await harness.initialize_connected_accounts()
+
+    client, phone = await harness.pool.get_client_by_phone("+71234567890")
+    assert phone == "+71234567890"
+
+    entity = await harness.pool.resolve_entity_with_warm(
+        client, "+71234567890", "https://t.me/durov/583", operation="cli_messages_read_resolve"
+    )
+
+    assert entity is not None
+    fake.get_entity.assert_awaited_with("https://t.me/durov")
+
+
 # ---------------------------------------------------------------------------
 # warm_all_dialogs: fail-fast on FloodWait, per-phone timeout, overall budget
 # ---------------------------------------------------------------------------
