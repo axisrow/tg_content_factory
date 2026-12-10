@@ -1395,6 +1395,32 @@ class TestApplyFiltersKeepTag:
         assert "low_subscriber_ratio" in flags_900
         assert "suspicious_username" in flags_900
 
+    async def test_keep_tag_does_not_lift_human_block(self, db, raw_db):
+        from tg_agent.filters.criteria import KEEP_TAG
+
+        # 2233: keep-канал, заблокированный вручную (is_filtered=1 +
+        # filtered_origin='human'), должен пережить apply — эскроу снимает
+        # блок только с авто-решений, человеческое не переписывается (#1307).
+        await _insert_channel(raw_db, 905, username="KEEPBLOCKED1")
+        await _insert_messages(raw_db, 905, ["hello world", "another text"])
+        await raw_db.execute(
+            "UPDATE channels SET is_filtered = 1, filtered_origin = 'human', "
+            "filter_flags = 'manual' WHERE channel_id = 905"
+        )
+        await self._tag_channel(raw_db, 905, KEEP_TAG)
+
+        analyzer = ChannelAnalyzer(db)
+        report = await analyzer.analyze_all()
+        await analyzer.apply_filters(report)
+
+        cur = await raw_db.execute(
+            "SELECT is_filtered, filtered_origin, filter_flags FROM channels "
+            "WHERE channel_id = 905"
+        )
+        is_filtered, origin, flags = await cur.fetchone()
+        assert (is_filtered, origin) == (1, "human")
+        assert "manual" in flags
+
     async def test_keep_tag_channel_without_flags_gets_no_flags(self, db, raw_db):
         from tg_agent.filters.criteria import KEEP_TAG
 
