@@ -290,6 +290,47 @@ class SchedulerManager:
         self._scheduler = None
         logger.info("Scheduler stopped, %d jobs removed", job_count)
 
+    async def restart(self) -> None:
+        """Stop + reload + start while keeping unchanged jobs' deadlines (#2230).
+
+        A fresh ``AsyncIOScheduler`` computes every deadline as now + interval:
+        a reconcile for one job (a job-toggle, a set-interval) pushed every
+        other job's imminent run a full interval away. Deadlines captured
+        before the stop are restored on the new scheduler — but only for jobs
+        whose trigger interval did not change: a changed interval, like a newly
+        registered job, computes its own fresh deadline.
+        """
+        deadlines = self._capture_deadlines()
+        if self.is_running:
+            await self.stop()
+        await self.load_settings()
+        await self.start()
+        self._restore_deadlines(deadlines)
+
+    def _capture_deadlines(self) -> dict[str, tuple[object, object]]:
+        """job_id -> (trigger interval, next_run_time) of the live scheduler."""
+        if self._scheduler is None or not self._scheduler.running:
+            return {}
+        return {
+            job.id: (getattr(job.trigger, "interval", None), job.next_run_time)
+            for job in self._scheduler.get_jobs()
+        }
+
+    def _restore_deadlines(self, deadlines: dict[str, tuple[object, object]]) -> None:
+        if not deadlines or self._scheduler is None or not self._scheduler.running:
+            return
+        for job in self._scheduler.get_jobs():
+            captured = deadlines.get(job.id)
+            if captured is None or captured[1] is None:
+                continue
+            interval, next_run_time = captured
+            if getattr(job.trigger, "interval", None) != interval:
+                continue
+            try:
+                self._scheduler.modify_job(job.id, next_run_time=next_run_time)
+            except Exception:
+                logger.exception("Failed to preserve next run of job %s across restart", job.id)
+
     def update_interval(self, minutes: int) -> None:
         minutes = _at_least_one_minute(minutes, "collect_interval_minutes")
         self._current_interval_minutes = minutes

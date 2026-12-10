@@ -426,13 +426,12 @@ async def test_scheduler_reconcile_on():
     db = _mock_db()
     db.get_setting.return_value = "1"
     s = MagicMock(is_running=False, interval_minutes=30)
-    s.stop = AsyncMock()
-    s.start = AsyncMock()
-    s.load_settings = AsyncMock()
+    s.restart = AsyncMock()
     d = _dispatcher(db=db, scheduler=s)
     r = await d._handle_scheduler_reconcile({})
     assert r["running"] is True
     assert r["interval_minutes"] == 30
+    s.restart.assert_awaited_once()
 
 
 async def test_scheduler_trigger_warm():
@@ -2722,16 +2721,86 @@ async def test_scheduler_reconcile_on_was_running():
     db = _mock_db()
     db.get_setting.return_value = "1"
     s = MagicMock(is_running=True, interval_minutes=15)
-    s.stop = AsyncMock()
-    s.start = AsyncMock()
-    s.load_settings = AsyncMock()
+    s.restart = AsyncMock()
     d = _dispatcher(db=db, scheduler=s)
     r = await d._handle_scheduler_reconcile({})
     assert r["running"] is True
     assert r["interval_minutes"] == 15
-    s.stop.assert_awaited_once()
-    s.load_settings.assert_awaited_once()
-    s.start.assert_awaited_once()
+    s.restart.assert_awaited_once()
+
+
+def _scheduler_manager(collect_interval_minutes: int, settings: dict[str, str]):
+    """A real SchedulerManager on a real AsyncIOScheduler with one pipeline job."""
+    from tg_agent.config import SchedulerConfig
+    from tg_agent.scheduler.service import SchedulerManager
+
+    async def get_setting(key: str) -> str | None:
+        return settings.get(key)
+
+    bundle = MagicMock()
+    bundle.get_setting = get_setting
+    bundle.set_setting = AsyncMock()
+    pipeline = SimpleNamespace(id=7, is_active=True, generate_interval_minutes=60)
+    pipeline_bundle = MagicMock()
+    pipeline_bundle.get_all = AsyncMock(return_value=[pipeline])
+    return SchedulerManager(
+        SchedulerConfig(collect_interval_minutes=collect_interval_minutes),
+        scheduler_bundle=bundle,
+        task_enqueuer=MagicMock(),
+        pipeline_bundle=pipeline_bundle,
+    )
+
+
+async def test_scheduler_reconcile_preserves_unchanged_job_deadline():
+    """Issue 2230: reconciling a collect_all toggle must not push an untouched
+    job's imminent run a full interval away — the deadline is kept."""
+    db = _mock_db()
+    db.get_setting.return_value = "1"
+    # The operator disabled collect_all; the pipeline job is untouched.
+    settings = {"scheduler_job_disabled:collect_all": "1"}
+    mgr = _scheduler_manager(60, settings)
+    await mgr.start()
+    assert mgr._scheduler is not None
+    imminent = datetime.now(timezone.utc) + timedelta(seconds=25)
+    mgr._scheduler.modify_job("content_generate_7", next_run_time=imminent)
+
+    r = await _dispatcher(db=db, scheduler=mgr)._handle_scheduler_reconcile({})
+    assert r["running"] is True
+
+    # The toggle itself took effect…
+    assert mgr.get_job_next_run("collect_all") is None
+    # …and the untouched pipeline kept its imminent deadline instead of a fresh
+    # now+60min one.
+    after = mgr.get_job_next_run("content_generate_7")
+    assert after is not None
+    assert abs((after - imminent).total_seconds()) < 15
+
+    await mgr.stop()
+
+
+async def test_scheduler_reconcile_interval_change_gets_fresh_deadline():
+    """Issue 2230, the other branch: a changed interval computes its own
+    deadline — the old one is not carried onto the new trigger."""
+    db = _mock_db()
+    db.get_setting.return_value = "1"
+    settings: dict[str, str] = {}
+    mgr = _scheduler_manager(60, settings)
+    await mgr.start()
+    # The operator moved the collect interval to 30 min (scheduler set-interval).
+    settings["collect_interval_minutes"] = "30"
+    old_deadline = datetime.now(timezone.utc) + timedelta(seconds=25)
+    assert mgr._scheduler is not None
+    mgr._scheduler.modify_job("collect_all", next_run_time=old_deadline)
+
+    r = await _dispatcher(db=db, scheduler=mgr)._handle_scheduler_reconcile({})
+    assert r["running"] is True
+    assert r["interval_minutes"] == 30
+
+    after = mgr.get_job_next_run("collect_all")
+    assert after is not None
+    assert (after - datetime.now(timezone.utc)).total_seconds() > 29 * 60
+
+    await mgr.stop()
 
 
 # --- _handle_scheduler_trigger_warm: no scheduler ---
