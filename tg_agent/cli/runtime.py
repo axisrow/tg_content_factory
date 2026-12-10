@@ -190,21 +190,27 @@ async def init_db(config_path: str):
     return config, db
 
 
-async def refresh_gateway_catalog(config, db) -> None:
-    """Gateway-bound project: mirror the shared catalog (best effort, cached on failure)."""
+async def refresh_gateway_catalog(config, db) -> list[dict] | None:
+    """Gateway-bound project: mirror the shared catalog (best effort, cached on failure).
+
+    Returns the live catalog rows, or ``None`` when the gateway could not be reached and
+    the mirror keeps its cached copy.
+    """
     from tg_agent.gateway.catalog import ProjectAccountCatalog
     from tg_agent.gateway.client import TelegramGatewayClient
 
     client = None
+    rows = None
     try:
         client = await TelegramGatewayClient.from_config(config)
-        await ProjectAccountCatalog(db, client).refresh()
+        rows = await ProjectAccountCatalog(db, client).refresh()
     except (OSError, RuntimeError) as exc:
         logging.getLogger(__name__).warning("Gateway unavailable; using cached account metadata: %s",
                                             type(exc).__name__)
     finally:
         if client is not None:
             await client.close()
+    return rows
 
 
 async def _gateway_relay(config, db):

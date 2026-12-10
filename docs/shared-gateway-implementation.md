@@ -48,8 +48,11 @@ tg-agent gateway reply-owner +10000000000 123456789
 tg-agent gateway reply-owner +10000000000 123456789 --release
 ```
 
-Account toggle/delete in an enrolled project change that project's grant. Shared
-session disable/delete/replacement require explicit `gateway account ... --shared`.
+Account toggle/delete in an enrolled project change that project's grant. A
+project's toggle flips its own switch on the shared account and leaves the other
+projects and the gateway's master switch alone; the account is usable in a
+project while both are on, and the project's `account list` shows both (#2242).
+Shared session disable/delete/replacement require explicit `gateway account ... --shared`.
 `global disable` requires the project's worker to be stopped; it revokes that project's
 grants and preserves project content and shared accounts. Standalone mode remains
 available without an enrollment marker. In enrolled mode every Telegram request runs

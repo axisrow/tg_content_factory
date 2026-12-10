@@ -38,7 +38,10 @@ tg-agent --version
   <PHONE>` (repeatable; requires explicit grants) — shared accounts become visible without
   re-logging in. Only accounts are shared: the project database stays project-local (#1724,
   global auth never implies a global DB). Legacy plain-path `.tg-agent-global` markers are
-  inert; replace one with `enable`, check with `global status`.
+  inert; replace one with `enable`, check with `global status`. In such a project a shared
+  account has two switches (#2242): this project's own (`account toggle`; the `Project`
+  column of `account list`) and the gateway's master switch (`gateway account
+  enable|disable --shared`; the `Shared` column) — the account is usable while both are on.
 - `.env` is picked up from the project root, which the CLI resolves deterministically and
   never from the current directory (#1959): a deliberate `--config` makes its directory the
   root; otherwise `--root`/`TG_AGENT_ROOT` names it; otherwise `~/.tg-agent` when configured.

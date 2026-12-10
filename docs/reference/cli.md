@@ -39,12 +39,23 @@ surfaces; `mcp-server` was removed in #1868.
 ```bash
 python -m tg_agent.main global enable --account PHONE   # attach this project to the shared gateway
 python -m tg_agent.main gateway start | status
+python -m tg_agent.main gateway account list                       # the shared accounts, master switch only
+python -m tg_agent.main gateway account enable --shared PHONE     # the master switch: every attached project
+python -m tg_agent.main gateway account disable --shared PHONE
 python -m tg_agent.main gateway stop --shared | restart --shared
 ```
 
 The shared gateway owns the shared accounts' connections and serves the same
 kind of relay to every attached project; such a project needs no session key of
 its own.
+
+A shared account has two switches (#2242). `gateway account enable|disable
+--shared` is the gateway's master switch and reaches every attached project;
+`account toggle` run in an attached project flips that project's own switch
+alone. The account is usable in a project while both are on — `account list`
+shows both (`Project`, `Shared`) beside their conjunction (`Active`). To have an
+account on in one project alone, switch it off in the other projects first, then
+enable the master switch.
 
 ## collect
 
@@ -165,9 +176,9 @@ python -m tg_agent.main image generated [--limit N]
 ## account
 
 ```bash
-python -m tg_agent.main account list
+python -m tg_agent.main account list             # gateway project: + the Project and Shared switches
 python -m tg_agent.main account info [--phone PHONE]
-python -m tg_agent.main account toggle ID
+python -m tg_agent.main account toggle ID        # gateway project: this project's own switch (#2242)
 python -m tg_agent.main account delete ID
 python -m tg_agent.main account add --phone PHONE [--api-id ID] [--api-hash HASH]
 python -m tg_agent.main account add --phone PHONE --code CODE [--password PASSWORD]

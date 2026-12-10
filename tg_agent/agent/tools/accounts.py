@@ -195,6 +195,43 @@ async def get_live_account_info_text(runtime: AgentRuntimeContext, phone: object
     return "\n".join(lines)
 
 
+async def _toggle_shared_account(db, config, account_id: int, phone: str, args: dict) -> str:
+    """A gateway project (#2242): flip THIS project's own switch on the shared account.
+
+    The gateway's master switch and the other projects are not touched. The next state is
+    read off the gateway, never off the mirror's ``active``: with the master switch off the
+    account reads inactive everywhere, and that state cannot say what this project wants.
+    """
+    from tg_agent.gateway.catalog import flipped, project_catalog
+
+    async with project_catalog(config, db) as catalog:
+        before = await catalog.switches(account_id)
+        target = flipped(before)
+        origin = await agent_decision_origin(
+            db,
+            args,
+            confirmation_passed=arg_bool(args, "confirm"),
+            entity="account",
+            entity_key=account_id,
+            entity_name=phone,
+            field="is_active",
+            old_value=str(int(not target)),
+            new_value=str(int(target)),
+        )
+        if origin != "human":
+            return "Изменение доступа к общему аккаунту требует решения владельца."
+        after = (await catalog.toggle(account_id))[1]
+    text = (
+        f"Аккаунт {phone}: переключатель этого проекта {'включён' if target else 'выключен'} "
+        f"(project={after['project']}, shared={after['shared']}, active={after['active']})."
+    )
+    if after["shared"] is False:
+        text += (
+            " Общий переключатель шлюза (мастер-переключатель) выключен: аккаунт недоступен ни в одном "
+            f"проекте. Включить: tg-agent gateway account enable --shared {phone} — включит его в каждом "
+            "присоединённом проекте, у которого свой переключатель включён."
+        )
+    return text
 
 
 # Permission metadata for this module's tools (#245). Single source of
@@ -258,6 +295,8 @@ def register(db, client_pool, embedding_service, **kwargs):
     @tool(
         "toggle_account",
         "Toggle account active/inactive status. account_id = id from list_accounts. "
+        "In a gateway project (global enable) this flips THIS project's own switch on the shared "
+        "account: the gateway's master switch and the other projects are not touched. "
         "A change over the owner's own decision is suppressed unless the owner asked "
         "for it (on_behalf_of_user=true) and confirmed (confirm=true).",
         {
@@ -277,6 +316,10 @@ def register(db, client_pool, embedding_service, **kwargs):
             acc = next((a for a in accounts if a.id == int(account_id)), None)
             if acc is None:
                 return _text_response(f"Аккаунт id={account_id} не найден.")
+            if shared_project(config):
+                return _text_response(
+                    await _toggle_shared_account(db, config, int(account_id), acc.phone, args)
+                )
             new_status = not acc.is_active
             origin = await agent_decision_origin(
                 db,
@@ -289,16 +332,9 @@ def register(db, client_pool, embedding_service, **kwargs):
                 old_value=str(int(acc.is_active)),
                 new_value=str(int(new_status)),
             )
-            if shared_project(config):
-                if origin != "human":
-                    return _text_response("Изменение доступа к общему аккаунту требует решения владельца.")
-                async with project_catalog(config, db) as catalog:
-                    await catalog.update(int(account_id), active=new_status)
-                changed = 1
-            else:
-                changed = await db.set_account_active(
-                    int(account_id), new_status, origin=origin, actor="agent"
-                )
+            changed = await db.set_account_active(
+                int(account_id), new_status, origin=origin, actor="agent"
+            )
             if changed == 0:
                 return _text_response(
                     f"Изменение статуса аккаунта {acc.phone} подавлено: "

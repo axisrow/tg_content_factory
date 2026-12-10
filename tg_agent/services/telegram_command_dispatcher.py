@@ -579,10 +579,11 @@ class TelegramCommandDispatcher(
                     await catalog.update(account_id, primary=True)
                     result = {"account_id": account_id, "is_primary": True}
                 else:
-                    rows = await self._db.get_account_summaries(active_only=False)
-                    row = next(item for item in rows if item.id == account_id)
-                    await catalog.update(account_id, active=not row.is_active)
-                    result = {"account_id": account_id, "is_active": not row.is_active}
+                    # The project's own switch (#2242) — the one the CLI and the agent tool
+                    # flip — never the conjunction the mirror shows.
+                    after = (await catalog.toggle(account_id))[1]
+                    result = {"account_id": account_id, "is_active": after["active"],
+                              "project_active": after["project"], "shared_active": after["shared"]}
                 await self._pool.initialize()
                 return result
             if command_type == "accounts.connect":

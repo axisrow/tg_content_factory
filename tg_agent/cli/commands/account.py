@@ -446,27 +446,40 @@ async def list_impl(config_path: str) -> None:
     """List all accounts with primary/active/premium status."""
     config, db = await runtime.init_db(config_path)
     try:
-        if isinstance(getattr(config, "gateway", None), dict) and config.gateway:
-            await runtime.refresh_gateway_catalog(config, db)
+        shared = isinstance(getattr(config, "gateway", None), dict) and bool(config.gateway)
+        live = {}
+        if shared:
+            # A gateway project shows the two switches behind ``Active`` (#2242): this project's
+            # own and the gateway's master switch on the shared account. Only the live catalog
+            # names them — the cached mirror holds their conjunction alone.
+            from tg_agent.gateway.catalog import switches
+
+            rows = await runtime.refresh_gateway_catalog(config, db)
+            live = {row["phone"]: switches(row) for row in rows or []}
         accounts = await db.get_account_summaries(active_only=False)
         if not accounts:
             print("No accounts found.")
             return
-        fmt = "{:<5} {:<16} {:<9} {:<8} {:<8}"
-        print(fmt.format("ID", "Phone", "Primary", "Active", "Premium"))
-        print("-" * 50)
+        columns = ["ID", "Phone", "Primary", "Active", "Premium"] + (["Project", "Shared"] if shared else [])
+        fmt = "{:<5} {:<16} {:<9} {:<8} {:<8}" + ("  {:<9} {:<6}" if shared else "")
+        print(fmt.format(*columns))
+        print("-" * (68 if shared else 50))
         for acc in accounts:
-            print(
-                fmt.format(
-                    acc.id or 0,
-                    acc.phone,
-                    "Yes" if acc.is_primary else "No",
-                    "Yes" if acc.is_active else "No",
-                    "Yes" if acc.is_premium else "No",
-                )
-            )
+            state = live.get(acc.phone) or {}
+            print(fmt.format(
+                acc.id or 0,
+                acc.phone,
+                "Yes" if acc.is_primary else "No",
+                "Yes" if acc.is_active else "No",
+                "Yes" if acc.is_premium else "No",
+                *([_switch(state.get("project")), _switch(state.get("shared"))] if shared else []),
+            ))
     finally:
         await db.close()
+
+
+def _switch(value: bool | None) -> str:
+    return "-" if value is None else "Yes" if value else "No"
 
 
 async def _gateway_knows_account(config, db, account_id: int) -> bool:
@@ -480,33 +493,47 @@ async def _gateway_knows_account(config, db, account_id: int) -> bool:
 
 
 async def toggle_impl(config_path: str, *, account_id: int) -> None:
-    """Toggle an account's active state."""
+    """Toggle an account's active state — in a gateway project this project's own switch (#2242)."""
     config, db = await runtime.init_db(config_path)
     try:
-        if isinstance(config.gateway, dict) and config.gateway:
-            # Invert the gateway's live state: the mirror may predate a change made
-            # on the gateway itself (`gateway account disable --shared`).
+        shared = isinstance(config.gateway, dict) and bool(config.gateway)
+        if shared:
+            # The mirror may predate a change made in another process (`account attach`).
             await runtime.refresh_gateway_catalog(config, db)
         accounts = await db.get_account_summaries(active_only=False)
         acc = next((a for a in accounts if a.id == account_id), None)
         if not acc:
             cli_error(f"Account id={account_id} not found")
-        new_state = not acc.is_active
-        if isinstance(config.gateway, dict) and config.gateway:
+        if shared:
             from tg_agent.gateway.catalog import ProjectAccountCatalog
             from tg_agent.gateway.client import TelegramGatewayClient
 
             client = await TelegramGatewayClient.from_config(config)
             try:
-                await ProjectAccountCatalog(db, client).update(account_id, active=new_state)
+                before, after = await ProjectAccountCatalog(db, client).toggle(account_id)
             finally:
                 await client.close()
-            print(f"Project account id={account_id}: active={new_state}")
+            print(_toggle_line(account_id, acc.phone, before, after))
+            if after["shared"] is False:
+                print("The shared switch (the gateway's master switch) is off: the account is off in "
+                      "every project, this one included.")
+                print(f"tg-agent gateway account enable --shared {acc.phone} — turns it on in every "
+                      "attached project whose own switch is on.")
+                print("For this project alone: switch it off in the other projects first (account toggle "
+                      "there), then enable the shared switch.")
             return
-        await db.set_account_active(account_id, new_state, origin="human", actor="cli")
-        print(f"Account id={account_id} ({acc.phone}): active={new_state}")
+        await db.set_account_active(account_id, not acc.is_active, origin="human", actor="cli")
+        print(f"Account id={account_id} ({acc.phone}): active={not acc.is_active}")
     finally:
         await db.close()
+
+
+def _toggle_line(account_id: int, phone: str, before: dict, after: dict) -> str:
+    if before["project"] is None:  # a gateway of an older build reports only ``active``
+        return f"Project account id={account_id}: active={after['active']}"
+    return (f"Project account id={account_id} ({phone}): "
+            f"project={before['project']} -> {after['project']}, shared={after['shared']}, "
+            f"active={after['active']}")
 
 
 async def set_primary_impl(config_path: str, *, account_id: int) -> None:
@@ -851,7 +878,7 @@ def account_toggle(
     ctx: typer.Context,
     account_id: int = typer.Argument(..., metavar="id", help="Account id"),
 ) -> None:
-    """Toggle account active state."""
+    """Toggle account active state; in a gateway project, this project's own switch."""
     apply_startup(ctx)
     run_async(toggle_impl(ctx.obj.config, account_id=account_id))
 
