@@ -760,7 +760,11 @@ class PhotoLoaderRepository(TaskJournalMixin):
         запуск того же задания (фоновый тик под ручным run-due) не получает его и
         не шлёт повторно (#2046). Строка хранит и владельца захвата — pid и время
         старта процесса, — по нему старт воркера отличает живой запуск от
-        завершившегося (#2114)."""
+        завершившегося (#2114).
+
+        Захват — момент, когда загрузка началась, и он же её решает: у
+        приостановленного задания он не берёт ничего (#2181). Пауза,
+        подтверждённая до захвата, останавливает загрузку; после — нет."""
         if not file_paths:
             return []
         assert self._database is not None, (
@@ -772,8 +776,10 @@ class PhotoLoaderRepository(TaskJournalMixin):
             for file_path in file_paths:
                 cur = await conn.execute(
                     "INSERT OR IGNORE INTO photo_auto_upload_files "
-                    "(job_id, file_path, sent_at, claim_pid, claim_start_identity) VALUES (?, ?, NULL, ?, ?)",
-                    (job_id, file_path, pid, started),
+                    "(job_id, file_path, sent_at, claim_pid, claim_start_identity) "
+                    "SELECT ?, ?, NULL, ?, ? WHERE EXISTS "
+                    "(SELECT 1 FROM photo_auto_upload_jobs WHERE id = ? AND is_active = 1)",
+                    (job_id, file_path, pid, started, job_id),
                 )
                 if cur.rowcount:
                     claimed.append(file_path)
