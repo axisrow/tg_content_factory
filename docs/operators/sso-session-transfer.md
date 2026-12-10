@@ -54,14 +54,12 @@ export SESSION_ENCRYPTION_KEY="<один-и-тот-же-секрет>"
 
 ### Export
 
-```bash
-# По id или по телефону (ровно один из флагов)
-python -m tg_agent.main account export-session --id 3
-python -m tg_agent.main account export-session --phone +71234567890
+Выполняется CLI-командой `export-session` из группы `account`; форму вызова и
+флаги команда печатает через `--help`, а её описание —
+в [CLI Reference → `account`](../reference/cli.md):
 
-# Машиночитаемый вывод {phone, session_string}
-python -m tg_agent.main account export-session --id 3 --json
-```
+- вызов по id или по телефону — ровно один из вариантов;
+- опциональный машиночитаемый вывод `{phone, session_string}` для скриптов.
 
 Строка печатается в **stdout**; предупреждение «this session string grants
 full access to the account» — в **stderr**. Подтверждения не запрашивается —
@@ -74,16 +72,13 @@ full access to the account» — в **stderr**. Подтверждения не 
 
 ### Import
 
-```bash
-# Предпочтительно: секрет со stdin (не попадает в argv / историю shell)
-python -m tg_agent.main account import --phone +71234567890 --session-string-stdin
+Выполняется CLI-командой `import` из той же группы: форма вызова и флаги — в её
+`--help`, описание — в [CLI Reference → `account`](../reference/cli.md):
 
-# Либо строкой-аргументом (⚠️ попадёт в историю shell)
-python -m tg_agent.main account import --phone +71234567890 --session-string "<...>"
-
-# Перезаписать уже существующий аккаунт для этого телефона
-python -m tg_agent.main account import --phone +71234567890 --session-string-stdin --force
-```
+- **предпочтительно** — секрет со stdin (не попадает в argv / историю shell);
+- допустима передача строкой-аргументом (⚠️ попадёт в историю shell);
+- перезапись уже существующего аккаунта для этого телефона — только с явным
+  подтверждением перезаписи.
 
 Импорт **валидирует** строку в telegram-слое (`auth_key`, `dc_id`,
 `server_address`, `port`) до записи; затем сохраняет через обычный путь
@@ -92,11 +87,12 @@ python -m tg_agent.main account import --phone +71234567890 --session-string-std
 
 !!! warning "Защита от перезаписи (anti data-loss)"
     `account import` (`add_account`, UPSERT по `phone`) не даёт молча затереть
-    рабочий аккаунт: без `--force` импорт отказывается («Account already exists;
-    import would overwrite its session…»); с `--force` — **осознанно**
-    перезаписывает сессию и сбрасывает `is_active`/`is_premium`.
+    рабочий аккаунт: без явного подтверждения перезаписи импорт отказывается
+    («Account already exists; import would overwrite its session…»); с явным
+    подтверждением — **осознанно** перезаписывает сессию и сбрасывает
+    `is_active`/`is_premium`.
 
-    Web-форма импорта (insert-only, без `--force`) есть только в опциональной
+    Web-форма импорта (insert-only, без перезаписи) есть только в опциональной
     веб-панели `tg-webui`: на существующий телефон она отказывает, не затирая
     рабочую сессию.
 
@@ -109,19 +105,20 @@ python -m tg_agent.main account import --phone +71234567890 --session-string-std
       логирование значения сами.
     - **Только защищённый канал.** Передавайте строку через зашифрованный
       транспорт (нельзя — по e-mail/мессенджеру/тикету открытым текстом).
-    - **Предпочитайте `--session-string-stdin`** аргументу `--session-string`,
+    - **Предпочитайте stdin-вариант** аргументу со строкой,
       чтобы секрет не оседал в истории shell и в списке процессов.
-    - **`--force` — осознанно.** Это операция, способная затереть рабочий аккаунт.
+    - **Перезапись существующего аккаунта — осознанно.** Это операция, способная
+      затереть рабочий аккаунт.
 
 !!! note "Что считать чувствительным"
-    `export-session` и его `--json`-вывод раскрывают plaintext-сессию —
+    `export-session` и его машиночитаемый вывод раскрывают plaintext-сессию —
     относитесь к ним как к выдаче приватного ключа. Удаляйте временные файлы и
     очищайте буфер обмена после переноса.
 
 !!! info "Local-only оговорка"
     Проект рассчитан на локальное / доверенное развёртывание. В ядре
     HTTP-эндпоинта экспорта нет: экспорт — CLI на той же машине. REST-export
-    (`POST /settings/{account_id}/export-session`) остаётся в опциональной
+    остаётся в опциональной
     веб-панели `tg-webui`; HTTPS приложение не форсирует, поэтому до настройки
     TLS не используйте его по сети. Между машинами передавайте строку лишь по
     зашифрованному каналу или пользуйтесь способом 1.

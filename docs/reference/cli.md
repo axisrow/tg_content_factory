@@ -186,14 +186,15 @@ python -m tg_agent.main account flood-status
 python -m tg_agent.main account flood-clear --phone PHONE
 
 # SSO: перенос аккаунта между инстансами (session string = полный доступ!)
-python -m tg_agent.main account export-session (--id ID | --phone PHONE) [--json]
-python -m tg_agent.main account import --phone PHONE (--session-string STR | --session-string-stdin) [--force]
+python -m tg_agent.main account export-session --help
+python -m tg_agent.main account import --help
 ```
 
 !!! danger "export-session / import раскрывают session string"
-    Session string эквивалентна паролю аккаунта. Перенос и правила безопасности
-    (HTTPS, audit, защита от перезаписи) — в гайде
-    [Operators → SSO Session Transfer](../operators/sso-session-transfer.md).
+    Session string эквивалентна паролю аккаунта, поэтому справочник не приводит
+    формы вызова с аргументами: обе команды выше печатают её через `--help`.
+    Перенос и правила безопасности (HTTPS, audit, защита от перезаписи)
+    — в гайде [Operators → SSO Session Transfer](../operators/sso-session-transfer.md).
 
 ## scheduler
 
