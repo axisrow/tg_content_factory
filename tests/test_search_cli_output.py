@@ -44,8 +44,8 @@ def test_line_prefers_username_over_numeric_id() -> None:
 
 
 def test_line_falls_back_to_title_when_no_username() -> None:
-    line = _format_search_result_line(_msg(channel_title="Нейроканал"))
-    assert "Нейроканал" in line
+    line = _format_search_result_line(_msg(channel_title="Пример канала"))
+    assert "Пример канала" in line
     assert "3900000106" in line
 
 

@@ -137,8 +137,8 @@ async def test_resolve_dialog_entity_uses_cached_dm_type_before_warm(pool, mock_
     client.get_dialogs = AsyncMock(return_value=[])
     mock_db.repos.dialog_cache.get_dialog.return_value = {
         "channel_id": 5900000001,
-        "title": "Work1nw",
-        "username": "Work1nw",
+        "title": "Example User",
+        "username": "example_user",
         "channel_type": "dm",
     }
 

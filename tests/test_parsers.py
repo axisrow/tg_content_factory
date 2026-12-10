@@ -21,7 +21,7 @@ class TestBareChannelId:
             (1234567890, 1234567890),
             # Regression #633-9: a bare id starting with 100 must NOT be truncated.
             (1001900182, 1001900182),
-            (1001079551, 1001079551),
+            (1001900183, 1001900183),
             # Telethon marked form -100<bare> is normalised to the bare id.
             (-1001234567890, 1234567890),
             (-1001001900182, 1001900182),

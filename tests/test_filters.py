@@ -318,7 +318,7 @@ class TestAnalyzerSubscriberRatio:
 
     async def test_null_type_broadcast_threshold(self, db, raw_db):
         # NULL-тип судится по broadcast-порогу (0.1 < 1.0 → флаг), а не по
-        # chat-порогу 0.02. Реальный кейс: ферма ai_for_dev, ratio 0.30 —
+        # chat-порогу 0.02. Реальный кейс: одна из ферм калибровки, ratio 0.30 —
         # со старым whitelist-гейтом она молча проходила.
         await _insert_channel(raw_db, 203, channel_type=None)
         await _insert_messages(raw_db, 203, [f"msg{i}" for i in range(100)])
@@ -1608,7 +1608,7 @@ class TestPrecheckKeepTag:
 class TestAnalyzerLowEngagement:
     """«Мёртвое вовлечение»: views/подписчик < 10% в окне последних 100 постов.
 
-    Калибровка 15.10.26 на живой БД: ферма ai_for_dev — 7.8% (flag), зомби с
+    Калибровка 15.10.26 на живой БД: одна из ферм — 7.8% (flag), зомби с
     живым ratio — 0.1% (flag), живые каналы — 23–76% (чист). Порог и окно — в
     criteria.py (LOW_ENGAGEMENT_*). Решение владельца: конъюнкции с
     subs/посты НЕТ — одиночная views-метрика ловит и ферму, и зомби-когорту.
@@ -1722,7 +1722,7 @@ class TestAnalyzerLowEngagement:
     async def test_null_channel_type_still_checked(self, db, raw_db):
         # NULL channel_type (legacy-импорт, 354 канала на живой БД 15.10.26):
         # судим по данным, а не по типу — гейт «не чат», а не «в broadcast».
-        # Реальный кейс: ферма ai_for_dev имеет channel_type IS NULL.
+        # Реальный кейс: одна из ферм калибровки имеет channel_type IS NULL.
         await _insert_channel(raw_db, 4210, channel_type=None)
         await _insert_messages_with_views(raw_db, 4210, [70] * 40)
         await _insert_stats(raw_db, 4210, 941)
