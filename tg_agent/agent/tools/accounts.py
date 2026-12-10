@@ -530,7 +530,7 @@ def register(db, client_pool, embedding_service, **kwargs):
                 if not phone or (phone_filter and not _matches_phone(phone, phone_filter)):
                     continue
                 avail = compute_account_availability(a, connected=phone in connected)
-                state = avail["state"]
+                state = str(avail["state"])
                 guidance = _AVAILABILITY_GUIDANCE.get(state, state)
                 extra = ""
                 if avail.get("transient_flood_wait"):
