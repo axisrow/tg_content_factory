@@ -63,6 +63,14 @@ PREMIUM_RECHECK_TTL_SEC = 300.0
 # reads were rejected as too hot for the dispatch boundary.
 FAMILY_FLOOD_CACHE_TTL_SEC = 60.0
 
+# The durable (phone, family) deadline is written once per flood report: later
+# dispatches are refused in memory and produce no new report, so a single
+# transient store failure would otherwise lose the shared pause at the next
+# restart (#2250). ponytail: a few short retries cover the busy-store window;
+# a longer outage gives up with a warning and the pause stays memory-only.
+FAMILY_FLOOD_WRITE_ATTEMPTS = 4
+FAMILY_FLOOD_WRITE_RETRY_DELAY_SEC = 1.0
+
 
 class FloodRotationMixin:
     """Flood-wait reporting, premium-flood tracking, and availability queries.
@@ -610,7 +618,7 @@ class FloodRotationMixin:
         if cache is None:
             cache = self._family_floods = {}
         cache.setdefault(phone, {})[family] = until
-        await repo.set_family_flood(phone, family, until)
+        await self._persist_family_flood(repo, phone, family, until)
         level = logging.INFO if is_transient_flood_wait_seconds(wait_seconds) else logging.WARNING
         logger.log(
             level,
@@ -620,6 +628,34 @@ class FloodRotationMixin:
             wait_seconds,
             until,
         )
+
+    async def _persist_family_flood(self, repo: Any, phone: str, family: str, until: datetime) -> None:
+        """Store the durable (phone, family) deadline, retrying a transient failure.
+
+        The in-memory cache already holds *until*: losing the durable row to one
+        failed write would drop the shared pause at the next restart — nothing
+        rewrites the row, because later dispatches are refused in memory and
+        never report again (#2250). The write is idempotent, so a retry can only
+        help; on giving up the caller's in-memory state still gates this
+        process.
+        """
+        for attempt in range(1, FAMILY_FLOOD_WRITE_ATTEMPTS + 1):
+            try:
+                await repo.set_family_flood(phone, family, until)
+                return
+            except Exception:
+                if attempt == FAMILY_FLOOD_WRITE_ATTEMPTS:
+                    logger.warning(
+                        "Family flood deadline (%s, %s) until %s could not be stored after "
+                        "%d attempts; the pause is held in memory only and a restart loses it",
+                        phone,
+                        family,
+                        until,
+                        FAMILY_FLOOD_WRITE_ATTEMPTS,
+                        exc_info=True,
+                    )
+                    return
+                await asyncio.sleep(FAMILY_FLOOD_WRITE_RETRY_DELAY_SEC)
 
     async def family_flood_deadline(self, phone: str, family: str) -> datetime | None:
         """Active per-family flood deadline for *phone*, TTL-cached from the DB.
@@ -659,7 +695,7 @@ class FloodRotationMixin:
             del self._premium_flood_wait_until[p]
         repo = family_floods_repo(getattr(self, "_db", None))
         if repo is not None:
-            await repo.set_family_flood(phone, PREMIUM_SEARCH_FAMILY, until)
+            await self._persist_family_flood(repo, phone, PREMIUM_SEARCH_FAMILY, until)
         logger.warning(
             "Premium flood wait for %s: %d seconds (until %s)",
             phone,

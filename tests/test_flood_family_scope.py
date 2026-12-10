@@ -15,6 +15,7 @@ live Telegram.
 
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -309,6 +310,78 @@ async def test_flood_clear_clears_family_rows(db, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "Flood wait cleared for" in out
     assert "cleared family flood: history" in out
+
+
+@pytest.mark.anyio
+async def test_failed_deadline_write_is_retried_and_survives_restart(
+    real_pool_harness_factory, monkeypatch
+):
+    """#2250: one failed durable write must not lose the shared pause.
+
+    The guard refuses later dispatches in memory, so no second flood report
+    ever rewrites the row: unless the first write is retried, a restarted
+    gateway loses the deadline and a fresh project hammers Telegram.
+    """
+    import sqlite3
+
+    harness = real_pool_harness_factory()
+    await _connect(harness, PHONE_A, primary=True)
+
+    repo = harness.db.repos.accounts
+    original = repo.set_family_flood
+    attempts = {"n": 0}
+
+    async def _busy_once(phone, family, until):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise sqlite3.OperationalError("database is locked")
+        await original(phone, family, until)
+
+    monkeypatch.setattr(repo, "set_family_flood", _busy_once)
+    monkeypatch.setattr(
+        "tg_agent.telegram.pool_flood.FAMILY_FLOOD_WRITE_RETRY_DELAY_SEC", 0.01
+    )
+
+    await harness.pool.report_family_flood(PHONE_A, 120, "history")
+
+    assert attempts["n"] >= 2, "the failed deadline write was never retried"
+    floods = await harness.db.repos.accounts.list_active_family_floods(phone=PHONE_A)
+    assert floods.get(PHONE_A, {}).get("history") is not None
+
+    # The restarted-gateway picture: a pool that never used the connection
+    # reads the deadline from the store before its first dispatch.
+    restarted = real_pool_harness_factory()
+    deadline = await restarted.pool.family_flood_deadline(PHONE_A, "history")
+    assert deadline is not None and deadline > datetime.now(timezone.utc)
+
+
+@pytest.mark.anyio
+async def test_deadline_store_outage_keeps_in_memory_pause_and_warns(
+    real_pool_harness_factory, monkeypatch, caplog
+):
+    """A store that keeps refusing the deadline write: the report must not
+    raise, the in-memory pause still gates this process, and the give-up is
+    loud — never a silent loss (#2250)."""
+    import sqlite3
+
+    harness = real_pool_harness_factory()
+    await _connect(harness, PHONE_A, primary=True)
+
+    async def _always_busy(phone, family, until):
+        raise sqlite3.OperationalError("database is locked")
+
+    repo = harness.db.repos.accounts
+    monkeypatch.setattr(repo, "set_family_flood", _always_busy)
+    monkeypatch.setattr(
+        "tg_agent.telegram.pool_flood.FAMILY_FLOOD_WRITE_RETRY_DELAY_SEC", 0.01
+    )
+
+    with caplog.at_level(logging.WARNING, logger="tg_agent.telegram.pool_flood"):
+        await harness.pool.report_family_flood(PHONE_A, 120, "history")
+
+    deadline = await harness.pool.family_flood_deadline(PHONE_A, "history")
+    assert deadline is not None, "in-memory pause must still gate this process"
+    assert "could not be stored" in caplog.text
 
 
 @pytest.mark.anyio
