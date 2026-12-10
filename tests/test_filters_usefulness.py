@@ -77,7 +77,7 @@ def test_english_bare_pronoun_is_not_own():
 
 def test_markdown_link_lead_is_rewrite_even_with_pronouns():
     # Фриланс-брифы «[Title](url) I need a developer...» — фид, не личный опыт
-    # (канал 1273446931 набирал own=100 на таких постах).
+    # (канал 1900000301 набирал own=100 на таких постах).
     authorship, _ = classify_post(
         "[Google Ads Lead-Gen Setup](https://freelancer.com/projects/x.html) "
         "I need a brand-new account built from the ground up."
@@ -88,7 +88,7 @@ def test_markdown_link_lead_is_rewrite_even_with_pronouns():
 def test_bot_handle_lead_is_rewrite():
     # Бот-фид «@bot | [info](url)» (канал Spotify-загрузчика, judge W=95).
     authorship, _ = classify_post(
-        "@Spotify_downloaderrr_bot | [info](https://open.spotify.com/track/6s08)"
+        "@Media_grabber_bot | [info](https://open.spotify.com/track/6s08)"
     )
     assert authorship == "rewrite"
 

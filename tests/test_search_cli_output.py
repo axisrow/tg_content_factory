@@ -27,7 +27,7 @@ def _msg(
     channel_title: str | None = None,
 ) -> Message:
     return Message(
-        channel_id=3928033429,
+        channel_id=3900000106,
         message_id=42,
         date=datetime(2026, 10, 3, 12, 0, tzinfo=timezone.utc),
         text="пост про харнессы",
@@ -37,21 +37,21 @@ def _msg(
 
 
 def test_line_prefers_username_over_numeric_id() -> None:
-    line = _format_search_result_line(_msg(channel_username="techs_dump", channel_title="техно-свалка"))
-    assert "@techs_dump" in line
-    assert "3928033429" in line
+    line = _format_search_result_line(_msg(channel_username="tech_notes", channel_title="техно-заметки"))
+    assert "@tech_notes" in line
+    assert "3900000106" in line
     assert "пост про харнессы" in line
 
 
 def test_line_falls_back_to_title_when_no_username() -> None:
     line = _format_search_result_line(_msg(channel_title="Нейроканал"))
     assert "Нейроканал" in line
-    assert "3928033429" in line
+    assert "3900000106" in line
 
 
 def test_line_falls_back_to_numeric_id_when_no_meta() -> None:
     line = _format_search_result_line(_msg())
-    assert "Channel 3928033429" in line
+    assert "Channel 3900000106" in line
 
 
 # ---------------------------------------------------------------------------

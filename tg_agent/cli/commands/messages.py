@@ -823,7 +823,7 @@ def messages_wait(
     chat: str | None = typer.Option(
         None,
         "--chat",
-        help="Deletion mode: channel id, bare (e.g. 1525693788) or marked (-100…) — #1926. "
+        help="Deletion mode: channel id, bare (e.g. 1900000107) or marked (-100…) — #1926. "
         "Incoming mode (long-poll): chat id / @username / phone, or 'any' for every conversation",
     ),
     timeout: int | None = typer.Option(
@@ -885,7 +885,7 @@ def messages_sent(
     ctx: typer.Context,
     phone: str | None = typer.Option(None, "--phone", help="Filter by sending account"),
     chat: int | None = typer.Option(
-        None, "--chat", help="Channel id, bare (e.g. 1525693788) or marked (-100…)"
+        None, "--chat", help="Channel id, bare (e.g. 1900000107) or marked (-100…)"
     ),
     source: str | None = typer.Option(
         None,

@@ -316,6 +316,7 @@ Reads (`SELECT`) stay lock-free. Repositories accept `database: Database | None 
 - Tests: pytest-asyncio with `asyncio_mode="auto"`
 - Session strings stored as `enc:v2:*` when `SESSION_ENCRYPTION_KEY` is set; startup fails fast if encrypted rows exist without key
 - `SESSION_ENCRYPTION_KEY` resolution (#1699): config.yaml/env → opt-in OS secret store (`tg-agent key set`; macOS Keychain / Windows Credential Manager / secret-tool, 0600-file fallback in the global store root) → warning + degraded pool. Both former raw env read sites (config loader and `Database.__init__` default) route through the shared resolvers (`resolve_session_encryption_secret` / `resolve_session_secret_from_env_or_store`); `TG_AGENT_SECRET_STORE=off` disables the store layer (tests set it for hermeticity)
+- **Synthetic identifiers only (rule #1453 — the repository is public)**: tests, fixtures, docs and CLI help never carry real account phones, proxy IPs, chat/channel/user ids, usernames or message ids copied from live triage. A regression test built from a live case keeps the *shape* of the case, not its identifiers: phones `+7900000000N`, IPs `203.0.113.x`, chat ids `19000000xx` / `2900000xxx` (a bare id that must start with `100` keeps that prefix, e.g. `1001900182`), chat participants `user_NNN`. Real spam-wave usernames are not examples either — use same-shape synthetic vectors. The committed seeds (`tg_agent/database/seeds/`, `tests/fixtures/test_db_seed/`) are the deliberate exceptions
 
 ## CI
 

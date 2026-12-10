@@ -1800,7 +1800,7 @@ def dialogs_sent_list(
     chat: str | None = typer.Option(
         None,
         "--chat",
-        help="Channel or group id, bare (e.g. 1525693788) or marked (-100…), or @username; "
+        help="Channel or group id, bare (e.g. 1900000107) or marked (-100…), or @username; "
         "a DM send has no chat id",
     ),
     phone: str | None = typer.Option(None, "--phone", help="Filter by sending account"),

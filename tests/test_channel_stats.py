@@ -220,7 +220,7 @@ async def test_collect_channel_stats_fallback_on_stale_username(db):
     """
     from telethon.errors import UsernameNotOccupiedError
 
-    ch = Channel(channel_id=-100555, title="Old Title", username="S0IMD1EDUAW")
+    ch = Channel(channel_id=-100555, title="Old Title", username="V5KQT2ZMRX")
     await db.add_channel(ch)
 
     fallback_entity = SimpleNamespace(username="new_handle", title="New Title")

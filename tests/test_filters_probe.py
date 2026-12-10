@@ -102,7 +102,7 @@ def test_low_subscribers_respects_setting():
 
 
 def test_suspicious_username():
-    assert probe(sample(35), username="S0IMD1EDUAW")["flags"]["suspicious_username"]["hit"] is True
+    assert probe(sample(35), username="V5KQT2ZMRX")["flags"]["suspicious_username"]["hit"] is True
     assert probe(sample(35), username="my_ai_channel")["flags"]["suspicious_username"]["hit"] is False
     assert probe(sample(35), username=None)["flags"]["suspicious_username"]["hit"] is None
 

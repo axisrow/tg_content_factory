@@ -1459,7 +1459,7 @@ class TestMissingTargetExitCodesWave2:
 
     @pytest.mark.parametrize(
         ("username", "header"),
-        [("routmy", "Channel: routmy"), (None, "Channel: 3553566928")],
+        [("example_channel", "Channel: example_channel"), (None, "Channel: 2900000104")],
         ids=["username", "bare id"],
     )
     def test_a_channel_without_a_title_is_reported_not_missed(self, cli_env, capsys, username, header):
@@ -1471,14 +1471,14 @@ class TestMissingTargetExitCodesWave2:
         """
         from tg_agent.models import Channel
 
-        asyncio.run(cli_env.add_channel(Channel(channel_id=3553566928, title=None, username=username)))
+        asyncio.run(cli_env.add_channel(Channel(channel_id=2900000104, title=None, username=username)))
         asyncio.run(
             cli_env.insert_message(
-                Message(channel_id=3553566928, message_id=1, text="post", date=datetime.now(timezone.utc))
+                Message(channel_id=2900000104, message_id=1, text="post", date=datetime.now(timezone.utc))
             )
         )
 
-        asyncio.run(analytics.channel_impl("c", channel_id=3553566928, days=30))
+        asyncio.run(analytics.channel_impl("c", channel_id=2900000104, days=30))
 
         out = capsys.readouterr().out
         assert header in out

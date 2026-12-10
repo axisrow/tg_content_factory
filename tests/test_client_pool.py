@@ -362,7 +362,7 @@ async def test_resolve_channel_returns_raw_id(real_pool_harness_factory):
     client = harness.queue_cli_client(
         phone="+71234567890",
         client=FakeCliTelethonClient(
-            entity_resolver=lambda _peer: _channel_entity(1970788983),
+            entity_resolver=lambda _peer: _channel_entity(1900000000),
         ),
     )
     await harness.add_account("+71234567890", session_string="session1", is_primary=True)
@@ -371,7 +371,7 @@ async def test_resolve_channel_returns_raw_id(real_pool_harness_factory):
     result = await harness.pool.resolve_channel("@test_chan")
 
     assert result is not None
-    assert result["channel_id"] == 1970788983
+    assert result["channel_id"] == 1900000000
     assert result["title"] == "Test Channel"
     assert result["username"] == "test_chan"
     client.get_entity.assert_awaited_with("@test_chan")
@@ -526,7 +526,7 @@ async def test_resolve_channel_user_returns_none(real_pool_harness_factory):
     await harness.add_account("+71234567890", session_string="session1", is_primary=True)
     await harness.initialize_connected_accounts()
 
-    result = await harness.pool.resolve_channel("@AlexP87")
+    result = await harness.pool.resolve_channel("@alex_example")
     assert result is None
 
 
@@ -562,19 +562,19 @@ async def test_resolve_channel_strips_post_id_from_url(real_pool_harness_factory
         client=FakeCliTelethonClient(
             entity_resolver=lambda _peer: _channel_entity(
                 555,
-                title="Arms Channel",
-                username="ruarms_com",
+                title="Example Club",
+                username="example_club",
             ),
         ),
     )
     await harness.add_account("+71234567890", session_string="session1", is_primary=True)
     await harness.initialize_connected_accounts()
 
-    result = await harness.pool.resolve_channel("https://t.me/ruarms_com/24")
+    result = await harness.pool.resolve_channel("https://t.me/example_club/24")
 
     assert result is not None
     assert result["channel_id"] == 555
-    client.get_entity.assert_awaited_with("https://t.me/ruarms_com")
+    client.get_entity.assert_awaited_with("https://t.me/example_club")
 
 
 def _post_url_resolver(peer: object) -> object:

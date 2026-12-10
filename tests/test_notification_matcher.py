@@ -403,12 +403,12 @@ def test_make_message_link_bare_positive_id():
 
 def test_make_message_link_bare_id_starting_with_100():
     """Regression #633-9: ids starting with 100 must NOT be truncated."""
-    # 1005551782 is a real-shaped bare id; the old code stripped the leading
+    # 1001900182 is a real-shaped bare id; the old code stripped the leading
     # "100" and produced a broken https://t.me/c/5551782/... link.
-    msg = make_message("test", channel_id=1005551782, message_id=789)
+    msg = make_message("test", channel_id=1001900182, message_id=789)
     link = _make_message_link(msg)
 
-    assert link == "https://t.me/c/1005551782/789"
+    assert link == "https://t.me/c/1001900182/789"
 
 
 # === _fts_query_matches pure function tests ===

@@ -20,7 +20,7 @@ from tg_agent.cli.typer_app import app
 from tg_agent.models import Channel, Message
 
 #: Bare ids as the catalogs keep them; the registry stores each one as ``-100<bare>``.
-FORUM = 1294156657  # a tracked forum supergroup — the shape of the 04.12 reply in @rav4_club
+FORUM = 2000000000  # a tracked forum supergroup
 NEWS = 2000000001  # a tracked channel
 GROUP = 2000000002  # the discussion group of NEWS: comment rows land here
 CHAT = 2000000003  # a public supergroup only an account's dialog cache knows
@@ -42,7 +42,7 @@ def _send(db, chat_id, message_id, **kwargs) -> None:
     """One registry row; ``chat_id`` is a bare id, ``None`` for a DM."""
     kwargs.setdefault("chat_type", "channel")
     kwargs.setdefault("source", "dialogs_send")
-    kwargs.setdefault("text", "Thanks, that helped!")
+    kwargs.setdefault("text", "Thanks, that cleared it up!")
     asyncio.run(
         db.repos.sent_messages.record_many(
             PHONE, None if chat_id is None else _mark(chat_id), [message_id], **kwargs
@@ -53,7 +53,7 @@ def _send(db, chat_id, message_id, **kwargs) -> None:
 def _seed(db) -> None:
     """Six sends, newest first, one per address shape a link can take."""
     for channel in (
-        Channel(channel_id=FORUM, title="RAV4 Club", username="rav4_club", channel_type="forum"),
+        Channel(channel_id=FORUM, title="Forum Club", username="forumclub", channel_type="forum"),
         Channel(channel_id=NEWS, title="News", username="somenews", linked_chat_id=GROUP),
         Channel(channel_id=CLOSED, title="Closed club"),
     ):
@@ -62,8 +62,8 @@ def _seed(db) -> None:
     asyncio.run(
         db.insert_message(
             Message(
-                channel_id=FORUM, message_id=795684, text="Thanks, that helped!",
-                date=datetime.now(timezone.utc), topic_id=604353,
+                channel_id=FORUM, message_id=700684, text="Thanks, that cleared it up!",
+                date=datetime.now(timezone.utc), topic_id=600353,
             )
         )
     )
@@ -73,7 +73,7 @@ def _seed(db) -> None:
             [{"channel_id": CHAT, "title": "Hobby chat", "username": "hobbychat", "channel_type": "supergroup"}],
         )
     )
-    _send(db, FORUM, 795684, sent_at=datetime(2026, 12, 4, 12, tzinfo=timezone.utc))
+    _send(db, FORUM, 700684, sent_at=datetime(2026, 12, 4, 12, tzinfo=timezone.utc))
     _send(db, NEWS, 77, sent_at=datetime(2026, 12, 4, 11, tzinfo=timezone.utc))
     _send(db, GROUP, 910, chat_type="comment", recipient="@somenews", ref="77",
           sent_at=datetime(2026, 12, 4, 10, tzinfo=timezone.utc))
@@ -109,36 +109,36 @@ def _by_id(items: list[dict], message_id: int) -> dict:
 
 
 def _row(**overrides) -> dict:
-    row = {"message_id": 795684, "chat_id": _mark(FORUM), "chat_type": "channel",
-           "username": "rav4_club", "topic_id": None, "ref": None}
+    row = {"message_id": 700684, "chat_id": _mark(FORUM), "chat_type": "channel",
+           "username": "forumclub", "topic_id": None, "ref": None}
     return row | overrides
 
 
 def test_a_channel_post_is_linked_by_username_and_message_id():
-    assert dialogs.sent_message_url(_row()) == "https://t.me/rav4_club/795684"
+    assert dialogs.sent_message_url(_row()) == "https://t.me/forumclub/700684"
 
 
 def test_a_forum_message_names_its_topic_between_the_two():
-    assert dialogs.sent_message_url(_row(topic_id=604353)) == "https://t.me/rav4_club/604353/795684"
+    assert dialogs.sent_message_url(_row(topic_id=600353)) == "https://t.me/forumclub/600353/700684"
 
 
 def test_the_general_topic_is_linked_like_a_plain_message():
-    assert dialogs.sent_message_url(_row(topic_id=1)) == "https://t.me/rav4_club/795684"
+    assert dialogs.sent_message_url(_row(topic_id=1)) == "https://t.me/forumclub/700684"
 
 
 def test_a_comment_is_linked_under_the_post_it_answers():
     row = _row(chat_type="comment", ref="77", message_id=910)
-    assert dialogs.sent_message_url(row) == "https://t.me/rav4_club/77/910"
+    assert dialogs.sent_message_url(row) == "https://t.me/forumclub/77/910"
 
 
 def test_a_ref_on_an_ordinary_send_is_not_a_thread():
     """A row may keep a numeric reference of its own in ``ref``: no thread to link to."""
-    assert dialogs.sent_message_url(_row(ref="77")) == "https://t.me/rav4_club/795684"
+    assert dialogs.sent_message_url(_row(ref="77")) == "https://t.me/forumclub/700684"
 
 
 def test_a_comment_whose_ref_is_not_an_id_gets_the_plain_link():
     row = _row(chat_type="comment", ref="run:12", message_id=910)
-    assert dialogs.sent_message_url(row) == "https://t.me/rav4_club/910"
+    assert dialogs.sent_message_url(row) == "https://t.me/forumclub/910"
 
 
 def test_a_chat_without_a_username_has_no_link():
@@ -159,10 +159,10 @@ def test_the_table_lists_every_send_with_its_link(cli_env):
     assert result.exit_code == 0, result.output
     lines = result.stdout.splitlines()
     assert "Sent messages: 6" in lines[0]
-    assert "https://t.me/rav4_club/604353/795684" in result.stdout
-    reply = next(line for line in lines if "795684" in line)
+    assert "https://t.me/forumclub/600353/700684" in result.stdout
+    reply = next(line for line in lines if "700684" in line)
     # date, chat, message, topic, phone, source, link, text — one line per send.
-    for cell in ("2026-12-04 12:00 UTC", "@rav4_club", "604353", PHONE, "dialogs_send", "Thanks, that helped!"):
+    for cell in ("2026-12-04 12:00 UTC", "@forumclub", "600353", PHONE, "dialogs_send", "Thanks, that cleared it up!"):
         assert cell in reply, reply
     assert "https://t.me/somenews/77/910" in result.stdout
     assert "https://t.me/hobbychat/5" in result.stdout
@@ -187,24 +187,24 @@ def test_json_is_one_stable_schema(cli_env):
 
     items = _items(cli_env)
 
-    assert [item["message_id"] for item in items] == [795684, 77, 910, 5, 6, 7]
+    assert [item["message_id"] for item in items] == [700684, 77, 910, 5, 6, 7]
     for item in items:
         assert tuple(item) == FIELDS
-    assert _by_id(items, 795684) == {
-        "message_id": 795684,
+    assert _by_id(items, 700684) == {
+        "message_id": 700684,
         "chat_id": _mark(FORUM),
         "chat_type": "channel",
-        "username": "rav4_club",
-        "title": "RAV4 Club",
-        "topic_id": 604353,
-        "url": "https://t.me/rav4_club/604353/795684",
+        "username": "forumclub",
+        "title": "Forum Club",
+        "topic_id": 600353,
+        "url": "https://t.me/forumclub/600353/700684",
         "phone": PHONE,
         "source": "dialogs_send",
         "ref": None,
         "recipient": None,
         "sent_at": "2026-12-04T12:00:00+00:00",
         "deleted_at": None,
-        "text": "Thanks, that helped!",
+        "text": "Thanks, that cleared it up!",
     }
 
 
@@ -231,13 +231,13 @@ def test_json_addresses_every_chat_shape(cli_env):
 def test_a_forum_reply_is_linked_with_its_topic_once_the_chat_is_collected(cli_env):
     _seed(cli_env)
     # Sent after the last collection: the store holds the row, not the message.
-    _send(cli_env, FORUM, 795685, sent_at=datetime(2026, 12, 5, 12, tzinfo=timezone.utc))
+    _send(cli_env, FORUM, 700685, sent_at=datetime(2026, 12, 5, 12, tzinfo=timezone.utc))
 
     items = _items(cli_env)
 
-    assert _by_id(items, 795684)["url"] == "https://t.me/rav4_club/604353/795684"
-    fresh = _by_id(items, 795685)
-    assert (fresh["topic_id"], fresh["url"]) == (None, "https://t.me/rav4_club/795685")
+    assert _by_id(items, 700684)["url"] == "https://t.me/forumclub/600353/700684"
+    fresh = _by_id(items, 700685)
+    assert (fresh["topic_id"], fresh["url"]) == (None, "https://t.me/forumclub/700685")
 
 
 def test_the_text_is_cut_to_100_characters(cli_env):
@@ -276,14 +276,14 @@ def test_an_empty_registry_is_not_a_failure(cli_env):
 def test_chat_filter_takes_the_bare_and_the_marked_id(cli_env):
     _seed(cli_env)
 
-    assert _ids(cli_env, "--chat", str(FORUM)) == [795684]
-    assert _ids(cli_env, "--chat", str(_mark(FORUM))) == [795684]
+    assert _ids(cli_env, "--chat", str(FORUM)) == [700684]
+    assert _ids(cli_env, "--chat", str(_mark(FORUM))) == [700684]
 
 
 def test_chat_filter_takes_a_username_from_either_catalog(cli_env):
     _seed(cli_env)
 
-    assert _ids(cli_env, "--chat", "rav4_club") == [795684]
+    assert _ids(cli_env, "--chat", "forumclub") == [700684]
     assert _ids(cli_env, "--chat", "@hobbychat") == [5]
 
 
@@ -349,7 +349,7 @@ def test_phone_source_and_limit_narrow_the_rows(cli_env):
 
     assert _ids(cli_env, "--source", "dm_draft") == [7]
     assert _ids(cli_env, "--source", "pipeline_publish") == [78]
-    assert _ids(cli_env, "--limit", "2") == [78, 795684]
+    assert _ids(cli_env, "--limit", "2") == [78, 700684]
     asyncio.run(
         cli_env.repos.sent_messages.record_many(
             OTHER, _mark(NEWS), [79], chat_type="channel", source="dialogs_send",
@@ -362,9 +362,9 @@ def test_phone_source_and_limit_narrow_the_rows(cli_env):
 def test_date_window_keeps_its_own_days(cli_env):
     _seed(cli_env)
 
-    assert _ids(cli_env, "--date-from", "2026-12-4") == [795684, 77, 910]
+    assert _ids(cli_env, "--date-from", "2026-12-4") == [700684, 77, 910]
     assert _ids(cli_env, "--date-to", "2026-12-3") == [5, 6, 7]
-    assert _ids(cli_env, "--date-from", "2026-12-3", "--date-to", "2026-12-4") == [795684, 77, 910, 5, 6, 7]
+    assert _ids(cli_env, "--date-from", "2026-12-3", "--date-to", "2026-12-4") == [700684, 77, 910, 5, 6, 7]
 
 
 def test_a_garbage_date_or_format_is_a_usage_error(cli_env):

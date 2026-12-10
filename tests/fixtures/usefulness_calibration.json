@@ -1,8 +1,8 @@
 {
- "_comment": "Снапшот разметки LLM-судьи (headless claude -p, 22.10.26), 50 каналов — ground truth для калибровки прод-эвристик usefulness. Сэмплы постов НЕ хранятся (живая БД); повторная калибровка — новый снапшот. Когорты: own_tag = тег «авторский контент», farm_flag = auto_feed/low_engagement/forwarder, big_other = крупные прочие. owner_override — вердикт владельца поверх судьи (купонники = хлам, 22.10.26).",
+ "_comment": "Снапшот разметки LLM-судьи (headless claude -p, 22.10.26), 50 каналов — ground truth для калибровки прод-эвристик usefulness. Сэмплы постов НЕ хранятся (живая БД); повторная калибровка — новый снапшот. `channel_id` заменены на синтетические плейсхолдеры (правило #1453) — с живой БД не джойнятся. Когорты: own_tag = тег «авторский контент», farm_flag = auto_feed/low_engagement/forwarder, big_other = крупные прочие. owner_override — вердикт владельца поверх судьи (купонники = хлам, 22.10.26).",
  "labeled_channels": [
   {
-   "channel_id": 1170990974,
+   "channel_id": 1900000300,
    "cohort": "farm_flag",
    "judge_useful": "useful",
    "judge_water": 5.0,
@@ -14,7 +14,7 @@
    "judge_confidence": 0.75
   },
   {
-   "channel_id": 1273446931,
+   "channel_id": 1900000301,
    "cohort": "farm_flag",
    "judge_useful": "useless",
    "judge_water": 15.0,
@@ -26,7 +26,7 @@
    "judge_confidence": 0.75
   },
   {
-   "channel_id": 1311943675,
+   "channel_id": 1900000302,
    "cohort": "farm_flag",
    "judge_useful": "useless",
    "judge_water": 10.0,
@@ -38,7 +38,7 @@
    "judge_confidence": 0.8
   },
   {
-   "channel_id": 1318339742,
+   "channel_id": 1900000303,
    "cohort": "big_other",
    "judge_useful": "useful",
    "judge_water": 15.0,
@@ -50,7 +50,7 @@
    "judge_confidence": 0.8
   },
   {
-   "channel_id": 1358154290,
+   "channel_id": 1900000304,
    "cohort": "farm_flag",
    "judge_useful": "useless",
    "judge_water": 15.0,
@@ -62,7 +62,7 @@
    "judge_confidence": 0.95
   },
   {
-   "channel_id": 1436080000,
+   "channel_id": 1900000305,
    "cohort": "own_tag",
    "judge_useful": "useful",
    "judge_water": 18.0,
@@ -74,7 +74,7 @@
    "judge_confidence": 0.85
   },
   {
-   "channel_id": 1480429163,
+   "channel_id": 1900000306,
    "cohort": "farm_flag",
    "judge_useful": "useful",
    "judge_water": 10.0,
@@ -86,7 +86,7 @@
    "judge_confidence": 0.95
   },
   {
-   "channel_id": 1486314548,
+   "channel_id": 1900000307,
    "cohort": "big_other",
    "judge_useful": "useful",
    "judge_water": 20.0,
@@ -98,7 +98,7 @@
    "judge_confidence": 0.82
   },
   {
-   "channel_id": 1517067467,
+   "channel_id": 1900000308,
    "cohort": "farm_flag",
    "judge_useful": "useful",
    "judge_water": 40.0,
@@ -110,7 +110,7 @@
    "judge_confidence": 0.75
   },
   {
-   "channel_id": 1518177959,
+   "channel_id": 1900000309,
    "cohort": "farm_flag",
    "judge_useful": "useful",
    "judge_water": 30.0,
@@ -122,7 +122,7 @@
    "judge_confidence": 0.75
   },
   {
-   "channel_id": 1610126983,
+   "channel_id": 1900000310,
    "cohort": "big_other",
    "judge_useful": "useful",
    "judge_water": 68.0,
@@ -134,7 +134,7 @@
    "judge_confidence": 0.75
   },
   {
-   "channel_id": 1693268862,
+   "channel_id": 1900000311,
    "cohort": "farm_flag",
    "judge_useful": "useful",
    "judge_water": 5.0,
@@ -146,7 +146,7 @@
    "judge_confidence": 0.9
   },
   {
-   "channel_id": 1698167203,
+   "channel_id": 1900000312,
    "cohort": "farm_flag",
    "judge_useful": "useless",
    "judge_water": 95.0,
@@ -158,7 +158,7 @@
    "judge_confidence": 0.95
   },
   {
-   "channel_id": 1727243060,
+   "channel_id": 1900000313,
    "cohort": "farm_flag",
    "judge_useful": "useless",
    "judge_water": 85.0,
@@ -170,7 +170,7 @@
    "judge_confidence": 0.97
   },
   {
-   "channel_id": 1735263367,
+   "channel_id": 1900000314,
    "cohort": "own_tag",
    "judge_useful": "useful",
    "judge_water": 30.0,
@@ -182,7 +182,7 @@
    "judge_confidence": 0.75
   },
   {
-   "channel_id": 1811476804,
+   "channel_id": 1900000315,
    "cohort": "own_tag",
    "judge_useful": "useful",
    "judge_water": 12.0,
@@ -194,7 +194,7 @@
    "judge_confidence": 0.85
   },
   {
-   "channel_id": 1846601423,
+   "channel_id": 1900000316,
    "cohort": "big_other",
    "judge_useful": "useless",
    "judge_water": 78.0,
@@ -206,7 +206,7 @@
    "judge_confidence": 0.85
   },
   {
-   "channel_id": 1861267084,
+   "channel_id": 1900000317,
    "cohort": "big_other",
    "judge_useful": "useful",
    "judge_water": 20.0,
@@ -218,7 +218,7 @@
    "judge_confidence": 0.65
   },
   {
-   "channel_id": 1874113080,
+   "channel_id": 1900000318,
    "cohort": "big_other",
    "judge_useful": "useless",
    "judge_water": 70.0,
@@ -230,7 +230,7 @@
    "judge_confidence": 0.85
   },
   {
-   "channel_id": 1948773894,
+   "channel_id": 1900000319,
    "cohort": "big_other",
    "judge_useful": "useful",
    "judge_water": 10.0,
@@ -243,7 +243,7 @@
    "owner_override": "useless"
   },
   {
-   "channel_id": 1971177011,
+   "channel_id": 1900000320,
    "cohort": "own_tag",
    "judge_useful": "useful",
    "judge_water": 10.0,
@@ -255,7 +255,7 @@
    "judge_confidence": 0.85
   },
   {
-   "channel_id": 1997217439,
+   "channel_id": 1900000321,
    "cohort": "big_other",
    "judge_useful": "useless",
    "judge_water": 80.0,
@@ -267,7 +267,7 @@
    "judge_confidence": 0.9
   },
   {
-   "channel_id": 2022046288,
+   "channel_id": 1900000322,
    "cohort": "big_other",
    "judge_useful": "useless",
    "judge_water": 15.0,
@@ -279,7 +279,7 @@
    "judge_confidence": 0.8
   },
   {
-   "channel_id": 2032940819,
+   "channel_id": 1900000323,
    "cohort": "big_other",
    "judge_useful": "useful",
    "judge_water": 20.0,
@@ -291,7 +291,7 @@
    "judge_confidence": 0.9
   },
   {
-   "channel_id": 2033412524,
+   "channel_id": 1900000324,
    "cohort": "big_other",
    "judge_useful": "useful",
    "judge_water": 12.0,
@@ -304,7 +304,7 @@
    "owner_override": "useless"
   },
   {
-   "channel_id": 2055446553,
+   "channel_id": 1900000325,
    "cohort": "farm_flag",
    "judge_useful": "useless",
    "judge_water": 75.0,
@@ -316,7 +316,7 @@
    "judge_confidence": 0.85
   },
   {
-   "channel_id": 2056591549,
+   "channel_id": 1900000326,
    "cohort": "own_tag",
    "judge_useful": "useful",
    "judge_water": 15.0,
@@ -328,7 +328,7 @@
    "judge_confidence": 0.85
   },
   {
-   "channel_id": 2070368973,
+   "channel_id": 1900000327,
    "cohort": "big_other",
    "judge_useful": "useless",
    "judge_water": 15.0,
@@ -340,7 +340,7 @@
    "judge_confidence": 0.8
   },
   {
-   "channel_id": 2077616731,
+   "channel_id": 1900000328,
    "cohort": "big_other",
    "judge_useful": "useless",
    "judge_water": 60.0,
@@ -352,7 +352,7 @@
    "judge_confidence": 0.9
   },
   {
-   "channel_id": 2108289721,
+   "channel_id": 1900000329,
    "cohort": "farm_flag",
    "judge_useful": "useless",
    "judge_water": 10.0,
@@ -364,7 +364,7 @@
    "judge_confidence": 0.85
   },
   {
-   "channel_id": 2139004015,
+   "channel_id": 1900000330,
    "cohort": "farm_flag",
    "judge_useful": "useless",
    "judge_water": 75.0,
@@ -376,7 +376,7 @@
    "judge_confidence": 0.8
   },
   {
-   "channel_id": 2146394514,
+   "channel_id": 1900000331,
    "cohort": "big_other",
    "judge_useful": "useless",
    "judge_water": 80.0,
@@ -388,7 +388,7 @@
    "judge_confidence": 0.9
   },
   {
-   "channel_id": 2147773294,
+   "channel_id": 1900000332,
    "cohort": "big_other",
    "judge_useful": "useless",
    "judge_water": 75.0,
@@ -400,7 +400,7 @@
    "judge_confidence": 0.95
   },
   {
-   "channel_id": 2201302010,
+   "channel_id": 1900000333,
    "cohort": "big_other",
    "judge_useful": "useless",
    "judge_water": 60.0,
@@ -412,7 +412,7 @@
    "judge_confidence": 0.85
   },
   {
-   "channel_id": 2294772081,
+   "channel_id": 1900000334,
    "cohort": "farm_flag",
    "judge_useful": "useless",
    "judge_water": 82.0,
@@ -424,7 +424,7 @@
    "judge_confidence": 0.92
   },
   {
-   "channel_id": 2298309511,
+   "channel_id": 1900000335,
    "cohort": "big_other",
    "judge_useful": "useless",
    "judge_water": 65.0,
@@ -436,7 +436,7 @@
    "judge_confidence": 0.9
   },
   {
-   "channel_id": 2440280800,
+   "channel_id": 1900000336,
    "cohort": "own_tag",
    "judge_useful": "useful",
    "judge_water": 30.0,
@@ -448,7 +448,7 @@
    "judge_confidence": 0.8
   },
   {
-   "channel_id": 2453800600,
+   "channel_id": 1900000337,
    "cohort": "big_other",
    "judge_useful": "useless",
    "judge_water": 80.0,
@@ -460,7 +460,7 @@
    "judge_confidence": 0.97
   },
   {
-   "channel_id": 2466388176,
+   "channel_id": 1900000338,
    "cohort": "own_tag",
    "judge_useful": "useful",
    "judge_water": 20.0,
@@ -472,7 +472,7 @@
    "judge_confidence": 0.88
   },
   {
-   "channel_id": 2467973181,
+   "channel_id": 1900000339,
    "cohort": "farm_flag",
    "judge_useful": "useless",
    "judge_water": 15.0,
@@ -484,7 +484,7 @@
    "judge_confidence": 0.9
   },
   {
-   "channel_id": 2565884218,
+   "channel_id": 1900000340,
    "cohort": "own_tag",
    "judge_useful": "useful",
    "judge_water": 15.0,
@@ -496,7 +496,7 @@
    "judge_confidence": 0.9
   },
   {
-   "channel_id": 2600390047,
+   "channel_id": 1900000341,
    "cohort": "own_tag",
    "judge_useful": "useful",
    "judge_water": 15.0,
@@ -508,7 +508,7 @@
    "judge_confidence": 0.88
   },
   {
-   "channel_id": 2744745248,
+   "channel_id": 1900000342,
    "cohort": "own_tag",
    "judge_useful": "useful",
    "judge_water": 35.0,
@@ -520,7 +520,7 @@
    "judge_confidence": 0.75
   },
   {
-   "channel_id": 2746552703,
+   "channel_id": 1900000343,
    "cohort": "own_tag",
    "judge_useful": "useful",
    "judge_water": 22.0,
@@ -532,7 +532,7 @@
    "judge_confidence": 0.9
   },
   {
-   "channel_id": 2791464130,
+   "channel_id": 1900000344,
    "cohort": "own_tag",
    "judge_useful": "useful",
    "judge_water": 12.0,
@@ -544,7 +544,7 @@
    "judge_confidence": 0.88
   },
   {
-   "channel_id": 2989691770,
+   "channel_id": 1900000345,
    "cohort": "own_tag",
    "judge_useful": "useful",
    "judge_water": 12.0,
@@ -556,7 +556,7 @@
    "judge_confidence": 0.9
   },
   {
-   "channel_id": 3147604656,
+   "channel_id": 1900000346,
    "cohort": "own_tag",
    "judge_useful": "useful",
    "judge_water": 10.0,
@@ -568,7 +568,7 @@
    "judge_confidence": 0.8
   },
   {
-   "channel_id": 3732248566,
+   "channel_id": 1900000347,
    "cohort": "big_other",
    "judge_useful": "useless",
    "judge_water": 10.0,
@@ -580,7 +580,7 @@
    "judge_confidence": 0.9
   },
   {
-   "channel_id": 3742987448,
+   "channel_id": 1900000348,
    "cohort": "own_tag",
    "judge_useful": "useful",
    "judge_water": 7.0,
@@ -592,7 +592,7 @@
    "judge_confidence": 0.9
   },
   {
-   "channel_id": 8529688828,
+   "channel_id": 1900000349,
    "cohort": "big_other",
    "judge_useful": "useful",
    "judge_water": 12.0,

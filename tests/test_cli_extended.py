@@ -312,18 +312,18 @@ class TestCLIChannelExtended:
         """#2039: a file is read like the text argument — a bare username is not dropped."""
         db, pool = cli_env_with_mock_pool
         import_file = tmp_path / "channels.txt"
-        import_file.write_text("@machine_learning_aws\ndevspotting")
+        import_file.write_text("@ml_notes_example\ndev_spot_example")
 
         pool.resolve_channel.side_effect = [
-            _chan(10, "C1", "machine_learning_aws"),
-            _chan(20, "C2", "devspotting"),
+            _chan(10, "C1", "ml_notes_example"),
+            _chan(20, "C2", "dev_spot_example"),
         ]
         from tg_agent.cli.commands.channel import run
 
         run(_ns(channel_action="import", source=str(import_file)))
         out = capsys.readouterr().out
-        assert "OK: @machine_learning_aws — C1 (10)" in out
-        assert "OK: devspotting — C2 (20)" in out
+        assert "OK: @ml_notes_example — C1 (10)" in out
+        assert "OK: dev_spot_example — C2 (20)" in out
         assert "Total: 2, Added: 2, Skipped: 0, Failed: 0" in out
 
         _ensure_db_open(db)

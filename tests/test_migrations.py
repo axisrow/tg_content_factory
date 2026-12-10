@@ -75,7 +75,7 @@ async def test_private_channel_provenance_backfill_is_idempotent_and_preserves_f
         await conn.execute(
             "INSERT INTO channels (channel_id, title, username, is_filtered, filter_flags) "
             "VALUES (?, ?, ?, ?, ?)",
-            (1877929309, "802", None, 1, "low_uniqueness"),
+            (1900000101, "802", None, 1, "low_uniqueness"),
         )
         await conn.execute(
             "INSERT INTO channels (channel_id, title, username) VALUES (?, ?, ?)",
@@ -89,14 +89,14 @@ async def test_private_channel_provenance_backfill_is_idempotent_and_preserves_f
         )
         await conn.commit()
         filtered = await backfill_private_channel_provenance(conn)
-        assert [row["channel_id"] for row in filtered] == [1877929309]
+        assert [row["channel_id"] for row in filtered] == [1900000101]
         cur = await conn.execute(
-            "SELECT is_filtered, filtered_origin FROM channels WHERE channel_id = 1877929309"
+            "SELECT is_filtered, filtered_origin FROM channels WHERE channel_id = 1900000101"
         )
         row = await _fetchone(cur)
         assert (row["is_filtered"], row["filtered_origin"]) == (1, "human")
         decisions = await conn.execute_fetchall(
-            "SELECT reason FROM decisions WHERE entity_key = 1877929309"
+            "SELECT reason FROM decisions WHERE entity_key = 1900000101"
         )
         assert [decision["reason"] for decision in decisions] == [
             "backfill: private group, owner-supplied"
@@ -104,7 +104,7 @@ async def test_private_channel_provenance_backfill_is_idempotent_and_preserves_f
 
         assert await backfill_private_channel_provenance(conn) == []
         decisions = await conn.execute_fetchall(
-            "SELECT id FROM decisions WHERE entity_key = 1877929309"
+            "SELECT id FROM decisions WHERE entity_key = 1900000101"
         )
         assert len(list(decisions)) == 1
     finally:
