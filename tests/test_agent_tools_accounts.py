@@ -1,9 +1,10 @@
 """Tests for agent tools: accounts.py."""
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import ANY, AsyncMock, MagicMock
 
 import pytest
 
@@ -126,6 +127,79 @@ class TestToggleAccountTool:
         handlers = _get_tool_handlers(mock_db)
         result = await handlers["toggle_account"]({"account_id": 1})
         assert "Ошибка переключения аккаунта" in _text(result)
+
+
+_GATEWAY_PROJECT = SimpleNamespace(
+    gateway={"project_id": "project-a", "root": "/nonexistent-gateway", "token_file": "x"}
+)
+
+
+class TestToggleAccountToolInAGatewayProject:
+    """#2242: a gateway project's tool flips this project's own switch on the shared account."""
+
+    @pytest.mark.anyio
+    async def test_flips_this_projects_own_switch_and_names_both_switches(self, mock_db, monkeypatch):
+        acc = _make_account(acc_id=1, phone="+71111111111", is_active=False)  # the shared switch is off
+        mock_db.get_accounts = AsyncMock(return_value=[acc])
+        off_everywhere = {"project": True, "shared": False, "active": False}
+        catalog = SimpleNamespace(
+            switches=AsyncMock(return_value=off_everywhere),
+            toggle=AsyncMock(return_value=(off_everywhere, {**off_everywhere, "project": False})),
+        )
+
+        @asynccontextmanager
+        async def project_catalog(config, db):
+            yield catalog
+
+        monkeypatch.setattr("tg_agent.gateway.catalog.project_catalog", project_catalog)
+        handlers = _get_tool_handlers(mock_db, config=_GATEWAY_PROJECT)
+
+        result = await handlers["toggle_account"](
+            {"account_id": 1, "confirm": True, "on_behalf_of_user": True}
+        )
+
+        catalog.switches.assert_awaited_once_with(1)
+        catalog.toggle.assert_awaited_once_with(1)
+        mock_db.set_account_active.assert_not_awaited()
+        assert _text(result) == (
+            "Аккаунт +71111111111: переключатель этого проекта выключен "
+            "(project=False, shared=False, active=False)."
+            " Общий переключатель шлюза (мастер-переключатель) выключен: аккаунт недоступен ни в одном проекте."
+            " Включить: tg-agent gateway account enable --shared +71111111111 — включит его в каждом "
+            "присоединённом проекте, у которого свой переключатель включён."
+        )
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("claimed", [False, True], ids=["agent-own-will", "unconfirmed-owner-claim"])
+    async def test_without_the_owners_decision_nothing_is_written(self, mock_db, monkeypatch, claimed):
+        mock_db.get_accounts = AsyncMock(return_value=[_make_account(acc_id=1, phone="+71111111111")])
+        mock_db.repos.decisions.record = AsyncMock()
+        on = {"project": True, "shared": True, "active": True}
+        catalog = SimpleNamespace(switches=AsyncMock(return_value=on), toggle=AsyncMock())
+
+        @asynccontextmanager
+        async def project_catalog(config, db):
+            yield catalog
+
+        monkeypatch.setattr("tg_agent.gateway.catalog.project_catalog", project_catalog)
+        handlers = _get_tool_handlers(mock_db, config=_GATEWAY_PROJECT)
+
+        result = await handlers["toggle_account"](
+            {"account_id": 1, "on_behalf_of_user": True} if claimed else {"account_id": 1}
+        )
+
+        assert "требует решения владельца" in _text(result)
+        catalog.toggle.assert_not_awaited()
+        if claimed:
+            # The refused claim is journaled with the project switch's own values.
+            recorded = mock_db.repos.decisions.record.await_args
+            assert recorded is not None
+            assert {**recorded.kwargs, "reason": ANY} == {
+                "entity": "account", "entity_key": 1, "entity_name": "+71111111111", "field": "is_active",
+                "old_value": "1", "new_value": "0", "origin": "auto", "actor": "agent", "reason": ANY,
+            }
+        else:
+            mock_db.repos.decisions.record.assert_not_awaited()
 
 
 def _wire_notification_repos(mock_db, configured=None, summaries=None):
