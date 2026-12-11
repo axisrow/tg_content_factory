@@ -29,7 +29,11 @@ from tests.helpers import FakeCliTelethonClient
 from tg_agent.cli.typer_app import app
 from tg_agent.config import TelegramRuntimeConfig
 from tg_agent.models import Account
-from tg_agent.services.telegram_actions import AdminRightsError, TelegramActionService
+from tg_agent.services.telegram_actions import (
+    AdminRightsError,
+    TelegramActionService,
+    enabled_admin_rights,
+)
 from tg_agent.telegram import backends as backends_module
 from tg_agent.telegram.backends import (
     CHANNEL_ADMIN_RIGHTS,
@@ -87,9 +91,10 @@ def _basic_group() -> types.Chat:
 class _Transport:
     """A client double: an identifier resolves to the peer it names, ``get_entity`` answers
     with ``channel``, and the grant and its read-back are recorded. ``held`` is what Telegram
-    holds for the bot afterwards — ``None`` mirrors the grant, a participant record is
-    answered as it is, an exception is raised by the read-back. ``explicit=False`` leaves the
-    double the plain toggle alone."""
+    holds for the bot afterwards — ``None`` answers what Telegram writes for the grant (its
+    rights on and ``other`` beside them), a participant record is answered as it is, an
+    exception is raised by the read-back. ``explicit=False`` leaves the double the plain
+    toggle alone."""
 
     def __init__(self, channel: Any = None, *, held: Any = None, explicit: bool = True):
         self.channel = _channel() if channel is None else channel
@@ -124,7 +129,7 @@ class _Transport:
             raise self.held
         participant = self.held
         if participant is None:
-            participant = _admin(*(name for name, value in self.grants[-1]["rights"].items() if value))
+            participant = _admin("other", *(name for name, value in self.grants[-1]["rights"].items() if value))
         return SimpleNamespace(participant=participant)
 
 
@@ -258,9 +263,11 @@ async def test_a_post_only_grant_names_every_right_and_leaves_the_rest_off():
     ]
     assert transport.reads == [(transport.channel, types.InputPeerUser(BOT, 5))]
     assert result.phone == PHONE
-    # The record answers with every flag of the layer; the ten assignable ones are what was asked.
+    # The record answers with every flag of the layer: the ten as asked, and ``other`` beside
+    # them — Telegram's own, set with any right it grants, which no grant names and none is
+    # refused for. This is the record the live acceptance of #2282 read for a post-only bot.
     assert {name: result.rights[name] for name in CHANNEL_ADMIN_RIGHTS} == _rights("post_messages")
-    assert not [name for name, value in result.rights.items() if value and name not in CHANNEL_ADMIN_RIGHTS]
+    assert enabled_admin_rights(result.rights) == ["other", "post_messages"]
 
 
 @pytest.mark.anyio
@@ -279,13 +286,15 @@ async def test_the_title_rides_with_the_grant():
     ("held", "recorded"),
     [
         (_admin("post_messages", "delete_messages"), "delete_messages, post_messages"),
-        (_admin("other", "post_messages"), "other, post_messages"),
+        (_admin("post_stories", "post_messages"), "post_messages, post_stories"),
         (_admin(), "none"),
         (types.ChannelParticipant(user_id=BOT, date=NOW), "none"),
     ],
     ids=["a-right-added", "a-right-no-grant-can-name", "an-admin-with-nothing", "a-plain-member"],
 )
 async def test_a_read_back_that_differs_from_the_grant_is_an_error_naming_both_sets(held: Any, recorded: str):
+    """A wider record is an error — a right the route can grant or one it cannot. ``other`` alone
+    is not wider: Telegram sets it beside any right (``compared_admin_rights``)."""
     transport = _Transport(held=held)
 
     with pytest.raises(AdminRightsError) as refused:
@@ -439,7 +448,7 @@ _GRANT = ("--rights", "post-messages", "--phone", PHONE, "--yes")
 
 class TestTheCommand:
     def test_the_command_prints_the_rights_telegram_recorded(self, cli_env):
-        pool = _pool(_Transport(held=_admin("post_messages")), cli_env)
+        pool = _pool(_Transport(held=_admin("other", "post_messages")), cli_env)
 
         result = _run(cli_env, pool, CHANNEL, BOT_NAME, *_GRANT)
 
@@ -447,6 +456,7 @@ class TestTheCommand:
         assert result.stdout.splitlines() == [
             f"Admin rights set for {BOT_NAME} in {CHANNEL} (read back from Telegram):",
             *[f"  {name}: {'on' if name == 'post_messages' else 'off'}" for name in CHANNEL_ADMIN_RIGHTS],
+            "  Set by Telegram itself, named by no grant: other",
         ]
 
     def test_a_read_back_that_differs_fails_the_command(self, cli_env):
@@ -560,9 +570,10 @@ def _edit(dispatched: list[Any]) -> functions.channels.EditAdminRequest:
 @pytest.mark.native_backend_allowed
 def test_the_request_telegram_receives_carries_the_named_rights_alone(cli_env, tmp_path, native_auth_spy):
     """A real Telethon client over a fake sender: ``channels.editAdmin`` goes out with
-    posting on and nothing else — no flag the route can grant, none it cannot."""
+    posting on and nothing else — no flag the route can grant, none it cannot. Telegram
+    answers the read-back with ``other`` beside the right, as it did live."""
     dispatched: list[Any] = []
-    pool = _live_pool(cli_env, _admin("post_messages"), dispatched, tmp_path, native_auth_spy)
+    pool = _live_pool(cli_env, _admin("other", "post_messages"), dispatched, tmp_path, native_auth_spy)
 
     result = _run(cli_env, pool, CHANNEL, BOT_NAME, *_GRANT)
 
@@ -579,6 +590,7 @@ def test_the_request_telegram_receives_carries_the_named_rights_alone(cli_env, t
     assert [kind for kind in kinds if not kind.startswith(("Get", "Resolve"))] == ["EditAdminRequest"]
     assert "post_messages: on" in result.stdout
     assert "delete_messages: off" in result.stdout
+    assert "Set by Telegram itself, named by no grant: other" in result.stdout
 
 
 @pytest.mark.native_backend_allowed

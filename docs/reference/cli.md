@@ -244,8 +244,10 @@ python -m tg_agent.main dialogs create-channel --title TITLE [--about TEXT] [--u
 explicit set instead (`change_info, post_messages, edit_messages, delete_messages, ban_users,
 invite_users, pin_messages, add_admins, manage_call, anonymous`): every right not named is
 switched off, the grant runs in a broadcast channel this account created alone, and the
-rights Telegram recorded are read back and printed. A record that differs from the request, or
-cannot be read, exits 1 and names both sets (#2282).
+rights Telegram recorded are read back and printed — the ten, and the flags beyond them that
+are on. `other` is Telegram's own: it sets that flag beside any right it grants, so a post-only
+bot's record reads `other, post_messages` and is a success. A record that differs from the
+request, or cannot be read, exits 1 and names both sets (#2282).
 
 ## notification
 

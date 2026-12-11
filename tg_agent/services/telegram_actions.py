@@ -116,9 +116,23 @@ class AdminRightsError(TelegramActionError):
     shown to have landed. ``str()`` says which — and whether anything went out."""
 
 
+#: The one admin flag no grant names and none can take away: Telegram sets it beside any right
+#: it grants — the Bot API's ``can_manage_chat``, implied by every other administrator
+#: privilege; the live record of a post-only bot in #2282 read ``other, post_messages``. The
+#: read-back reports it and never holds it against a grant.
+IMPLIED_ADMIN_RIGHT = "other"
+
+
 def enabled_admin_rights(rights: Mapping[str, bool]) -> list[str]:
-    """The rights that are on, by name: the form a grant and its read-back compare in."""
+    """The rights that are on, by name: the form Telegram's record is shown in."""
     return sorted(name for name, value in rights.items() if value)
+
+
+def compared_admin_rights(rights: Mapping[str, bool]) -> list[str]:
+    """The rights that are on, by name, ``IMPLIED_ADMIN_RIGHT`` apart: the form a grant and its
+    read-back compare in. Every other flag of the installed layer counts — a right no grant can
+    name (stories, topics, …) on beside the grant is a wider record all the same."""
+    return [name for name in enabled_admin_rights(rights) if name != IMPLIED_ADMIN_RIGHT]
 
 
 def held_admin_rights(permissions: Any) -> dict[str, bool]:
@@ -1251,7 +1265,8 @@ class TelegramActionService:
         The named rights go out and nothing else: every other assignable right is sent
         off, and ``is_admin``'s full grant is never used. Telegram's own record is read
         back after the grant and is the answer — a record other than the grant is an
-        error, never a success.
+        error, never a success. ``other`` alone is not held against it: Telegram sets
+        that flag itself beside any right it grants, and the answer carries it as recorded.
         """
         require_explicit_admin_grant_support()
         async with self._client(phone=phone, native=True) as (client, acquired_phone):
@@ -1279,7 +1294,7 @@ class TelegramActionService:
                     f"not be read back: {error_text(exc)}. Whether they landed as requested is unknown "
                     f"— read the rights before granting again."
                 ) from exc
-            if enabled_admin_rights(held) != enabled_admin_rights(wanted):
+            if compared_admin_rights(held) != enabled_admin_rights(wanted):
                 raise AdminRightsError(
                     f"Telegram recorded other rights than requested for {user_id} in {chat_id}. "
                     f"Requested: {', '.join(enabled_admin_rights(wanted)) or 'none'}. "

@@ -811,10 +811,12 @@ default) or demotes (`--no-admin`). For a narrower grant name the rights themsel
 `delete_messages`, `ban_users`, `invite_users`, `pin_messages`, `add_admins`, `manage_call`,
 `anonymous`; `-` for `_` is fine). Every right not named is switched off, the grant runs in a
 broadcast channel this account created alone, and Telegram's record is read back and printed —
-one line per right, exit 0. A record that differs from the request, or cannot be read, is an
-error with exit 1 naming both sets: the recorded rights are in effect and nothing wider was
-sent. A bot that should only publish in a channel takes `--rights post_messages`, never the bare
-promote. `--rights` cannot go with `--no-admin`.
+one line per right, exit 0, and the flags beyond the ten that are on. `other` is Telegram's
+own: it sets that flag beside any right it grants, so a post-only bot's record reads
+`other, post_messages` and is a success. A record that differs from the request, or cannot be
+read, is an error with exit 1 naming both sets: the recorded rights are in effect and nothing
+wider was sent. A bot that should only publish in a channel takes `--rights post_messages`,
+never the bare promote. `--rights` cannot go with `--no-admin`.
 `dialogs topics --channel-id <id>` reads forum topics live; rows served from
 the local store (live read empty or failed) are labeled `(stored)` in the
 output header, and a failed live read exits 1 with the reason on stderr even

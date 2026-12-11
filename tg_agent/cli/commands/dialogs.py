@@ -41,6 +41,7 @@ from tg_agent.services.telegram_actions import (
     TelegramActionMessageNotFoundError,
     TelegramActionNoMediaError,
     TelegramActionService,
+    enabled_admin_rights,
 )
 from tg_agent.services.telegram_command_service import TelegramCommandService
 from tg_agent.telegram.backends import CHANNEL_ADMIN_RIGHTS, UnsupportedBackendOperationError
@@ -1038,6 +1039,9 @@ async def _grant_admin_rights(args, pool, phone: str, rights: dict[str, bool]) -
     print(f"Admin rights set for {args.user_id} in {args.chat_id} (read back from Telegram):")
     for name in CHANNEL_ADMIN_RIGHTS:
         print(f"  {name}: {'on' if result.rights[name] else 'off'}")
+    beyond = [name for name in enabled_admin_rights(result.rights) if name not in CHANNEL_ADMIN_RIGHTS]
+    if beyond:
+        print(f"  Set by Telegram itself, named by no grant: {', '.join(beyond)}")
 
 
 async def _dialogs_edit_admin(args, db, pool) -> None:
