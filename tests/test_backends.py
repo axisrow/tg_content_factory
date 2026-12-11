@@ -16,7 +16,11 @@ from telethon.errors import FloodWaitError, TypeNotFoundError, UnauthorizedError
 from telethon.sessions import StringSession
 from telethon_cli import runtime as telethon_cli_runtime
 from telethon_cli.errors import CLIError
-from telethon_floodgate import HandledFloodWaitError, TelegramRateLimitGate
+from telethon_floodgate import (
+    HandledFloodWaitError,
+    TelegramRateLimitGate,
+    attach_rpc_gate,
+)
 
 from tests.helpers import AsyncIterMessages, FakeCliTelethonClient
 from tg_agent.models import Account
@@ -1262,9 +1266,11 @@ async def test_cli_backend_leaves_only_the_watchdog_logger_on_a_client(
 
 # --- telethon-cli is required (#2285): refused before a request, never unprotected ---
 #
-# The seam this project holds for telethon-cli #8 is ``TelethonCliBackend._protect``:
-# in goes the client ``create_client`` built, protection raised is the pool's
-# dispatch guard on it. Until #8 lands these run on offline doubles of the CLI.
+# The seam this project holds for telethon-cli #8 — landed as #9 — is
+# ``TelethonCliBackend._protect``: in goes the client ``create_client`` built, already
+# carrying the CLI's own per-command gate; the seam hands that attach off to the pool's
+# dispatch guard (``has_rpc_guard``) — one shared gate before connect — and a live
+# client whose hand-off or protection fails never connects.
 
 
 def _live_client() -> tuple[TelegramClient, AsyncMock, AsyncMock]:
@@ -1330,6 +1336,95 @@ async def test_a_protection_that_cannot_initialize_leaves_nothing_to_connect(mon
     assert str(failure) in str(caught.value)
     assert caught.value.__cause__ is failure
     connect.assert_not_awaited()
+
+
+def _attach_cli_gate(client: TelegramClient) -> Any:
+    """The attach telethon-cli #9 makes inside ``create_client``: its own fresh
+    per-command gate, keyed by the session, before the client is returned."""
+    return attach_rpc_gate(client, TelegramRateLimitGate(), "cli-session", gate_wait_max_sec=60.0)
+
+
+@pytest.mark.anyio
+async def test_the_cli_gate_is_handed_off_to_the_pool_guard(monkeypatch, tmp_path):
+    """telethon-cli #9 attaches its own per-command gate inside create_client. The
+    pool's guard replaces it before connect — exactly one attachment left on the
+    client, the shared one that carries this app's budgets (#1681). Nothing is sent
+    in between: the funnel's connect is the only step the client is ever handed to."""
+    client, connect, _authorized = _live_client()
+    cli_gate = _attach_cli_gate(client)
+    monkeypatch.setattr(telethon_cli_runtime, "create_client", lambda namespace: client)
+    backend = TelethonCliBackend(
+        TelegramAuth(1, "hash"), _FakeMaterializer(tmp_path), client_preparer=_guarding_preparer(PHONE_1681)
+    )
+    monkeypatch.setattr(
+        TelegramAuth, "connect_and_authorize_saved_session", AsyncMock(return_value=True)
+    )
+
+    lease = await backend.acquire_client(_account_1681())
+
+    guard = client._tg_owned_rpc_guard
+    assert has_rpc_guard(client)
+    # Exactly one floodgate attachment, and it is the pool's: the CLI's own gate is
+    # detached, the marker holds the owned guard's handle.
+    assert client._telethon_floodgate_dispatch is guard.handle
+    assert guard.handle is not cli_gate
+    connect.assert_not_awaited()
+    await lease.session.close()
+
+
+@pytest.mark.anyio
+async def test_an_unrecognized_foreign_attach_refuses_the_client(monkeypatch, tmp_path):
+    """A gate marker that is not the shared gate's handle cannot be handed off; the
+    pool's guard then cannot bind over it and the client is refused, never connected
+    unprotected — the same fail-closed verdict a second attach has always raised."""
+    client, connect, _authorized = _live_client()
+    client._telethon_floodgate_dispatch = object()  # an attach this process cannot name
+    monkeypatch.setattr(telethon_cli_runtime, "create_client", lambda namespace: client)
+    backend = TelethonCliBackend(
+        TelegramAuth(1, "hash"), _FakeMaterializer(tmp_path), client_preparer=_guarding_preparer(PHONE_1681)
+    )
+
+    with pytest.raises(TelethonCliRequiredError, match="could not be initialized"):
+        await backend.acquire_client(_account_1681())
+
+    connect.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_a_hand_off_that_fails_refuses_before_anything_is_sent(monkeypatch, tmp_path):
+    client, connect, _authorized = _live_client()
+    _attach_cli_gate(client)
+    monkeypatch.setattr(
+        backends_module,
+        "detach_unowned_rpc_gate",
+        MagicMock(side_effect=RuntimeError("detach boom")),
+    )
+    monkeypatch.setattr(telethon_cli_runtime, "create_client", lambda namespace: client)
+    backend = TelethonCliBackend(
+        TelegramAuth(1, "hash"), _FakeMaterializer(tmp_path), client_preparer=_guarding_preparer(PHONE_1681)
+    )
+
+    with pytest.raises(TelethonCliRequiredError, match="handed off") as caught:
+        await backend.acquire_client(_account_1681())
+
+    assert "Nothing was sent to Telegram" in str(caught.value)
+    connect.assert_not_awaited()
+
+
+@pytest.mark.anyio
+@pytest.mark.real_materializer
+async def test_the_real_cli_client_ends_guarded_by_the_pool_guard_alone(monkeypatch, tmp_path):
+    """The real telethon-cli ``create_client`` — whatever it attaches (its own gate on
+    #9 and later, nothing before) — ends with exactly one floodgate attachment on the
+    lease's client: the pool's OwnedRpcGuard, bound before connect. The funnel is
+    stubbed, so nothing reaches the network."""
+    lease, _namespace = await _acquire_real_client(monkeypatch, tmp_path)
+    client = lease.session.raw_client
+    try:
+        assert isinstance(client, TelegramClient) and has_rpc_guard(client)
+        assert client._telethon_floodgate_dispatch is client._tg_owned_rpc_guard.handle
+    finally:
+        await lease.session.close()
 
 
 @pytest.mark.anyio
