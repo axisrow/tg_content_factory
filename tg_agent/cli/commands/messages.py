@@ -232,6 +232,29 @@ def _print_live_json(collected: list, *, has_more: bool, chat_type: str) -> None
     }, ensure_ascii=False, indent=2))
 
 
+def _refuse_db_only_filters_live(query: str, date_from: str | None, date_to: str | None) -> None:
+    """Refuse the DB-only filters on a live read, naming every offending option (#2252).
+
+    A live read fetches Telegram history unfiltered, so ``--query``,
+    ``--date-from`` and ``--date-to`` mean nothing there. A helper of its own:
+    ``messages_read_impl`` sits at the edge of the code-health complexity gate.
+    It is called from the flag-mix block, before the pool is built, so the
+    refusal makes no Telegram request.
+    """
+    db_only = [
+        flag
+        for flag, value in (
+            ("--query", query), ("--date-from", date_from), ("--date-to", date_to),
+        )
+        if value
+    ]
+    if db_only:
+        cli_error(
+            f"DB-only filters: {' '.join(db_only)} — not supported with --live "
+            "(a live read fetches Telegram history unfiltered). Drop them or drop --live."
+        )
+
+
 async def messages_read_impl(
     config_path: str,
     *,
@@ -298,6 +321,8 @@ async def messages_read_impl(
                     file=sys.stderr,
                 )
                 raise typer.Exit(1)
+            # The DB-only filters (#2252) are refused by name before the pool is built.
+            _refuse_db_only_filters_live(query, date_from, date_to)
 
         if live:
             # Live mode: read from Telegram. An explicit --phone initializes only

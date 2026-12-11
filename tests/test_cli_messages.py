@@ -806,3 +806,73 @@ def test_messages_read_live_json_rejects_include_reaction_users(cli_env, capsys)
     assert captured.out == ""
     assert "--include-reaction-users" in captured.err
     assert exc_info.value.exit_code == 1
+
+
+# ---------------------------------------------------------------------------
+# issue #2252: --query / --date-from / --date-to filter the DB read alone
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("attr", "flag", "value"),
+    [
+        ("query", "--query", "needle"),
+        ("date_from", "--date-from", "2000-01-01"),
+        ("date_to", "--date-to", "2000-01-01"),
+    ],
+)
+def test_messages_read_live_rejects_db_only_filters(cli_env, capsys, attr, flag, value):
+    """#2252: a DB-only filter on a live read is refused by name, exit 1, before
+    the pool is built — it used to reach an unfiltered live history read."""
+    from tg_agent.cli.commands.messages import run
+
+    init_pool = AsyncMock(
+        side_effect=AssertionError(f"{flag} reached the live read: a Telegram request was next")
+    )
+    filters = {"query": "", "date_from": None, "date_to": None, attr: value}
+    with patch("tg_agent.cli.runtime.init_pool", init_pool), pytest.raises(typer.Exit) as exc_info:
+        run(_ns(
+            messages_action="read",
+            identifier="100",
+            limit=1,
+            live=True,
+            phone=None,
+            topic_id=None,
+            offset_id=9,
+            after_id=None,
+            include_reaction_users=False,
+            output_format="json",
+            **filters,
+        ))
+    captured = capsys.readouterr()
+    assert exc_info.value.exit_code == 1
+    assert flag in captured.err
+    assert captured.out == ""
+
+
+def test_messages_read_live_names_every_db_only_filter(cli_env, capsys):
+    """#2252: one refusal names every offending option."""
+    from tg_agent.cli.commands.messages import run
+
+    with patch("tg_agent.cli.runtime.init_pool", new_callable=AsyncMock) as init_pool, \
+         pytest.raises(typer.Exit) as exc_info:
+        run(_ns(
+            messages_action="read",
+            identifier="100",
+            limit=1,
+            live=True,
+            phone=None,
+            query="needle",
+            date_from="2000-01-01",
+            date_to="2000-01-01",
+            topic_id=None,
+            offset_id=None,
+            after_id=None,
+            output_format="text",
+        ))
+    captured = capsys.readouterr()
+    assert init_pool.await_count == 0
+    assert exc_info.value.exit_code == 1
+    for flag in ("--query", "--date-from", "--date-to"):
+        assert flag in captured.err
+    assert captured.out == ""
