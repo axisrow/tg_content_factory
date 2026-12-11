@@ -165,7 +165,7 @@ def test_convert_telethon_message_carries_entities_and_webpage_fallback():
 
     assert res.text == "IV body"
     # Compact separators: entities_json serializes through safe_json_dumps
-    # (orjson) since #1895 — datetime-bearing entities must not crash collection.
+    # since #1895 — datetime-bearing entities must not crash collection.
     assert res.entities_json == '[{"length":1,"offset":0,"type":"bold"}]'
 
 
