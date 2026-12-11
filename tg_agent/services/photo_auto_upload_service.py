@@ -89,6 +89,8 @@ class PhotoAutoUploadService:
         """Run every due job. In dry-run mode, return a per-job preview list instead of
         sending — no Telegram I/O, no dedup marking, no job-state mutation.
 
+        A job paused after it was listed is skipped and not counted (#2181).
+
         A job that could not run does not stop the jobs behind it (#2048): its
         reason stays on its own row, and the run ends in a failure naming it."""
         jobs = await self._bundle.list_auto_jobs(active_only=True)
@@ -105,9 +107,11 @@ class PhotoAutoUploadService:
         failures: list[str] = []
         for job in due_jobs:
             try:
-                await self.run_job(job.id or 0)
+                run = await self.run_job(job.id or 0)
             except Exception as exc:
                 failures.append(f"job #{job.id}: {error_text(exc)}")
+                continue
+            if run is None:  # paused since the list: not run, so not processed
                 continue
             processed += 1
             if on_progress is not None:
@@ -118,12 +122,22 @@ class PhotoAutoUploadService:
             )
         return processed
 
-    async def run_job(self, job_id: int, dry_run: bool = False) -> int | PhotoAutoPreview:
-        """Publish new files for a job. In dry-run mode, return a :class:`PhotoAutoPreview`
-        of what *would* be sent and exit before any send, dedup mark, or state update."""
+    async def run_job(self, job_id: int, dry_run: bool = False) -> int | PhotoAutoPreview | None:
+        """Publish new files for a job: how many were sent. In dry-run mode, return a
+        :class:`PhotoAutoPreview` of what *would* be sent and exit before any send,
+        dedup mark, or state update.
+
+        A job paused before its files are claimed does not run — nothing is sent,
+        nothing is written, the answer is ``None`` (#2181). An upload that has
+        already begun is not cancelled."""
         job = await self._bundle.get_auto_job(job_id)
         if job is None:
             raise ValueError(f"Auto job not found: {job_id}")
+        if not dry_run and not job.is_active:
+            # Listed as due before the pause was confirmed (#2181): the pause is
+            # the end of the job's turn — its folder is not even read.
+            logger.info("Photo auto upload job %s was skipped: paused before its files were claimed", job.id)
+            return None
         try:
             self._validate_folder(job.folder_path)
             files = await self._collect_new_files(job)
@@ -153,9 +167,19 @@ class PhotoAutoUploadService:
         now = datetime.now(timezone.utc)
         # The files are taken before anything leaves (#2046): a second run of the
         # job — the worker's tick under a manual run-due — finds them taken and
-        # sends only what is its own.
+        # sends only what is its own. The claim is also where an upload begins,
+        # and it takes nothing of a job paused by then: a pause confirmed before
+        # it stops the upload, one after it does not (#2181).
         claimed = await self._bundle.photo_loader.claim_auto_files(job.id or 0, files)
         if not claimed:
+            # Nothing of this run's own is free. A job still active gets its
+            # interval restarted; one paused since the reload above did not run.
+            current = await self._bundle.get_auto_job(job.id or 0)
+            if current is not None and not current.is_active:
+                logger.info(
+                    "Photo auto upload job %s was skipped: paused before its files were claimed", job.id
+                )
+                return None
             await self._bundle.update_auto_job(job.id or 0, error="", last_run_at=now)
             return 0
         confirmed: set[str] = set()
