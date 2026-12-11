@@ -5,7 +5,7 @@ import inspect
 import logging
 import time
 from abc import ABC, abstractmethod
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -33,6 +33,7 @@ from telethon.tl.functions.messages import (
 )
 from telethon.tl.functions.photos import GetUserPhotosRequest
 from telethon.tl.types import UpdateNewChannelMessage, UpdateNewMessage, UpdateShort
+from telethon_cli import registry as telethon_cli_registry
 from telethon_cli import runtime as telethon_cli_runtime
 from telethon_cli.errors import CLIError
 from telethon_floodgate import (
@@ -498,6 +499,53 @@ class BackendAcquireError(RuntimeError):
 
 class UnsupportedBackendOperationError(RuntimeError):
     """Raised when a backend cannot support the requested transport/mode."""
+
+
+#: The rights ``chats edit-admin`` can grant in a channel — telethon-cli's own names for
+#: the flags of ``channels.editAdmin``. An explicit grant is a value for each of them.
+CHANNEL_ADMIN_RIGHTS: tuple[str, ...] = (
+    "change_info",
+    "post_messages",
+    "edit_messages",
+    "delete_messages",
+    "ban_users",
+    "invite_users",
+    "pin_messages",
+    "add_admins",
+    "manage_call",
+    "anonymous",
+)
+
+
+def explicit_admin_rights(rights: Mapping[str, bool]) -> dict[str, bool]:
+    """The whole set an explicit grant sends: each right of ``CHANNEL_ADMIN_RIGHTS`` with the
+    value it was given, ``False`` for every one left out (#2282)."""
+    return {name: rights.get(name, False) for name in CHANNEL_ADMIN_RIGHTS}
+
+
+def require_explicit_admin_grant_support() -> None:
+    """Refuse an explicit admin grant unless the installed telethon-cli carries both of its
+    operations (#2282): ``chats edit-admin`` taking every right of ``CHANNEL_ADMIN_RIGHTS``,
+    and ``chats get-permissions`` to read them back. A package without one cannot carry the
+    grant — nothing is sent, and no wider grant stands in for it."""
+    offered = {
+        command.name: command
+        for command in telethon_cli_registry.discover_public_commands()
+        if command.group == "chats"
+    }
+    lacking = [f"chats {name.replace('_', '-')}" for name in ("edit_admin", "get_permissions") if name not in offered]
+    if "edit_admin" in offered:
+        lacking += [
+            f"chats edit-admin({right}=)"
+            for right in CHANNEL_ADMIN_RIGHTS
+            if right not in offered["edit_admin"].signature.parameters
+        ]
+    if lacking:
+        raise UnsupportedBackendOperationError(
+            "the installed telethon-cli cannot carry an explicit admin grant — it offers no "
+            + ", ".join(lacking)
+            + ". Nothing was sent and no wider grant stands in: it needs a telethon-cli that offers them."
+        )
 
 
 class _GatedMessageIterator:
@@ -1524,6 +1572,14 @@ class TelegramTransportSession:
             "telegram_edit_admin",
             self._client.edit_admin(entity, user, **kwargs),
         )
+
+    async def edit_admin_rights(
+        self, entity: Any, user: Any, rights: Mapping[str, bool], *, title: str | None = None
+    ) -> None:
+        """An explicit grant (#2282): every right of ``CHANNEL_ADMIN_RIGHTS`` goes out with the
+        value it was given and each one left out as ``False``. ``is_admin`` is not sent — it is
+        what an unnamed right takes, and alone it is every right."""
+        await self.edit_admin(entity, user, title=title, **explicit_admin_rights(rights))
 
     async def edit_permissions(self, entity: Any, user: Any, until_date: Any = None, **kwargs: Any) -> Any:
         if until_date is not None:

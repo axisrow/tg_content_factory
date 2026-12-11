@@ -228,7 +228,7 @@ python -m tg_agent.main dialogs pin-message CHAT_ID MESSAGE_ID [--phone PHONE] [
 python -m tg_agent.main dialogs unpin-message CHAT_ID [--message-id ID] [--phone PHONE] [--yes]
 python -m tg_agent.main dialogs download-media CHAT_ID MESSAGE_ID [--phone PHONE] [--output-dir DIR]
 python -m tg_agent.main dialogs participants CHAT_ID [--phone PHONE] [--limit N] [--search QUERY]
-python -m tg_agent.main dialogs edit-admin CHAT_ID USER_ID [--phone PHONE] [--title TITLE] [--is-admin|--no-admin] [--yes]
+python -m tg_agent.main dialogs edit-admin CHAT_ID USER_ID [--phone PHONE] [--title TITLE] [--is-admin|--no-admin] [--rights RIGHT[,RIGHT ...]] [--yes]
 python -m tg_agent.main dialogs edit-permissions CHAT_ID USER_ID [--phone PHONE] [--until-date ISO_DATE] [--send-messages BOOL] [--send-media BOOL] [--yes]
 python -m tg_agent.main dialogs kick CHAT_ID USER_ID [--phone PHONE] [--yes]
 python -m tg_agent.main dialogs broadcast-stats CHAT_ID [--phone PHONE]
@@ -239,6 +239,13 @@ python -m tg_agent.main dialogs create-channel --title TITLE [--about TEXT] [--u
 ```
 
 `dialogs` is the documented CLI command for Telegram dialogs management.
+
+`dialogs edit-admin` promotes with every admin right by default. `--rights` grants an
+explicit set instead (`change_info, post_messages, edit_messages, delete_messages, ban_users,
+invite_users, pin_messages, add_admins, manage_call, anonymous`): every right not named is
+switched off, the grant runs in a broadcast channel this account created alone, and the
+rights Telegram recorded are read back and printed. A record that differs from the request, or
+cannot be read, exits 1 and names both sets (#2282).
 
 ## notification
 
