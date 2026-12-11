@@ -26,6 +26,7 @@ from telethon_floodgate import (
     RpcDispatchAdmission,
     RpcDispatchBudget,
     RpcDispatchDecision,
+    RpcDispatchGate,
     RpcDispatchPolicy,
     TelegramRateLimitedError,
     TelegramRateLimitGate,
@@ -189,6 +190,36 @@ def describe_rpc_failure(exc: BaseException) -> str:
 
 def has_rpc_guard(client: Any) -> bool:
     return isinstance(getattr(client, "_tg_owned_rpc_guard", None), OwnedRpcGuard)
+
+
+#: ``telethon_floodgate.rpc_gate._DISPATCH_ATTR`` — the marker the shared gate leaves on
+#: a client it wraps. One private read, and only to find the handle: telethon-cli #9
+#: attaches its own per-command gate inside ``create_client`` and discards the handle,
+#: and a hand-off to the pool guard needs the handle itself (``detach()`` is public).
+#: Pinned by the hand-off tests in tests/test_backends.py; drop the constant when
+#: floodgate exposes a public accessor.
+_FLOODGATE_DISPATCH_ATTR = "_telethon_floodgate_dispatch"
+
+
+def detach_unowned_rpc_gate(client: Any) -> bool:
+    """Detach the floodgate attachment this process did not bind, if one is on *client*.
+
+    telethon-cli #9 puts its own per-command gate on every client ``create_client``
+    builds, before returning it. A pooled client takes the pool's guard instead — the
+    one shared gate carrying this app's budgets (flood backoff, resolve limiter,
+    process ceiling) — so the CLI's attach is detached here and the pool's guard binds
+    in its place, before connect; the client is never connected in between, so no
+    request runs unprotected. False when nothing unowned is attached: transport
+    doubles, a client an older telethon-cli built without the gate, a client whose
+    ``OwnedRpcGuard`` this process already bound.
+    """
+    if has_rpc_guard(client):
+        return False
+    handle = getattr(client, _FLOODGATE_DISPATCH_ATTR, None)
+    if not isinstance(handle, RpcDispatchGate):
+        return False
+    handle.detach()
+    return True
 
 
 def bind_rpc_guard(client: Any, pool: Any, phone: str | None) -> None:

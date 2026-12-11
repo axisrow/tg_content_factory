@@ -51,6 +51,7 @@ from tg_agent.telegram.reactions import normalize_outgoing_reaction_emoji
 from tg_agent.telegram.rpc_guard import (
     FLOOD_ERRORS,
     bind_rpc_guard,
+    detach_unowned_rpc_gate,
     diagnostic_fields,
     dispose_rpc_guard,
     has_rpc_guard,
@@ -2004,19 +2005,30 @@ class TelethonCliBackend(TelegramBackend):
     def _protect(self, account: Account, client: Any) -> None:
         """Put ``client`` under flood protection before its first request, or refuse it (#2285).
 
-        The one seam this project keeps for telethon-cli #8 (standalone Floodgate
-        protection in the CLI); everything else of #2285 holds without it. The contract
-        the seam holds, for when #8 lands:
+        The one seam this project keeps for telethon-cli #8, landed as telethon-cli #9:
+        ``create_client`` now attaches the CLI's own per-command gate before it returns
+        the client — fail-closed, its refusal raised there in telethon-cli's own words —
+        and this seam hands that attach off. The contract:
 
         * in — the client ``telethon_cli.runtime.create_client`` just built, not yet
-          connected;
+          connected; the CLI's per-command gate (a fresh in-memory one, none of this
+          app's budgets) is detached here and the pool's dispatch guard binds in its
+          place, before connect — exactly one gate at the dispatch boundary, the shared
+          one with this app's flood/backoff/resolve/process budgets (#1681). Nothing
+          runs in between: the client is not connected until below;
         * protection raised — the pool's dispatch guard is on the client
-          (``has_rpc_guard``): the sign today, the guard the pool has always bound
-          before connect. The CLI's own protection is initialized here and its refusal
-          raised here, once telethon-cli offers it;
+          (``has_rpc_guard``);
         * a live Telethon client that comes out unprotected never connects. Transport
           doubles keep the adapter-level gating (``bind_rpc_guard``'s own rule).
         """
+        try:
+            detach_unowned_rpc_gate(client)
+        except Exception as exc:
+            raise TelethonCliRequiredError(
+                "telethon-cli left its own floodgate on the client and it could not be "
+                f"handed off to the pool guard: {error_text(exc)}. Nothing was sent to "
+                "Telegram."
+            ) from exc
         try:
             if self.client_preparer is not None:
                 self.client_preparer(client, account)
