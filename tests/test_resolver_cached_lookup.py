@@ -81,11 +81,13 @@ def _penpals(count):
     ]
 
 
-async def _connect_native(harness, client):
+async def _connect_live(harness, client):
+    # A double holds the pooled session: initialize asks it for the premium flag.
     harness.queue_cli_client(phone=PHONE)
-    harness.queue_native_client(session_string=SESSION, client=client)
     await harness.add_account(PHONE, session_string=SESSION, is_primary=True)
     await harness.initialize_connected_accounts()
+    # The ephemeral lease is the recording client, handed over at telethon-cli's seam.
+    harness.queue_cli_client(phone=PHONE, client=client)
     session, phone = await harness.pool.get_native_client_by_phone(PHONE)
     assert session is not None
     return phone
@@ -110,7 +112,7 @@ def _free_username_slots(pool, phone):
 
 
 @pytest.mark.anyio
-@pytest.mark.native_backend_allowed
+@pytest.mark.real_cli_client
 async def test_writes_by_cached_usernames_do_not_spend_the_username_budget(
     real_pool_harness_factory,
 ):
@@ -121,7 +123,7 @@ async def test_writes_by_cached_usernames_do_not_spend_the_username_budget(
     """
     harness = real_pool_harness_factory()
     client, dispatched = make_recording_client(*_penpals(25))
-    phone = await _connect_native(harness, client)
+    phone = await _connect_live(harness, client)
     actions = TelegramActionService(harness.pool)
 
     for i in range(25):
@@ -132,12 +134,12 @@ async def test_writes_by_cached_usernames_do_not_spend_the_username_budget(
 
 
 @pytest.mark.anyio
-@pytest.mark.native_backend_allowed
+@pytest.mark.real_cli_client
 async def test_cache_miss_still_spends_one_username_slot(real_pool_harness_factory):
     """Guard: an unknown username costs one network resolve and one budget unit."""
     harness = real_pool_harness_factory()
     client, dispatched = make_recording_client()
-    phone = await _connect_native(harness, client)
+    phone = await _connect_live(harness, client)
 
     await TelegramActionService(harness.pool).send_message(
         phone=phone, recipient="@stranger", text="hi"
@@ -153,7 +155,7 @@ async def test_cache_miss_still_spends_one_username_slot(real_pool_harness_facto
 
 
 @pytest.mark.anyio
-@pytest.mark.native_backend_allowed
+@pytest.mark.real_cli_client
 @pytest.mark.parametrize(
     "recipient",
     [str(BARE), str(MARKED), f"@{CHANNEL_USERNAME}"],
@@ -169,7 +171,7 @@ async def test_resolve_family_flood_does_not_block_writes_to_cached_peers(
     """
     harness = real_pool_harness_factory()
     client, dispatched = make_recording_client(_channel())
-    phone = await _connect_native(harness, client)
+    phone = await _connect_live(harness, client)
     await harness.pool.report_family_flood(
         phone, 3600, "resolve", operation="telegram_resolve_input_entity"
     )
@@ -184,14 +186,14 @@ async def test_resolve_family_flood_does_not_block_writes_to_cached_peers(
 
 
 @pytest.mark.anyio
-@pytest.mark.native_backend_allowed
+@pytest.mark.real_cli_client
 async def test_unknown_username_is_still_refused_during_a_resolve_family_flood(
     real_pool_harness_factory,
 ):
     """Guard: a lookup that needs the network stays behind the family check."""
     harness = real_pool_harness_factory()
     client, dispatched = make_recording_client(_channel())
-    phone = await _connect_native(harness, client)
+    phone = await _connect_live(harness, client)
     await harness.pool.report_family_flood(
         phone, 3600, "resolve", operation="telegram_resolve_input_entity"
     )

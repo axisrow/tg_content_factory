@@ -78,10 +78,6 @@ class _FakeBackend:
         return self.lease
 
 
-class _FakeNativeBackend(_FakeBackend):
-    name = "native"
-
-
 class TestSessionLockUnit:
     """Same-process semantics of the vendored lock primitive."""
 
@@ -121,7 +117,7 @@ class TestAcquireSessionLockWiring:
         monkeypatch.setenv("TGCF_SESSION_LOCK_GRACE_SECONDS", "1")
         first = await acquire_session_lock(SESSION, phone=PHONE)
         second = await acquire_session_lock(SESSION, phone=PHONE)
-        # Re-entrant: an ephemeral force-native client over a live pooled
+        # Re-entrant: an ephemeral client over a live pooled
         # session must not deadlock against its own lock.
         assert first is second
         release_all_session_locks()
@@ -233,7 +229,7 @@ class TestConnectWithAuthKeyRetry:
 
 class TestRouterSessionLock:
     async def test_lock_taken_before_backend_dispatch(self, monkeypatch):
-        primary, native = _FakeBackend(), _FakeNativeBackend()
+        primary = _FakeBackend()
         order: list[str] = []
 
         async def _spy(session_string: str, *, phone: str):
@@ -249,7 +245,7 @@ class TestRouterSessionLock:
             return await original_acquire(account)
 
         primary.acquire_client = _primary_spy  # type: ignore[method-assign]
-        router = BackendRouter(mode="auto", primary=primary, native=native)
+        router = BackendRouter(primary=primary)
 
         lease = await router.acquire_client(_account())
 
@@ -261,13 +257,12 @@ class TestRouterSessionLock:
             raise SessionLockError("lock held by PID 12345")
 
         monkeypatch.setattr(backends_module, "acquire_session_lock", _deny)
-        primary, native = _FakeBackend(), _FakeNativeBackend()
-        router = BackendRouter(mode="auto", primary=primary, native=native)
+        primary = _FakeBackend()
+        router = BackendRouter(primary=primary)
 
         with pytest.raises(SessionLockError):
             await router.acquire_client(_account())
         assert primary.calls == []
-        assert native.calls == []
 
     async def test_empty_session_string_reaches_helper_verbatim(self, monkeypatch):
         # The no-op for fresh/empty strings lives inside acquire_session_lock
@@ -280,28 +275,26 @@ class TestRouterSessionLock:
             return None
 
         monkeypatch.setattr(backends_module, "acquire_session_lock", _spy)
-        primary, native = _FakeBackend(), _FakeNativeBackend()
-        router = BackendRouter(mode="auto", primary=primary, native=native)
+        primary = _FakeBackend()
+        router = BackendRouter(primary=primary)
 
         await router.acquire_client(_account(session_string=""))
         assert seen == [""]
         assert len(primary.calls) == 1
 
-    async def test_auth_key_duplicated_does_not_fall_back_to_native(self):
+    async def test_auth_key_duplicated_is_not_retried_on_a_second_client(self):
+        """The auth key is duplicated at Telegram's side: a second client of the SAME
+        session string would only repeat the bounded retry storm (#1548, #2285)."""
         class _DupBackend:
             name = "dup"
 
             async def acquire_client(self, account: Account, *, ephemeral: bool = False):
                 raise AuthKeyDuplicatedError(None)
 
-        native = _FakeNativeBackend()
-        router = BackendRouter(mode="auto", primary=_DupBackend(), native=native)
+        router = BackendRouter(primary=_DupBackend())
 
         with pytest.raises(AuthKeyDuplicatedError):
             await router.acquire_client(_account())
-        # The native fallback materialises the SAME session string; retrying
-        # there would only repeat the bounded retry storm.
-        assert native.calls == []
 
 
 class TestCliBackendRetryWiring:

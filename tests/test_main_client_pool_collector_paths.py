@@ -208,15 +208,26 @@ class TestClientPoolNormalizeConfig:
         result = ClientPool._normalize_runtime_config(cfg)
         assert result.cli_transport == "hybrid"
 
-    def test_normalize_valid(self):
+    def test_normalize_telethon_cli_is_kept(self):
+        from tg_agent.telegram.client_pool import ClientPool
+
+        cfg = MagicMock()
+        cfg.backend_mode = "telethon_cli"
+        cfg.cli_transport = "in_process"
+        result = ClientPool._normalize_runtime_config(cfg)
+        assert result.backend_mode == "telethon_cli"
+        assert result.cli_transport == "in_process"
+
+    def test_normalize_native_is_refused(self):
+        """#2285: the native backend is gone; the operator's choice is refused, not replaced."""
+        from tg_agent.telegram.backends import TelethonCliRequiredError
         from tg_agent.telegram.client_pool import ClientPool
 
         cfg = MagicMock()
         cfg.backend_mode = "native"
-        cfg.cli_transport = "in_process"
-        result = ClientPool._normalize_runtime_config(cfg)
-        assert result.backend_mode == "native"
-        assert result.cli_transport == "in_process"
+        cfg.cli_transport = "hybrid"
+        with pytest.raises(TelethonCliRequiredError, match="backend_mode 'native' is no longer supported"):
+            ClientPool._normalize_runtime_config(cfg)
 
 
 class TestClientPoolProperties:
@@ -1150,9 +1161,9 @@ class TestSessionMaterializerCacheHit:
 
     def test_backends_unauthorized_line372(self):
         """Lines 372-373: is_user_authorized returns False → BackendAcquireError."""
-        # This is hard to test directly as NativeBackend.acquire_client creates
-        # a real TelegramClient. Instead, test through a mock that simulates
-        # the authorization check path.
+        # The backend's unauthorized path itself is tests/test_backends.py
+        # (``test_telethon_cli_backend_probe_verdicts_are_separate``); here only the
+        # root of the error family is pinned.
         from tg_agent.telegram.backends import BackendAcquireError
 
         assert issubclass(BackendAcquireError, RuntimeError)
@@ -1168,8 +1179,8 @@ class TestBackendsAbstract:
         # Create a concrete subclass that calls super
         class TestBackend(TelegramBackend):
             name = "test"
-            async def acquire_client(self, account):
-                return await super().acquire_client(account)
+            async def acquire_client(self, account, *, ephemeral: bool = False):
+                return await super().acquire_client(account, ephemeral=ephemeral)
 
         backend = TestBackend()
         with pytest.raises(NotImplementedError):

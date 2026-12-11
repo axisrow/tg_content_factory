@@ -16,7 +16,8 @@ import struct
 import time
 from hashlib import sha256
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from typing import Any, cast
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from telethon import TelegramClient
@@ -24,8 +25,11 @@ from telethon.crypto import AES, AuthKey
 from telethon.network.mtprotostate import MTProtoState
 from telethon.sessions import StringSession
 from telethon.tl.types import Pong
+from telethon_cli import runtime as telethon_cli_runtime
 
-from tests.helpers import drain_loop, wait_until
+from tests.helpers import FakeCliTelethonClient, drain_loop, wait_until
+from tg_agent.models import Account
+from tg_agent.telegram.backends import TelethonCliBackend
 from tg_agent.telegram.mtproto_watchdog import (
     SECURITY_WARNING_SUBSTR,
     TGCF_TELETHON_LOGGER_ROOT,
@@ -34,6 +38,8 @@ from tg_agent.telegram.mtproto_watchdog import (
 )
 from tg_agent.telegram.pool_lifecycle import _reset_stale_time_offset
 from tg_agent.utils.safe_logging import mask_phone
+from tg_shared.auth import TelegramAuth
+from tg_shared.session_materializer import SessionMaterializer
 
 PHONE_A = "+70001112233"
 PHONE_B = "+70002223344"
@@ -298,80 +304,51 @@ class TestForceReconnectPhone:
 
 
 class TestBackendLoggerProvider:
-    async def test_native_backend_passes_per_phone_logger(self):
-        from unittest.mock import MagicMock
+    """The per-phone watchdog logger (#556) through the one backend there is (#2285)."""
 
-        from tg_agent.models import Account
-        from tg_agent.telegram.backends import NativeTelethonBackend
+    @staticmethod
+    def _client() -> FakeCliTelethonClient:
+        """The double with what Telethon's ``__init__`` leaves behind: a sender."""
+        client = FakeCliTelethonClient()
+        cast(Any, client)._sender = SimpleNamespace()
+        return client
 
-        auth = MagicMock()
-        client = MagicMock()
-        auth.create_client_from_session = AsyncMock(return_value=client)
+    @staticmethod
+    def _backend(monkeypatch, tmp_path, client, provider) -> TelethonCliBackend:
+        monkeypatch.setattr(telethon_cli_runtime, "create_client", lambda namespace: client)
+        return TelethonCliBackend(
+            TelegramAuth(1, "hash"), SessionMaterializer(tmp_path), client_logger_provider=provider
+        )
+
+    async def test_a_pooled_client_carries_the_per_phone_logger(self, monkeypatch, tmp_path):
+        client = self._client()
         base = logging.getLogger("telethon.tgcf.testslug")
         provider = MagicMock(return_value=base)
-        backend = NativeTelethonBackend(auth, client_logger_provider=provider)
+        backend = self._backend(monkeypatch, tmp_path, client, provider)
         account = Account(phone=PHONE_A, session_string="sess", is_active=True)
 
         lease = await backend.acquire_client(account)
 
         provider.assert_called_once_with(PHONE_A)
-        auth.create_client_from_session.assert_awaited_once_with(
-            "sess", base_logger=base
-        )
+        assert lease.backend_name == "telethon_cli"
         assert lease.phone == PHONE_A
+        assert cast(Any, client)._sender._log.name == f"{base.name}.network.mtprotosender"
 
-    async def test_ephemeral_native_client_gets_no_watchdog_logger(self):
-        """Review P2 (#817): force_native sessions are short-lived and never
-        replace ``clients[phone]`` — giving them the per-phone watchdog logger
-        would misattribute their security warnings to the phone and trigger a
-        reconnect of the healthy *pooled* client."""
-        from unittest.mock import MagicMock
-
-        from tg_agent.models import Account
-        from tg_agent.telegram.backends import NativeTelethonBackend
-
-        auth = MagicMock()
-        auth.create_client_from_session = AsyncMock(return_value=MagicMock())
+    async def test_an_ephemeral_client_gets_no_watchdog_logger(self, monkeypatch, tmp_path):
+        """#817: an ephemeral client (``force_native`` — the name predates #2285) is
+        short-lived and never replaces ``clients[phone]``. Giving it the per-phone
+        watchdog logger would misattribute its security warnings to the phone and
+        reconnect the healthy *pooled* client."""
+        client = self._client()
         provider = MagicMock()
-        backend = NativeTelethonBackend(auth, client_logger_provider=provider)
+        backend = self._backend(monkeypatch, tmp_path, client, provider)
         account = Account(phone=PHONE_A, session_string="sess", is_active=True)
 
-        await backend.acquire_client(account, ephemeral=True)
+        lease = await backend.acquire_client(account, ephemeral=True)
 
         provider.assert_not_called()
-        auth.create_client_from_session.assert_awaited_once_with(
-            "sess", base_logger=None
-        )
-
-    async def test_router_marks_force_native_as_ephemeral(self):
-        from unittest.mock import MagicMock
-
-        from tg_agent.models import Account
-        from tg_agent.telegram.backends import BackendRouter
-
-        native = MagicMock()
-        native.acquire_client = AsyncMock(return_value=MagicMock())
-        router = BackendRouter(mode="auto", primary=MagicMock(), native=native)
-        account = Account(phone=PHONE_A, session_string="sess", is_active=True)
-
-        await router.acquire_client(account, force_native=True)
-
-        native.acquire_client.assert_awaited_once_with(account, ephemeral=True)
-
-    async def test_router_native_mode_pooled_client_is_supervised(self):
-        from unittest.mock import MagicMock
-
-        from tg_agent.models import Account
-        from tg_agent.telegram.backends import BackendRouter
-
-        native = MagicMock()
-        native.acquire_client = AsyncMock(return_value=MagicMock())
-        router = BackendRouter(mode="native", primary=MagicMock(), native=native)
-        account = Account(phone=PHONE_A, session_string="sess", is_active=True)
-
-        await router.acquire_client(account)
-
-        native.acquire_client.assert_awaited_once_with(account, ephemeral=False)
+        assert not hasattr(client, "_log")
+        assert lease.backend_name == "telethon_cli"
 
 
 class TestDisconnectAllUninstall:

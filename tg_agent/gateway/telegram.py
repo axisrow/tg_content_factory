@@ -173,8 +173,10 @@ class LiveTelegramAccess:
                 storage = GatewayPoolStorage(self.store)
                 await storage.initialize()
                 pool_db = cast("Database", storage)  # implements the account slice of Database the pool uses
+                # The gateway's own connections are built through telethon-cli like every
+                # client (#2285); their session files live inside the gateway store.
                 self._pool = GatewayClientPool(self.auth, pool_db, runtime_config=TelegramRuntimeConfig(
-                    backend_mode="native", session_cache_dir=str(self.store.root / "telegram_sessions")))
+                    session_cache_dir=str(self.store.root / "telegram_sessions")))
                 await self._pool.initialize(phones=[])
                 self.sessions = cast(dict[str, TelegramTransportSession], self._pool.clients)
             existing = self.sessions.get(account)

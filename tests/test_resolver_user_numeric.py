@@ -27,6 +27,7 @@ from telethon.tl.types import (
 from telethon.tl.types import (
     users as tl_users,
 )
+from telethon_floodgate import TelegramRateLimitGate
 
 from tests.helpers import sender_responder_to_send
 from tg_agent.services.ping_monitor_service import PingMonitorService
@@ -105,11 +106,13 @@ def _contact_entity():
     return User(id=USER_ID, first_name="penpal", phone="79991234567", access_hash=1)
 
 
-async def _connect_native(harness, client):
+async def _connect_live(harness, client):
+    # A double holds the pooled session: initialize asks it for the premium flag.
     harness.queue_cli_client(phone=PHONE)
-    harness.queue_native_client(session_string=SESSION, client=client)
     await harness.add_account(PHONE, session_string=SESSION, is_primary=True)
     await harness.initialize_connected_accounts()
+    # The ephemeral lease is the recording client, handed over at telethon-cli's seam.
+    harness.queue_cli_client(phone=PHONE, client=client)
     session, phone = await harness.pool.get_native_client_by_phone(PHONE)
     assert session is not None
     return session, phone
@@ -119,13 +122,20 @@ def _request_names(dispatched):
     return [type(request).__name__ for request in dispatched]
 
 
+class _NeverRefusingGate(TelegramRateLimitGate):
+    """A real gate to the pool — its guard binds — that refuses no operation."""
+
+    def try_acquire(self, *args, **kwargs) -> float:
+        return 0.0
+
+
 @pytest.mark.anyio
-@pytest.mark.native_backend_allowed
+@pytest.mark.real_cli_client
 async def test_numeric_user_known_to_session_needs_no_sweep(real_pool_harness_factory):
     """send_message(..., is_user=True) to a known user id: the send only."""
     harness = real_pool_harness_factory()
     client, dispatched = make_recording_client(seeded=[_user_entity()])
-    session, phone = await _connect_native(harness, client)
+    session, phone = await _connect_live(harness, client)
 
     actions = TelegramActionService(harness.pool)
     result = await actions.send_message(phone=phone, recipient=str(USER_ID), text="hi", is_user=True)
@@ -135,16 +145,18 @@ async def test_numeric_user_known_to_session_needs_no_sweep(real_pool_harness_fa
 
 
 @pytest.mark.anyio
-@pytest.mark.native_backend_allowed
+@pytest.mark.real_cli_client
 async def test_unknown_numeric_target_costs_at_most_one_sweep(real_pool_harness_factory):
     """A failing numeric action asks for one dialog sweep, not one per candidate."""
     harness = real_pool_harness_factory()
-    # Neutralize the local dialogs gate: it would refuse a second sweep before
-    # any RPC and mask the count this test is about (the fix must make the
-    # second/third warm structurally absent, not merely gated).
-    harness.pool._rate_limit_gate = None
+    # Neutralize the local dialogs gate — it would refuse a second sweep before any
+    # RPC and mask the count this test is about (the fix must make the second/third
+    # warm structurally absent, not merely gated) — with a gate that refuses nothing:
+    # the pool must still be able to bind its guard to the client (#2285 refuses one
+    # it did not protect), and every ephemeral lease of the action is acquired anew.
+    harness.pool._rate_limit_gate = _NeverRefusingGate()
     client, dispatched = make_recording_client()
-    session, phone = await _connect_native(harness, client)
+    session, phone = await _connect_live(harness, client)
 
     actions = TelegramActionService(harness.pool)
     with pytest.raises(TelegramActionEntityResolutionError):
@@ -155,12 +167,12 @@ async def test_unknown_numeric_target_costs_at_most_one_sweep(real_pool_harness_
 
 
 @pytest.mark.anyio
-@pytest.mark.native_backend_allowed
+@pytest.mark.real_cli_client
 async def test_ping_monitor_send_declares_user_kind(real_pool_harness_factory):
     """The ping monitor's nudge goes out as a user-kind numeric send (#1830)."""
     harness = real_pool_harness_factory()
     client, dispatched = make_recording_client(seeded=[_user_entity()])
-    session, phone = await _connect_native(harness, client)
+    session, phone = await _connect_live(harness, client)
 
     from unittest.mock import AsyncMock, patch
 
@@ -212,14 +224,14 @@ async def test_ping_monitor_send_declares_user_kind(real_pool_harness_factory):
 
 
 @pytest.mark.anyio
-@pytest.mark.native_backend_allowed
+@pytest.mark.real_cli_client
 async def test_phone_number_recipient_is_not_a_numeric_id(real_pool_harness_factory):
     """A '+79…' recipient is a phone, not a Telegram id: it must go through
     the string path, where Telethon resolves contacts (#1830 review follow-up).
     Before the fix the numeric gate captured it and raised unconditionally."""
     harness = real_pool_harness_factory()
     client, dispatched = make_recording_client(seeded=[_contact_entity()])
-    session, phone = await _connect_native(harness, client)
+    session, phone = await _connect_live(harness, client)
 
     actions = TelegramActionService(harness.pool)
     result = await actions.send_message(phone=phone, recipient="+79991234567", text="hi")

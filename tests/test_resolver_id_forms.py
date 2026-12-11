@@ -83,11 +83,13 @@ def _channel_entity(channel_id=BARE):
     return Channel(id=channel_id, title="known", access_hash=5, photo=None, date=None)
 
 
-async def _connect_native(harness, client):
+async def _connect_live(harness, client):
+    # A double holds the pooled session: initialize asks it for the premium flag.
     harness.queue_cli_client(phone=PHONE)
-    harness.queue_native_client(session_string=SESSION, client=client)
     await harness.add_account(PHONE, session_string=SESSION, is_primary=True)
     await harness.initialize_connected_accounts()
+    # The ephemeral lease is the recording client, handed over at telethon-cli's seam.
+    harness.queue_cli_client(phone=PHONE, client=client)
     session, phone = await harness.pool.get_native_client_by_phone(PHONE)
     assert session is not None
     return session, phone
@@ -103,7 +105,7 @@ def _request_names(dispatched):
 
 
 @pytest.mark.anyio
-@pytest.mark.native_backend_allowed
+@pytest.mark.real_cli_client
 async def test_resolve_dialog_entity_marked_form_warm_matches_bare(real_pool_harness_factory):
     """Right after a dialog warm all three id forms resolve with zero RPC."""
     harness = real_pool_harness_factory()
@@ -111,7 +113,7 @@ async def test_resolve_dialog_entity_marked_form_warm_matches_bare(real_pool_har
     entities = {}
     for label, dialog_id in (("marked", MARKED), ("bare", BARE), ("negative", -BARE)):
         client, dispatched = make_recording_client(seeded=[_channel_entity()])
-        session, phone = await _connect_native(harness, client)
+        session, phone = await _connect_live(harness, client)
         entities[label] = await harness.pool.resolve_dialog_entity(session, phone, dialog_id)
         traces[label] = _request_names(dispatched)
 
@@ -124,7 +126,7 @@ async def test_resolve_dialog_entity_marked_form_warm_matches_bare(real_pool_har
 
 
 @pytest.mark.anyio
-@pytest.mark.native_backend_allowed
+@pytest.mark.real_cli_client
 async def test_resolve_dialog_entity_marked_form_cold_matches_bare(real_pool_harness_factory):
     """Cold cache: all three forms take the identical request trace."""
     harness = real_pool_harness_factory()
@@ -132,7 +134,7 @@ async def test_resolve_dialog_entity_marked_form_cold_matches_bare(real_pool_har
     errors = {}
     for label, dialog_id in (("marked", MARKED), ("bare", BARE), ("negative", -BARE)):
         client, dispatched = make_recording_client()
-        session, phone = await _connect_native(harness, client)
+        session, phone = await _connect_live(harness, client)
         try:
             entity = await harness.pool.resolve_dialog_entity(session, phone, dialog_id)
             assert entity.channel_id == BARE
@@ -146,7 +148,7 @@ async def test_resolve_dialog_entity_marked_form_cold_matches_bare(real_pool_har
 
 
 @pytest.mark.anyio
-@pytest.mark.native_backend_allowed
+@pytest.mark.real_cli_client
 async def test_get_cached_dialog_finds_row_for_marked_form(real_pool_harness_factory):
     """The dialog_cache lookup answers both the bare and the marked form."""
     harness = real_pool_harness_factory()
@@ -173,12 +175,12 @@ async def test_get_cached_dialog_finds_row_for_marked_form(real_pool_harness_fac
 
 
 @pytest.mark.anyio
-@pytest.mark.native_backend_allowed
+@pytest.mark.real_cli_client
 async def test_send_message_accepts_marked_form_after_warm(real_pool_harness_factory):
     """The audit's failing flow: send to -100<bare> right after a warm."""
     harness = real_pool_harness_factory()
     client, dispatched = make_recording_client(seeded=[_channel_entity()])
-    session, phone = await _connect_native(harness, client)
+    session, phone = await _connect_live(harness, client)
     # Warm the way the pool does: a completed sweep seeds the session store and
     # the dialog cache — the marked id must then be a plain cache hit.
     await harness.pool.warm_all_dialogs()

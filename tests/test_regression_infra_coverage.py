@@ -1021,66 +1021,47 @@ class TestBackendsCoverage:
             result = await session.fetch_full_chat("entity")
             assert result == "ok"
 
-    async def test_backend_router_auto_fallback(self):
-        """Lines 415-418: BackendRouter auto fallback to native."""
+    async def test_backend_router_hands_the_client_to_telethon_cli(self):
+        """The router builds every client through the telethon-cli backend (#2285)."""
         from tg_agent.telegram.backends import BackendRouter
 
         primary = MagicMock()
-        native = MagicMock()
-        primary.acquire_client = AsyncMock(side_effect=RuntimeError("primary fail"))
-
-        from tg_agent.models import Account
-
-        acc = Account(id=1, phone="+1", session_string="s")
-        lease = MagicMock()
-        native.acquire_client = AsyncMock(return_value=lease)
-
-        router = BackendRouter(mode="auto", primary=primary, native=native)
-        result = await router.acquire_client(acc)
-        assert result is lease
-
-    async def test_backend_router_telethon_cli_mode(self):
-        """Lines 415-416: telethon_cli mode."""
-        from tg_agent.telegram.backends import BackendRouter
-
-        primary = MagicMock()
-        native = MagicMock()
         lease = MagicMock()
         primary.acquire_client = AsyncMock(return_value=lease)
 
         from tg_agent.models import Account
 
         acc = Account(id=1, phone="+1", session_string="s")
-        router = BackendRouter(mode="telethon_cli", primary=primary, native=native)
+        router = BackendRouter(primary=primary)
         result = await router.acquire_client(acc)
         assert result is lease
+        primary.acquire_client.assert_awaited_once_with(acc, ephemeral=False)
 
-    async def test_backend_router_unknown_mode(self):
-        """Line 418: unknown backend mode."""
+    async def test_backend_router_does_not_retry_a_cli_failure_elsewhere(self):
+        """No fallback (#2285): the CLI's failure is the operation's failure."""
+        from tg_agent.models import Account
         from tg_agent.telegram.backends import BackendRouter
 
         primary = MagicMock()
-        native = MagicMock()
-
-        from tg_agent.models import Account
-
+        primary.acquire_client = AsyncMock(side_effect=RuntimeError("telethon-cli unavailable"))
         acc = Account(id=1, phone="+1", session_string="s")
-        router = BackendRouter(mode="unknown", primary=primary, native=native)
-        with pytest.raises(ValueError, match="Unknown backend mode"):
+        router = BackendRouter(primary=primary)
+        with pytest.raises(RuntimeError, match="telethon-cli unavailable"):
             await router.acquire_client(acc)
+        assert primary.acquire_client.await_count == 1
 
     async def test_backend_router_release_direct(self):
-        """Lines 421-422: release direct lease (no-op)."""
+        """A direct lease — the pooled session — is nobody's to release."""
         from tg_agent.telegram.backends import BackendClientLease, BackendRouter
 
         primary = MagicMock()
-        native = MagicMock()
-        router = BackendRouter(mode="auto", primary=primary, native=native)
+        router = BackendRouter(primary=primary)
 
         lease = BackendClientLease(
             phone="+1", session=MagicMock(), backend_name="direct"
         )
         await router.release(lease)  # should be a no-op
+        primary.release.assert_not_called()
 
     async def test_abstract_backend_acquire(self):
         """Line 314: abstract acquire_client."""
@@ -1089,21 +1070,19 @@ class TestBackendsCoverage:
         with pytest.raises(TypeError):
             TelegramBackend()
 
-    async def test_backend_router_native_release(self):
-        """Lines 372-373: native backend not authorized during acquire."""
+    async def test_backend_router_release_returns_to_the_cli_backend(self):
+        """The release goes to the backend that built the lease."""
         from tg_agent.telegram.backends import BackendClientLease, BackendRouter
 
         primary = MagicMock()
-        native = MagicMock()
-        native.name = "native"
-        native.release = AsyncMock()
-        router = BackendRouter(mode="auto", primary=primary, native=native)
+        primary.release = AsyncMock()
+        router = BackendRouter(primary=primary)
 
         lease = BackendClientLease(
-            phone="+1", session=MagicMock(), backend_name="native"
+            phone="+1", session=MagicMock(), backend_name="telethon_cli"
         )
         await router.release(lease)
-        native.release.assert_awaited_once()
+        primary.release.assert_awaited_once_with(lease)
 
 
 

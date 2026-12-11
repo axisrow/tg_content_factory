@@ -26,7 +26,9 @@ from tg_agent.gateway.telegram import LiveTelegramAccess
 from tg_agent.telegram.session_lock import release_all_session_locks
 from tg_shared.auth import TelegramAuth
 
-pytestmark = pytest.mark.aiosqlite_serial
+# real_cli_client: the saved-session connect+authorize funnel is answered offline for
+# the ``LocalClient`` each account is served (tests/conftest.py).
+pytestmark = [pytest.mark.aiosqlite_serial, pytest.mark.real_cli_client]
 
 PROJECTS = ("11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222")
 
@@ -53,25 +55,33 @@ class LocalClient:
         self.disconnected = True
 
 
-class LocalAuth:
-    def __init__(self):
-        self.connections = []
+class LocalTransport:
+    """The gateway's connections as telethon-cli hands them out (#2285): one
+    ``LocalClient`` per account, no network. ``serve`` binds a client to an account —
+    the key the gateway's pool leases by."""
 
-    async def create_client_from_session(self, session, **kwargs):
-        client = LocalClient(premium="premium" in session)
-        self.connections.append(client)
+    def __init__(self, telethon_cli_spy):
+        self._spy = telethon_cli_spy
+
+    def serve(self, account: str, client: LocalClient | None = None) -> LocalClient:
+        client = client or LocalClient()
+        self._spy.bind(account, client)
         return client
 
-    async def cleanup(self):
-        pass
+    @property
+    def connections(self) -> list[LocalClient]:
+        """The clients the gateway asked telethon-cli for, in that order."""
+        return [client for _namespace, client in self._spy.created]
 
 
-async def test_projects_share_one_live_connection_and_every_project_sees_each_dm(tmp_path, monkeypatch):
+async def test_projects_share_one_live_connection_and_every_project_sees_each_dm(
+    tmp_path, monkeypatch, telethon_cli_spy
+):
     monkeypatch.setenv("TGCF_SESSION_LOCK_DIR", str(tmp_path / "locks"))
     store = GatewayStore(tmp_path / "gateway")
     await store.open()
-    auth = LocalAuth()
-    access = LiveTelegramAccess(store, cast(TelegramAuth, auth))
+    transport = LocalTransport(telethon_cli_spy)
+    access = LiveTelegramAccess(store, TelegramAuth(1, "hash"))
     notified = []
 
     async def on_event(account):
@@ -80,6 +90,7 @@ async def test_projects_share_one_live_connection_and_every_project_sees_each_dm
     access.on_event = on_event
     try:
         account = await store.import_account("+100", "local-transport-session")
+        transport.serve(account, LocalClient(premium=False))
         for index, project in enumerate(PROJECTS):
             await store.register_project(project, tmp_path / project, str(index) * 40)
             await store.grant(project, account)
@@ -87,24 +98,24 @@ async def test_projects_share_one_live_connection_and_every_project_sees_each_dm
         sessions = await asyncio.gather(*(access.connection(project, account) for project in PROJECTS))
 
         assert sessions[0].raw_client is sessions[1].raw_client
-        assert len(auth.connections) == 1
-        assert len(auth.connections[0].handlers) == 2  # NewMessage + MessageDeleted
+        assert len(transport.connections) == 1
+        assert len(transport.connections[0].handlers) == 2  # NewMessage + MessageDeleted
         event = SimpleNamespace(chat_id=123, message=SimpleNamespace(
             id=7, raw_text="incoming DM", out=False, date=datetime.now(timezone.utc),
         ))
-        await auth.connections[0].handlers[0](event)
-        await auth.connections[0].handlers[1](SimpleNamespace(chat_id=123, deleted_ids=[7]))
+        await transport.connections[0].handlers[0](event)
+        await transport.connections[0].handlers[1](SimpleNamespace(chat_id=123, deleted_ids=[7]))
         delivered = [await store.events(project, 0) for project in PROJECTS]
         assert delivered[0] == delivered[1]
         assert delivered[0][0]["payload"]["text"] == "incoming DM"
         assert delivered[0][1]["payload"]["kind"] == "deleted"
         assert notified == [account, account]
         assert (await access.connection(PROJECTS[0], account)).raw_client is sessions[0].raw_client
-        assert len(auth.connections) == 1
+        assert len(transport.connections) == 1
 
         await access.close()
 
-        assert auth.connections[0].disconnected
+        assert transport.connections[0].disconnected
     finally:
         await access.close()
         await store.close()
@@ -156,7 +167,7 @@ class _GuardedPool:
 
 async def test_account_status_carries_the_blocked_read_state():
     """#2004: the gateway status op shows WHY an account's reads stall."""
-    access = LiveTelegramAccess(cast(GatewayStore, SimpleNamespace(root=None)), cast(TelegramAuth, LocalAuth()))
+    access = LiveTelegramAccess(cast(GatewayStore, SimpleNamespace(root=None)), TelegramAuth(1, "hash"))
     pool = _GuardedPool()
     cast(Any, access)._pool = pool
     for _ in range(3):
@@ -172,7 +183,7 @@ async def test_account_status_carries_the_blocked_read_state():
 
 
 async def test_note_read_blocks_logs_one_line_per_transition(caplog):
-    access = LiveTelegramAccess(cast(GatewayStore, SimpleNamespace(root=None)), cast(TelegramAuth, LocalAuth()))
+    access = LiveTelegramAccess(cast(GatewayStore, SimpleNamespace(root=None)), TelegramAuth(1, "hash"))
     pool = _GuardedPool()
     cast(Any, access)._pool = pool
     for _ in range(3):
@@ -200,7 +211,7 @@ async def test_note_read_blocks_logs_one_line_per_transition(caplog):
 async def test_a_repeated_account_failure_is_reported_once(tmp_path, monkeypatch, caplog):
     store = GatewayStore(tmp_path / "gateway")
     await store.open()
-    access = LiveTelegramAccess(store, cast(TelegramAuth, LocalAuth()))
+    access = LiveTelegramAccess(store, TelegramAuth(1, "hash"))
 
     async def unavailable(project, account):
         raise ConnectionError("network down")
@@ -231,7 +242,7 @@ async def test_a_deferred_warm_waits_out_the_gate_window(tmp_path, monkeypatch, 
     """
     store = GatewayStore(tmp_path / "gateway")
     await store.open()
-    access = LiveTelegramAccess(store, cast(TelegramAuth, LocalAuth()))
+    access = LiveTelegramAccess(store, TelegramAuth(1, "hash"))
     project = PROJECTS[0]
     attempts = []
 
@@ -272,7 +283,7 @@ async def test_a_failed_warm_is_paced_so_status_polls_cannot_storm_it(tmp_path, 
     """A plain connect failure also paces the warm; the #1875 report is unchanged."""
     store = GatewayStore(tmp_path / "gateway")
     await store.open()
-    access = LiveTelegramAccess(store, cast(TelegramAuth, LocalAuth()))
+    access = LiveTelegramAccess(store, TelegramAuth(1, "hash"))
     project = PROJECTS[0]
     attempts = []
 
@@ -302,7 +313,7 @@ async def test_a_failed_warm_is_paced_so_status_polls_cannot_storm_it(tmp_path, 
         await store.close()
 
 
-async def test_startup_connects_are_staggered(tmp_path, monkeypatch):
+async def test_startup_connects_are_staggered(tmp_path, monkeypatch, telethon_cli_spy):
     """#1847: the startup account connects space out instead of starting at once.
 
     The stagger waits inside each connect task, so start() itself returns
@@ -313,13 +324,15 @@ async def test_startup_connects_are_staggered(tmp_path, monkeypatch):
     monkeypatch.setattr("tg_agent.gateway.telegram.GATEWAY_CONNECT_STAGGER_SEC", 0.5)
     store = GatewayStore(tmp_path / "gateway")
     await store.open()
-    auth = LocalAuth()
-    access = LiveTelegramAccess(store, cast(TelegramAuth, auth))
+    transport = LocalTransport(telethon_cli_spy)
+    access = LiveTelegramAccess(store, TelegramAuth(1, "hash"))
     project = PROJECTS[0]
     try:
         await store.register_project(project, tmp_path / project, "a" * 40)
         acc_a = await store.import_account("+100", "a-session")
         acc_b = await store.import_account("+200", "b-session")
+        transport.serve(acc_a)
+        transport.serve(acc_b)
         await store.grant(project, acc_a)
         await store.grant(project, acc_b)
 
@@ -341,24 +354,27 @@ async def test_startup_connects_are_staggered(tmp_path, monkeypatch):
         await asyncio.gather(*access._startup)
 
         assert [delay for _, delay in delays] == [0.0, pytest.approx(0.5)]
-        assert len(auth.connections) == 2
+        assert len(transport.connections) == 2
     finally:
         await access.close()
         await store.close()
         release_all_session_locks()
 
 
-async def test_cold_account_connection_respects_a_pending_flood_write(tmp_path, monkeypatch):
+async def test_cold_account_connection_respects_a_pending_flood_write(
+    tmp_path, monkeypatch, telethon_cli_spy
+):
     monkeypatch.setenv("TGCF_SESSION_LOCK_DIR", str(tmp_path / "locks"))
     store = GatewayStore(tmp_path / "gateway")
     await store.open()
-    auth = LocalAuth()
-    access = LiveTelegramAccess(store, cast(TelegramAuth, auth))
+    transport = LocalTransport(telethon_cli_spy)
+    access = LiveTelegramAccess(store, TelegramAuth(1, "hash"))
     project = PROJECTS[0]
     try:
         await store.register_project(project, tmp_path / project, "a" * 40)
         ready = await store.import_account("+100", "ready-session")
         waiting = await store.import_account("+200", "waiting-session")
+        transport.serve(ready)
         await store.grant(project, ready)
         await store.grant(project, waiting)
         await access.connection(project, ready)
@@ -371,7 +387,7 @@ async def test_cold_account_connection_respects_a_pending_flood_write(tmp_path, 
             await access.connection(project, waiting)
 
         assert 590 < caught.value.retry_after_sec <= 600
-        assert len(auth.connections) == 1
+        assert len(transport.connections) == 1
     finally:
         await access.close()
         await store.close()
@@ -385,7 +401,9 @@ async def _settled(access: LiveTelegramAccess) -> None:
 
 
 @pytest.mark.parametrize("lane", ["on demand", "startup warm"])
-async def test_an_account_has_its_premium_flag_verified_once_per_connection(tmp_path, monkeypatch, lane):
+async def test_an_account_has_its_premium_flag_verified_once_per_connection(
+    tmp_path, monkeypatch, telethon_cli_spy, lane
+):
     """#2052: a connecting account has its cached premium flag verified live (#1749) —
     its own flag, once. Every newcomer used to re-verify all connected accounts:
     n(n+1)/2 fetch_me calls for n accounts, 10 instead of 4 on the live gateway."""
@@ -393,8 +411,8 @@ async def test_an_account_has_its_premium_flag_verified_once_per_connection(tmp_
     monkeypatch.setattr("tg_agent.gateway.telegram.GATEWAY_CONNECT_STAGGER_SEC", 0)
     store = GatewayStore(tmp_path / "gateway")
     await store.open()
-    auth = LocalAuth()
-    access = LiveTelegramAccess(store, cast(TelegramAuth, auth))
+    transport = LocalTransport(telethon_cli_spy)
+    access = LiveTelegramAccess(store, TelegramAuth(1, "hash"))
     project = PROJECTS[0]
     try:
         await store.register_project(project, tmp_path / project, "a" * 40)
@@ -402,6 +420,7 @@ async def test_an_account_has_its_premium_flag_verified_once_per_connection(tmp_
         for n in range(4):
             account = await store.import_account(f"+100{n}", f"{'premium' if n % 2 else 'plain'}-session-{n}")
             await store.grant(project, account)
+            transport.serve(account, LocalClient(premium=bool(n % 2)))
             accounts.append(account)
         if lane == "startup warm":
             await access.start()
@@ -423,7 +442,7 @@ async def test_an_account_has_its_premium_flag_verified_once_per_connection(tmp_
             await access.connection(project, account)
         await _settled(access)
         assert checks() == dict.fromkeys(accounts, 1)
-        assert len(auth.connections) == 4
+        assert len(transport.connections) == 4
     finally:
         await access.close()
         await store.close()

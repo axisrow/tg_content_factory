@@ -238,8 +238,9 @@ def _grace_seconds() -> float:
 
 
 # Locks held by this process, keyed by session identity. The registry makes
-# acquisition re-entrant within the process: an ephemeral force-native client
-# opened over a live pooled session must not deadlock against its own lock.
+# acquisition re-entrant within the process: an ephemeral client (a stateful
+# flow's second connection) opened over a live pooled session must not deadlock
+# against its own lock.
 _held_locks: dict[str, SessionLock] = {}
 
 # Per-identity mutex serialising the check/acquire/register sequence. Without
