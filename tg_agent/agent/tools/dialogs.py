@@ -21,6 +21,7 @@ from tg_agent.agent.tools._registry import (
 )
 from tg_agent.agent.tools._telegram_runtime import prepare_telegram_tool
 from tg_agent.parsers import normalize_identifier
+from tg_agent.services.join_watch import DEFAULT_WATCH_SEC
 from tg_agent.services.telegram_actions import (
     JoinLimitExceededError,
     TelegramActionClientUnavailableError,
@@ -331,10 +332,12 @@ def register(db, client_pool, embedding_service, **kwargs):
         if gate:
             return gate
         try:
-            # The join funnel with its limit and journal (#2154) — for the tool as for the CLI.
+            # The join funnel with its limit, journal and watch (#2154, #2187) — for the
+            # tool as for the CLI; the window subscribes before the request leaves (#2188).
             result = await TelegramActionService(client_pool, db).join_dialog(
                 phone=phone,
                 target=target,
+                watch_sec=DEFAULT_WATCH_SEC,
             )
             mode = "по invite-ссылке" if result.via_invite else "по публичному идентификатору"
             # The line stays true to Telegram; what the join's record could not keep
@@ -345,7 +348,15 @@ def register(db, client_pool, embedding_service, **kwargs):
                     f"Аккаунт {result.phone} подал заявку на вступление в {result.target} ({mode}) — "
                     f"ждёт одобрения администратора, это ещё не вступление.{notes}"
                 )
-            return _text_response(f"Аккаунт {result.phone} подписан/вступил в {result.target} ({mode}).{notes}")
+            verdict = ""
+            if result.watch is not None:
+                verdict = f"\nВердикт: {result.watch.line}"
+                verdict += "".join(f"\n⚠️ {problem}" for problem in result.watch.problems)
+            if result.watch_error is not None:
+                verdict += f"\n⚠️ Окно слежения после вступления не удалось: {result.watch_error}."
+            return _text_response(
+                f"Аккаунт {result.phone} подписан/вступил в {result.target} ({mode}).{notes}{verdict}"
+            )
         except JoinLimitExceededError as e:
             return _text_response(f"Лимит вступлений: {e}\nОбход — только решением владельца: dialogs join --force.")
         except TelegramActionClientUnavailableError:
@@ -358,7 +369,9 @@ def register(db, client_pool, embedding_service, **kwargs):
         "Join/subscribe to a Telegram channel or group from a connected account. "
         "Synonyms: subscribe_channel, join_chat, подписаться на канал, вступить в группу/чат. "
         "target accepts @username, t.me link, https://t.me link, private invite link, or tg://join link. "
-        "Ask user for confirmation first.",
+        "Ask user for confirmation first. The call then holds for a 50 s anti-bot watch and ends "
+        "with a 'Вердикт:' line (clean / challenge / restricted / kicked) — pass it to the user; "
+        "the button is theirs to press.",
         join_channel_schema,
     )
     async def join_channel(args):

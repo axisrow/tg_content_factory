@@ -894,3 +894,117 @@ async def test_wait_messages_unknown_account_is_a_clean_error():
                 timeout=5,
             )
         assert "no live connection" in str(excinfo.value)
+
+
+# wait.stop: a subscriber that is done ends its op on an open connection (#2188)
+
+_WATCH_CHAT = -1002000000001  # synthetic: the chat a join watch listens to
+
+
+async def _detached(owner_client: ListeningOwnerClient, handler: Any) -> None:
+    """Wait, bounded, until the owner took ``handler`` off."""
+    async with asyncio.timeout(5):
+        while handler not in owner_client.removed:
+            await asyncio.sleep(0.01)
+
+
+async def _arrives(owner_client: ListeningOwnerClient, message_id: int) -> None:
+    """A message of the watched chat reaches the owner's client — as on a live one, a
+    handler that was removed is not called."""
+    for attached in owner_client.added:
+        if attached not in owner_client.removed:
+            await attached(_wait_event(_WATCH_CHAT, message_id, "сообщение"))
+
+
+async def test_wait_stop_ends_the_op_on_an_open_connection():
+    """A subscriber that is done names its op, and the owner cancels that job: the
+    handler comes off at once — not when a hold that every message re-arms runs out."""
+    owner_client = ListeningOwnerClient()
+    pushes: list[dict] = []
+    ids: list[int] = []
+    async with running({PHONE: owner_client}) as (_server, connection):
+        connection.on_push(pushes.append)
+        op = asyncio.create_task(connection.call(
+            "wait.messages", phone=PHONE, chat_id=None, timeout_sec=30, on_request=ids.append,
+        ))
+        handler = await _attached_handler(owner_client)
+        await _arrives(owner_client, 7)
+        assert len(ids) == 1
+
+        assert await asyncio.wait_for(connection.stop_wait(ids[0]), timeout=5) is True
+        await _detached(owner_client, handler)
+        await _arrives(owner_client, 8)
+        assert [push["message_id"] for push in pushes] == [7]
+        # Nothing of that id runs any more — nor ever did of another.
+        assert await connection.stop_wait(ids[0]) is False
+        assert await connection.stop_wait(ids[0] + 1000) is False
+        op.cancel()
+        await asyncio.gather(op, return_exceptions=True)
+
+
+async def test_a_chat_events_subscriber_that_left_takes_the_owner_s_handler_with_it():
+    """The join watch of a project worker runs over a connection that stays open: its
+    window's end is a `wait.stop`, not a disconnect. The owner's handler is gone before
+    the next message, whatever window it had left, and the push handler goes with it."""
+    from tg_agent.telegram import incoming_wait
+
+    owner_client = ListeningOwnerClient()
+    pushes: list[dict] = []
+    async with running({PHONE: owner_client}) as (_server, connection):
+        connection.on_push(pushes.append)
+        handlers_before = len(connection._push_handlers)
+        async with incoming_wait.chat_events(
+            SimpleNamespace(relay=connection), phone=PHONE, chat_id=None,
+            first_wait_sec=30.0, settle_sec=20.0, watch_fields=True,
+        ):
+            handler = await _attached_handler(owner_client)
+            assert len(connection._push_handlers) == handlers_before + 1
+            await _arrives(owner_client, 7)
+        await _detached(owner_client, handler)
+        assert len(connection._push_handlers) == handlers_before
+        # Traffic after the window, message after message: the subscriber that left is pushed nothing.
+        for message_id in range(8, 13):
+            await _arrives(owner_client, message_id)
+            await asyncio.sleep(0.02)
+        assert [push["message_id"] for push in pushes] == [7]
+
+
+async def test_an_owner_without_wait_stop_keeps_its_window_and_the_exit_still_ends():
+    """Best effort: an owner on a build before the op answers the protocol error, and
+    the subscriber's exit is not the op's to fail — the owner's window ends it."""
+    from tg_agent.telegram import incoming_wait
+
+    owner_client = ListeningOwnerClient()
+    async with running({PHONE: owner_client}) as (server, connection):
+        server._ops.pop("wait.stop")
+        async with incoming_wait.chat_events(
+            SimpleNamespace(relay=connection), phone=PHONE, chat_id=None,
+            first_wait_sec=0.2, settle_sec=0.1,
+        ):
+            handler = await _attached_handler(owner_client)
+        await _detached(owner_client, handler)
+
+
+async def test_a_window_the_owner_ended_first_is_told_to_a_subscriber_still_waiting():
+    """The join watch asks to be told (#2188): a request that outlasted the headroom
+    finds the owner's window over, and a queue that only went silent would read as a
+    quiet chat. A subscriber that did not ask — `messages wait`, whose own deadline is
+    the owner's — is served as before."""
+    from tg_agent.telegram import incoming_wait
+
+    owner_client = ListeningOwnerClient()
+    with patch.object(incoming_wait, "RELAY_GRACE_SEC", 0.05):
+        async with running({PHONE: owner_client}) as (_server, connection):
+            pool = SimpleNamespace(relay=connection)
+            async with incoming_wait.chat_events(
+                pool, phone=PHONE, chat_id=None, first_wait_sec=0.3, settle_sec=0.2, tell_when_closed=True,
+            ) as queue:
+                handler = await _attached_handler(owner_client)
+                await _detached(owner_client, handler)
+                with pytest.raises(incoming_wait.WaitWindowClosedError):
+                    await incoming_wait.collect_window(queue, seconds=5)
+            async with incoming_wait.chat_events(
+                pool, phone=PHONE, chat_id=None, first_wait_sec=0.3, settle_sec=0.2,
+            ) as queue:
+                await _detached(owner_client, await _attached_handler(owner_client, 1))
+                assert await incoming_wait.collect_window(queue, seconds=0.05) == []

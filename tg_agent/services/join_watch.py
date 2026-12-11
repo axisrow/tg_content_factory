@@ -1,20 +1,27 @@
 """What follows a join (#2154): the anti-bot watch window, the account's standing in the
 chat, and the journal rows both leave behind.
 
-``dialogs join`` runs the window right after Telegram answered the join. The
-collection queue asks the standing alone when it finds a join request approved, and
-gates a chat on its waiting request before every pass. ``dialogs join-status
---refresh`` re-checks the chats an account is in. The journal is the alert — nothing
-is pushed anywhere.
+Every join path — ``dialogs join``, the queued ``dialogs.join``, the agent tool —
+subscribes before the join request leaves and collects the window after Telegram's
+answer (#2187, #2188): ``join_dialog`` enters :func:`pre_join_watch` around the request,
+and :func:`evaluate_join_watch` turns the arrivals and the account's standing into the
+journal rows. The worker sweeps the join requests still waiting for an admin
+(:func:`sweep_pending_requests`) and the collection queue asks the standing alone when
+it finds one approved; a chat whose request waits is gated before a pass.
+``dialogs join-status --refresh`` re-checks the chats an account is in. The journal is
+the alert — nothing is pushed anywhere.
 """
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import logging
 import time
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 
 from tg_agent.database.repositories.join_log import MEMBER_EVENTS, JoinLogRepository
@@ -38,6 +45,10 @@ logger = logging.getLogger(__name__)
 #: How long ``dialogs join`` listens to the chat after the join (owner decision: 50 s).
 #: The ``clean`` rows of the journal, with their ``watched_sec``, say whether less would do.
 DEFAULT_WATCH_SEC = 50.0
+
+#: How long the subscription opened before the join request allows the request itself to
+#: take (#2188): the owner's relay window is a backstop, the caller's exit ends it first.
+_JOIN_HEADROOM_SEC = 30.0
 
 #: How much of a challenge's text the journal keeps.
 _CHALLENGE_TEXT = 200
@@ -94,7 +105,9 @@ class JoinWatch:
     def delay_sec(self) -> float | None:
         if self.challenge_at is None:
             return None
-        return (self.challenge_at - self.joined).total_seconds()
+        # A challenge that arrived while the request was still in flight (#2188) is
+        # counted from the answer: zero, never a negative "before the join".
+        return max((self.challenge_at - self.joined).total_seconds(), 0.0)
 
     @property
     def event(self) -> str | None:
@@ -183,6 +196,37 @@ async def watch_join(
     watched = 0.0
     if watch_sec > 0:
         arrivals, watched = await _listen(pool, phone=phone, chat_id=chat_id, seconds=watch_sec)
+    return await evaluate_join_watch(
+        pool, repo, phone=phone, chat_id=chat_id, joined=joined, arrivals=arrivals, watched=watched,
+    )
+
+
+async def evaluate_join_watch(
+    pool: Any,
+    repo: JoinLogRepository,
+    *,
+    phone: str,
+    chat_id: int,
+    joined: datetime,
+    arrivals: list[tuple[datetime, NormalizedIncoming]],
+    watched: float,
+) -> JoinWatch:
+    """The tail every join watch shares (#2187): the challenge among the arrivals, the
+    account's standing in the chat, and both on the journal. Fed by :func:`watch_join`'s
+    own window and by :class:`PreJoinWindow` — the subscription ``join_dialog`` opens
+    before the request leaves (#2188) — alike.
+
+    The journal and the verdict keep their rules: a challenge is its own row with the
+    bot and the seconds it took (never a negative one — a challenge that arrived while
+    the request was still in flight is counted from the answer, #2188); so are a
+    restriction and an account already out of the chat. ``clean`` is a member with no
+    challenge, vouched for by the standing, over a window that could see bots. A
+    standing that was not answered journals no ``clean`` — the pair stays ``joined``
+    until a check vouches for it. A row the database refused comes back in
+    ``problems`` (#2173): a verdict that is not on record does not pass for one. A
+    window of a session owner too old for the watch fields is journaled as nothing:
+    it is not a clean one.
+    """
     blind = any(item.blind for _, item in arrivals)
     challenge_at = challenge = None
     refused: tuple[str, ...] = ()
@@ -191,7 +235,7 @@ async def watch_join(
         refused = _refusal("challenge", await _journal(
             repo, phone=phone, chat_id=chat_id, event="challenge", at=challenge_at,
             bot_username=challenge.sender_name,
-            delay_sec=(challenge_at - joined).total_seconds(),
+            delay_sec=max((challenge_at - joined).total_seconds(), 0.0),
             message_id=challenge.message_id,
             text=sanitize_user_content(challenge.text, max_length=_CHALLENGE_TEXT, preserve_emoji=True),
         ))
@@ -205,13 +249,62 @@ async def watch_join(
         repo, phone=phone, chat_id=chat_id, membership=membership,
         clean=challenge is None and watched > 0 and not blind and membership == MEMBER,
         bot_username=challenge.sender_name if challenge else None,
-        delay_sec=(challenge_at - joined).total_seconds() if challenge_at else None,
+        delay_sec=max((challenge_at - joined).total_seconds(), 0.0) if challenge_at else None,
         watched_sec=watched or None,
     )
     return JoinWatch(
         joined=joined, watched_sec=watched, membership=membership, challenge=challenge,
         challenge_at=challenge_at, status_error=status_error, blind=blind, journal_errors=refused,
     )
+
+
+class PreJoinWindow:
+    """The arrivals of a watch whose subscription opened before the join RPC (#2188).
+
+    The subscription is up while the request is still in flight, so a challenge that
+    lands in the same second as Telegram's answer is already in the queue — the race a
+    subscription opened after the answer lost every time (#2188). Every chat is
+    subscribed: a join by an invite link names its chat only in the answer, and a
+    public one could subscribe targeted only after the resolve — one uniform
+    subscription serves both, and :meth:`collect` keeps the joined chat's arrivals
+    alone. The window ends at ``joined + watch_sec``: whatever arrived between the
+    subscription and the answer belongs to it too.
+    """
+
+    def __init__(self, queue: asyncio.Queue, *, watch_sec: float):
+        self._queue = queue
+        self._watch_sec = watch_sec
+
+    async def collect(
+        self, *, joined: datetime, chat_id: int
+    ) -> tuple[list[tuple[datetime, NormalizedIncoming]], float]:
+        """Drain the queue until the window's end and how long it ran, over the joined
+        chat's arrivals alone. Raises ``WaitWindowClosedError`` when the owner stopped
+        listening first: the window did not run, and the caller says so — never a
+        verdict over a window nobody listened to."""
+        remaining = (joined + timedelta(seconds=self._watch_sec) - datetime.now(timezone.utc)).total_seconds()
+        arrivals = await incoming_wait.collect_window(self._queue, seconds=max(remaining, 0.001))
+        watched = max((datetime.now(timezone.utc) - joined).total_seconds(), 0.0)
+        return [(at, item) for at, item in arrivals if item.chat_id == chat_id], watched
+
+
+@asynccontextmanager
+async def pre_join_watch(
+    pool: Any, *, phone: str, watch_sec: float
+) -> AsyncIterator[PreJoinWindow]:
+    """The watch's subscription, entered around the join RPC itself (#2188): open, send
+    the request, collect after the answer. The owner's relay window covers the
+    request's own headroom on top of the watch; the caller's exit ends it with a
+    ``wait.stop`` — the window is the backstop. A request that outlasted the headroom
+    finds that window over: :meth:`PreJoinWindow.collect` raises then, and no verdict
+    is journaled. An owner that predates the watch fields is told so by the records it
+    pushes, never read as a clean window."""
+    async with incoming_wait.chat_events(
+        pool, phone=phone, chat_id=None,
+        first_wait_sec=_JOIN_HEADROOM_SEC + watch_sec, settle_sec=watch_sec, watch_fields=True,
+        tell_when_closed=True,
+    ) as queue:
+        yield PreJoinWindow(queue, watch_sec=watch_sec)
 
 
 async def follow_join_request(
@@ -249,6 +342,29 @@ async def follow_join_request(
     # challenge — if any — came and went with it. Only the standing is journaled.
     await _journal_standing(repo, phone=phone, chat_id=chat_id, membership=membership)
     return "joined"
+
+
+async def sweep_pending_requests(pool: Any, repo: JoinLogRepository) -> list[str]:
+    """One pass over every join request still waiting for an admin (#2187). The
+    collection queue asks :func:`follow_join_request` only inside a pass over the chat;
+    the worker process runs this sweep with or without one, so an approval that lands
+    between passes is journaled the same way — ``joined`` naming the request, the
+    standing it answered, the requester remembered as an account that can read the
+    chat. A request by an invite link names no chat: nothing to ask. Returns what
+    could not be checked and why; a failure of one chat never stops the others."""
+    problems: list[str] = []
+    for row in await repo.latest_per_chat(limit=50, events=("requested",)):
+        chat_id = row["chat_id"]
+        if not is_channel_peer_id(chat_id):
+            continue
+        if row["phone"] not in getattr(pool, "clients", {}):
+            problems.append(f"account {row['phone']} is not connected — chat {chat_id} not checked")
+            continue
+        try:
+            await follow_join_request(pool, repo, channel_id=bare_channel_id(chat_id))
+        except Exception as exc:
+            problems.append(f"chat {chat_id}: {error_text(exc)}")
+    return problems
 
 
 async def refresh_join_status(

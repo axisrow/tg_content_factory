@@ -413,6 +413,9 @@ class RelayPeer:
     def __init__(self, writer: asyncio.StreamWriter):
         self._writer = writer
         self._lock = asyncio.Lock()
+        #: The connection's running ``wait.messages`` jobs by reply id — what the
+        #: ``wait.stop`` of the same connection names.
+        self.waits: dict[Any, asyncio.Task] = {}
 
     @property
     def closed(self) -> bool:
@@ -445,6 +448,7 @@ class RelayServer:
             "botfather.create_bot": self._botfather_create_bot,
             "botfather.delete_bot": self._botfather_delete_bot,
             "wait.messages": self._wait_messages,
+            "wait.stop": self._stop_wait,
             "breaker.suspended": self._breaker_suspended,
             **(ops or {}),
         }
@@ -485,8 +489,12 @@ class RelayServer:
                 if not line:
                     return
                 message = json.loads(line)
+                reply_id = message.get("id")
                 job = asyncio.create_task(self._serve(grant, message, peer))
                 running.add(job)
+                if message.get("op") == "wait.messages":
+                    peer.waits[reply_id] = job
+                    job.add_done_callback(lambda _done, key=reply_id: peer.waits.pop(key, None))
                 job.add_done_callback(running.discard)
         except (asyncio.CancelledError, ConnectionError, asyncio.IncompleteReadError, ValueError):
             pass
@@ -621,10 +629,10 @@ class RelayServer:
     # `messages wait --chat` (#1871): only the session owner receives updates, so
     # the waiting CLI subscribes through the relay. One blocking op: it attaches a
     # temporary NewMessage handler on the owner's client, pushes every match as a
-    # `wait.message` push, and returns when its window ends. The caller's own
-    # disconnect (process exit, timeout, burst complete) cancels this op task via
-    # `_accept`'s cleanup, which detaches the handler; the window is a backstop,
-    # not the normal end.
+    # `wait.message` push, and returns when its window ends. A caller that is done
+    # ends it with a `wait.stop` naming this op's reply id (`_stop_wait`), and its
+    # disconnect cancels this op task via `_accept`'s cleanup — either detaches the
+    # handler; the window is a backstop for a caller that could say neither.
     #
     # The window (#1981): a CLI that names the burst's two deadlines — the wait
     # for the first match, then the settle tail every pushed match re-arms — is
@@ -683,6 +691,14 @@ class RelayServer:
         finally:
             client.remove_event_handler(_handler, new_message)
         return {"listened": True}
+
+    async def _stop_wait(self, _grant: Any, message: dict, peer: RelayPeer) -> bool:
+        """End a running ``wait.messages`` of this connection: a subscriber that is done
+        with its window names the op's reply id, and the job is cancelled — its handler
+        comes off at once, not when a hold that every incoming message re-arms runs out.
+        ``False`` when nothing of that id runs here (over already, or never a wait)."""
+        job = peer.waits.get(message.get("target"))
+        return job is not None and job.cancel()
 
     async def _entities(self, grant: Any, message: dict) -> list[list]:
         client = await self._owner.client(grant, str(message.get("phone") or ""))
@@ -879,6 +895,17 @@ class RelayConnection:
     def on_push(self, handler: Callable[[dict], Any]) -> None:
         self._push_handlers.append(handler)
 
+    def off_push(self, handler: Callable[[dict], Any]) -> None:
+        """Take a handler of :meth:`on_push` back: a subscriber that is done leaves none behind."""
+        with contextlib.suppress(ValueError):
+            self._push_handlers.remove(handler)
+
+    async def stop_wait(self, request_id: int) -> bool:
+        """End the running ``wait.messages`` of ``request_id`` on the owner (``wait.stop``):
+        its handler comes off at once. ``False`` when nothing of that id was running. An
+        owner without the op answers ``RelayProtocolError``."""
+        return bool(await self.call("wait.stop", target=request_id))
+
     async def refresh_phones(self) -> list[str]:
         """Re-read the accounts the owner serves (grants change while connected)."""
         self.hello = {**self.hello, "phones": await self.call("phones")}
@@ -904,11 +931,29 @@ class RelayConnection:
             for op, fields in self._replay:
                 await self._send_and_wait(op, fields)
 
-    async def call(self, op: str, *, delivery_sensitive: bool = False, **fields: Any) -> Any:
+    async def call(
+        self,
+        op: str,
+        *,
+        delivery_sensitive: bool = False,
+        on_request: Callable[[int], None] | None = None,
+        **fields: Any,
+    ) -> Any:
+        """One op on the owner. ``on_request`` hears the request id once its frame is on
+        the wire — the id ``stop_wait`` names."""
         await self._ensure_open()
-        return await self._send_and_wait(op, fields, delivery_sensitive=delivery_sensitive)
+        return await self._send_and_wait(
+            op, fields, delivery_sensitive=delivery_sensitive, on_request=on_request
+        )
 
-    async def _send_and_wait(self, op: str, fields: dict, *, delivery_sensitive: bool = False) -> Any:
+    async def _send_and_wait(
+        self,
+        op: str,
+        fields: dict,
+        *,
+        delivery_sensitive: bool = False,
+        on_request: Callable[[int], None] | None = None,
+    ) -> Any:
         self._next_id += 1
         request_id = self._next_id
         frame = _dump({"id": request_id, "op": op, **fields})
@@ -925,6 +970,8 @@ class RelayConnection:
                 except OSError:
                     if not future.done():
                         raise
+            if on_request is not None:
+                on_request(request_id)
             return await future
         except OSError as exc:
             if delivery_sensitive and future is not None:
