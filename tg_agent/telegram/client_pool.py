@@ -73,9 +73,9 @@ from tg_agent.telegram.account_lease_pool import AccountLeasePool
 from tg_agent.telegram.backends import (
     BackendClientLease,
     BackendRouter,
-    NativeTelethonBackend,
     RelayBackend,
     TelethonCliBackend,
+    TelethonCliRequiredError,
     adapt_transport_session,  # noqa: F401
 )
 from tg_agent.telegram.entity_store import EntityStoreMixin
@@ -227,21 +227,21 @@ class ClientPool(
         self._in_use: set[str] = set()
         self._lease_pool = AccountLeasePool(db, self._in_use, suspended_phones=self._breaker_suspended_phones)
         self._session_overrides: dict[str, str] = {}
-        # phone → the local-limit refusal (a TelegramRateLimitedError, incl.
-        # TelegramRpcDeferredError) that stopped this round's connect before
-        # anything was sent (#2138): the CLI whose whole pool comes back empty
-        # raises it instead of advising `account add` for a gated account.
-        self._connect_deferrals: dict[str, TelegramRateLimitedError] = {}
+        # phone → the refusal (a TelegramRateLimitedError, incl.
+        # TelegramRpcDeferredError, or a TelethonCliRequiredError, #2285) that stopped
+        # this round's connect before anything was sent (#2138): the CLI whose whole
+        # pool comes back empty raises it instead of advising `account add` for a
+        # gated account.
+        self._connect_deferrals: dict[str, TelegramRateLimitedError | TelethonCliRequiredError] = {}
         self._active_leases: dict[str, list[BackendClientLease]] = defaultdict(list)
         self._materializer = SessionMaterializer(self._runtime_config.session_cache_dir)
         # MTProto security watchdog (#556): per-phone Telethon loggers let it
         # attribute "Security error while unpacking" warnings and force a
         # reconnect of the silently-bricked client.
         self._mtproto_watchdog = MTProtoSecurityWatchdog(self._on_mtproto_security_brick)
-        self._native_backend = NativeTelethonBackend(
-            auth, client_logger_provider=self._mtproto_watchdog.register_phone,
-            client_preparer=self._prepare_rpc_client,
-        )
+        # telethon-cli builds every client this pool owns (#1681, #2285): the pooled
+        # connections, the ephemeral ones of stateful flows and the gateway's own.
+        # There is no other backend to fall back to.
         self._primary_backend = TelethonCliBackend(
             auth,
             self._materializer,
@@ -250,9 +250,7 @@ class ClientPool(
             client_preparer=self._prepare_rpc_client,
         )
         self._backend_router = BackendRouter(
-            mode=self._runtime_config.backend_mode,
             primary=self._primary_backend,
-            native=self._native_backend,
             relay=(
                 RelayBackend(
                     relay,
@@ -337,9 +335,19 @@ class ClientPool(
                 backend_mode="auto",
                 cli_transport="hybrid",
             )
-        if runtime_config.backend_mode not in {"auto", "telethon_cli", "native"}:
+        if runtime_config.backend_mode == "native":
+            # #2285: the native backend is gone. An operator's explicit choice is
+            # refused, never quietly served by another backend.
+            raise TelethonCliRequiredError(
+                "backend_mode 'native' is no longer supported: telethon-cli is required for "
+                "every Telegram operation, and no other backend is selected in its place. "
+                "Remove TG_BACKEND_MODE / backend_mode from the configuration, or set it to "
+                "telethon_cli."
+            )
+        # ``auto`` and ``telethon_cli`` are the same backend: telethon-cli.
+        if runtime_config.backend_mode not in {"auto", "telethon_cli"}:
             logger.warning(
-                "Unknown backend_mode %r, falling back to 'auto'", runtime_config.backend_mode
+                "Unknown backend_mode %r, using the telethon-cli backend", runtime_config.backend_mode
             )
             runtime_config.backend_mode = "auto"
         if runtime_config.cli_transport not in {"in_process", "subprocess", "hybrid"}:

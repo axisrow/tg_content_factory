@@ -56,7 +56,7 @@ _E2E_MARKERS = frozenset(
 _SMOKE_MARKERS = frozenset({"real_provider_smoke", "codex_cli_live", "codex_image_live"})
 
 # Explicit allow-list of integration-indicating fixtures. Kept strict on
-# purpose: autouse plumbing (telethon_cli_spy, native_auth_spy, _enforce_cli_
+# purpose: autouse plumbing (telethon_cli_spy, _enforce_cli_
 # transport, vcr, block_network, tmp_path, …) shows up in every test's
 # fixturenames and must NOT be treated as an integration signal. Only fixtures
 # that stand up a real in-process subsystem belong here. Repository fixtures

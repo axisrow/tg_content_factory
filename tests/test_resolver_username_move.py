@@ -2,8 +2,9 @@
 
 Writes resolve cached usernames from the session store without asking Telegram
 (#1839). Telethon's in-memory store used to keep the previous owner's row next
-to the new one, so the lookup — and the write — could land on either. Pool
-clients now use ``FreshEntityStringSession`` (``tg_shared.sessions``).
+to the new one, so the lookup — and the write — could land on either;
+``FreshEntityStringSession`` (``tg_shared.sessions``) keeps one current row per
+peer. The client on that store is what telethon-cli hands the pool here.
 
 Same discipline as the other resolver-family files: a REAL ``TelegramClient``
 whose MTProto sender is a recording stub; nothing is stubbed in resolution.
@@ -33,7 +34,7 @@ def _channel(channel_id, username):
 
 
 def make_recording_client():
-    """A real TelegramClient on the store pool clients get, with a recording sender."""
+    """A real TelegramClient on ``FreshEntityStringSession``, with a recording sender."""
     from telethon import TelegramClient
 
     client = TelegramClient(FreshEntityStringSession(), 1, "x")
@@ -55,7 +56,7 @@ def make_recording_client():
 
 
 @pytest.mark.anyio
-@pytest.mark.native_backend_allowed
+@pytest.mark.real_cli_client
 @pytest.mark.parametrize("previous_owner_seen_again", [True, False])
 async def test_write_by_a_moved_username_reaches_the_current_owner(
     real_pool_harness_factory, previous_owner_seen_again
@@ -69,10 +70,11 @@ async def test_write_by_a_moved_username_reaches_the_current_owner(
         refreshed.append(_channel(CHAT_A, None))
     client.session.process_entities(refreshed)
 
-    harness.queue_cli_client(phone=PHONE)
-    harness.queue_native_client(session_string=SESSION, client=client)
+    harness.queue_cli_client(phone=PHONE, client=client)
     await harness.add_account(PHONE, session_string=SESSION, is_primary=True)
     await harness.initialize_connected_accounts()
+    # Initialize asked the pooled session (this client) for the account's premium flag.
+    dispatched.clear()
     actions = TelegramActionService(harness.pool)
 
     result = await actions.send_message(phone=PHONE, recipient=f"@{USERNAME}", text="hi")

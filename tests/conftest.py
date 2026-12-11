@@ -8,7 +8,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Collection, Mapping
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from telethon import TelegramClient
@@ -413,35 +413,13 @@ class TelethonCliSpy:
         return client
 
 
-@dataclass
-class NativeAuthSpy:
-    queued_clients: list[object] = field(default_factory=list)
-    created: list[tuple[str, object]] = field(default_factory=list)
-    default_client: object | None = None
-    factory: Callable[[str], object] | None = None
-    by_session: dict[str, object] = field(default_factory=dict)
-
-    def enqueue(self, client: object) -> object:
-        self.queued_clients.append(client)
-        return client
-
-    def bind(self, session_string: str, client: object) -> object:
-        self.by_session[session_string] = client
-        return client
-
-
 @pytest.fixture
 def telethon_cli_spy():
     return TelethonCliSpy()
 
 
 @pytest.fixture
-def native_auth_spy():
-    return NativeAuthSpy()
-
-
-@pytest.fixture
-def real_pool_harness_factory(db, telethon_cli_spy, native_auth_spy, tmp_path):
+def real_pool_harness_factory(db, telethon_cli_spy, tmp_path):
     def _factory(
         *,
         backend_mode: str = "auto",
@@ -452,7 +430,6 @@ def real_pool_harness_factory(db, telethon_cli_spy, native_auth_spy, tmp_path):
         return RealPoolHarness.build(
             db=db,
             telethon_cli_spy=telethon_cli_spy,
-            native_auth_spy=native_auth_spy,
             backend_mode=backend_mode,
             cli_transport=cli_transport,
             session_cache_dir=session_cache_dir or (tmp_path / "sessions"),
@@ -590,9 +567,15 @@ def _enforce_cli_transport(
     monkeypatch,
     request,
     telethon_cli_spy: TelethonCliSpy,
-    native_auth_spy: NativeAuthSpy,
     tmp_path,
 ):
+    """Every client a pool owns comes through telethon-cli's ``create_client`` (#2285).
+
+    The native client factory has no caller left: a test that reaches it fails here
+    by name. A test marked ``real_cli_client`` hands the seam a client of its own
+    (a real ``TelegramClient`` on its own fake sender, or a transport double); for
+    it the saved-session connect+authorize funnel is answered without a network.
+    """
     if any(fixture in request.fixturenames for fixture in REAL_TG_LIVE_FIXTURES):
         return
 
@@ -618,6 +601,15 @@ def _enforce_cli_transport(
         _fake_create_client,
     )
 
+    async def _forbid_native_transport(self, session_string: str, *, base_logger=None, before_connect=None):
+        raise AssertionError(
+            "The native Telegram client factory has no caller since #2285: every client is "
+            "built through telethon-cli. Queue one on that seam: harness.queue_cli_client() "
+            "or telethon_cli_spy.enqueue()."
+        )
+
+    monkeypatch.setattr(TelegramAuth, "create_client_from_session", _forbid_native_transport)
+
     if not request.node.get_closest_marker("real_materializer"):
 
         def _fake_materialize(self: SessionMaterializer, phone: str, session_string: str) -> str:
@@ -628,38 +620,10 @@ def _enforce_cli_transport(
 
         monkeypatch.setattr(SessionMaterializer, "materialize", _fake_materialize)
 
-    if request.node.get_closest_marker("native_backend_allowed"):
-
-        async def _fake_native_transport(self, session_string: str, *, base_logger=None, before_connect=None):
-            if native_auth_spy.queued_clients:
-                client = native_auth_spy.queued_clients.pop(0)
-            elif session_string in native_auth_spy.by_session:
-                client = native_auth_spy.by_session[session_string]
-            elif native_auth_spy.factory is not None:
-                client = native_auth_spy.factory(session_string)
-            elif native_auth_spy.default_client is not None:
-                client = native_auth_spy.default_client
-            else:
-                raise AssertionError(
-                    "native_auth_spy has no queued/bound/default client for session "
-                    f"{session_string!r}. Use harness.queue_native_client() or "
-                    "native_auth_spy.enqueue()."
-                )
-            native_auth_spy.created.append((session_string, client))
-            if before_connect is not None:
-                before_connect(client)
-            return client
-
-        monkeypatch.setattr(TelegramAuth, "create_client_from_session", _fake_native_transport)
-        return
-
-    async def _forbid_native_transport(self, session_string: str, *, base_logger=None, before_connect=None):
-        raise AssertionError(
-            "Native Telethon transport is forbidden in this test. "
-            "Use telethon-cli-backed runtime or mark the test with native_backend_allowed."
+    if request.node.get_closest_marker("real_cli_client"):
+        monkeypatch.setattr(
+            TelegramAuth, "connect_and_authorize_saved_session", AsyncMock(return_value=True)
         )
-
-    monkeypatch.setattr(TelegramAuth, "create_client_from_session", _forbid_native_transport)
 
 
 # ---------------------------------------------------------------------------

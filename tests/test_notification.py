@@ -14,9 +14,6 @@ from tg_agent.services.notification_target_service import NotificationTargetServ
 from tg_agent.telegram.notifier import Notifier
 from tg_shared import botfather
 
-pytestmark = pytest.mark.native_backend_allowed
-
-
 
 async def _connect_notification_account(
     harness,
@@ -30,15 +27,8 @@ async def _connect_notification_account(
 ):
     # Pool client must have me/entity configured since use_client() now
     # routes through get_client_by_phone which reuses the pool session.
-    harness.queue_cli_client(
+    cli_client = harness.queue_cli_client(
         phone=phone,
-        client=FakeCliTelethonClient(
-            me=SimpleNamespace(id=me_id, username=me_username),
-            entity_resolver=lambda _peer: SimpleNamespace(id=entity_id),
-        ),
-    )
-    native_client = harness.queue_native_client(
-        session_string=session_string,
         client=FakeCliTelethonClient(
             me=SimpleNamespace(id=me_id, username=me_username),
             entity_resolver=lambda _peer: SimpleNamespace(id=entity_id),
@@ -50,7 +40,7 @@ async def _connect_notification_account(
         is_primary=is_primary,
     )
     await harness.initialize_connected_accounts()
-    return native_client
+    return cli_client
 
 
 @pytest.mark.anyio
@@ -104,14 +94,6 @@ async def test_setup_bot_start_send_timeout_is_unconfirmed_not_fatal(db, real_po
     # out. get_me / get_entity (read-only, reversible) keep working normally.
     harness.queue_cli_client(
         phone="+70001111111",
-        client=FakeCliTelethonClient(
-            me=SimpleNamespace(id=555, username="dave"),
-            entity_resolver=lambda _peer: SimpleNamespace(id=987654321),
-            send_message_side_effect=asyncio.TimeoutError(),
-        ),
-    )
-    harness.queue_native_client(
-        session_string="session-1",
         client=FakeCliTelethonClient(
             me=SimpleNamespace(id=555, username="dave"),
             entity_resolver=lambda _peer: SimpleNamespace(id=987654321),
@@ -218,13 +200,6 @@ async def test_setup_bot_bot_id_none_if_entity_fails(db, real_pool_harness_facto
     harness = real_pool_harness_factory()
     harness.queue_cli_client(
         phone="+70001111111",
-        client=FakeCliTelethonClient(
-            me=SimpleNamespace(id=444, username="carol"),
-            entity_resolver=lambda _peer: Exception("peer not found"),
-        ),
-    )
-    harness.queue_native_client(
-        session_string="session-1",
         client=FakeCliTelethonClient(
             me=SimpleNamespace(id=444, username="carol"),
             entity_resolver=lambda _peer: Exception("peer not found"),

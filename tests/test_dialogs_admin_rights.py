@@ -145,7 +145,7 @@ def _pool(transport: Any, db: Any = None) -> MagicMock:
 
 
 def _live_pool(
-    db: Any, held: Any, dispatched: list[Any], tmp_path: Any, native_auth_spy: Any
+    db: Any, held: Any, dispatched: list[Any], tmp_path: Any, telethon_cli_spy: Any
 ) -> ClientPool:
     """A real ClientPool on ``db``: a real Telethon client over a fake sender, so the RPC
     guard binds as in production and every request is the one Telethon builds. The sender
@@ -176,8 +176,9 @@ def _live_pool(
     client._sender.send = send  # type: ignore[method-assign]
     # Never connected in a test: the pool would otherwise try to reconnect it.
     client.is_connected = MagicMock(return_value=True)  # type: ignore[method-assign]
-    # The account's session ``"s"`` is served by this client on the native path.
-    native_auth_spy.bind("s", client)
+    # The account is served by this client at telethon-cli's seam: the pooled session
+    # below and every ephemeral lease of the command (#2285).
+    telethon_cli_spy.bind(PHONE, client)
     asyncio.run(_account(db))
     pool = ClientPool(
         TelegramAuth(0, ""),
@@ -567,13 +568,13 @@ def _edit(dispatched: list[Any]) -> functions.channels.EditAdminRequest:
     return request
 
 
-@pytest.mark.native_backend_allowed
-def test_the_request_telegram_receives_carries_the_named_rights_alone(cli_env, tmp_path, native_auth_spy):
+@pytest.mark.real_cli_client
+def test_the_request_telegram_receives_carries_the_named_rights_alone(cli_env, tmp_path, telethon_cli_spy):
     """A real Telethon client over a fake sender: ``channels.editAdmin`` goes out with
     posting on and nothing else — no flag the route can grant, none it cannot. Telegram
     answers the read-back with ``other`` beside the right, as it did live."""
     dispatched: list[Any] = []
-    pool = _live_pool(cli_env, _admin("other", "post_messages"), dispatched, tmp_path, native_auth_spy)
+    pool = _live_pool(cli_env, _admin("other", "post_messages"), dispatched, tmp_path, telethon_cli_spy)
 
     result = _run(cli_env, pool, CHANNEL, BOT_NAME, *_GRANT)
 
@@ -593,12 +594,12 @@ def test_the_request_telegram_receives_carries_the_named_rights_alone(cli_env, t
     assert "Set by Telegram itself, named by no grant: other" in result.stdout
 
 
-@pytest.mark.native_backend_allowed
-def test_the_plain_toggle_in_the_same_harness_is_every_right(cli_env, tmp_path, native_auth_spy):
+@pytest.mark.real_cli_client
+def test_the_plain_toggle_in_the_same_harness_is_every_right(cli_env, tmp_path, telethon_cli_spy):
     """The same client under ``--is-admin``: the default grant the issue keeps out of a
     bot's way — which is what tells the post-only request above apart from it."""
     dispatched: list[Any] = []
-    pool = _live_pool(cli_env, _admin(*CHANNEL_ADMIN_RIGHTS), dispatched, tmp_path, native_auth_spy)
+    pool = _live_pool(cli_env, _admin(*CHANNEL_ADMIN_RIGHTS), dispatched, tmp_path, telethon_cli_spy)
 
     result = _run(cli_env, pool, CHANNEL, BOT_NAME, "--phone", PHONE, "--yes")
 

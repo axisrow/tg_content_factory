@@ -352,7 +352,7 @@ class PublishService:
         try:
             # Publishing may need to abort a stalled transport.  The regular
             # pool acquisition can return a shared lease, so use an ephemeral
-            # native client when the pool exposes that operation; disconnecting
+            # client when the pool exposes that operation; disconnecting
             # it cannot tear down another caller's shared pooled session.
             isolated_acquire = getattr(type(pool), "get_native_client_by_phone", None)
             if callable(isolated_acquire):

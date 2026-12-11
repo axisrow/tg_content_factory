@@ -579,10 +579,12 @@ class TelegramAuth:
     ) -> bool:
         """Connect a saved-session client and run the strict authorization check (#2238).
 
-        The one connect+authorize funnel both live backends run — the native
-        path inside :meth:`create_client_from_session` and the telethon-cli
-        path behind ``telethon_cli.runtime.create_client`` — so a throttled
-        probe cannot end as "Session is no longer valid" on either. Returns
+        The one connect+authorize funnel a saved-session client runs before its
+        first request — here inside :meth:`create_client_from_session`, and in
+        the factory's telethon-cli backend (``TelethonCliBackend.acquire_client``,
+        which builds its client itself and calls this funnel directly) — so a
+        throttled probe cannot end as "Session is no longer valid" on either.
+        Returns
         ``False`` for invalid or revoked authorization; the caller renders its
         own invalid-session verdict. A FloodWait on the probe propagates as
         ``FloodWaitError`` — a wait with a deadline for the caller to

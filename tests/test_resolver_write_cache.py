@@ -155,11 +155,13 @@ def _seeded_user():
     return User(id=USER_ID, first_name="pen", username=USERNAME, access_hash=1)
 
 
-async def _connect_native(harness, client):
+async def _connect_live(harness, client):
+    # A double holds the pooled session: initialize asks it for the premium flag.
     harness.queue_cli_client(phone=PHONE)
-    harness.queue_native_client(session_string=SESSION, client=client)
     await harness.add_account(PHONE, session_string=SESSION, is_primary=True)
     await harness.initialize_connected_accounts()
+    # The ephemeral lease is the recording client, handed over at telethon-cli's seam.
+    harness.queue_cli_client(phone=PHONE, client=client)
     session, phone = await harness.pool.get_native_client_by_phone(PHONE)
     assert session is not None
     return session, phone
@@ -226,14 +228,14 @@ ACTIONS = {
 
 
 @pytest.mark.anyio
-@pytest.mark.native_backend_allowed
+@pytest.mark.real_cli_client
 @pytest.mark.parametrize("form", ["username", "link"])
 @pytest.mark.parametrize("label", sorted(ACTIONS))
 async def test_write_action_by_username_is_cache_first(real_pool_harness_factory, label, form):
     """Warm cache: the action dispatches only its own RPC (#1831)."""
     harness = real_pool_harness_factory()
     client, dispatched = make_recording_client(seeded=[_seeded_user()])
-    session, phone = await _connect_native(harness, client)
+    session, phone = await _connect_live(harness, client)
 
     actions = TelegramActionService(harness.pool)
     expected_name, call = ACTIONS[label]
@@ -249,12 +251,12 @@ async def test_write_action_by_username_is_cache_first(real_pool_harness_factory
 
 
 @pytest.mark.anyio
-@pytest.mark.native_backend_allowed
+@pytest.mark.real_cli_client
 async def test_unknown_username_costs_one_resolve(real_pool_harness_factory):
     """Cold cache: one network resolve for the unknown username, then the write."""
     harness = real_pool_harness_factory()
     client, dispatched = make_recording_client(resolve_username_to=USER_ID)
-    session, phone = await _connect_native(harness, client)
+    session, phone = await _connect_live(harness, client)
 
     actions = TelegramActionService(harness.pool)
     result = await actions.send_message(phone=phone, recipient=f"@{USERNAME}", text="hi")
@@ -264,7 +266,7 @@ async def test_unknown_username_costs_one_resolve(real_pool_harness_factory):
 
 
 @pytest.mark.anyio
-@pytest.mark.native_backend_allowed
+@pytest.mark.real_cli_client
 async def test_cached_username_is_used_without_rechecking(real_pool_harness_factory):
     """Stale-username semantics (#1831, decided): a write by cached username
     uses the session store without re-resolving, even though the real server
@@ -275,7 +277,7 @@ async def test_cached_username_is_used_without_rechecking(real_pool_harness_fact
     # ResolveUsername would answer with a DIFFERENT user id if it ran — the
     # write must never ask.
     client, dispatched = make_recording_client(seeded=[_seeded_user()], resolve_username_to=999)
-    session, phone = await _connect_native(harness, client)
+    session, phone = await _connect_live(harness, client)
 
     actions = TelegramActionService(harness.pool)
     await actions.send_message(phone=phone, recipient=f"@{USERNAME}", text="hi")
@@ -288,7 +290,7 @@ async def test_cached_username_is_used_without_rechecking(real_pool_harness_fact
 
 
 @pytest.mark.anyio
-@pytest.mark.native_backend_allowed
+@pytest.mark.real_cli_client
 async def test_peer_key_accepts_input_peer():
     """Per-peer send gating keys are stable across InputPeer/full-entity (#1831)."""
     assert peer_key(InputPeerChannel(1111111111, 5)) == "channel:1111111111"

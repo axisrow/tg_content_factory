@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from telethon.errors import FloodWaitError, UsernameInvalidError
 
-from tests.helpers import AsyncIterEmpty
+from tests.helpers import AsyncIterEmpty, FakeCliTelethonClient
 from tg_agent.models import Account, Channel
 from tg_agent.telegram.backends import TelegramTransportSession
 from tg_agent.telegram.client_pool import ClientPool
@@ -33,7 +33,8 @@ def mock_auth():
     auth.api_id = 12345
     auth.api_hash = "hash"
     auth.proxy = None
-    auth.create_client_from_session = AsyncMock()
+    # The saved-session connect+authorize funnel of the telethon-cli backend (#2285).
+    auth.connect_and_authorize_saved_session = AsyncMock(return_value=True)
     return auth
 
 
@@ -87,11 +88,12 @@ async def test_get_available_client_rotation(mock_db, mock_auth):
 
 
 @pytest.mark.anyio
-async def test_get_available_client_flood_waited(mock_db, mock_auth):
+async def test_get_available_client_flood_waited(mock_db, mock_auth, telethon_cli_spy):
     future = datetime.now(timezone.utc) + timedelta(minutes=10)
     acc1 = Account(phone="+7001", is_active=True, session_string="s1", flood_wait_until=future)
     acc2 = Account(phone="+7002", is_active=True, session_string="s2")
     mock_db.get_accounts.return_value = [acc1, acc2]
+    telethon_cli_spy.default_client = FakeCliTelethonClient()
 
     pool = ClientPool(mock_auth, mock_db)
     pool.clients = {"+7001": MagicMock(), "+7002": MagicMock()}
@@ -134,10 +136,11 @@ async def test_get_premium_client_unavailable(mock_db, mock_auth):
 
 
 @pytest.mark.anyio
-async def test_get_premium_client_skips_premium_flood_waited(mock_db, mock_auth):
+async def test_get_premium_client_skips_premium_flood_waited(mock_db, mock_auth, telethon_cli_spy):
     acc1 = Account(phone="+7001", is_active=True, is_premium=True, session_string="s1")
     acc2 = Account(phone="+7002", is_active=True, is_premium=True, session_string="s2")
     mock_db.get_accounts.return_value = [acc1, acc2]
+    telethon_cli_spy.default_client = FakeCliTelethonClient()
 
     pool = ClientPool(mock_auth, mock_db)
     pool.clients = {"+7001": MagicMock(), "+7002": MagicMock()}

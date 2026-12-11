@@ -45,7 +45,7 @@ from tests.helpers import (
 )
 from tg_agent.config import SchedulerConfig, TelegramRuntimeConfig
 from tg_agent.models import Account, Channel, ChannelStats
-from tg_agent.telegram.backends import TelegramTransportSession
+from tg_agent.telegram.backends import TelegramTransportSession, TelethonCliRequiredError
 from tg_agent.telegram.client_pool import (
     ClientPool,
     StatsClientAvailability,
@@ -1798,6 +1798,16 @@ async def test_normalize_runtime_config_invalid_backend():
     rc = TelegramRuntimeConfig(backend_mode="invalid_mode", cli_transport="in_process")
     config = ClientPool._normalize_runtime_config(rc)
     assert config.backend_mode == "auto"
+
+
+@pytest.mark.anyio
+async def test_normalize_runtime_config_refuses_native():
+    """#2285: ``backend_mode: native`` is an operator's explicit choice of a backend that
+    is gone — refused with the way out, never quietly served by telethon-cli."""
+    rc = TelegramRuntimeConfig(backend_mode="native", cli_transport="hybrid")
+
+    with pytest.raises(TelethonCliRequiredError, match="no longer supported"):
+        ClientPool._normalize_runtime_config(rc)
 
 
 @pytest.mark.anyio

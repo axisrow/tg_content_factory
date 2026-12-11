@@ -35,11 +35,13 @@ def use_test_clock(offset_file: Path) -> None:
 def run_gateway(shared: Path) -> None:
     from telethon import TelegramClient, errors, functions, types
     from telethon.extensions import BinaryReader
+    from telethon_cli import runtime as telethon_cli_runtime
 
     from tests.gateway_process_stub import DATE, SELF, FakeTelegram, _tl_bytes
     from tests.helpers import sender_responder_to_send
     from tg_agent.gateway.runtime import serve, setup_gateway_logging
     from tg_shared.auth import TelegramAuth
+    from tg_shared.session_materializer import SessionMaterializer
 
     fake = FakeTelegram(shared)
     recipient = types.User(id=42, access_hash=42, first_name="Offline")
@@ -70,20 +72,29 @@ def run_gateway(shared: Path) -> None:
         with BinaryReader(_tl_bytes(answer)) as reader:
             return request.read_result(reader)
 
-    async def create_client(_auth, session_string, *, before_connect=None, base_logger=None):
-        assert session_string == "offline-synthetic-session"
+    def create_client(namespace):
+        """telethon-cli's seam: the gateway's pool builds every client through it (#2285)."""
         record("connect")
-        client = TelegramClient(fake.session, 1, "offline", flood_sleep_threshold=0, base_logger=base_logger)
+        client = TelegramClient(fake.session, 1, "offline", flood_sleep_threshold=0)
         client._sender.send = sender_responder_to_send(respond)
         client.is_connected = lambda: True
-        if before_connect is not None:
-            before_connect(client)
-        # Exercise the guarded authorization read normally made during connection.
-        await client(functions.users.GetUsersRequest([types.InputUserSelf()]))
         return client
 
+    def materialize(self, phone, session_string):
+        assert session_string == "offline-synthetic-session"
+        return str(shared / "materialized")  # never opened: create_client is the stub above
+
+    async def authorize(self, client, *, phone=""):
+        # Exercise the guarded authorization read normally made during connection.
+        await client(functions.users.GetUsersRequest([types.InputUserSelf()]))
+        return True
+
     setup_gateway_logging(shared)
-    with patch.object(TelegramAuth, "create_client_from_session", create_client):
+    with (
+        patch.object(telethon_cli_runtime, "create_client", create_client),
+        patch.object(SessionMaterializer, "materialize", materialize),
+        patch.object(TelegramAuth, "connect_and_authorize_saved_session", authorize),
+    ):
         asyncio.run(serve(shared))
 
 

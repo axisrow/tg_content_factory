@@ -33,19 +33,23 @@ storage, no `AppContainer`.
   dialog-request gate and flood-context translation it carries. It operates on
   a client the *caller* provides; it knows nothing about pools.
 - **Stays in the factory (acquisition):** `TelegramBackend` ABC,
-  `NativeTelethonBackend`, `TelethonCliBackend`, `BackendClientLease`,
-  `BackendRouter` (≈983–1183). Choosing and leasing a client per account is
-  pool-specific; the messenger passes its single client directly.
+  `TelethonCliBackend`, `BackendClientLease`, `BackendRouter`. Choosing and
+  leasing a client per account is pool-specific; the messenger passes its single
+  client directly. The factory's `NativeTelethonBackend` was removed
+  (tg_content_factory #2285): every client it owns is built through telethon-cli.
 
 ## Saved-session client preparation (0.2.1)
 
 `TelegramAuth.create_client_from_session(..., before_connect=prepare)` accepts
-an optional synchronous callback. It receives the new native client before
-connection and authorization RPCs, allowing consumers to attach dispatch
-guards. Existing calls without the callback retain their signature and flow.
-Preparation, connection or authorization failures disconnect the partial
-client before propagating the original error. Pool-owned guard disposal
-remains the pool's responsibility.
+an optional synchronous callback. It receives the new client before connection
+and authorization RPCs, allowing consumers to attach dispatch guards. Existing
+calls without the callback retain their signature and flow. Preparation,
+connection or authorization failures disconnect the partial client before
+propagating the original error. Pool-owned guard disposal remains the pool's
+responsibility. Since tg_content_factory #2285 the factory builds its clients
+through telethon-cli (`TelethonCliBackend`) and calls
+`connect_and_authorize_saved_session` directly; this factory stays the
+package's own way to open a saved session.
 
 ## Storage contract
 

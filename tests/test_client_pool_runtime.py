@@ -9,7 +9,7 @@ from telethon_floodgate import HandledFloodWaitError
 
 from tests.helpers import FakeCliTelethonClient
 from tg_agent.services.notification_target_service import NotificationTargetService
-from tg_agent.telegram.backends import TelegramTransportSession
+from tg_agent.telegram.backends import TelegramTransportSession, TelethonCliRequiredError
 
 
 @pytest.mark.anyio
@@ -123,32 +123,35 @@ async def test_premium_client_does_not_disable_generic_flood_reporting_on_persis
     await harness.pool.release_client("+70000000001")
 
 
+# --- every client through telethon-cli (#2285), an ephemeral one included -------------
+#
+# ``get_native_client_by_phone`` / ``force_native`` keep the names they had; the client
+# they lease is the second one telethon-cli built for the account, never a native one.
+# The suite's native client factory is a named failure (tests/conftest.py), so a test
+# that silently reached another backend would fail here by name.
+
+EPHEMERAL_PHONE = "+70000000001"
+
+
 @pytest.mark.anyio
-@pytest.mark.native_backend_allowed
-async def test_native_client_by_phone_returns_flood_aware_session(
-    real_pool_harness_factory,
-):
+async def test_ephemeral_client_by_phone_returns_flood_aware_session(real_pool_harness_factory):
     err = FloodWaitError(request=None, capture=0)
     err.seconds = 11
     harness = real_pool_harness_factory()
-    harness.queue_cli_client(phone="+70000000001", client=FakeCliTelethonClient())
-    harness.queue_native_client(
-        session_string="session-native",
-        client=FakeCliTelethonClient(entity_resolver=lambda _arg: err),
-    )
-    await harness.add_account(
-        "+70000000001",
-        session_string="session-native",
-        is_primary=True,
-    )
+    harness.queue_cli_client(phone=EPHEMERAL_PHONE, client=FakeCliTelethonClient())
+    await harness.add_account(EPHEMERAL_PHONE, session_string="session-ephemeral", is_primary=True)
     await harness.initialize_connected_accounts()
+    ephemeral = harness.queue_cli_client(
+        client=FakeCliTelethonClient(entity_resolver=lambda _arg: err)
+    )
 
-    result = await harness.pool.get_native_client_by_phone("+70000000001")
+    result = await harness.pool.get_native_client_by_phone(EPHEMERAL_PHONE)
     assert result is not None
     session, phone = result
 
-    assert phone == "+70000000001"
+    assert phone == EPHEMERAL_PHONE
     assert isinstance(session, TelegramTransportSession)
+    assert session.raw_client is ephemeral
     with pytest.raises(HandledFloodWaitError):
         await session.get_entity("@flooded")
 
@@ -156,119 +159,97 @@ async def test_native_client_by_phone_returns_flood_aware_session(
     accounts = await harness.db.get_accounts()
     assert accounts[0].flood_wait_until is None
     floods = await harness.db.repos.accounts.list_active_family_floods(
-        phone="+70000000001"
+        phone=EPHEMERAL_PHONE
     )
-    assert "+70000000001" in floods and "resolve" in floods["+70000000001"]
+    assert EPHEMERAL_PHONE in floods and "resolve" in floods[EPHEMERAL_PHONE]
 
 
 @pytest.mark.anyio
-@pytest.mark.native_backend_allowed
-async def test_release_client_with_session_releases_exact_native_lease(
+async def test_release_client_with_session_releases_exact_ephemeral_lease(
     real_pool_harness_factory,
 ):
     harness = real_pool_harness_factory()
-    phone = "+70000000001"
-    harness.queue_cli_client(phone=phone, client=FakeCliTelethonClient())
-    first_raw = harness.queue_native_client(client=FakeCliTelethonClient())
-    second_raw = harness.queue_native_client(client=FakeCliTelethonClient())
-    await harness.add_account(phone, session_string="session-exact-release", is_primary=True)
+    harness.queue_cli_client(phone=EPHEMERAL_PHONE, client=FakeCliTelethonClient())
+    await harness.add_account(EPHEMERAL_PHONE, session_string="session-exact-release", is_primary=True)
     await harness.initialize_connected_accounts()
+    first_raw = harness.queue_cli_client(client=FakeCliTelethonClient())
+    second_raw = harness.queue_cli_client(client=FakeCliTelethonClient())
 
-    first = await harness.pool.get_native_client_by_phone(phone)
-    second = await harness.pool.get_native_client_by_phone(phone)
+    first = await harness.pool.get_native_client_by_phone(EPHEMERAL_PHONE)
+    second = await harness.pool.get_native_client_by_phone(EPHEMERAL_PHONE)
     assert first is not None and second is not None
 
-    await harness.pool.release_client(phone, session=first[0])
+    await harness.pool.release_client(EPHEMERAL_PHONE, session=first[0])
 
     assert first_raw.disconnect.await_count == 1
     assert second_raw.disconnect.await_count == 0
-    assert [lease.session.raw_client for lease in harness.pool._active_leases[phone]] == [second[0].raw_client]
+    assert [lease.session.raw_client for lease in harness.pool._active_leases[EPHEMERAL_PHONE]] == [
+        second[0].raw_client
+    ]
 
-    await harness.pool.release_client(phone, session=second[0])
+    await harness.pool.release_client(EPHEMERAL_PHONE, session=second[0])
 
 
 @pytest.mark.anyio
-@pytest.mark.native_backend_allowed
-async def test_auto_mode_falls_back_to_native_when_cli_acquire_fails(
-    real_pool_harness_factory,
-):
-    harness = real_pool_harness_factory()
+async def test_a_failed_cli_acquire_connects_nothing_in_its_place(real_pool_harness_factory):
+    """#2285: the CLI's failure is the account's failure — no other backend is tried.
+    The reason stays on record for the CLI, which raises it instead of "no accounts"."""
 
     def _raise_cli(_namespace):
         raise CLIError("telethon-cli unavailable")
 
+    harness = real_pool_harness_factory()
     harness.telethon_cli_spy.factory = _raise_cli
-    native_client = harness.queue_native_client(
-        session_string="session-auto",
-        client=FakeCliTelethonClient(),
-    )
-
-    await harness.add_account(
-        "+70000000001",
-        session_string="session-auto",
-        is_primary=True,
-    )
+    await harness.add_account(EPHEMERAL_PHONE, session_string="session-cli", is_primary=True)
     await harness.initialize_connected_accounts()
 
-    assert "+70000000001" in harness.pool.clients
-    assert harness.native_auth_spy.created == [("session-auto", native_client)]
+    assert harness.pool.clients == {}
+    refusal = harness.pool._connect_deferrals[EPHEMERAL_PHONE]
+    assert isinstance(refusal, TelethonCliRequiredError)
+    assert "telethon-cli unavailable" in str(refusal)
+    assert "Nothing was sent to Telegram" in str(refusal)
 
 
 @pytest.mark.anyio
-@pytest.mark.native_backend_allowed
-async def test_auto_mode_falls_back_to_native_for_subprocess_transport(
-    real_pool_harness_factory,
-):
+async def test_subprocess_transport_connects_nothing(real_pool_harness_factory):
+    """The CLI cannot carry a live client over its subprocess transport: refused with the
+    way out, before a session is materialized or a client asked for."""
     harness = real_pool_harness_factory(cli_transport="subprocess")
-    native_client = harness.queue_native_client(
-        session_string="session-subprocess",
-        client=FakeCliTelethonClient(),
-    )
-
-    await harness.add_account(
-        "+70000000001",
-        session_string="session-subprocess",
-        is_primary=True,
-    )
+    harness.queue_cli_client(phone=EPHEMERAL_PHONE, client=FakeCliTelethonClient())
+    await harness.add_account(EPHEMERAL_PHONE, session_string="session-subprocess", is_primary=True)
     await harness.initialize_connected_accounts()
 
-    assert "+70000000001" in harness.pool.clients
-    assert harness.native_auth_spy.created == [("session-subprocess", native_client)]
+    assert harness.pool.clients == {}
+    assert harness.telethon_cli_spy.created == []
+    assert "TG_CLI_TRANSPORT" in str(harness.pool._connect_deferrals[EPHEMERAL_PHONE])
 
 
 @pytest.mark.anyio
-@pytest.mark.native_backend_allowed
-async def test_get_native_client_by_phone_uses_native_backend_and_disconnects(
+async def test_ephemeral_client_by_phone_is_built_by_the_cli_and_disconnects(
     real_pool_harness_factory,
 ):
     harness = real_pool_harness_factory()
-    harness.queue_cli_client(phone="+70000000001", client=FakeCliTelethonClient())
-    native_client = harness.queue_native_client(
-        session_string="session-native",
-        client=FakeCliTelethonClient(),
-    )
-
-    await harness.add_account(
-        "+70000000001",
-        session_string="session-native",
-        is_primary=True,
-    )
+    pooled = harness.queue_cli_client(phone=EPHEMERAL_PHONE, client=FakeCliTelethonClient())
+    await harness.add_account(EPHEMERAL_PHONE, session_string="session-ephemeral", is_primary=True)
     await harness.initialize_connected_accounts()
+    ephemeral = harness.queue_cli_client(client=FakeCliTelethonClient())
 
-    acquired = await harness.pool.get_native_client_by_phone("+70000000001")
+    acquired = await harness.pool.get_native_client_by_phone(EPHEMERAL_PHONE)
 
     assert acquired is not None
     session, phone = acquired
     assert isinstance(session, TelegramTransportSession)
-    assert session.raw_client is native_client
-    assert phone == "+70000000001"
+    assert session.raw_client is ephemeral
+    assert phone == EPHEMERAL_PHONE
 
-    await harness.pool.release_client("+70000000001")
-    native_client.disconnect.assert_awaited_once()
+    await harness.pool.release_client(EPHEMERAL_PHONE)
+    ephemeral.disconnect.assert_awaited_once()
+    # The pooled client stays: an ephemeral lease never replaces it.
+    assert harness.pool._direct_session(EPHEMERAL_PHONE).raw_client is pooled
+    pooled.disconnect.assert_not_awaited()
 
 
 @pytest.mark.anyio
-@pytest.mark.native_backend_allowed
 async def test_notification_target_uses_real_pool_client_getter(
     real_pool_harness_factory,
 ):
@@ -321,7 +302,7 @@ async def test_acquire_reconnects_disconnected_client(
 async def test_acquire_falls_back_to_backend_when_reconnect_fails(
     real_pool_harness_factory,
 ):
-    """When auto-reconnect fails, pool falls back to backend router for a fresh client."""
+    """When auto-reconnect fails, the pool takes a fresh client from telethon-cli."""
     harness = real_pool_harness_factory()
     cli_client = harness.queue_cli_client(
         phone="+70000000001",
@@ -334,7 +315,7 @@ async def test_acquire_falls_back_to_backend_when_reconnect_fails(
     cli_client.is_connected = MagicMock(return_value=False)
     cli_client.connect = AsyncMock(side_effect=ConnectionError("reconnect failed"))
 
-    # Queue a fresh client for the backend fallback
+    # Queue a fresh client for the retry
     fresh_client = harness.queue_cli_client(
         phone="+70000000001",
         client=FakeCliTelethonClient(),
@@ -347,6 +328,32 @@ async def test_acquire_falls_back_to_backend_when_reconnect_fails(
     assert phone == "+70000000001"
     # The dead client was evicted from self.clients
     assert harness.pool.clients["+70000000001"].raw_client is fresh_client
+
+
+@pytest.mark.anyio
+async def test_a_retry_the_cli_refuses_builds_nothing_in_its_place(real_pool_harness_factory):
+    """The retry path (#2285): a pooled client that cannot be reconnected is replaced by
+    a fresh one from telethon-cli. When the CLI refuses that one, nothing stands in for
+    it — the pooled client stays the only one the CLI was ever asked for."""
+    harness = real_pool_harness_factory()
+    cli_client = harness.queue_cli_client(phone="+70000000001", client=FakeCliTelethonClient())
+    await harness.add_account("+70000000001", session_string="s1", is_primary=True)
+    await harness.initialize_connected_accounts()
+    cli_client.is_connected = MagicMock(return_value=False)
+    cli_client.connect = AsyncMock(side_effect=ConnectionError("reconnect failed"))
+
+    def _refuse(_namespace):
+        raise CLIError("telethon-cli unavailable")
+
+    # The spy keys a bound client by the bare phone.
+    harness.telethon_cli_spy.by_phone.pop("70000000001")
+    harness.telethon_cli_spy.factory = _refuse
+
+    acquired = await harness.pool.get_client_by_phone("+70000000001")
+
+    assert acquired is None
+    assert "+70000000001" not in harness.pool.clients
+    assert [client for _namespace, client in harness.telethon_cli_spy.created] == [cli_client]
 
 
 @pytest.mark.anyio

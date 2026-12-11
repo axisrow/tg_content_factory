@@ -8,11 +8,11 @@ from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from typing import Any, NamedTuple, cast
 
 from telethon import TelegramClient
-from telethon.errors import AuthKeyDuplicatedError, FloodWaitError
+from telethon.errors import FloodWaitError
 from telethon.tl.functions.channels import (
     GetAdminLogRequest,
     GetParticipantsRequest,
@@ -33,9 +33,6 @@ from telethon.tl.functions.messages import (
 )
 from telethon.tl.functions.photos import GetUserPhotosRequest
 from telethon.tl.types import UpdateNewChannelMessage, UpdateNewMessage, UpdateShort
-from telethon_cli import registry as telethon_cli_registry
-from telethon_cli import runtime as telethon_cli_runtime
-from telethon_cli.errors import CLIError
 from telethon_floodgate import (
     FloodCircuitBreaker,
     HandledFloodWaitError,
@@ -62,8 +59,21 @@ from tg_agent.telegram.rpc_guard import (
 )
 from tg_agent.telegram.schema_drift import translate_schema_drift
 from tg_agent.telegram.session_lock import acquire_session_lock
+from tg_agent.utils.errors import error_text
 from tg_shared.auth import TelegramAuth
 from tg_shared.session_materializer import SessionMaterializer
+
+# telethon-cli is the required way to Telegram (#2285) and a declared dependency. A missing
+# or broken install must not be an import crash of this module: the names stay, read as
+# None, and ``require_telethon_cli`` refuses the operation with a reason — before anything
+# is built or sent. ``_TELETHON_CLI_IMPORT_ERROR`` carries that reason; empty once imported.
+_TELETHON_CLI_IMPORT_ERROR = ""
+try:
+    from telethon_cli import registry as telethon_cli_registry
+    from telethon_cli import runtime as telethon_cli_runtime
+except ImportError as exc:
+    telethon_cli_registry = telethon_cli_runtime = None
+    _TELETHON_CLI_IMPORT_ERROR = error_text(exc)
 
 logger = logging.getLogger(__name__)
 
@@ -497,6 +507,38 @@ class BackendAcquireError(RuntimeError):
     """Raised when a backend cannot provide a usable authorized client."""
 
 
+class TelethonCliRequiredError(RuntimeError):
+    """telethon-cli is the one way to Telegram (#2285), and this operation cannot have it.
+
+    Raised before anything is built or sent: the CLI is missing or cannot build the
+    client, a configuration asks for another backend, or the client it built would send
+    its first request unprotected. The text says what to do.
+    """
+
+
+def require_telethon_cli() -> ModuleType:
+    """Refuse an operation that would reach Telegram without a usable telethon-cli (#2285).
+
+    A static check — it reads what this process imported — called where an operation
+    begins: a pool that owns its connections is built, a client is acquired, an admin
+    grant asks the CLI's registry. The refusal always comes before any request. Returns
+    telethon-cli's runtime module, the one ``create_client`` is called on.
+    """
+    if telethon_cli_runtime is None:
+        raise TelethonCliRequiredError(
+            "telethon-cli is required for every Telegram operation and could not be imported: "
+            f"{_TELETHON_CLI_IMPORT_ERROR}. Nothing was sent to Telegram. "
+            "Install it with: pip install telethon-cli"
+        )
+    if not callable(getattr(telethon_cli_runtime, "create_client", None)):
+        raise TelethonCliRequiredError(
+            "telethon-cli is required for every Telegram operation, and the installed one offers no "
+            "runtime.create_client. Nothing was sent to Telegram. Upgrade it with: "
+            "pip install -U telethon-cli"
+        )
+    return telethon_cli_runtime
+
+
 class UnsupportedBackendOperationError(RuntimeError):
     """Raised when a backend cannot support the requested transport/mode."""
 
@@ -528,9 +570,10 @@ def require_explicit_admin_grant_support() -> None:
     operations (#2282): ``chats edit-admin`` taking every right of ``CHANNEL_ADMIN_RIGHTS``,
     and ``chats get-permissions`` to read them back. A package without one cannot carry the
     grant — nothing is sent, and no wider grant stands in for it."""
+    require_telethon_cli()
     offered = {
         command.name: command
-        for command in telethon_cli_registry.discover_public_commands()
+        for command in cast(ModuleType, telethon_cli_registry).discover_public_commands()
         if command.group == "chats"
     }
     lacking = [f"chats {name.replace('_', '-')}" for name in ("edit_admin", "get_permissions") if name not in offered]
@@ -1924,7 +1967,9 @@ class TelegramBackend(ABC):
     name: str
 
     @abstractmethod
-    async def acquire_client(self, account: Account) -> BackendClientLease:
+    async def acquire_client(self, account: Account, *, ephemeral: bool = False) -> BackendClientLease:
+        """``ephemeral``: a short-lived client for a stateful flow — a second connection
+        that never replaces the pooled one (#817)."""
         raise NotImplementedError
 
     async def release(self, lease: BackendClientLease) -> None:
@@ -1932,71 +1977,13 @@ class TelegramBackend(ABC):
             await lease.session.close()
 
 
-class NativeTelethonBackend(TelegramBackend):
-    name = "native"
-
-    def __init__(
-        self,
-        auth: TelegramAuth,
-        client_logger_provider: Callable[[str], logging.Logger] | None = None,
-        client_preparer: Callable[[Any, Account], None] | None = None,
-    ):
-        self._auth = auth
-        self.client_preparer = client_preparer
-        # Per-phone Telethon base loggers for the MTProto watchdog (#556).
-        self.client_logger_provider = client_logger_provider
-
-    async def acquire_client(
-        self, account: Account, *, ephemeral: bool = False
-    ) -> BackendClientLease:
-        # Ephemeral (force_native) sessions are short-lived and never replace
-        # the pooled client — giving them the per-phone watchdog logger would
-        # misattribute their security warnings to the phone and reconnect the
-        # healthy pooled client instead (#817 review P2).
-        base_logger = (
-            self.client_logger_provider(account.phone)
-            if self.client_logger_provider is not None and not ephemeral
-            else None
-        )
-        prepare = self.client_preparer
-        prepared = []
-        extra: dict[str, Any] = {}
-        if prepare is not None:
-            def before_connect(client):
-                prepared.append(client)
-                prepare(client, account)
-
-            extra["before_connect"] = before_connect
-        try:
-            client = await self._auth.create_client_from_session(
-                account.session_string, base_logger=base_logger, **extra
-            )
-        except FloodWaitError as exc:
-            # The saved-session probe's FloodWait propagates from tg_shared's
-            # strict authorization check (#2238) — a wait with a deadline, not
-            # a broken session. Translate it into the shared refusal root so
-            # the pool's #2138 connect-deferral machinery — and with it the
-            # CLI `Refused:` line — reports the retry deadline instead of the
-            # swallowed "Session is no longer valid".
-            raise TelegramRateLimitedError(account.phone, "auth", float(exc.seconds)) from exc
-        except BaseException:
-            for candidate in prepared:
-                await _disconnect_client_safely(candidate, phone=account.phone)
-            raise
-        if prepare is not None:
-            prepare(client, account)  # idempotent; also supports transport doubles
-        # Surface every FloodWaitError so run_with_flood_wait can call
-        # pool.report_flood and rotate accounts (#495). Telethon's default
-        # silently sleeps on waits ≤ threshold and hides the flood from us.
-        client.flood_sleep_threshold = 0
-        return BackendClientLease(
-            phone=account.phone,
-            session=TelegramTransportSession(client),
-            backend_name=self.name,
-        )
-
-
 class TelethonCliBackend(TelegramBackend):
+    """Builds every client this process owns through telethon-cli (#1681, #2285).
+
+    There is no other backend: whatever this one cannot do stops the operation with a
+    :class:`TelethonCliRequiredError` before a request leaves.
+    """
+
     name = "telethon_cli"
 
     def __init__(
@@ -2014,10 +2001,45 @@ class TelethonCliBackend(TelegramBackend):
         # Per-phone Telethon base loggers for the MTProto watchdog (#556).
         self.client_logger_provider = client_logger_provider
 
-    async def acquire_client(self, account: Account) -> BackendClientLease:
+    def _protect(self, account: Account, client: Any) -> None:
+        """Put ``client`` under flood protection before its first request, or refuse it (#2285).
+
+        The one seam this project keeps for telethon-cli #8 (standalone Floodgate
+        protection in the CLI); everything else of #2285 holds without it. The contract
+        the seam holds, for when #8 lands:
+
+        * in — the client ``telethon_cli.runtime.create_client`` just built, not yet
+          connected;
+        * protection raised — the pool's dispatch guard is on the client
+          (``has_rpc_guard``): the sign today, the guard the pool has always bound
+          before connect. The CLI's own protection is initialized here and its refusal
+          raised here, once telethon-cli offers it;
+        * a live Telethon client that comes out unprotected never connects. Transport
+          doubles keep the adapter-level gating (``bind_rpc_guard``'s own rule).
+        """
+        try:
+            if self.client_preparer is not None:
+                self.client_preparer(client, account)
+        except Exception as exc:
+            raise TelethonCliRequiredError(
+                "telethon-cli built the Telegram client, but its flood protection could not be "
+                f"initialized: {error_text(exc)}. Nothing was sent to Telegram."
+            ) from exc
+        if isinstance(client, TelegramClient) and not has_rpc_guard(client):
+            raise TelethonCliRequiredError(
+                "telethon-cli built the Telegram client, but its flood protection did not attach: "
+                "nothing was sent to Telegram. The client is refused rather than sent unprotected; "
+                "check that tg-agent, tg-shared and telethon-cli are the versions this release pins."
+            )
+
+    async def acquire_client(self, account: Account, *, ephemeral: bool = False) -> BackendClientLease:
+        # #2285: everything that can refuse the operation comes first, before a client exists.
+        runtime = require_telethon_cli()
         if self._transport == "subprocess":
-            raise UnsupportedBackendOperationError(
-                "subprocess transport cannot expose a live TelegramClient"
+            raise TelethonCliRequiredError(
+                "cli_transport 'subprocess' cannot carry a live Telegram client, and telethon-cli is "
+                "required for every Telegram operation. Nothing was sent to Telegram. Set "
+                "TG_CLI_TRANSPORT to in_process or hybrid."
             )
 
         session_path = self._materializer.materialize(account.phone, account.session_string)
@@ -2031,22 +2053,33 @@ class TelethonCliBackend(TelegramBackend):
         )
         client: TelegramClient | None = None
         try:
-            client = telethon_cli_runtime.create_client(namespace)
-            # The pool's reconnect policy (the native path's connection_retries=None,
-            # retry_delay=2) does not reach this client: create_client() forwards no
-            # TelegramClient kwargs but the proxy its own config carries, and
-            # MTProtoSender captures both in its own __init__ — a write to the client
-            # after the constructor changes nothing. Telethon's default stays (5
-            # attempts 1 s apart) until telethon-cli exposes the kwargs (#1681).
+            try:
+                client = cast(TelegramClient, runtime.create_client(namespace))
+            except Exception as exc:
+                # The CLI would not build the client — its configuration, a session file it
+                # cannot open. Its own reason is the actionable one (telethon-cli words it).
+                raise TelethonCliRequiredError(
+                    "telethon-cli could not build the Telegram client: "
+                    f"{error_text(exc)}. Nothing was sent to Telegram."
+                ) from exc
+            # create_client() forwards no TelegramClient kwargs but the proxy its own
+            # config carries, and MTProtoSender captures both in its __init__ — a write to
+            # the client after the constructor changes nothing. So no pool client gets
+            # connection_retries=None, retry_delay=2 (what the native backend removed in
+            # #2285 used to pass): Telethon's default stays (5 attempts 1 s apart) until
+            # telethon-cli exposes the kwargs (#1681).
             client.flood_sleep_threshold = 0
-            if self.client_preparer is not None:
-                self.client_preparer(client, account)
+            self._protect(account, client)
             # Network-level MTProto proxy (TG_PROXY → Telethon proxy= dict);
             # safe before connect(). Unrelated to _PageGateClient,
             # whose "proxy" is a request wrapper, not a network route.
             if self._auth.proxy is not None:
                 client.set_proxy(self._auth.proxy)
-            if self.client_logger_provider is not None:
+            # An ephemeral client (a stateful flow's second connection) is short-lived and
+            # never replaces the pooled one: the per-phone watchdog logger would
+            # misattribute its security warnings to the phone and reconnect the healthy
+            # pooled client (#817).
+            if not ephemeral and self.client_logger_provider is not None:
                 # create_client() does not expose Telethon's base_logger=, and
                 # MTProtoSender captures its logger in __init__ — rebind both
                 # BEFORE connect() so the watchdog sees this client (#556). This
@@ -2071,15 +2104,10 @@ class TelethonCliBackend(TelegramBackend):
                 session=TelegramTransportSession(client),
                 backend_name=self.name,
             )
-        except CLIError as exc:
-            if client is not None:
-                await _disconnect_client_safely(client, phone=account.phone)
-            raise BackendAcquireError(str(exc)) from exc
         except FloodWaitError as exc:
             # The saved-session probe's FloodWait propagates from the strict
             # funnel (#2238) — a wait with a deadline, not a broken session.
-            # Same translation as the native backend so the pool defers with
-            # the retry deadline instead of a dead-session verdict.
+            # The pool defers with the retry deadline instead of a dead-session verdict.
             if client is not None:
                 await _disconnect_client_safely(client, phone=account.phone)
             raise TelegramRateLimitedError(account.phone, "auth", float(exc.seconds)) from exc
@@ -2132,18 +2160,25 @@ class RelayBackend(TelegramBackend):
 
 
 class BackendRouter:
+    """Hands every client this process owns to one backend: telethon-cli (#2285).
+
+    A session-owner relay, when present, takes every request instead — the owner's
+    connection is the one that reaches Telegram, and in its own process it is built
+    through the CLI backend by this same router.
+    """
+
     def __init__(
         self,
         *,
-        mode: str,
         primary: TelegramBackend,
-        native: NativeTelethonBackend,
         relay: RelayBackend | None = None,
     ):
-        self._mode = mode
         self._primary = primary
-        self._native = native
         self._relay = relay
+        if relay is None:
+            # Refused here, once, before any account is touched (#2285): the reason
+            # reaches the operator as this error, not as one failure line per account.
+            require_telethon_cli()
 
     async def acquire_client(
         self,
@@ -2151,9 +2186,11 @@ class BackendRouter:
         *,
         force_native: bool = False,
     ) -> BackendClientLease:
+        """``force_native`` — the name predates #2285 — asks for an ephemeral client: a
+        short-lived second connection that never replaces the pooled session."""
         if self._relay is not None:
             # A relayed pool never touches the auth key: no lock, no session
-            # file, no native client — the owner holds the only connection.
+            # file, no client of its own — the owner holds the only connection.
             return await self._relay.acquire_client(account, ephemeral=force_native)
         # Cross-process guard (#1548): two processes must never open MTProto
         # connections with the same auth key (AuthKeyDuplicatedError risk).
@@ -2161,29 +2198,10 @@ class BackendRouter:
         # SessionLockError naming the holder PID. No-op for a fresh/empty
         # session string (interactive auth flows), re-entrant in-process.
         await acquire_session_lock(account.session_string, phone=account.phone)
-        if force_native or self._mode == "native":
-            return await self._native.acquire_client(account, ephemeral=force_native)
-
-        if self._mode == "auto":
-            try:
-                return await self._primary.acquire_client(account)
-            except AuthKeyDuplicatedError:
-                # The auth key is duplicated at Telegram's side: the native
-                # fallback materialises the SAME session string and would only
-                # repeat the (bounded) retry storm against an angry session.
-                raise
-            except Exception as exc:
-                logger.warning(
-                    "Primary backend failed for %s, falling back to native: %s",
-                    account.phone,
-                    exc,
-                )
-                return await self._native.acquire_client(account)
-
-        if self._mode == "telethon_cli":
-            return await self._primary.acquire_client(account)
-
-        raise ValueError(f"Unknown backend mode: {self._mode!r}")
+        # No fallback (#2285): a failure of the CLI is the operation's failure. An
+        # AuthKeyDuplicatedError in particular is never retried on a second client
+        # of the same auth key.
+        return await self._primary.acquire_client(account, ephemeral=force_native)
 
     async def release(self, lease: BackendClientLease) -> None:
         if lease.backend_name == "direct":
@@ -2191,5 +2209,4 @@ class BackendRouter:
         if self._relay is not None and lease.backend_name == self._relay.name:
             await self._relay.release(lease)
             return
-        backend = self._native if lease.backend_name == self._native.name else self._primary
-        await backend.release(lease)
+        await self._primary.release(lease)

@@ -160,7 +160,11 @@ class TelegramRuntimeConfig(BaseModel):
     """Выбор Telegram-рантайма: режим бэкенда (`backend_mode`), транспорт CLI
     (`cli_transport`) и каталог кэша сессий (`session_cache_dir`). Все три можно
     переопределить переменными `TG_*` при загрузке; `proxy` (dict от
-    `parse_proxy_url`) задаётся только переменной `TG_PROXY`."""
+    `parse_proxy_url`) задаётся только переменной `TG_PROXY`.
+
+    `backend_mode`: `auto` и `telethon_cli` — один и тот же бэкенд telethon-cli,
+    другого нет (#2285); `native` больше не поддерживается и отвергается при
+    сборке пула."""
 
     backend_mode: str = "auto"
     cli_transport: str = "hybrid"

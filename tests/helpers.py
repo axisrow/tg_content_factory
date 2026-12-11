@@ -734,13 +734,12 @@ def make_mock_pool(**kwargs) -> MagicMock:
 
 @dataclass
 class RealPoolHarness:
-    """Real ClientPool harness with deterministic fake backends."""
+    """Real ClientPool harness: every client through telethon-cli's ``create_client``."""
 
     db: object
     auth: TelegramAuth
     pool: ClientPool
     telethon_cli_spy: object
-    native_auth_spy: object
 
     @classmethod
     def build(
@@ -748,7 +747,6 @@ class RealPoolHarness:
         *,
         db: object,
         telethon_cli_spy: object,
-        native_auth_spy: object,
         backend_mode: str = "auto",
         cli_transport: str = "hybrid",
         session_cache_dir: str | Path = "data/test_telegram_sessions",
@@ -769,7 +767,6 @@ class RealPoolHarness:
             auth=auth,
             pool=pool,
             telethon_cli_spy=telethon_cli_spy,
-            native_auth_spy=native_auth_spy,
         )
 
     def queue_cli_client(
@@ -779,25 +776,18 @@ class RealPoolHarness:
         phone: str | None = None,
         **kwargs: Any,
     ) -> FakeCliTelethonClient:
+        """Queue ``client`` for the next ``create_client``; bound to ``phone`` when given.
+
+        A bound client answers every acquire for that phone — a later ephemeral one
+        included. Two clients for one phone (the pooled one and an ephemeral lease)
+        go through the queue: two calls without ``phone``, in the order the pool
+        asks for them.
+        """
         client = client or FakeCliTelethonClient(**kwargs)
         if phone is None:
             self.telethon_cli_spy.enqueue(client)
         else:
             self.telethon_cli_spy.bind(phone, client)
-        return client
-
-    def queue_native_client(
-        self,
-        client: FakeCliTelethonClient | None = None,
-        *,
-        session_string: str | None = None,
-        **kwargs: Any,
-    ) -> FakeCliTelethonClient:
-        client = client or FakeCliTelethonClient(**kwargs)
-        if session_string is None:
-            self.native_auth_spy.enqueue(client)
-        else:
-            self.native_auth_spy.bind(session_string, client)
         return client
 
     async def add_account(

@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import typer
 
+from tests.helpers import FakeCliTelethonClient
 from tg_agent.database import Database
 from tg_agent.models import (
     Account,
@@ -194,7 +195,10 @@ def test_pipeline_publish_not_found(tmp_path, cli_init_patch, capsys):
     assert "Run id=999 not found" in out
 
 
-def test_pipeline_generate_prints_draft_preview(tmp_path, cli_init_patch, capsys):
+def test_pipeline_generate_prints_draft_preview(tmp_path, cli_init_patch, capsys, telethon_cli_spy):
+    # The account's client as telethon-cli builds it (#2285): a refused CLI stops the
+    # command where the old fallback let it run on with an empty pool.
+    telethon_cli_spy.default_client = FakeCliTelethonClient()
     db_path = str(tmp_path / "cli_pipeline_generate.db")
     db = Database(db_path, session_encryption_secret="test-session-encryption-key")
     asyncio.run(db.initialize())
@@ -379,7 +383,10 @@ def test_pipeline_show_includes_filter_summary(tmp_path, cli_init_patch, capsys)
     assert "service_actions=join" in out
 
 
-def test_pipeline_generate_wires_agent_manager_for_deep_agents(tmp_path, cli_init_patch, capsys):
+def test_pipeline_generate_wires_agent_manager_for_deep_agents(tmp_path, cli_init_patch, capsys, telethon_cli_spy):
+    # The account's client as telethon-cli builds it (#2285): a refused CLI stops the
+    # command where the old fallback let it run on with an empty pool.
+    telethon_cli_spy.default_client = FakeCliTelethonClient()
     db_path = str(tmp_path / "cli_pipeline_generate_deep_agents.db")
     db = Database(db_path, session_encryption_secret="test-session-encryption-key")
     asyncio.run(db.initialize())
@@ -704,13 +711,16 @@ def test_pipeline_delete(tmp_path, cli_init_patch, capsys):
     assert f"Deleted pipeline id={pipeline_id}" in out
 
 
-def test_pipeline_run_with_preview(tmp_path, cli_init_patch, capsys):
+def test_pipeline_run_with_preview(tmp_path, cli_init_patch, capsys, telethon_cli_spy):
     """Test run action with preview flag.
 
     Since the CLI `run` now flows through ContentGenerationService →
     _run_generation (RAG for pipelines without pipeline_json), we patch
     _run_generation directly to return a deterministic payload.
     """
+    # The account's client as telethon-cli builds it (#2285): a refused CLI stops the
+    # command where the old fallback let it run on with an empty pool.
+    telethon_cli_spy.default_client = FakeCliTelethonClient()
     db_path = str(tmp_path / "cli_pipeline_run_preview.db")
     db = Database(db_path, session_encryption_secret="test-session-encryption-key")
     asyncio.run(db.initialize())
@@ -1175,8 +1185,11 @@ def test_pipeline_generate_not_found(tmp_path, cli_init_patch, capsys):
     assert "not found" in out
 
 
-def test_pipeline_generate_exception(tmp_path, cli_init_patch, capsys):
+def test_pipeline_generate_exception(tmp_path, cli_init_patch, capsys, telethon_cli_spy):
     """Test generate action handles exception."""
+    # The account's client as telethon-cli builds it (#2285): a refused CLI stops the
+    # command where the old fallback let it run on with an empty pool.
+    telethon_cli_spy.default_client = FakeCliTelethonClient()
     db_path = str(tmp_path / "cli_pipeline_generate_exc.db")
     db = Database(db_path, session_encryption_secret="test-session-encryption-key")
     asyncio.run(db.initialize())
@@ -2490,7 +2503,7 @@ def test_pipeline_run_show_generation_case_shows_text_preview(tmp_path, cli_init
 # ── Regression: CLI `pipeline run` must use ContentGenerationService ──────────
 
 
-def test_pipeline_run_action_only_records_result_count(tmp_path, cli_init_patch, capsys):
+def test_pipeline_run_action_only_records_result_count(tmp_path, cli_init_patch, capsys, telethon_cli_spy):
     """Regression: `pipeline run <id>` on an action-only pipeline must exercise
     the pipeline graph (PipelineExecutor), so action_counts accumulate and
     result_count reflects the number of actions — NOT zero.
@@ -2498,6 +2511,9 @@ def test_pipeline_run_action_only_records_result_count(tmp_path, cli_init_patch,
     Prior bug: CLI called GenerationService (legacy RAG) directly, which had no
     concept of action nodes, so action-only pipelines always saved result_count=0.
     """
+    # The account's client as telethon-cli builds it (#2285): a refused CLI stops the
+    # command where the old fallback let it run on with an empty pool.
+    telethon_cli_spy.default_client = FakeCliTelethonClient()
     from unittest.mock import AsyncMock, patch
 
     from tg_agent.services.pipeline_result import increment_action_count
@@ -2594,7 +2610,7 @@ def test_pipeline_run_action_only_records_result_count(tmp_path, cli_init_patch,
 
 
 def test_pipeline_run_generation_pipeline_preserves_result_metadata(
-    tmp_path, cli_init_patch, capsys
+    tmp_path, cli_init_patch, capsys, telethon_cli_spy
 ):
     """Sibling to the action-only regression: generation-flavour pipelines run
     through the graph and end up with generated_items metadata as well (not the
@@ -2602,6 +2618,9 @@ def test_pipeline_run_generation_pipeline_preserves_result_metadata(
     """
     from unittest.mock import AsyncMock, patch
 
+    # The account's client as telethon-cli builds it (#2285): a refused CLI stops the
+    # command where the old fallback let it run on with an empty pool.
+    telethon_cli_spy.default_client = FakeCliTelethonClient()
     db_path = str(tmp_path / "cli_run_gen.db")
     db = Database(db_path, session_encryption_secret="test-session-encryption-key")
     asyncio.run(db.initialize())

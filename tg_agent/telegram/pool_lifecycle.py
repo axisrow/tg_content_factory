@@ -39,7 +39,11 @@ from tg_agent.config import CATCH_UP_MIN_INTERVAL_SEC
 from tg_agent.database.live_accounts import load_live_usable_accounts
 from tg_agent.models import Account, TelegramUserInfo
 from tg_agent.telegram.account_lease_pool import AccountLease
-from tg_agent.telegram.backends import BackendClientLease, TelegramTransportSession
+from tg_agent.telegram.backends import (
+    BackendClientLease,
+    TelegramTransportSession,
+    TelethonCliRequiredError,
+)
 from tg_agent.telegram.utils import normalize_utc
 from tg_agent.utils.safe_logging import mask_phone
 
@@ -109,7 +113,9 @@ class ClientLifecycleMixin:
     _lease_pool: AccountLeasePool
     _backend_router: BackendRouter
     _session_overrides: dict[str, str]
-    _connect_deferrals: dict[str, TelegramRateLimitedError]
+    # phone → the refusal that stopped this round's connect before anything was sent:
+    # a local-limit deferral with a deadline (#2138) or telethon-cli's own (#2285).
+    _connect_deferrals: dict[str, TelegramRateLimitedError | TelethonCliRequiredError]
     _active_leases: dict[str, list[BackendClientLease]]
     _dialogs_fetched: set[str]
     clients: dict[str, object]
@@ -318,6 +324,14 @@ class ClientLifecycleMixin:
                     "Connect of %s deferred by the local flood guard: %s", mask_phone(acc.phone), e
                 )
                 return None
+            except TelethonCliRequiredError as e:
+                # telethon-cli is the one way to Telegram (#2285): its refusal is why
+                # this account is not connected. Kept like a deferral, so the CLI
+                # reports the reason instead of advising `account add` — this one has
+                # no deadline to wait out. One line: the message is the whole reason.
+                self._connect_deferrals[acc.phone] = e
+                logger.error("Connect of %s refused: %s", mask_phone(acc.phone), e)
+                return None
             except Exception as e:
                 logger.error("Failed to connect %s: %s", acc.phone, e, exc_info=True)
                 return None
@@ -447,7 +461,12 @@ class ClientLifecycleMixin:
         *,
         wait_for_flood: bool = False,
     ) -> tuple[TelegramTransportSession, str] | None:
-        """Get a specific flood-aware client through the native backend for stateful flows."""
+        """Get a specific flood-aware client for a stateful flow.
+
+        The client is ephemeral — a second connection that is never the pooled session
+        and is gone with its release. Its name predates #2285: like every client the
+        pool owns, it is built through telethon-cli; there is no native backend.
+        """
         if getattr(self, "_disconnecting", False):
             return None
         lease = await self._acquire_phone_lease(phone, wait_for_flood=wait_for_flood)
@@ -478,9 +497,9 @@ class ClientLifecycleMixin:
         operations: another caller may acquire a later lease for the same phone
         before this caller finishes.
 
-        When the lease stack mixes an ephemeral native lease
+        When the lease stack mixes an ephemeral lease
         (disconnect_on_release=True) and a direct-pool lease, prefer releasing the
-        disconnect-on-release one so the native client/connection is torn down
+        disconnect-on-release one so the ephemeral client/connection is torn down
         promptly instead of lingering until an unrelated caller releases (#838/8).
         """
         lease = None
@@ -779,11 +798,13 @@ class ClientLifecycleMixin:
                 async with self._lock:
                     await self._lease_pool.release(phone)
             return None
-        # force_native bypasses the persistent pool session — callers need a raw native client
+        # force_native (the name predates #2285 — there is no native backend) bypasses the
+        # persistent pool session: callers need a separate, short-lived connection.
         direct_session = None if force_native else self._direct_session(phone)
 
         # Auto-reconnect: if the cached session's connection dropped (Stream closed),
-        # attempt to reconnect before using it; fall back to backend on failure.
+        # attempt to reconnect before using it; fall back to a fresh client from the
+        # backend (telethon-cli) on failure.
         if direct_session is not None and not direct_session.raw_client.is_connected():
             logger.warning("Client for %s disconnected, attempting auto-reconnect", phone)
             try:
@@ -883,7 +904,7 @@ class ClientLifecycleMixin:
             # direct_session=None unconditionally (line ~474) WITHOUT touching
             # self.clients, so popping here would evict a healthy pooled client
             # (and leak it, since it never gets disconnected) — #1242.
-            # Native leases are ephemeral and never own ``self.clients``;
+            # Ephemeral leases never own ``self.clients``;
             # preserve the pooled session on every force_native failure (#1385).
             if not force_native and direct_session is None:
                 self.clients.pop(phone, None)

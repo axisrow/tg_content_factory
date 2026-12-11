@@ -16,7 +16,10 @@ loads without it — the id and key still work, and the next answer that names t
 channel writes it back.
 
 Only the connection's owner loads and saves: a relayed pool gets the owner's keys
-over the relay (the ``entities`` op), and file sessions keep their own.
+over the relay (the ``entities`` op), and file sessions keep their own. Since #2285
+every client a pool owns is a file session (telethon-cli builds them), so no owned
+pool carries a ``FreshEntityStringSession`` and this store is consulted by none of
+them; it stays for a client on that store.
 """
 
 from __future__ import annotations
