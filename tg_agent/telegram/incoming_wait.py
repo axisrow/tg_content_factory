@@ -329,6 +329,15 @@ async def collect_window(
         if isinstance(item, BaseException):
             raise item
         arrivals.append((datetime.now(timezone.utc), _as_incoming(item)))
+    # A late reading keeps what the window already received (#2288): under load the
+    # deadline can pass before this collector's first turn, or the queued arrival's
+    # wakeup can land behind the deadline's own callback in the same busy loop turn —
+    # an arrival delivered within the window is never dropped by the reading.
+    while not queue.empty():
+        item = queue.get_nowait()
+        if isinstance(item, BaseException):
+            raise item
+        arrivals.append((datetime.now(timezone.utc), _as_incoming(item)))
     return arrivals
 
 
