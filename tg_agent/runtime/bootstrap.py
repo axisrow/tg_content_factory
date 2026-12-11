@@ -637,10 +637,19 @@ _JOIN_REQUEST_SWEEP_SEC = 300.0
 async def _sweep_join_requests(container: RuntimeContainer) -> None:
     """Follow the join requests that still wait for an admin, every five minutes
     (#2187): an approval between collection passes is journaled where the queue would
-    journal it, and a mute the anti-bot left is said by the standing it answers."""
+    journal it, and a mute the anti-bot left is said by the standing it answers.
+
+    Like every other loop of the worker it waits while an agent uses the live runtime:
+    the sweep asks Telegram too. A problem is said once and again when it changes — a
+    pair that stays uncheckable (an account that is off, a chat that keeps refusing) is
+    not a warning every five minutes."""
     from tg_agent.services.join_watch import sweep_pending_requests
 
+    said: tuple[str, ...] = ()
     while True:
+        gate = container.live_runtime_pause_gate
+        if gate is not None:
+            await gate.wait_if_paused()
         try:
             problems = await sweep_pending_requests(container.pool, container.db.repos.join_log)
         except asyncio.CancelledError:
@@ -648,8 +657,10 @@ async def _sweep_join_requests(container: RuntimeContainer) -> None:
         except Exception:
             logger.exception("join request sweep failed")
         else:
-            for problem in problems:
-                logger.warning("join request sweep: %s", problem)
+            if tuple(problems) != said:
+                said = tuple(problems)
+                for problem in problems:
+                    logger.warning("join request sweep: %s", problem)
         await asyncio.sleep(_JOIN_REQUEST_SWEEP_SEC)
 
 

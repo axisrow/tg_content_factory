@@ -369,7 +369,9 @@ def register(db, client_pool, embedding_service, **kwargs):
         "Join/subscribe to a Telegram channel or group from a connected account. "
         "Synonyms: subscribe_channel, join_chat, подписаться на канал, вступить в группу/чат. "
         "target accepts @username, t.me link, https://t.me link, private invite link, or tg://join link. "
-        "Ask user for confirmation first.",
+        "Ask user for confirmation first. The call then holds for a 50 s anti-bot watch and ends "
+        "with a 'Вердикт:' line (clean / challenge / restricted / kicked) — pass it to the user; "
+        "the button is theirs to press.",
         join_channel_schema,
     )
     async def join_channel(args):

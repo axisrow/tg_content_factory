@@ -1,11 +1,15 @@
 """What follows a join (#2154): the anti-bot watch window, the account's standing in the
 chat, and the journal rows both leave behind.
 
-``dialogs join`` runs the window right after Telegram answered the join. The
-collection queue asks the standing alone when it finds a join request approved, and
-gates a chat on its waiting request before every pass. ``dialogs join-status
---refresh`` re-checks the chats an account is in. The journal is the alert — nothing
-is pushed anywhere.
+Every join path — ``dialogs join``, the queued ``dialogs.join``, the agent tool —
+subscribes before the join request leaves and collects the window after Telegram's
+answer (#2187, #2188): ``join_dialog`` enters :func:`pre_join_watch` around the request,
+and :func:`evaluate_join_watch` turns the arrivals and the account's standing into the
+journal rows. The worker sweeps the join requests still waiting for an admin
+(:func:`sweep_pending_requests`) and the collection queue asks the standing alone when
+it finds one approved; a chat whose request waits is gated before a pass.
+``dialogs join-status --refresh`` re-checks the chats an account is in. The journal is
+the alert — nothing is pushed anywhere.
 """
 
 from __future__ import annotations
@@ -275,7 +279,9 @@ class PreJoinWindow:
         self, *, joined: datetime, chat_id: int
     ) -> tuple[list[tuple[datetime, NormalizedIncoming]], float]:
         """Drain the queue until the window's end and how long it ran, over the joined
-        chat's arrivals alone."""
+        chat's arrivals alone. Raises ``WaitWindowClosedError`` when the owner stopped
+        listening first: the window did not run, and the caller says so — never a
+        verdict over a window nobody listened to."""
         remaining = (joined + timedelta(seconds=self._watch_sec) - datetime.now(timezone.utc)).total_seconds()
         arrivals = await incoming_wait.collect_window(self._queue, seconds=max(remaining, 0.001))
         watched = max((datetime.now(timezone.utc) - joined).total_seconds(), 0.0)
@@ -288,12 +294,15 @@ async def pre_join_watch(
 ) -> AsyncIterator[PreJoinWindow]:
     """The watch's subscription, entered around the join RPC itself (#2188): open, send
     the request, collect after the answer. The owner's relay window covers the
-    request's own headroom on top of the watch — the op is a backstop, the caller's
-    exit ends it first (#1981). An owner that predates the watch fields is told so by
-    the records it pushes, never read as a clean window."""
+    request's own headroom on top of the watch; the caller's exit ends it with a
+    ``wait.stop`` — the window is the backstop. A request that outlasted the headroom
+    finds that window over: :meth:`PreJoinWindow.collect` raises then, and no verdict
+    is journaled. An owner that predates the watch fields is told so by the records it
+    pushes, never read as a clean window."""
     async with incoming_wait.chat_events(
         pool, phone=phone, chat_id=None,
         first_wait_sec=_JOIN_HEADROOM_SEC + watch_sec, settle_sec=watch_sec, watch_fields=True,
+        tell_when_closed=True,
     ) as queue:
         yield PreJoinWindow(queue, watch_sec=watch_sec)
 

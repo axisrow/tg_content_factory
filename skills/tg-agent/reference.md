@@ -420,11 +420,17 @@ search-query list | get | add | edit | delete | toggle | run | stats
   15 minutes. `Join request sent …` (exit **0**) is not a join yet; the
   collection daemon follows the request — a pass over a chat whose request
   waits asks the requester's standing first and waits (5 min) until an admin
-  approves it.
-- **The check after a join (#2154):** `dialogs join` then watches the chat for
-  `--watch` seconds (default 50, `0` = off) and asks for the account's standing
-  there (one `channels.getParticipant`; a basic group has no standing to ask —
-  there the window's verdict is the whole of it). The **last line is the
+  approves it, the worker re-checks every waiting request every five minutes
+  on its own, and a one-shot `channel collect` without the daemon asks before
+  its own pass (#2187).
+- **The check after a join (#2154, #2187, #2188):** every join path — `dialogs
+  join`, the queued `dialogs.join`, the `join_channel` tools — runs the same
+  check. Its subscription opens **before** the join request leaves, so an
+  anti-bot that answers in the same second as the join is caught. `dialogs
+  join` then watches the chat for `--watch` seconds (default 50, `0` = off)
+  and asks for the account's standing there (one `channels.getParticipant`; a
+  basic group has no standing to ask — there the window's verdict is the whole
+  of it). The **last line is the
   verdict**, its first word the journal event of the pair: `clean — no
   challenge in 50 s; member` (no anti-bot message, a member), `challenge from
   @bot after N s — needs a human check; member` (a bot's message addressed to
@@ -442,9 +448,15 @@ search-query list | get | add | edit | delete | toggle | run | stats
   journal row of the verdict was not written (#2173).
   Tell the user about a `challenge` or `restricted` line — the button is theirs
   to press; the tool never presses it.
-  The check runs on `dialogs join` alone: the queued `dialogs.join` and the
-  `join_channel` tools join without it, and `dialogs join-status --refresh`
-  re-checks those pairs later.
+  The same verdict rides the other two paths: the queued `dialogs.join` ends
+  `succeeded` with it as `detail=` (`dialogs queue status` prints it), and the
+  `join_channel` tool's answer ends with a `Вердикт:` line — the tool call
+  holds for the 50 s of the window, so tell the user it takes about a minute. A
+  join whose request outlasted the subscription's headroom (30 s) gets no
+  verdict instead of a false clean: `Joined, but the watch window failed: the
+  session owner stopped listening before the window ended` on stderr, exit
+  **1**, nothing journaled — `dialogs join-status --refresh` asks the standing
+  later.
   `dialogs join-status [--phone P] [--limit N] [--format table|json]` reads the
   journal — the latest event of each account × chat pair (`requested`,
   `joined`, `clean` = member, `challenge`, `restricted`, `kicked` = not a
