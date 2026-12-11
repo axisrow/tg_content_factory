@@ -2113,8 +2113,9 @@ def dialogs_export_history(
 ) -> None:
     """Export live chat history to a structured JSON file (read-only).
 
-    Walks each chat newest→oldest in 100-message pages through the shared
-    read_history action and writes {"chats": {...}} keyed by dialog id.
+    Walks each chat newest→oldest in pages of up to 100 messages through the
+    shared read_history action — each sized to what --limit still needs — and
+    writes {"chats": {...}} keyed by dialog id.
     The output file doubles as resume state — re-run to skip exported chats.
     Next to a running daemon it reads on the daemon's connection (#1868);
     otherwise it connects the account itself.

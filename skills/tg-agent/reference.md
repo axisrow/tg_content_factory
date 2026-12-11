@@ -873,11 +873,12 @@ stdout for `--json`; the cache is built per account (`dialogs refresh --phone �
 (#1977); a phone that is not a connected account is refused as `dialogs list` refuses it.
 `dialogs export-history <chat_ids> --output FILE [--limit N] [--offset-date ISO] [--no-resume] [--phone P]`
 exports live chat history to a structured JSON file ({"chats": {...}} keyed by dialog id),
-read-only: walks newest→oldest in 100-message pages through the established read path.
-`--limit` bounds messages per chat (default: full history); `--offset-date` keeps only
-messages before an ISO date; the output file doubles as resume state — a re-run skips
-already-exported chats (disable with `--no-resume`) without a request when they are given
-by numeric id, and a write the disk refuses leaves the exported chats in place.
+read-only: walks newest→oldest in pages of up to 100 messages through the established read
+path. `--limit` bounds messages per chat (default: full history) and sizes each history
+request to what it still lacks; `--offset-date` keeps only messages before an ISO date; the
+output file doubles as resume state — a re-run skips already-exported chats (disable with
+`--no-resume`) without a request when they are given by numeric id, and a write the disk
+refuses leaves the exported chats in place.
 `dialogs transcribe <chat> <message-id> [--engine telegram|groq|openai|whisper]` returns the
 text of a voice note / video note, cached in the DB (a repeat call costs nothing). Engines:
 `groq` (default, needs GROQ_API_KEY — sends audio to a third party), `telegram` (native,

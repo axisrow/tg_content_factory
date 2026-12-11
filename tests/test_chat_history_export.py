@@ -154,6 +154,8 @@ async def test_export_limit_bounds_messages_per_chat(tmp_path):
     # page's oldest messages.
     ids = [record["id"] for record in data["chats"]["1002"]["messages"]]
     assert ids == list(range(100, 75, -1))
+    # The request asks for the limit alone, not a page of which 75 are dropped (#2275).
+    assert [(call["limit"], call["offset_id"]) for call in actions.calls] == [(25, 0)]
 
 
 async def test_export_limit_requests_only_remaining_messages_on_final_page(tmp_path):
@@ -168,6 +170,37 @@ async def test_export_limit_requests_only_remaining_messages_on_final_page(tmp_p
     messages = json.loads(out.read_text(encoding="utf-8"))["chats"]["1001"]["messages"]
     assert [message["id"] for message in messages] == list(range(200, 90, -1))
     assert [(call["limit"], call["offset_id"]) for call in actions.calls] == [(100, 0), (10, 101)]
+
+
+@pytest.mark.parametrize(
+    ("limit", "calls", "ids"),
+    [
+        (5, [(100, 0), (100, 151)], list(range(100, 95, -1))),
+        (110, [(100, 0), (100, 151), (60, 51)], list(range(100, 0, -1))),
+    ],
+    ids=["small-limit-scans-in-full-pages", "remainder-sizes-the-request"],
+)
+async def test_export_limit_with_offset_date_scans_the_newer_prefix_in_full_pages(
+    tmp_path, limit, calls, ids
+):
+    """With ``--offset-date`` the newer-than-cutoff prefix is read in full
+    pages — a skipped message costs the limit nothing — and the requests
+    shrink only once the first kept record says how many remain (#2275)."""
+    newer = datetime(2026, 3, 1, tzinfo=timezone.utc)
+    actions = _fake_actions(
+        {1001: [_msg(i, date=newer if i > 100 else None) for i in range(250, 0, -1)]}
+    )
+    out = tmp_path / "dated-limit.json"
+
+    report = await export_chat_history(
+        actions, phone="+7000", chat_identifiers=["chat-1001"], output_path=out,
+        limit=limit, offset_date="2026-02-01",
+    )
+
+    assert report.messages_exported == len(ids)
+    messages = json.loads(out.read_text(encoding="utf-8"))["chats"]["1001"]["messages"]
+    assert [message["id"] for message in messages] == ids
+    assert [(call["limit"], call["offset_id"]) for call in actions.calls] == calls
 
 
 async def test_export_invalid_limit_rejected(tmp_path):

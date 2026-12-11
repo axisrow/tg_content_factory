@@ -2,11 +2,12 @@
 
 One export run turns one or more chats into a single JSON file shaped as
 ``{"chats": {"<marked dialog id>": {chat_id, chat_title, messages_exported,
-messages}}}``. The walk goes newest→oldest in :data:`EXPORT_PAGE_SIZE`
-batches through the existing ``read_history`` action — the same action the
-CLI's ``dialogs read`` uses, so the native pool and the gateway's
-``RemoteActionService`` serve it alike and this module adds no new Telegram
-RPC surface.
+messages}}}``. The walk goes newest→oldest in pages of up to
+:data:`EXPORT_PAGE_SIZE` messages through the existing ``read_history``
+action — the same action the CLI's ``dialogs read`` uses, so the native pool
+and the gateway's ``RemoteActionService`` serve it alike and this module adds
+no new Telegram RPC surface. A ``limit`` sizes each request to what it still
+lacks (#2275).
 
 The output file doubles as resume state: a re-run with ``resume=True``
 skips every chat already present under its marked id, so a partial export
@@ -94,15 +95,30 @@ def _message_record(msg: DialogMessage) -> dict:
     }
 
 
+def _page_size(limit: int | None, kept: int, cutoff: datetime | None) -> int:
+    """Messages one history request asks for (#2275).
+
+    A bounded export asks for what its limit still lacks, capped at the page
+    size: the last page is the remainder, not a full page of which a few
+    records are kept. Under ``cutoff`` the walk scans the newer-than-cutoff
+    prefix first, and nothing of it is kept — while no record is kept the
+    limit says nothing about how much to read, so the pages stay full.
+    """
+    if limit is None or (cutoff is not None and kept == 0):
+        return EXPORT_PAGE_SIZE
+    return min(EXPORT_PAGE_SIZE, limit - kept)
+
+
 async def _walk_chat_history(actions, *, phone: str, chat_id, cutoff: datetime | None,
-                             limit: int | None, first_page) -> list[dict]:
+                             limit: int | None, first_page, page_size: int) -> list[dict]:
     """Continue a page walk newest→oldest; return exported message records.
 
     ``first_page`` is the already-fetched newest page (its ``dialog_id`` keys
-    the chat, so resolution costs no extra request). ``cutoff`` drops the
-    newer-than-cutoff prefix (the walk always starts at the newest message,
-    so filtered-out messages can only precede kept ones). ``limit`` bounds
-    the number of records kept, not pages fetched.
+    the chat, so resolution costs no extra request), asked for in
+    ``page_size`` messages; each page after it is sized by :func:`_page_size`.
+    ``cutoff`` drops the newer-than-cutoff prefix (the walk always starts at
+    the newest message, so filtered-out messages can only precede kept ones).
+    ``limit`` bounds the number of records kept, not pages fetched.
 
     The page order is not leaned on: ``read_history`` answers oldest first,
     and its last id read as the oldest made every page re-request all but one
@@ -112,6 +128,7 @@ async def _walk_chat_history(actions, *, phone: str, chat_id, cutoff: datetime |
     """
     records: list[dict] = []
     page = first_page
+    requested = page_size
     while True:
         ordered = sorted(page.messages, key=attrgetter("id"), reverse=True)
         for msg in ordered:
@@ -120,13 +137,15 @@ async def _walk_chat_history(actions, *, phone: str, chat_id, cutoff: datetime |
             records.append(_message_record(msg))
             if limit is not None and len(records) >= limit:
                 return records
-        # A short page is the end of the history; offset 0 would restart it.
-        if len(ordered) < EXPORT_PAGE_SIZE or ordered[-1].id == 0:
+        # A page short of what it asked for is the end of the history; offset 0
+        # would restart it.
+        if len(ordered) < requested or ordered[-1].id == 0:
             return records
+        requested = _page_size(limit, len(records), cutoff)
         page = await actions.read_history(
             phone=phone,
             chat_id=chat_id,
-            limit=EXPORT_PAGE_SIZE,
+            limit=requested,
             offset_id=ordered[-1].id,
         )
 
@@ -214,8 +233,9 @@ async def export_chat_history(
             continue
         # The newest page doubles as chat resolution: its dialog_id is the
         # resume key, so a skipped chat costs one page, not an extra RPC.
+        page_size = _page_size(limit, 0, cutoff)
         newest = await actions.read_history(
-            phone=phone, chat_id=identifier, limit=EXPORT_PAGE_SIZE, offset_id=0
+            phone=phone, chat_id=identifier, limit=page_size, offset_id=0
         )
         numeric_id = str(newest.dialog_id)
         if resume and numeric_id in chats:
@@ -223,7 +243,7 @@ async def export_chat_history(
             continue
         records = await _walk_chat_history(
             actions, phone=phone, chat_id=identifier, cutoff=cutoff, limit=limit,
-            first_page=newest,
+            first_page=newest, page_size=page_size,
         )
         chats[numeric_id] = {
             "chat_id": newest.dialog_id,
