@@ -12,7 +12,9 @@ Two producers feed the same collector:
   relay op attaches a temporary Telethon handler on the owner's client and
   pushes matches over the existing relay push channel. The op's window follows
   the same two deadlines as the collector (``first_wait_sec``, then the settle
-  tail re-armed by every pushed match), so a long burst is not cut short.
+  tail re-armed by every pushed match), so a long burst is not cut short. The
+  subscriber's exit ends the op with a ``wait.stop``; the window is the backstop
+  for a caller that could not send it.
 - **No daemon**: this process holds the only connection, so the handler is
   attached to its own client directly (the ``dm_listener`` pattern: async
   callback, exceptions never escape into the recv loop).
@@ -54,9 +56,23 @@ WATCH_FIELDS = ("sender_id", "is_bot", "has_buttons", "mentioned")
 #: disconnect ends the op first whenever it is done waiting.
 RELAY_GRACE_SEC = 5.0
 
+#: How long a subscriber's exit waits for the owner to confirm its ``wait.stop``:
+#: best effort — an owner without the op, or a link that is already gone, leaves
+#: the op to its own window.
+STOP_TIMEOUT_SEC = 2.0
+
 
 class WaitTimeoutError(Exception):
     """No matching incoming message arrived within ``--timeout``."""
+
+
+class WaitWindowClosedError(Exception):
+    """The session owner ended the listening window while this subscriber still waited
+    (#2188): nothing is pushed any more, and a queue that only went silent would read
+    as a quiet chat. Raised by the collector of a subscription that asked to be told."""
+
+    def __init__(self) -> None:
+        super().__init__("the session owner stopped listening before the window ended")
 
 
 @dataclass(frozen=True)
@@ -364,6 +380,7 @@ async def chat_events(
     settle_sec: float,
     client: Any | None = None,
     watch_fields: bool = False,
+    tell_when_closed: bool = False,
 ) -> AsyncIterator[asyncio.Queue]:
     """New messages of ``chat_id`` on ``phone``'s connection, in one queue, for as long
     as the caller keeps the context open.
@@ -371,13 +388,18 @@ async def chat_events(
     Whoever owns the connection feeds the queue. Through a live relay (worker daemon
     or gateway) the ``wait.messages`` op pushes the matches: an owner on the burst
     contract (#1981) is served ``first_wait_sec`` and then the settle tail that every
-    pushed match re-arms, an older one the single fixed window ``timeout_sec`` — the
-    window is a backstop, the caller's own disconnect ends the op first. Without a
-    relay this process holds the connection and a Telethon handler feeds the queue
-    directly: ``client`` is that connection when the caller already has it, else the
-    pool's own. A failure of the relayed op is dropped into the queue for the
-    collector to raise. ``watch_fields`` asks the owner for :data:`WATCH_FIELDS` on
-    every pushed record — an owner that does not know the flag sends without them.
+    pushed match re-arms, an older one the single fixed window ``timeout_sec``. The
+    caller's exit ends the op with a ``wait.stop`` — its handler comes off the owner at
+    once, on a connection that stays open as much as on a CLI that exits; an owner
+    without the op keeps it to its window, the backstop. Without a relay this process
+    holds the connection and a Telethon handler feeds the queue directly: ``client`` is
+    that connection when the caller already has it, else the pool's own. A failure of
+    the relayed op is dropped into the queue for the collector to raise; so is
+    :class:`WaitWindowClosedError` when the owner's window ends while this subscriber
+    still waits and it asked ``tell_when_closed`` — for a subscriber whose wait is over
+    by then that end is not news. ``watch_fields`` asks the owner for
+    :data:`WATCH_FIELDS` on every pushed record — an owner that does not know the flag
+    sends without them.
     """
     queue: asyncio.Queue = asyncio.Queue()
     connection = getattr(pool, "relay", None)
@@ -391,6 +413,7 @@ async def chat_events(
         return
 
     active = True
+    request: list[int] = []  # the op's request id once its frame is on the wire
 
     def _on_push(message: dict) -> None:
         if active and message.get("push") == PUSH_KIND:
@@ -406,18 +429,39 @@ async def chat_events(
                 settle_sec=settle_sec,
                 timeout_sec=first_wait_sec + settle_sec + RELAY_GRACE_SEC,
                 watch_fields=watch_fields,
+                on_request=request.append,
             )
         except asyncio.CancelledError:
             raise
         except BaseException as exc:  # noqa: BLE001 - delivered through the queue
             if active:
                 queue.put_nowait(exc)
+        else:
+            # The owner's window is over and this subscriber still waits: told, not
+            # outwaited — nothing is listening, and a queue that only went silent
+            # reads as a quiet chat.
+            if active and tell_when_closed:
+                queue.put_nowait(WaitWindowClosedError())
 
     connection.on_push(_on_push)
     op_task = asyncio.create_task(_subscribe())
     try:
         yield queue
     finally:
-        # The owner's window is a backstop: a caller that is done ends the op first.
+        # The caller is done, and so is the op on the owner: a `wait.stop` it answers by
+        # cancelling the job, which takes the handler off. Kept, that handler outlives
+        # the window on a connection that stays open (a project worker, an agent in it),
+        # held by every message the account receives. Best effort: an owner without the
+        # op, or a link that is gone, keeps the window — the backstop it is.
         active = False
+        forget = getattr(connection, "off_push", None)
+        if forget is not None:
+            forget(_on_push)
+        stop = getattr(connection, "stop_wait", None)
+        if request and stop is not None:
+            try:
+                async with asyncio.timeout(STOP_TIMEOUT_SEC):
+                    await stop(request[0])
+            except Exception:  # noqa: BLE001 - the op is the owner's to keep, never the exit's to fail
+                logger.debug("messages wait: the owner did not take the wait.stop", exc_info=True)
         op_task.cancel()

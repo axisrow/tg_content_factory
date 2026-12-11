@@ -29,7 +29,7 @@ import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import typer
@@ -486,6 +486,33 @@ def test_a_collect_stopped_by_a_signal_ends_with_what_it_read_saved(one_shot_cli
         assert (task.status, task.messages_collected) == (CollectionTaskStatus.FAILED, _FLUSHED + _KEPT)
         assert task.error is not None and "stopped by SIGTERM/SIGHUP" in task.error
     pool.disconnect_all.assert_awaited_once()
+
+
+@pytest.mark.parametrize("command", ["channel", "collect"])
+def test_a_one_shot_collect_with_a_waiting_request_is_not_read(one_shot_cli, capsys, command):
+    """(#2187) The live queue gates a chat whose join request still waits for an admin
+    before every pass; a one-shot collect without a daemon runs the same gate itself —
+    the chat is not read, and the exit says why."""
+    db = one_shot_cli
+    channel_id = -100506
+    asyncio.run(db.add_channel(Channel(channel_id=channel_id, title="Waiting")))
+    pool = MagicMock()
+    pool.clients = {"+7001": object()}
+    pool.disconnect_all = AsyncMock()
+    patch_pool, patch_collector = _no_daemon_patches(
+        f"tg_agent.cli.commands.{command}", MagicMock(), pool
+    )
+
+    with patch_pool, patch_collector, patch(
+        f"tg_agent.cli.commands.{command}.follow_join_request", new=AsyncMock(return_value="waiting")
+    ) as gate:
+        with pytest.raises(typer.Exit) as excinfo:
+            _run_one_shot(command, channel_id)
+    assert excinfo.value.exit_code == 1
+
+    captured = capsys.readouterr()
+    assert "ждёт одобрения администратора" in captured.err
+    gate.assert_awaited_once()
 
 
 def test_a_loop_without_signal_handlers_collects_as_before(one_shot_cli, monkeypatch, capsys):

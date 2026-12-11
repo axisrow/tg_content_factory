@@ -1,14 +1,18 @@
 """Tests for agent tools: dialogs.py MCP tools."""
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from telethon.errors import InviteRequestSentError
+from telethon.tl.types import ChannelParticipantSelf, PeerChannel
 
 from tests.agent_tools_helpers import _get_tool_handlers, _text
+from tg_agent.services.join_watch import _JOIN_HEADROOM_SEC
 
 
 class SnapshotClientPool:
@@ -299,6 +303,31 @@ class TestDialogsToolDeleteDialogs:
 JOIN_TOOL_NAMES = ("join_channel", "join_chat", "subscribe_channel")
 
 
+class _SessionOwner:
+    """A session owner over the relay: keeps the wait op open and, given ``record``,
+    pushes it 0.02 s after the subscription — the joined chat's anti-bot challenge."""
+
+    challenge = {
+        "phone": "+79001234567", "chat_id": -1002000000001, "chat_title": "Club", "message_id": 501,
+        "sender_name": "@keeper_bot", "text": "Ann, press the button", "date": None,
+        "sender_id": 9201, "is_bot": True, "has_buttons": True, "mentioned": True,
+    }
+
+    def __init__(self, record: dict | None = None):
+        self.record = record
+        self.calls: list[tuple[str, dict]] = []
+        self._push: Any = None
+
+    def on_push(self, handler) -> None:
+        self._push = handler
+
+    async def call(self, op, **fields):
+        self.calls.append((op, fields))
+        if self.record is not None:
+            asyncio.get_running_loop().call_later(0.02, self._push, {"push": "wait.message", **self.record})
+        await asyncio.sleep(30)
+
+
 class TestDialogsToolJoinChannel:
     @pytest.mark.anyio
     @pytest.mark.parametrize("tool_name", JOIN_TOOL_NAMES)
@@ -345,6 +374,7 @@ class TestDialogsToolJoinChannel:
         mock_pool = MagicMock()
         mock_pool.get_native_client_by_phone = AsyncMock(return_value=(mock_client, "+79001234567"))
         mock_pool.release_client = AsyncMock()
+        mock_pool.relay = _SessionOwner()  # a session owner that serves the watch's op
         # The tool goes through the join funnel (#2154): an empty journal lets the join through.
         mock_db.repos.join_log = SimpleNamespace(joins_since=AsyncMock(return_value=[]), record=AsyncMock())
 
@@ -354,8 +384,47 @@ class TestDialogsToolJoinChannel:
         )
 
         text = _text(result)
-        assert "подписан/вступил" in text
+        assert "подписан/вступил" in text and "не удалось" not in text
         mock_client.join_channel.assert_awaited_once_with("entity")
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("tool_name", JOIN_TOOL_NAMES)
+    async def test_the_watch_verdict_rides_the_answer(self, mock_db, tool_name):
+        """(#2187) The tool runs the same watch as the CLI, for the module's default
+        window, and the anti-bot's challenge of that window is its verdict; the journal
+        keeps the join and the challenge."""
+        mock_db.get_accounts = AsyncMock(
+            return_value=[SimpleNamespace(phone="+79001234567", is_primary=True)]
+        )
+        mock_db.get_setting = AsyncMock(return_value=None)
+        peer = PeerChannel(2000000001)
+        mock_client = AsyncMock()
+        mock_client.get_entity = AsyncMock(return_value=peer)
+        mock_client.get_input_entity = AsyncMock(return_value=peer)
+        mock_client.join_channel = AsyncMock()
+        mock_client.get_participant = AsyncMock(return_value=SimpleNamespace(
+            participant=ChannelParticipantSelf(user_id=1, inviter_id=1, date=datetime(2026, 12, 5, tzinfo=timezone.utc))
+        ))
+        mock_pool = MagicMock()
+        mock_pool.get_native_client_by_phone = AsyncMock(return_value=(mock_client, "+79001234567"))
+        mock_pool.release_client = AsyncMock()
+        mock_pool.relay = _SessionOwner(_SessionOwner.challenge)
+        mock_db.repos.join_log = SimpleNamespace(joins_since=AsyncMock(return_value=[]), record=AsyncMock())
+
+        handlers = _get_tool_handlers(mock_db, client_pool=mock_pool)
+        with patch("tg_agent.agent.tools.dialogs.DEFAULT_WATCH_SEC", 0.3):  # not the 50 s a live call holds
+            result = await handlers[tool_name](
+                {"phone": "+79001234567", "target": "@third", "confirm": True}
+            )
+
+        text = _text(result)
+        assert "подписан/вступил" in text and "не удалось" not in text
+        assert "Вердикт: challenge from @keeper_bot after" in text
+        # The subscription opened before the request, for the default window's length.
+        ((op, fields),) = mock_pool.relay.calls
+        assert op == "wait.messages" and fields["first_wait_sec"] == _JOIN_HEADROOM_SEC + 0.3
+        journal = mock_db.repos.join_log.record.await_args_list
+        assert [call.kwargs["event"] for call in journal] == ["joined", "challenge"]
 
     @pytest.mark.anyio
     @pytest.mark.parametrize("tool_name", JOIN_TOOL_NAMES)

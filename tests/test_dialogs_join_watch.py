@@ -29,6 +29,7 @@ from tg_agent.cli.commands import dialogs as dialogs_cmd
 from tg_agent.cli.typer_app import app
 from tg_agent.models import Channel
 from tg_agent.parsers import bare_channel_id
+from tg_agent.services.join_watch import _JOIN_HEADROOM_SEC
 from tg_agent.services.telegram_actions import TelegramActionService
 from tg_agent.telegram import incoming_wait
 from tg_agent.telegram.backends import TelegramTransportSession
@@ -183,6 +184,14 @@ class _WatchClient:
         # The recv loop awaits handlers: calling it here would only start the coroutine.
         asyncio.get_running_loop().create_task(callback(incoming))
 
+    def fire(self, incoming) -> int:
+        """An event of the account right now, outside the script — delivered to every
+        attached handler. How many that were: none, and it is lost as on a client
+        nobody listens to."""
+        for callback in tuple(self.handlers):
+            self._deliver(callback, incoming)
+        return len(self.handlers)
+
     def remove_event_handler(self, callback, event=None):
         if callback in self.handlers:
             self.handlers.remove(callback)
@@ -190,13 +199,17 @@ class _WatchClient:
 
 class _FakeRelay:
     """A session owner over the relay: records the ``wait.messages`` op and plays its
-    pushes ``delay`` seconds after the subscription, or answers ``fail``."""
+    pushes ``delay`` seconds after the subscription, or answers ``fail``; with
+    ``close_after`` its listening window ends that long after the subscription."""
 
-    def __init__(self, records=(), *, delay: float = 0.0, fail: BaseException | None = None):
+    def __init__(self, records=(), *, delay: float = 0.0, fail: BaseException | None = None,
+                 close_after: float | None = None):
         self.records = list(records)
         self.delay = delay
         self.fail = fail
+        self.close_after = close_after
         self.calls: list[tuple[str, dict]] = []
+        self.dropped = 0  # messages that came while nobody was subscribed
         # The subscription registers ``on_push`` before it calls the op: set by then.
         self.push_handler = None
 
@@ -210,11 +223,30 @@ class _FakeRelay:
         loop = asyncio.get_running_loop()
         for index, record in enumerate(self.records):
             loop.call_later(self.delay + 0.02 * index, self._push, record)
+        if self.close_after is not None:
+            await asyncio.sleep(self.close_after)
+            return {"listened": True}
         await asyncio.sleep(30)  # the owner keeps the op until the CLI's window ends
 
     def _push(self, record) -> None:
         assert self.push_handler is not None  # registered by ``on_push`` before the op is called
         self.push_handler({"push": "wait.message", **record})
+
+    async def invoke(self) -> None:
+        """A Telegram request leaves for the owner: the transport hands its frame over on
+        the next turn of the loop, as the real one does from a task of its own."""
+        await asyncio.sleep(0)
+        self.calls.append(("invoke", {}))
+
+    def push_now(self, record) -> bool:
+        """A message of the account right now, outside the script: pushed to the
+        subscriber if one is listening — an owner nobody subscribed drops it, as the
+        live one did before the subscription opened."""
+        if self.push_handler is None:
+            self.dropped += 1
+            return False
+        self.push_handler({"push": "wait.message", **record})
+        return True
 
 
 def _pool(transport, *, client=None, relay=None, phones=(PHONE, OTHER), db=None) -> MagicMock:
@@ -250,9 +282,12 @@ def _last_line(result) -> str:
     return result.stdout.strip().splitlines()[-1]
 
 
-def _run(cli_env, transport, *argv, script=(), relay=None):
-    """``dialogs join …`` over the production app; one DB for every call of a test."""
-    pool = _pool(transport, client=_WatchClient(*script), relay=relay, db=cli_env)
+def _run(cli_env, transport, *argv, script=(), relay=None, client=None):
+    """``dialogs join …`` over the production app; one DB for every call of a test.
+    ``client`` is the account's own connection when a test drives it by hand."""
+    pool = _pool(
+        transport, client=client if client is not None else _WatchClient(*script), relay=relay, db=cli_env
+    )
 
     async def _init_pool(config, db, **_kwargs):
         from tg_shared.auth import TelegramAuth
@@ -947,11 +982,17 @@ def test_the_watch_runs_over_the_relay_to_the_session_owner(cli_env):
     assert result.exit_code == 0, result.output
     assert _last_line(result).startswith("challenge from @keeper_bot after")
     ((op, fields),) = relay.calls
-    assert op == "wait.messages" and (fields["phone"], fields["chat_id"]) == (PHONE, _mark(CLUB))
-    # The owner re-arms its hold to ``settle_sec + grace`` at every push (#1981): the settle
-    # tail is the window itself, so an early message cannot close the window under it —
-    # a challenge that follows is pushed too. The watch fields are asked for by name.
-    assert (fields["first_wait_sec"], fields["settle_sec"], fields["watch_fields"]) == (0.3, 0.3, True)
+    # The subscription opens before the request leaves (#2188): every chat is subscribed —
+    # a join by an invite link names its chat only in the answer — and the collector
+    # keeps the joined chat's arrivals.
+    assert op == "wait.messages" and (fields["phone"], fields["chat_id"]) == (PHONE, None)
+    # The owner's window covers the request's own headroom on top of the watch, and it
+    # re-arms its hold to ``settle_sec + grace`` at every push (#1981): the settle tail is
+    # the window itself, so an early message cannot close the window under it — a
+    # challenge that follows is pushed too. The watch fields are asked for by name.
+    assert (fields["first_wait_sec"], fields["settle_sec"], fields["watch_fields"]) == (
+        _JOIN_HEADROOM_SEC + 0.3, 0.3, True,
+    )
     assert [row["event"] for row in _journaled(cli_env)] == ["joined", "challenge"]
 
 
@@ -1005,6 +1046,138 @@ def test_the_window_is_kept_when_only_the_dialog_cache_could_not_be_cleared(cli_
     assert lines[-1].startswith("challenge from @keeper_bot after")
     assert "Dialog cache not cleared after the join: synthetic write failure" in result.stderr
     assert [row["event"] for row in _journaled(cli_env)] == ["joined", "challenge"]
+
+
+# --------------------------------------------------------------------------- #
+# the subscription opens before the request leaves (#2188)
+# --------------------------------------------------------------------------- #
+
+
+class _SlowJoinTransport(_Transport):
+    """Its join holds at the transport for a moment, so a challenge can land while the
+    RPC is still in flight — the race a subscription opened after the answer loses. The
+    challenge is the anti-bot's answer to the request itself: it reaches ``relay`` (the
+    session owner) or ``client`` (the account's own connection) the moment the request
+    leaves — where nobody subscribed, it is lost, as it was in the live run (#2188)."""
+
+    def __init__(self, *, relay: _FakeRelay | None = None, client: Any = None):
+        super().__init__()
+        self.relay, self.client = relay, client
+        self.reached: bool | None = None  # was anything listening when the challenge came?
+
+    async def join_channel(self, entity):
+        if self.relay is not None:
+            await self.relay.invoke()  # the request leaves for the owner
+            self.reached = self.relay.push_now(_push(501, "Ann, press the button"))
+        else:
+            self.reached = self.client.fire(_challenge()) > 0
+        await asyncio.sleep(0.08)
+
+
+@pytest.mark.parametrize("path", ["relay", "own connection"])
+def test_a_challenge_during_the_join_rpc_is_not_lost(cli_env, path):
+    """(#2188) The subscription is up before the request leaves, on both paths: the
+    anti-bot's challenge that lands while the RPC is still in flight finds a listener
+    and is journaled with a zero delay, counted from the answer. A subscription opened
+    after the answer is not listening yet — there the challenge is lost and the journal
+    has no row for it."""
+    if path == "relay":
+        relay = _FakeRelay()
+        result, transport = _run(
+            cli_env, _SlowJoinTransport(relay=relay), "@third", "--phone", PHONE, "--yes",
+            "--watch", "0.3", relay=relay,
+        )
+        assert transport.reached is True
+        # On the wire: the subscription is asked for before the join is.
+        assert [op for op, _ in relay.calls[:2]] == ["wait.messages", "invoke"]
+    else:
+        client = _WatchClient()
+        result, transport = _run(
+            cli_env, _SlowJoinTransport(client=client), "@third", "--phone", PHONE, "--yes",
+            "--watch", "0.3", client=client,
+        )
+        assert transport.reached is True
+
+    assert result.exit_code == 0, result.output
+    # Counted from the answer: a challenge queued while the RPC was in flight is a
+    # zero-or-near-zero delay, never a negative one (#2188 says 0–1 s for the live run).
+    assert _last_line(result).startswith("challenge from @keeper_bot after 0.")
+    rows = _journaled(cli_env)
+    assert [row["event"] for row in rows] == ["joined", "challenge"]
+    assert 0.0 <= rows[1]["delay_sec"] < 1.0
+
+
+def test_a_watch_whose_owner_stopped_listening_fails_instead_of_passing_clean(cli_env):
+    """(#2188) The request outlasted the subscription's headroom: the owner's window is
+    over before the watch collects, nobody listened — said, exit 1, and no `clean` on
+    the journal over a window that did not run."""
+    relay = _FakeRelay(close_after=0.05)
+
+    result, _ = _run(
+        cli_env, _Transport(), "@third", "--phone", PHONE, "--yes", "--watch", "0.3", relay=relay
+    )
+
+    assert result.exit_code == 1
+    assert "Joined/subscribed to @third as +7001 (public)." in result.stdout
+    assert "watch window failed: the session owner stopped listening" in result.stderr
+    assert [row["event"] for row in _journaled(cli_env)] == ["joined"]
+
+
+def test_an_invite_join_watches_the_chat_the_answer_names(cli_env):
+    """A join by an invite link subscribes to every chat — the answer names the chat
+    only afterwards — and the collector keeps the joined chat's arrivals alone."""
+    transport = _Transport(joined_chats=(CLUB,))
+
+    result, _ = _run(
+        cli_env, transport, "https://t.me/+AAAAExampleHash", "--phone", PHONE, "--yes",
+        "--watch", "0.3", script=((0.0, _challenge()),),
+    )
+
+    assert result.exit_code == 0, result.output
+    assert _last_line(result).startswith("challenge from @keeper_bot after 0.")
+    assert [row["event"] for row in _journaled(cli_env)] == ["joined", "challenge"]
+
+
+# --------------------------------------------------------------------------- #
+# the sweep of pending requests (#2187)
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.anyio
+async def test_the_sweep_journals_an_approval_and_leaves_a_wait_alone(db):
+    """(#2187) The worker process asks the same question the queue does, with no pass
+    running: an approval since is journaled as the queue journals it, a request still
+    waiting is left alone."""
+    from tg_agent.services.join_watch import sweep_pending_requests
+
+    await _seed(db, CLUB, "requested", _at(6), target="@club")  # approved since
+    await _seed(db, WAITS, "requested", _at(7), target="@waits")  # still waiting
+    transport = _Transport(answers={WAITS: errors.UserNotParticipantError(None)})
+    pool = _pool(transport, phones=(PHONE,))
+
+    problems = await sweep_pending_requests(pool, db.repos.join_log)
+
+    assert problems == []
+    rows = await _rows(db)
+    assert [row["event"] for row in rows if row["chat_id"] == _mark(CLUB)] == ["requested", "joined"]
+    assert [row["event"] for row in rows if row["chat_id"] == _mark(WAITS)] == ["requested"]
+    # The approval is the queue's own: the requester is remembered as the reading account.
+    pool.remember_channel_phone.assert_awaited_once_with(CLUB, PHONE)
+
+
+@pytest.mark.anyio
+async def test_the_sweep_names_a_chat_whose_account_is_not_connected(db):
+    """(#2187) An account that is not connected is said, and the other chats still go
+    through."""
+    from tg_agent.services.join_watch import sweep_pending_requests
+
+    await _seed(db, CLUB, "requested", _at(6), phone=OTHER)
+    pool = _pool(_Transport(), phones=(PHONE,))
+
+    problems = await sweep_pending_requests(pool, db.repos.join_log)
+
+    assert problems == [f"account +7999 is not connected — chat {_mark(CLUB)} not checked"]
+    assert [row["event"] for row in await _rows(db, OTHER)] == ["requested"]
 
 
 # --------------------------------------------------------------------------- #

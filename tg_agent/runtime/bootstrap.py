@@ -621,7 +621,47 @@ async def _start_collection_queue(
         # web container in split / embedded-worker setups (CollectionService
         # falls back to a DB-only insert when collection_queue is None).
         container.collection_queue.start_db_pull()
+        # Pending join requests are followed without a collection pass (#2187): the
+        # queue's gate asks only when a pass reaches the chat, this loop asks every
+        # five minutes in the always-on worker process, so an approval that lands
+        # between passes reaches the journal the same way.
+        _sweep = asyncio.create_task(_sweep_join_requests(container), name="join_request_sweep")
+        _sweep.add_done_callback(_log_task_exception)
+        container.bg_tasks.add(_sweep)
     logger.info("startup: collection queue done (%.1fs)", time.monotonic() - t_start)
+
+
+_JOIN_REQUEST_SWEEP_SEC = 300.0
+
+
+async def _sweep_join_requests(container: RuntimeContainer) -> None:
+    """Follow the join requests that still wait for an admin, every five minutes
+    (#2187): an approval between collection passes is journaled where the queue would
+    journal it, and a mute the anti-bot left is said by the standing it answers.
+
+    Like every other loop of the worker it waits while an agent uses the live runtime:
+    the sweep asks Telegram too. A problem is said once and again when it changes — a
+    pair that stays uncheckable (an account that is off, a chat that keeps refusing) is
+    not a warning every five minutes."""
+    from tg_agent.services.join_watch import sweep_pending_requests
+
+    said: tuple[str, ...] = ()
+    while True:
+        gate = container.live_runtime_pause_gate
+        if gate is not None:
+            await gate.wait_if_paused()
+        try:
+            problems = await sweep_pending_requests(container.pool, container.db.repos.join_log)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("join request sweep failed")
+        else:
+            if tuple(problems) != said:
+                said = tuple(problems)
+                for problem in problems:
+                    logger.warning("join request sweep: %s", problem)
+        await asyncio.sleep(_JOIN_REQUEST_SWEEP_SEC)
 
 
 async def _start_dispatchers_ai_and_agent(

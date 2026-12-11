@@ -49,6 +49,7 @@ from tg_agent.services.dispatcher.notifications_mixin import NotificationsComman
 from tg_agent.services.dispatcher.photo_mixin import PhotoCommandsMixin
 from tg_agent.services.dispatcher.scheduler_mixin import SchedulerCommandsMixin
 from tg_agent.services.dispatcher.search_mixin import SearchCommandsMixin
+from tg_agent.services.join_watch import DEFAULT_WATCH_SEC
 from tg_agent.services.notification_target_service import NotificationTargetService
 from tg_agent.services.step_journal import StepJournal
 from tg_agent.services.telegram_actions import (
@@ -630,16 +631,24 @@ class TelegramCommandDispatcher(
         return NotificationTargetService(NotificationBundle.from_database(self._db), self._pool)
 
     async def _handle_dialogs_join(self, payload: dict[str, Any]) -> dict[str, Any]:
-        # The dispatcher's journal backs the join limit, as for the CLI (#2154).
+        # The dispatcher's journal backs the join limit, as for the CLI (#2154). The
+        # watch rides the same funnel (#2187): the window subscribes before the request
+        # leaves (#2188) and the verdict lands on the command's row.
         result = await TelegramActionService(self._pool, self._db).join_dialog(
             phone=str(payload["phone"]),
             target=payload["target"],
             force=bool(payload.get("force", False)),
+            watch_sec=float(payload.get("watch", DEFAULT_WATCH_SEC)),
         )
         # The join happened, so the command succeeded — and the row says what its
         # record lacks, in the key the queue status prints: a `failed` row reads as
         # a join to run again (#2116, #2173).
-        notes = result.notes()
+        notes = [*result.notes()]
+        if result.watch is not None:
+            notes.append(result.watch.line)
+            notes.extend(result.watch.problems)
+        if result.watch_error is not None:
+            notes.append(f"the watch window failed: {result.watch_error}")
         return {
             "phone": result.phone,
             "target": result.target,

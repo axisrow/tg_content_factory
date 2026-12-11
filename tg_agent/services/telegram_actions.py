@@ -6,7 +6,7 @@ import inspect
 import logging
 import tempfile
 from collections.abc import Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -266,6 +266,11 @@ class JoinDialogResult:
     # list it. ``cache_error``: the dialog cache was not cleared. None when kept.
     journal_error: str | None = None
     cache_error: str | None = None
+    # What the watch that followed the join said (#2187): the verdict (a
+    # ``join_watch.JoinWatch`` — typed loosely here, the watch imports this module) and,
+    # when the window itself failed, why. The join happened either way (#2173's rule).
+    watch: Any | None = None
+    watch_error: str | None = None
 
     def notes(self) -> list[str]:
         """What the caller is told on top of the join's own line (#2173): a join
@@ -1549,6 +1554,7 @@ class TelegramActionService:
         phone: str,
         target: Any,
         force: bool = False,
+        watch_sec: float | None = None,
     ) -> JoinDialogResult:
         """Join a chat — the one funnel of the CLI, the queue and the agent tool (#2154).
 
@@ -1562,39 +1568,79 @@ class TelegramActionService:
         Once Telegram answered, nothing raises: a journal row or a dialog cache the
         database refused comes back on the result (:meth:`JoinDialogResult.notes`),
         because the join happened and a caller told otherwise sends it again (#2173).
+
+        The paths decide the watch (#2187): the CLI passes its ``--watch``, the queue
+        and the agent tool the same default, and a caller that asks the standing
+        itself passes ``None`` or ``0``. When a watch is asked, its subscription opens
+        before the request leaves — an anti-bot answers in the same second as the RPC,
+        and a subscription opened after the answer loses the challenge to that race
+        every time (#2188). The verdict rides the result (:attr:`watch`); a window
+        that failed names why (:attr:`watch_error`) — the join happened either way.
         """
         reservation = await self._reserve_join_slot(phone, target=target, force=force)
         try:
             invite_hash = self._extract_invite_hash(target)
             async with self._client(phone=phone, native=True) as (client, acquired_phone):
                 status, chat_id = "joined", None
-                try:
-                    if invite_hash:
-                        import_chat_invite = self._require_explicit_operation(client, "import_chat_invite")
-                        updates = await import_chat_invite(invite_hash)
-                        chats = getattr(updates, "chats", None) or []
-                        chat_id = _marked_id(chats[0]) if chats else None
-                    else:
-                        target = self._normalize_public_join_target(target)
-                        entity = await self._resolve_entity(client, phone=acquired_phone, identifier=target)
-                        # Read off the peer before the join: a request that waits for an admin names its chat too.
-                        chat_id = _marked_id(entity)
-                        join_channel = self._require_explicit_operation(client, "join_channel")
-                        await join_channel(entity)
-                except InviteRequestSentError:
-                    # Telegram took the request; the membership waits for an admin. By an
-                    # invite link the answer names no chat: the row keeps no id until then.
-                    status = "requested"
-                result = JoinDialogResult(acquired_phone, str(target), bool(invite_hash), status, chat_id)
-                # The journal first: the cache is a convenience, the row is the limit's memory.
-                journal_error = await self._journal_join(result)
-                # The real row stands in the journal now (or its refusal is on the
-                # result): the reservation's job is done either way — drop it before
-                # the cache clear (#2219), else the window counts the row and the
-                # reservation together and holds the account's second slot hostage.
-                await self._release_reservation(reservation)
-                cache_error = await self._clear_dialog_cache(acquired_phone)
-                return replace(result, journal_error=journal_error, cache_error=cache_error)
+                watch: Any | None = None
+                watch_error: str | None = None
+                watch_window = None
+                if watch_sec is not None and watch_sec > 0 and self._db is not None:
+                    # Lazy: the watch module imports this one for the standing constants.
+                    from tg_agent.services import join_watch
+
+                    watch_window = join_watch.pre_join_watch(self._pool, phone=acquired_phone, watch_sec=watch_sec)
+                journal_error = cache_error = None
+                async with AsyncExitStack() as stack:
+                    window = None
+                    if watch_window is not None:
+                        window = await stack.enter_async_context(watch_window)
+                    try:
+                        if invite_hash:
+                            import_chat_invite = self._require_explicit_operation(client, "import_chat_invite")
+                            updates = await import_chat_invite(invite_hash)
+                            chats = getattr(updates, "chats", None) or []
+                            chat_id = _marked_id(chats[0]) if chats else None
+                        else:
+                            target = self._normalize_public_join_target(target)
+                            entity = await self._resolve_entity(client, phone=acquired_phone, identifier=target)
+                            # Read off the peer before the join: a request that waits for an admin names its chat too.
+                            chat_id = _marked_id(entity)
+                            join_channel = self._require_explicit_operation(client, "join_channel")
+                            await join_channel(entity)
+                    except InviteRequestSentError:
+                        # Telegram took the request; the membership waits for an admin. By an
+                        # invite link the answer names no chat: the row keeps no id until then.
+                        status = "requested"
+                    joined_at = datetime.now(timezone.utc)
+                    result = JoinDialogResult(acquired_phone, str(target), bool(invite_hash), status, chat_id)
+                    # The journal first: the cache is a convenience, the row is the limit's memory.
+                    journal_error = await self._journal_join(result)
+                    # The real row stands in the journal now (or its refusal is on the
+                    # result): the reservation's job is done either way — drop it before
+                    # the cache clear (#2219), else the window counts the row and the
+                    # reservation together and holds the account's second slot hostage.
+                    await self._release_reservation(reservation)
+                    reservation = None
+                    cache_error = await self._clear_dialog_cache(acquired_phone)
+                    # A join whose own row was refused runs no watch (#2173): a join not
+                    # on record has nothing that follows it.
+                    if window is not None and status == "joined" and chat_id is not None and journal_error is None:
+                        # Lazy: see above — the watch imports this module.
+                        from tg_agent.services import join_watch
+
+                        try:
+                            arrivals, watched = await window.collect(joined=joined_at, chat_id=chat_id)
+                            watch = await join_watch.evaluate_join_watch(
+                                self._pool, self._db.repos.join_log, phone=acquired_phone,
+                                chat_id=chat_id, joined=joined_at, arrivals=arrivals, watched=watched,
+                            )
+                        except Exception as exc:
+                            watch_error = error_text(exc)
+                return replace(
+                    result, journal_error=journal_error, cache_error=cache_error,
+                    watch=watch, watch_error=watch_error,
+                )
         except BaseException:
             # Nothing happened: the slot goes back before the refusal travels on.
             await self._release_reservation(reservation)
