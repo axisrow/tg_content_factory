@@ -111,6 +111,11 @@ Sending a wrong message or kicking a wrong member is not reversible by you.
   an explicit yes/no confirmation naming the exact target before running, even if the user
   described the intent. `dialogs delete` is permanent (DeleteChannel/DeleteChat): on an owned
   channel it deletes the channel itself for all members, not just a local entry.
+  `dialogs edit-admin` without `--rights` grants **all** admin rights; for a grant that is
+  less than that — a bot that should only publish in a channel — pass the rights:
+  `dialogs edit-admin CHAT @bot --rights post_messages --yes` switches every other right off
+  and reads back what Telegram recorded (exit 1 when the record differs; `other` in the record
+  is Telegram's own beside any right — printed, not counted).
 - **No bulk messaging** (broadcast to many chats) unless the user spelled out the exact
   recipient list and content.
 - On `FloodWait` errors: stop and wait the reported seconds (or tell the user); do not retry

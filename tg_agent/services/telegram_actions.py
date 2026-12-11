@@ -5,7 +5,7 @@ import asyncio
 import inspect
 import logging
 import tempfile
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
@@ -34,6 +34,7 @@ from tg_agent.database import Database
 from tg_agent.models import MessagesResult
 from tg_agent.parsers import bare_channel_id
 from tg_agent.services.sent_registry import record_deletion, record_send
+from tg_agent.telegram.backends import explicit_admin_rights, require_explicit_admin_grant_support
 from tg_agent.telegram.client_pool import ClientPool
 from tg_agent.telegram.dm_history import read_dialog_history
 from tg_agent.telegram.outgoing_text import parse_outgoing_text, unparse_outgoing_html
@@ -108,6 +109,39 @@ class TelegramActionNoMediaError(TelegramActionError):
 
 class TelegramActionPathEscapeError(TelegramActionError):
     """Raised when a media download returns a path outside the requested directory."""
+
+
+class AdminRightsError(TelegramActionError):
+    """An explicit admin grant (#2282) did not land as the named rights alone, or could not be
+    shown to have landed. ``str()`` says which — and whether anything went out."""
+
+
+#: The one admin flag no grant names and none can take away: Telegram sets it beside any right
+#: it grants — the Bot API's ``can_manage_chat``, implied by every other administrator
+#: privilege; the live record of a post-only bot in #2282 read ``other, post_messages``. The
+#: read-back reports it and never holds it against a grant.
+IMPLIED_ADMIN_RIGHT = "other"
+
+
+def enabled_admin_rights(rights: Mapping[str, bool]) -> list[str]:
+    """The rights that are on, by name: the form Telegram's record is shown in."""
+    return sorted(name for name, value in rights.items() if value)
+
+
+def compared_admin_rights(rights: Mapping[str, bool]) -> list[str]:
+    """The rights that are on, by name, ``IMPLIED_ADMIN_RIGHT`` apart: the form a grant and its
+    read-back compare in. Every other flag of the installed layer counts — a right no grant can
+    name (stories, topics, …) on beside the grant is a wider record all the same."""
+    return [name for name in enabled_admin_rights(rights) if name != IMPLIED_ADMIN_RIGHT]
+
+
+def held_admin_rights(permissions: Any) -> dict[str, bool]:
+    """The admin flags a ``chats get-permissions`` answer carries, every flag of the installed
+    TL layer among them; a plain member holds none."""
+    admin_rights = getattr(getattr(permissions, "participant", None), "admin_rights", None)
+    if admin_rights is None:
+        return {}
+    return {name: bool(value) for name, value in admin_rights.to_dict().items() if name != "_"}
 
 
 # The join limit (#2154): an account makes at most JOIN_LIMIT joins — the ones
@@ -239,6 +273,15 @@ class ParticipantsResult:
 class BroadcastStatsResult:
     phone: str
     stats: Any
+
+
+@dataclass(frozen=True)
+class AdminRightsResult:
+    phone: str
+    # What Telegram holds for the user after the grant, as ``channels.getParticipant``
+    # answered it: every admin flag of the installed TL layer — a right no grant through
+    # this route can name included.
+    rights: dict[str, bool]
 
 
 @dataclass(frozen=True)
@@ -1207,6 +1250,58 @@ class TelegramActionService:
                 kwargs["title"] = title
             await client.edit_admin(entity, user, **kwargs)
             return TelegramActionResult(phone=acquired_phone)
+
+    async def set_admin_rights(
+        self,
+        *,
+        phone: str,
+        chat_id: Any,
+        user_id: Any,
+        rights: Mapping[str, bool],
+        title: str | None = None,
+    ) -> AdminRightsResult:
+        """An explicit admin grant in a channel the account created (#2282).
+
+        The named rights go out and nothing else: every other assignable right is sent
+        off, and ``is_admin``'s full grant is never used. Telegram's own record is read
+        back after the grant and is the answer — a record other than the grant is an
+        error, never a success. ``other`` alone is not held against it: Telegram sets
+        that flag itself beside any right it grants, and the answer carries it as recorded.
+        """
+        require_explicit_admin_grant_support()
+        async with self._client(phone=phone, native=True) as (client, acquired_phone):
+            peer = await self._resolve_entity(client, phone=acquired_phone, identifier=chat_id)
+            channel = await client.get_entity(peer)
+            if not (getattr(channel, "broadcast", False) and getattr(channel, "creator", False)):
+                # A supergroup has no posting right to give and a basic group knows
+                # ``is_admin`` alone: the named rights exist in a broadcast channel only.
+                raise AdminRightsError(
+                    f"{chat_id} is not a broadcast channel this account created — an explicit grant "
+                    f"runs on one alone. Nothing was sent."
+                )
+            user = await self._resolve_entity(client, phone=acquired_phone, identifier=user_id, is_user=True)
+            # Both operations are asked for before the grant leaves: a right that cannot
+            # be read back is not given.
+            grant = self._require_explicit_operation(client, "edit_admin_rights")
+            read_back = self._require_explicit_operation(client, "get_permissions")
+            wanted = explicit_admin_rights(rights)
+            await grant(channel, user, wanted, title=title)
+            try:
+                held = held_admin_rights(await read_back(channel, user))
+            except Exception as exc:
+                raise AdminRightsError(
+                    f"The admin rights of {user_id} in {chat_id} were sent, but Telegram's record could "
+                    f"not be read back: {error_text(exc)}. Whether they landed as requested is unknown "
+                    f"— read the rights before granting again."
+                ) from exc
+            if compared_admin_rights(held) != enabled_admin_rights(wanted):
+                raise AdminRightsError(
+                    f"Telegram recorded other rights than requested for {user_id} in {chat_id}. "
+                    f"Requested: {', '.join(enabled_admin_rights(wanted)) or 'none'}. "
+                    f"Recorded: {', '.join(enabled_admin_rights(held)) or 'none'}. The recorded rights "
+                    f"are in effect and nothing wider was sent — demote, or grant again, deliberately."
+                )
+            return AdminRightsResult(acquired_phone, held)
 
     async def edit_permissions(
         self,

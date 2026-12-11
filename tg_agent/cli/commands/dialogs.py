@@ -35,13 +35,16 @@ from tg_agent.services.chat_history_export import export_chat_history
 from tg_agent.services.join_watch import DEFAULT_WATCH_SEC, refresh_join_status
 from tg_agent.services.telegram_actions import (
     BROADCAST_STAT_FIELDS,
+    AdminRightsError,
     JoinLimitExceededError,
     TelegramActionClientUnavailableError,
     TelegramActionMessageNotFoundError,
     TelegramActionNoMediaError,
     TelegramActionService,
+    enabled_admin_rights,
 )
 from tg_agent.services.telegram_command_service import TelegramCommandService
+from tg_agent.telegram.backends import CHANNEL_ADMIN_RIGHTS, UnsupportedBackendOperationError
 from tg_agent.telegram.dm_archive import NotPersonalDialogError, backfill_account
 from tg_agent.telegram.pool_dialogs import ForumTopicsError
 from tg_agent.telegram.reactions import (
@@ -990,9 +993,64 @@ async def _dialogs_participants(args, db, pool) -> None:
         cli_error(f"Error fetching participants: {error_text(exc)}")
 
 
+def _explicit_rights(value: str | None, *, is_admin: bool) -> dict[str, bool] | None:
+    """``--rights`` as the rights it names; ``None`` when the toggle alone was asked for.
+
+    A list that is no grant is refused here, before the command opens anything.
+    """
+    if value is None:
+        return None
+    if not is_admin:
+        raise typer.BadParameter(
+            "a whole grant: it cannot go with --no-admin — demote with --no-admin alone",
+            param_hint="--rights",
+        )
+    named = [name.strip().lower().replace("-", "_") for name in value.split(",") if name.strip()]
+    if not named:
+        raise typer.BadParameter("name at least one right", param_hint="--rights")
+    unknown = [name for name in named if name not in CHANNEL_ADMIN_RIGHTS]
+    if unknown:
+        raise typer.BadParameter(
+            f"not admin rights: {', '.join(unknown)}; rights are {', '.join(CHANNEL_ADMIN_RIGHTS)}",
+            param_hint="--rights",
+        )
+    return {name: True for name in named}
+
+
+async def _grant_admin_rights(args, pool, phone: str, rights: dict[str, bool]) -> None:
+    """The explicit grant of ``--rights`` (#2282): Telegram's own record answers the command."""
+    asked = f"Grant {args.user_id} in {args.chat_id} the right to {', '.join(sorted(rights))} alone"
+    if not _confirm_or_abort(args, f"{asked} (every other admin right off)"):
+        return
+    try:
+        result = await TelegramActionService(pool).set_admin_rights(
+            phone=phone,
+            chat_id=args.chat_id,
+            user_id=args.user_id,
+            rights=rights,
+            title=args.title or None,
+        )
+    except (AdminRightsError, UnsupportedBackendOperationError) as exc:
+        cli_error(error_text(exc))
+    except TelegramActionClientUnavailableError:
+        cli_error(f"Client for {phone} unavailable.")
+    except Exception as exc:
+        cli_error(f"Error setting admin rights: {error_text(exc)}")
+    print(f"Admin rights set for {args.user_id} in {args.chat_id} (read back from Telegram):")
+    for name in CHANNEL_ADMIN_RIGHTS:
+        print(f"  {name}: {'on' if result.rights[name] else 'off'}")
+    beyond = [name for name in enabled_admin_rights(result.rights) if name not in CHANNEL_ADMIN_RIGHTS]
+    if beyond:
+        print(f"  Set by Telegram itself, named by no grant: {', '.join(beyond)}")
+
+
 async def _dialogs_edit_admin(args, db, pool) -> None:
+    rights = getattr(args, "rights", None)
     phone = await _resolve_phone(db, pool, args)
     if phone is None:
+        return
+    if rights is not None:
+        await _grant_admin_rights(args, pool, phone, rights)
         return
     if not _confirm_or_abort(args, f"Edit admin rights for {args.user_id} in {args.chat_id}"):
         return
@@ -2124,13 +2182,23 @@ def dialogs_edit_admin(
     user_id: str = typer.Argument(..., help="User ID or @username to change admin rights for"),
     phone: str | None = typer.Option(None, "--phone", help="Account phone (default: primary account)"),
     title: str | None = typer.Option(None, "--title", help="Custom admin title"),
-    is_admin: bool = typer.Option(True, "--is-admin/--no-admin", help="Promote to admin (default) / demote"),
+    is_admin: bool = typer.Option(
+        True, "--is-admin/--no-admin", help="Promote to admin with every right (default) / demote"
+    ),
+    rights: str | None = typer.Option(
+        None,
+        "--rights",
+        help="Explicit grant instead of the toggle: comma-separated rights (change_info, post_messages, "
+        "edit_messages, delete_messages, ban_users, invite_users, pin_messages, add_admins, "
+        "manage_call, anonymous; '-' for '_' is fine). Every right not named is switched off and "
+        "the rights Telegram recorded are read back. A broadcast channel this account created alone",
+    ),
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt"),
 ) -> None:
-    """Promote or demote a user as admin."""
+    """Promote or demote a user as admin, or grant an explicit set of rights (--rights)."""
     _run_dialogs(
         ctx, "edit-admin", chat_id=chat_id, user_id=user_id, phone=phone,
-        title=title, is_admin=is_admin, yes=yes,
+        title=title, is_admin=is_admin, rights=_explicit_rights(rights, is_admin=is_admin), yes=yes,
     )
 
 

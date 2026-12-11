@@ -29,6 +29,7 @@ python -m tg_agent.main dialogs mark-read @chat --max-id 100
 ```bash
 python -m tg_agent.main dialogs participants @chat --limit 100 --search "Иван"
 python -m tg_agent.main dialogs edit-admin @chat @user --title "Модератор" --yes
+python -m tg_agent.main dialogs edit-admin @chat @bot --rights post_messages --yes   # только публикация: остальные права выключаются, запись Telegram читается обратно
 python -m tg_agent.main dialogs edit-permissions @chat @user --until-date 2025-12-31 --yes
 python -m tg_agent.main dialogs kick @chat @user --yes
 ```
