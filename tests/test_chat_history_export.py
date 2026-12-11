@@ -156,6 +156,20 @@ async def test_export_limit_bounds_messages_per_chat(tmp_path):
     assert ids == list(range(100, 75, -1))
 
 
+async def test_export_limit_requests_only_remaining_messages_on_final_page(tmp_path):
+    actions = _fake_actions({1001: [_msg(i) for i in range(200, 0, -1)]})
+    out = tmp_path / "limited.json"
+
+    report = await export_chat_history(
+        actions, phone="+7000", chat_identifiers=["chat-1001"], output_path=out, limit=110
+    )
+
+    assert report.messages_exported == 110
+    messages = json.loads(out.read_text(encoding="utf-8"))["chats"]["1001"]["messages"]
+    assert [message["id"] for message in messages] == list(range(200, 90, -1))
+    assert [(call["limit"], call["offset_id"]) for call in actions.calls] == [(100, 0), (10, 101)]
+
+
 async def test_export_invalid_limit_rejected(tmp_path):
     actions = _fake_actions({})
     with pytest.raises(ValueError, match="limit"):
