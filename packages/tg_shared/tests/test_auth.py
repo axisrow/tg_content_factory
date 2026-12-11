@@ -2,11 +2,23 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from datetime import datetime, timezone
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from telethon.errors import FloodWaitError, SessionPasswordNeededError, UnauthorizedError
+from telethon import TelegramClient as _RealTelegramClient
+from telethon import functions, types
+from telethon.crypto import AuthKey
+from telethon.errors import (
+    AuthKeyDuplicatedError,
+    AuthKeyUnregisteredError,
+    FloodWaitError,
+    SessionPasswordNeededError,
+    UnauthorizedError,
+)
+from telethon.sessions import StringSession
 from telethon.tl.functions.updates import GetStateRequest
 
 from tg_shared.auth import (
@@ -14,7 +26,9 @@ from tg_shared.auth import (
     TwoFactorRequiredError,
     _describe_code_type,
     _describe_next_type,
+    connect_with_auth_key_retry,
 )
+from tg_shared.sessions import FreshEntityStringSession
 
 pytestmark = pytest.mark.native_backend_allowed
 
@@ -148,6 +162,237 @@ async def test_saved_session_probe_verdicts_are_kept_separate(probe_error):
                 await auth.create_client_from_session("offline")
             assert excinfo.value is probe_error
     client.disconnect.assert_awaited_once()
+
+
+# ------------------------------------------------------------------
+# #2274: Telethon's own startup already authenticated the session
+# ------------------------------------------------------------------
+
+_SELF = [types.User(id=900000001, bot=False, access_hash=7)]
+
+
+def _synthetic_session_string() -> str:
+    """A structurally valid StringSession: a made-up key and a documentation address."""
+    session = StringSession()
+    session.set_dc(2, "203.0.113.1", 443)
+    session.auth_key = AuthKey(b"\x01" * 256)
+    return session.save()
+
+
+def _authenticated_startup_answers() -> dict:
+    """What Telegram answers Telethon's own startup for a valid saved session:
+    ``users.getUsers`` (``get_me``), then ``updates.getState`` and
+    ``updates.getDifference`` (``_on_login``). The state is dated now, so the
+    client's update loop has no deadline to act on during a test."""
+    now = datetime.now(timezone.utc)
+    state = types.updates.State(pts=5, qts=5, date=now, seq=5, unread_count=0)
+    return {
+        functions.users.GetUsersRequest: _SELF,
+        functions.updates.GetStateRequest: state,
+        functions.updates.GetDifferenceRequest: types.updates.Difference(
+            new_messages=[],
+            new_encrypted_messages=[],
+            other_updates=[],
+            chats=[],
+            users=[],
+            state=state,
+        ),
+    }
+
+
+class _FakeSender:
+    """``MTProtoSender`` under a real client, no network: every request
+    Telethon dispatches is recorded by name and answered from ``answers`` by
+    request class — a callable is called, and an exception (a stored one or a
+    callable's) is raised. A class missing from the table answers ``None``."""
+
+    def __init__(self, answers: dict) -> None:
+        self.answers = answers
+        self.dispatched: list[str] = []
+        self.auth_key: AuthKey | None = None
+        self.connected = False
+
+    async def connect(self, connection) -> bool:
+        self.connected = True
+        self.disconnected = asyncio.get_running_loop().create_future()
+        return True
+
+    async def send(self, request, ordered=False):
+        while hasattr(request, "query"):  # InvokeWithLayer(InitConnection(…))
+            request = request.query
+        self.dispatched.append(type(request).__name__)
+        answer = self.answers.get(type(request))
+        if callable(answer):
+            answer = answer()
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    def is_connected(self) -> bool:
+        return self.connected
+
+    async def disconnect(self) -> None:
+        self.connected = False
+
+
+def _offline_telegram_client(sender: _FakeSender):
+    """A stand-in for the ``TelegramClient`` name the funnel builds: the real
+    class with its sender swapped for ``sender`` before anything connects."""
+
+    def build(*args, **kwargs):
+        client = _RealTelegramClient(*args, **kwargs)
+        client._sender = sender
+        sender.auth_key = args[0].auth_key  # what connect() saves into the session
+        return client
+
+    return build
+
+
+@pytest.mark.anyio
+async def test_saved_session_connect_reuses_the_authorization_telethon_startup_confirmed():
+    """#2274: an ordinary reconnect. Telethon's own ``connect()`` already
+    proves the key — ``get_me``, then ``GetState`` and ``GetDifference`` from
+    ``_on_login`` — and the strict probe used to ask ``GetState`` once more
+    after that on every cold connect. The finished startup is the verdict now:
+    nothing follows it on the wire."""
+    sender = _FakeSender(_authenticated_startup_answers())
+    with patch("tg_shared.auth.TelegramClient", _offline_telegram_client(sender)):
+        client = await TelegramAuth(12345, "offline").create_client_from_session(
+            _synthetic_session_string()
+        )
+    try:
+        assert sender.dispatched == [
+            "GetConfigRequest",  # initConnection; the key is not needed yet
+            "GetUsersRequest",
+            "GetStateRequest",
+            "GetDifferenceRequest",
+        ]
+    finally:
+        await client.disconnect()
+
+
+@pytest.mark.anyio
+async def test_saved_session_connect_probes_where_telethon_startup_confirmed_nothing():
+    """#2274: a revoked session is no evidence. Telethon's startup asks
+    ``get_me``, has the 401 for it and moves on without ``_on_login``; the
+    strict probe (#2238) runs for it as before and keeps its verdict — the
+    invalid-session one here."""
+    unauthorized = AuthKeyUnregisteredError(None)
+    sender = _FakeSender(
+        {
+            functions.users.GetUsersRequest: unauthorized,
+            functions.updates.GetStateRequest: unauthorized,
+        }
+    )
+    with patch("tg_shared.auth.TelegramClient", _offline_telegram_client(sender)):
+        with pytest.raises(ConnectionError, match="Session is no longer valid"):
+            await TelegramAuth(12345, "offline").create_client_from_session(
+                _synthetic_session_string()
+            )
+    assert sender.dispatched == ["GetConfigRequest", "GetUsersRequest", "GetStateRequest"]
+    assert not sender.connected
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("refusal", "verdict"),
+    [
+        (AuthKeyUnregisteredError(None), "invalid"),
+        (FloodWaitError(None, capture=120), "flood_wait"),
+    ],
+    ids=["unauthorized", "flood_wait"],
+)
+async def test_saved_session_connect_probes_a_client_telethon_marked_earlier(refusal, verdict):
+    """#2274: the flag Telethon keeps is no evidence on its own. A client that
+    was authorized before this connect skips the whole startup path on a
+    reconnect (its update state is still loaded) and proved nothing on the new
+    connection: the probe still runs there, and its verdicts are the #2238
+    ones — the invalid-session diagnostic for the 401 family, a FloodWait
+    that propagates with its deadline."""
+    sender = _FakeSender(_authenticated_startup_answers())
+    auth = TelegramAuth(12345, "offline")
+    with patch("tg_shared.auth.TelegramClient", _offline_telegram_client(sender)):
+        client = await auth.create_client_from_session(_synthetic_session_string())
+    try:
+        await client.disconnect()
+        sender.dispatched.clear()
+        sender.answers[functions.updates.GetStateRequest] = refusal
+        if verdict == "invalid":
+            assert not await auth.connect_and_authorize_saved_session(client)
+        else:
+            with pytest.raises(FloodWaitError) as excinfo:
+                await auth.connect_and_authorize_saved_session(client)
+            assert excinfo.value.seconds == 120
+        assert sender.dispatched == ["GetConfigRequest", "GetStateRequest"]
+    finally:
+        await client.disconnect()
+    assert not sender.connected
+
+
+@pytest.mark.anyio
+async def test_saved_session_connect_probes_after_a_startup_cut_short(monkeypatch):
+    """#2274: ``_on_login`` raises Telethon's flag before its own requests and
+    loads the update state after them. One cut short by an
+    AuthKeyDuplicatedError (#1548) leaves the flag up with nothing loaded, and
+    the retry's refused ``get_me`` confirms no more: that is no evidence
+    either, the probe decides."""
+    unauthorized = AuthKeyUnregisteredError(None)
+    state = types.updates.State(
+        pts=5, qts=5, date=datetime.now(timezone.utc), seq=5, unread_count=0
+    )
+    sender = _FakeSender(
+        {
+            functions.users.GetUsersRequest: partial(next, iter([_SELF, unauthorized])),
+            functions.updates.GetStateRequest: partial(next, iter([state, unauthorized])),
+            functions.updates.GetDifferenceRequest: AuthKeyDuplicatedError(None),
+        }
+    )
+    monkeypatch.setattr(  # the retry waits its initial delay between the attempts
+        "tg_shared.auth.connect_with_auth_key_retry",
+        partial(connect_with_auth_key_retry, initial_delay=0, max_delay=0),
+    )
+    client = None
+    try:
+        with patch("tg_shared.auth.TelegramClient", _offline_telegram_client(sender)):
+            with pytest.raises(ConnectionError, match="Session is no longer valid"):
+                client = await TelegramAuth(12345, "offline").create_client_from_session(
+                    _synthetic_session_string()
+                )
+        assert sender.dispatched == [
+            "GetConfigRequest",
+            "GetUsersRequest",
+            "GetStateRequest",
+            "GetDifferenceRequest",
+            "GetConfigRequest",
+            "GetUsersRequest",
+            "GetStateRequest",
+        ]
+    finally:
+        if client is not None:
+            await client.disconnect()
+    assert not sender.connected
+
+
+@pytest.mark.anyio
+async def test_saved_session_connect_probes_a_client_built_to_catch_up():
+    """#2274: a client built with ``catch_up=True`` on a session that already
+    keeps an update state loads it from the store and never runs
+    ``get_me``/``_on_login``: the state is there, and Telegram was asked
+    nothing that needs the key. The flag alone tells the two apart — the
+    probe runs."""
+    unauthorized = AuthKeyUnregisteredError(None)
+    sender = _FakeSender(_authenticated_startup_answers())
+    session = FreshEntityStringSession(_synthetic_session_string())
+    # What connect() loads instead of logging in, and what the probe then gets.
+    session.set_update_state(0, sender.answers[functions.updates.GetStateRequest])
+    sender.answers[functions.updates.GetStateRequest] = unauthorized
+    client = _offline_telegram_client(sender)(session, 12345, "offline", catch_up=True)
+    try:
+        assert not await TelegramAuth(12345, "offline").connect_and_authorize_saved_session(client)
+        assert sender.dispatched == ["GetConfigRequest", "GetStateRequest"]
+    finally:
+        await client.disconnect()
+    assert not sender.connected
 
 
 class FakeSentCodeTypeApp:

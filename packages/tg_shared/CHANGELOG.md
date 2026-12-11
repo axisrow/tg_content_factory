@@ -8,6 +8,10 @@ Keep a Changelog format, SemVer. Consumers pin exact versions — the
 - Optional saved-session `before_connect` callback installs consumer guards
   before connection and authorization requests. Existing callers remain
   compatible. Failed preparation/connection/authorization closes the client.
+- Saved-session connect no longer sends a second `updates.GetState` after
+  Telethon's own startup authenticated the session (#2274). The strict probe
+  (#2238) still runs where the startup confirmed nothing: a revoked session,
+  a reconnect, an interrupted startup.
 
 ## [0.2.0] — 2026-10-26
 

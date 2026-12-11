@@ -186,6 +186,27 @@ async def _probe_authorization(client: TelegramClient) -> bool:
     return True
 
 
+def _startup_confirmed_authorization(client: TelegramClient, *, was_authorized: bool) -> bool:
+    """True when Telethon's own startup authenticated this connect (#2274).
+
+    With no update state loaded, ``connect()`` runs ``get_me()`` and then
+    ``_on_login`` — its own ``updates.GetState`` and
+    ``updates.GetDifference``: three requests a bad key cannot answer, so the
+    strict probe after them repeated one for nothing. ``_on_login`` raises
+    Telethon's ``_authorized`` flag before its own requests and loads the
+    state after them, so the startup is known to have run to its end when the
+    flag was not up before the connect, is up now and the state is loaded. A
+    flag carried into the connect says nothing about this connection (a
+    reconnect skips the whole path), and neither does one whose startup was
+    cut short. Reads only: Telethon's cache stays untouched (the #1681 pin); a
+    client without these attributes, a test double, confirms nothing.
+    """
+    if was_authorized or getattr(client, "_authorized", None) is not True:
+        return False
+    box = getattr(client, "_message_box", None)
+    return box is not None and not box.is_empty()
+
+
 async def connect_with_auth_key_retry(
     client: TelegramClient,
     *,
@@ -566,8 +587,17 @@ class TelegramAuth:
         own invalid-session verdict. A FloodWait on the probe propagates as
         ``FloodWaitError`` — a wait with a deadline for the caller to
         translate into its own refusal — and so does any other probe error.
+
+        The probe runs only where Telethon's own startup authenticated
+        nothing (#2274): a connect that startup saw to its end is the verdict.
         """
+        # Read before the connect too: Telethon's startup is the only thing
+        # that raises the flag during one, and a client carrying it in
+        # verified nothing this time.
+        was_authorized = getattr(client, "_authorized", None) is True
         await connect_with_auth_key_retry(client, phone=phone)
+        if _startup_confirmed_authorization(client, was_authorized=was_authorized):
+            return True
         return await _probe_authorization(client)
 
     async def create_client_from_session(
