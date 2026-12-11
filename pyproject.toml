@@ -95,7 +95,6 @@ dependencies = [
     "pybreaker>=1.4.0",
     "httpx>=0.28.1",
     "beautifulsoup4>=4.14.3",
-    "orjson>=3.10.0",
     # ReDoS guard for user-supplied notification regexes: the `regex` engine's
     # `timeout=` aborts catastrophic backtracking inside its C matching loop,
     # which the stdlib `re` cannot (#1240). Present transitively (dateparser,
@@ -267,8 +266,8 @@ exclude_dirs = ["tests"]
 [tool.vulture]
 ignore_names = [
     # tg_agent/utils/json.py safe_json_dumps(ensure_ascii=...): intentional
-    # call-site-compatibility parameter after the orjson migration (#956) —
-    # orjson is always UTF-8, the flag is accepted so existing
+    # call-site-compatibility parameter since the #956 format change — the
+    # output is always UTF-8, the flag is accepted so existing
     # `safe_json_dumps(obj, ensure_ascii=True)` calls don't break, but has
     # no effect. Removing it would break call sites. See issue #1136.
     "ensure_ascii",
