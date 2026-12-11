@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import inspect
+import re
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any
@@ -216,6 +217,14 @@ def _run(db: Any, pool: Any, *argv: str) -> Any:
         patch("tg_agent.cli.commands.dialogs.runtime.init_pool", side_effect=_init_pool),
     ):
         return CliRunner().invoke(app, ["dialogs", "edit-admin", *argv])
+
+
+def _flat(rendered: str) -> str:
+    """A usage error as a person reads it: no colour, the box drawn as spaces, one line.
+    Rich colours the box under CI and wraps it at the terminal's width — a raw ``in`` on the
+    rendering holds on one machine and fails on another."""
+    text = re.sub(r"\x1b\[[0-9;]*m", "", rendered)
+    return " ".join(re.sub(r"[╭╮╰╯│─╱]", " ", text).split())
 
 
 async def _grant(transport: _Transport) -> Any:
@@ -491,26 +500,24 @@ class TestTheCommand:
             assert transport.sent == ["edit_admin_rights", "get_permissions"]
 
     @pytest.mark.parametrize(
-        ("value", "flags", "head", "message"),
+        ("value", "flags", "message"),
         [
             (
                 "post_message",
                 [],
-                "not admin rights: post_message",
                 "not admin rights: post_message; rights are change_info, post_messages, edit_messages, "
                 "delete_messages, ban_users, invite_users, pin_messages, add_admins, manage_call, anonymous",
             ),
-            ("", [], "name at least one right", "name at least one right"),
+            ("", [], "name at least one right"),
             (
                 "post_messages",
                 ["--no-admin"],
-                "a whole grant",
                 "a whole grant: it cannot go with --no-admin — demote with --no-admin alone",
             ),
         ],
         ids=["a-name-that-is-no-right", "nothing-named", "beside---no-admin"],
     )
-    def test_a_list_that_is_no_grant_is_refused_before_anything_opens(self, value, flags, head, message):
+    def test_a_list_that_is_no_grant_is_refused_before_anything_opens(self, value, flags, message):
         argv = ["dialogs", "edit-admin", CHANNEL, BOT_NAME, "--rights", value, *flags]
         with (
             patch("tg_agent.cli.commands.dialogs._dispatch") as dispatch,
@@ -521,7 +528,7 @@ class TestTheCommand:
             raised = CliRunner().invoke(app, argv, standalone_mode=False)
 
         assert shown.exit_code == 2
-        assert f"Invalid value for --rights: {head}" in shown.output
+        assert f"Invalid value for --rights: {message}" in _flat(shown.output), ascii(shown.output)
         assert raised.exception.message == message  # type: ignore[union-attr]
         dispatch.assert_not_called()
 
