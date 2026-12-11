@@ -28,12 +28,13 @@ def _default(o):
     raise TypeError(f"Object of type {type(o).__name__} is not JSON serializable")
 
 
-def _datetime_first(default: Callable[[Any], Any]) -> Callable[[Any], Any]:
-    # datetime/date never reach a custom default: they were serialized natively
-    # over it (#956), and the caller's default may not know them.
+def _native_first(default: Callable[[Any], Any]) -> Callable[[Any], Any]:
+    # datetime/date, UUID, Enum and dataclass instances never reach a custom default:
+    # they were serialized natively over it (#956), and the caller's default may not
+    # know them.
     def handle(o):
-        if isinstance(o, (datetime, date)):
-            return o.isoformat()
+        if isinstance(o, (datetime, date, uuid.UUID, Enum)) or (is_dataclass(o) and not isinstance(o, type)):
+            return _default(o)
         return default(o)
 
     return handle
@@ -79,7 +80,7 @@ def safe_json_dumps(
     Only the spelling of a float written with a negative one-digit exponent can
     differ (``1e-05`` for ``0.00001``); it re-parses to the same float.
     """
-    default = _default if default is None else _datetime_first(default)
+    default = _default if default is None else _native_first(default)
     pretty = indent is not None and indent > 0
     opts: dict[str, Any] = {
         "default": default,
@@ -101,7 +102,9 @@ def safe_json_loads(raw: str | bytes | bytearray | None, default: Any = None) ->
         return default
     try:
         return json.loads(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
+        # RecursionError: nested deeper than the stdlib parser goes. A judge model's
+        # reply is parsed here (#966) and gets the default like any other bad text.
         return default
 
 

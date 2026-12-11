@@ -33,6 +33,7 @@ class _Point:
 
 
 _NAIVE = datetime(2026, 1, 1, tzinfo=timezone.utc).replace(tzinfo=None)
+_UUID = uuid.UUID("00000000-0000-0000-0000-000000000001")
 
 
 def test_plain_types():
@@ -41,8 +42,8 @@ def test_plain_types():
 
 def test_byte_format_is_pinned():
     # The format #956 established, kept so stored JSON, SSE frames and the
-    # provider fingerprint keep their bytes: compact and UTF-8 — control
-    # characters below 0x20 are escaped as ``\u00xx``, nothing else is.
+    # provider fingerprint keep their bytes: compact and UTF-8 — the quote, the
+    # backslash and control characters below 0x20 are escaped, nothing else is.
     line_sep = chr(0x2028)
     text = 'a"b\\c\n\t\x00\x1f\x7f' + line_sep + "😃"
     assert safe_json_dumps({"t": text, "l": [1, 1.0, None, True]}) == (
@@ -79,7 +80,7 @@ def test_pydantic_model_serialization():
     ("value", "expected"),
     [
         (_Color.RED, '"red"'),
-        (uuid.UUID("00000000-0000-0000-0000-000000000001"), '"00000000-0000-0000-0000-000000000001"'),
+        (_UUID, '"00000000-0000-0000-0000-000000000001"'),
         (_Point(1, 2.5), '{"x":1,"y":2.5}'),
         (_Point(_NAIVE, math.nan), '{"x":"2026-01-01T00:00:00","y":null}'),
     ],
@@ -134,19 +135,18 @@ def test_ensure_ascii_accepted_for_call_site_compat():
     assert "привет" in safe_json_dumps(payload, ensure_ascii=True)
 
 
-def test_custom_default_does_not_receive_datetime():
-    # datetime/date are serialized natively over a custom default, which may
-    # not know them — review on #956.
+def test_custom_default_does_not_receive_native_types():
+    # datetime/date, UUID, Enum and dataclass instances are serialized natively over
+    # a custom default, which may not know them — review on #956.
     def only_bytes(o):
         if isinstance(o, bytes):
             return o.hex()
-        raise TypeError("custom default should not be called for datetime")
+        raise TypeError("custom default should not be called for a natively serialized type")
 
-    out = safe_json_dumps(
-        {"ts": datetime(2026, 1, 1, tzinfo=timezone.utc).replace(tzinfo=None)},
-        default=only_bytes,
+    payload = {"ts": _NAIVE, "id": _UUID, "e": _Color.RED, "p": _Point(1)}
+    assert safe_json_dumps(payload, default=only_bytes, sort_keys=True) == (
+        '{"e":"red","id":"00000000-0000-0000-0000-000000000001","p":{"x":1,"y":0.0},"ts":"2026-01-01T00:00:00"}'
     )
-    assert out == '{"ts":"2026-01-01T00:00:00"}'
     assert safe_json_dumps({"raw": b"\xff"}, default=only_bytes) == '{"raw":"ff"}'
 
 
@@ -171,8 +171,11 @@ def test_list_of_datetime():
 
 def test_non_finite_floats_are_null():
     # A NaN/Infinity token is not JSON; null is what was written before #2278.
-    payload = {"nan": math.nan, "inf": [math.inf, -math.inf, 1.5], "m": _Scored(score=math.nan)}
-    assert safe_json_dumps(payload, sort_keys=True) == '{"inf":[null,null,1.5],"m":{"score":null},"nan":null}'
+    payload = {"nan": math.nan, "inf": [math.inf, -math.inf, 1.5], "m": _Scored(score=math.nan), "t": (math.nan,)}
+    assert (
+        safe_json_dumps(payload, sort_keys=True)
+        == '{"inf":[null,null,1.5],"m":{"score":null},"nan":null,"t":[null]}'
+    )
 
 
 def test_nan_words_inside_a_string_are_untouched():
@@ -192,6 +195,13 @@ def test_safe_json_loads_returns_default_on_bad_input():
     assert safe_json_loads(None, default=[]) == []
     not_json: Any = 5
     assert safe_json_loads(not_json, default=[]) == []
+
+
+def test_safe_json_loads_returns_default_on_over_deep_input():
+    # Nested deeper than the stdlib parser goes: RecursionError, not a ValueError.
+    # A judge model's reply is parsed here (#966) and falls back like any other bad text.
+    over_deep = "[" * 1_000_000 + "]" * 1_000_000
+    assert safe_json_loads(over_deep, default={"fallback": True}) == {"fallback": True}
 
 
 def test_safe_json_loads_typed_helpers():
