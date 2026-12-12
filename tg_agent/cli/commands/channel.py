@@ -1524,6 +1524,20 @@ async def _handoff_collect_to_worker(
 
     if result == "already_active":
         print(f"Канал '{ch.title}' уже стоит в очереди или собирается — новая задача не создана.")
+        if not wait:
+            return
+        # --wait promised a finished collection (#2305): returning 0 here reports
+        # success for a task this process never observed, and that task can still
+        # fail or be cancelled. Wait on the task that is already running instead.
+        active = await db.get_active_collection_tasks_for_channel(ch.channel_id)
+        if not active:
+            cli_error(
+                f"Канал '{ch.title}' уже собирается, но активную задачу найти не удалось — "
+                "дождаться её результата нельзя."
+            )
+        running = active[0]
+        print(f"Ожидание уже идущей задачи #{running.id}.")
+        await _wait_for_task(db, running.id)
         return
     if result == "not_found":
         cli_error(f"Channel '{identifier}' not found")
