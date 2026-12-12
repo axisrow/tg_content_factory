@@ -597,7 +597,6 @@ class PhotoTaskService:
         return journal.ids
 
     async def _run_claimed_item(self, item: PhotoBatchItem) -> None:
-        now = datetime.now(timezone.utc)
         # What goes out is on the row before the next group is tried (#2080), so
         # a refusal after part of the item leaves with the ids of that part. A
         # FAILED due item is terminal — claim_next_due_item only claims
@@ -619,6 +618,9 @@ class PhotoTaskService:
                 send_mode=item.send_mode,
                 caption=item.caption,
             )
+            # Read where the row is written (#2291): the upload and Telegram's
+            # answer take their time — the claim's moment is not the end.
+            now = datetime.now(timezone.utc)
             await self._bundle.update_item(
                 item_id,
                 status=PhotoBatchStatus.COMPLETED,
@@ -630,6 +632,7 @@ class PhotoTaskService:
         except TaskNotActiveError:
             return  # cancelled meanwhile: the row is the cancel's
         except Exception as exc:
+            now = datetime.now(timezone.utc)
             if await journal.failed(exc) is Delivery.UNKNOWN:
                 # The last request got no answer: the files it named may be out.
                 # Not sent again, and not called "not sent" (#2141).
