@@ -168,8 +168,10 @@ class PublishService:
 
         # The registry's stub is not a generation (#2292): a run whose text is its
         # echo — written before generation refused the stub — never reaches a
-        # channel, whoever approved it.
-        if text.startswith(DEFAULT_STUB_PREFIX):
+        # channel, whoever approved it. The raw text is what is compared: the
+        # stub answers from position 0 and its prefix ends with a space, so the
+        # echo of an empty prompt is the bare prefix — which strip() would cut.
+        if (run.generated_text or "").startswith(DEFAULT_STUB_PREFIX):
             logger.warning("Run %s carries the default-provider placeholder, refusing to publish", run.id)
             return [
                 PublishResult(

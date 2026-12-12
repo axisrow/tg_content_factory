@@ -222,13 +222,15 @@ async def _approved_run(db, pipeline_id: int, text: str) -> int:
     return run_id
 
 
-async def test_a_stored_placeholder_is_refused_at_the_publish_boundary(db):
+@pytest.mark.parametrize("prompt", ["offline prompt", ""], ids=["prompt", "empty-prompt"])
+async def test_a_stored_placeholder_is_refused_at_the_publish_boundary(db, prompt):
     """A run that already carries the placeholder — written by an older build
-    and approved since — is not delivered. The batch names the reason, and the
-    run is left as it was."""
+    and approved since — is not delivered, whatever prompt the stub echoed: the
+    echo of an empty prompt is the bare prefix, trailing space included. The
+    batch names the reason, and the run is left as it was."""
     pool = _CountingPool()
     pipeline_id = await _add_pipeline(db)
-    run_id = await _approved_run(db, pipeline_id, await _stub_answer("offline prompt"))
+    run_id = await _approved_run(db, pipeline_id, await _stub_answer(prompt))
 
     publish_task_id = await _run_publish_batch(db, pool, pipeline_id)
 
