@@ -264,17 +264,20 @@ class CollectionTasksRepository:
         """Return (task ID, created) from one write transaction, including on a duplicate."""
         assert self._database is not None
         async with self._database.transaction() as conn:
-            async with conn.execute(
+            cur = await conn.execute(
                 "SELECT id FROM collection_tasks WHERE channel_id = ? AND task_type = ? "
                 "AND status IN (?, ?) ORDER BY id LIMIT 1",
                 (channel_id, CollectionTaskType.CHANNEL_COLLECT.value,
                  CollectionTaskStatus.PENDING.value, CollectionTaskStatus.RUNNING.value),
-            ) as cur:
+            )
+            try:
                 existing = await cur.fetchone()
+            finally:
+                await cur.close()
             if existing is not None:
                 return existing[0], False
 
-            async with conn.execute(
+            cur = await conn.execute(
                 "INSERT INTO collection_tasks "
                 "(channel_id, channel_title, channel_username, task_type, "
                 "run_after, payload, parent_task_id, created_at) "
@@ -282,9 +285,12 @@ class CollectionTasksRepository:
                 (channel_id, channel_title, channel_username, CollectionTaskType.CHANNEL_COLLECT.value,
                  run_after.astimezone(timezone.utc).isoformat() if run_after else None,
                  self._serialize_payload(payload), parent_task_id, datetime.now(timezone.utc).isoformat()),
-            ) as cur:
+            )
+            try:
                 task_id = cur.lastrowid
-                assert task_id is not None
+            finally:
+                await cur.close()
+            assert task_id is not None
 
         await wake.notify(wake.TASKS)
         return task_id, True
