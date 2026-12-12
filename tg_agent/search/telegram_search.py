@@ -15,7 +15,7 @@ from tg_agent.search.persistence import SearchPersistence
 from tg_agent.search.transformers import TelegramMessageTransformer
 from tg_agent.telegram.backends import adapt_transport_session
 from tg_agent.telegram.client_pool import ClientPool, StatsClientAvailability
-from tg_agent.telegram.collector_resolve import _username_owner_mismatch
+from tg_agent.telegram.collector_resolve import _transient_miss, _username_owner_mismatch
 from tg_agent.telegram.flood_scope import OWN_DIALOGS_FAMILIES
 from tg_agent.utils.datetime import normalize_utc
 from tg_agent.utils.errors import error_text
@@ -662,11 +662,15 @@ class TelegramSearch:
                     except HandledFloodWaitError:
                         raise
                     except Exception as exc:
-                        if isinstance(exc, (ValueError, TypeError)):
-                            # A definitive miss, as the resolver sees it — not a
-                            # refusal (#2150): this account does not read the
-                            # channel, so the next query picks afresh.
-                            self._channel_phones.pop(channel_id, None)
+                        if (
+                            isinstance(exc, (ValueError, TypeError))
+                            and not _transient_miss(exc)
+                            and self._channel_phones.get(channel_id) == phone
+                        ):
+                            # The account that read this channel before now misses it — its own
+                            # definitive miss, not another account's (#1245), a transient failure
+                            # or a refusal (#2150): forget it, the next query picks afresh.
+                            del self._channel_phones[channel_id]
                         logger.debug(
                             "PeerChannel(%s) not in cache, trying username fallback",
                             channel_id,

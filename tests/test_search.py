@@ -941,7 +941,7 @@ async def test_channel_search_forgets_an_account_that_stopped_resolving_the_chan
     db,
     real_pool_harness_factory,
 ):
-    """The remembered account outlives its access only until the next miss: the
+    """The remembered account outlives its access only until its own miss: the
     query after it picks afresh instead of asking the same account again."""
     reading = True
 
@@ -975,8 +975,9 @@ async def test_channel_search_forgets_an_account_that_stopped_resolving_the_chan
     [
         asyncio.TimeoutError(),
         TelegramRateLimitedError("+70000000009", "resolve", 5.0),
+        ValueError("Request was unsuccessful 6 time(s)"),
     ],
-    ids=["timeout", "refusal"],
+    ids=["timeout", "refusal", "transient"],
 )
 async def test_channel_search_keeps_the_remembered_account_through_an_unanswered_resolve(
     db,
@@ -984,7 +985,9 @@ async def test_channel_search_keeps_the_remembered_account_through_an_unanswered
     unanswered,
 ):
     """A resolve that did not answer is not a miss (#2150): the account stays
-    remembered, and the next query asks it again instead of rotating away."""
+    remembered, and the next query asks it again instead of rotating away.
+    Telethon's «Request was unsuccessful» is such an answer although it is a
+    ValueError (#1245)."""
     unanswered_now = False
 
     def _member_resolver(_peer):
@@ -1011,6 +1014,44 @@ async def test_channel_search_keeps_the_remembered_account_through_an_unanswered
     assert result.error is None
     assert [message.text for message in result.messages] == ["found"]
     assert outsider.get_entity.call_count == asked  # the member was asked again, not another account
+
+
+EXTRA_PHONES = ("+79000000001", "+79000000002")
+
+
+@pytest.mark.anyio
+async def test_channel_search_keeps_the_remembered_account_when_another_account_misses(
+    db,
+    real_pool_harness_factory,
+):
+    """A miss by another account says nothing about the remembered one (#1245). While
+    the reading account's lease is taken, the pick moves on and that account misses;
+    the reading account stays remembered for the query after it."""
+    member = _closed_channel_account("found", member=True)
+    outsiders = [_closed_channel_account("found", member=False) for _ in range(3)]
+    harness = real_pool_harness_factory()
+    await _connect_search_account(
+        harness, phone=PRIMARY_PHONE, session_string="session-1", client=member
+    )
+    for phone, outsider in zip((OTHER_PHONE, *EXTRA_PHONES), outsiders, strict=True):
+        harness.queue_cli_client(phone=phone, client=outsider)
+        await harness.add_account(phone=phone, session_string=f"session-{phone}")
+        await harness.initialize_connected_accounts()
+    engine = SearchEngine(db, pool=harness.pool)
+
+    assert (await engine.search_in_channel(CLOSED_CHANNEL_ID, "first")).error is None
+    # A collection pass of this channel holds the reading account's lease.
+    taken = await harness.pool.get_client_by_phone(PRIMARY_PHONE)
+    assert taken is not None
+    assert (await engine.search_in_channel(CLOSED_CHANNEL_ID, "second")).error is not None
+    asked = [outsider.get_entity.call_count for outsider in outsiders]
+    await harness.pool.release_client(PRIMARY_PHONE)
+
+    result = await engine.search_in_channel(CLOSED_CHANNEL_ID, "third")
+
+    assert result.error is None
+    assert [message.text for message in result.messages] == ["found"]
+    assert [outsider.get_entity.call_count for outsider in outsiders] == asked  # nobody else was asked
 
 
 # ---------------------------------------------------------------------------
