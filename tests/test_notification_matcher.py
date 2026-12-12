@@ -690,6 +690,54 @@ async def test_a_cancelled_reservation_releases_what_it_wrote():
 
 
 @pytest.mark.anyio
+async def test_a_cancelled_reservation_after_commit_does_not_suppress_the_next_delivery(db, monkeypatch, caplog):
+    """#2218: a cancellation between the ledger COMMIT and the awaited write's
+    return to the matcher. A group registered for cleanup only once the write
+    answers released zero groups here, and the committed row silenced an alert
+    that never went out. The alert stays eligible for retry; the first retry
+    sends it exactly once and the next pass leaves the delivered alert alone."""
+    message = make_message("news")
+    query = make_query("news")
+    notifier = AsyncMock()
+    store = db.repos.notified_messages
+    matcher = NotificationMatcher(notifier, notified_store=store)
+    committed = asyncio.Event()
+    real_commit = db.db.commit
+
+    async def commit_then_wait():
+        await real_commit()
+        if committed.is_set():  # the reservation's own commit alone parks
+            return
+        committed.set()
+        await asyncio.Future()  # cancelled here: committed, not yet returned
+
+    with monkeypatch.context() as patch:
+        patch.setattr(db.db, "commit", commit_then_wait)
+        first = asyncio.create_task(matcher.match_and_notify([message], [query]))
+        try:
+            async with asyncio.timeout(5):
+                await committed.wait()
+        finally:
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+
+    async def unnotified() -> set[int]:
+        return await store.filter_unnotified(query.id, message.channel_id, [message.message_id])
+
+    assert notifier.notify.await_count == 0
+    assert await unnotified() == {message.message_id}
+    assert "1 group(s) released, nothing was sent" in caplog.text
+
+    retry = NotificationMatcher(notifier, notified_store=store)
+    assert await retry.match_and_notify([message], [query]) == {query.id: 1}
+    assert notifier.notify.await_count == 1
+    assert await retry.match_and_notify([message], [query]) == {}
+    assert notifier.notify.await_count == 1
+    assert await unnotified() == set()
+
+
+@pytest.mark.anyio
 async def test_a_failed_release_is_logged_and_does_not_mask_the_outcome(caplog):
     """An `unrecord` that refuses must not mask the send's outcome: the
     refusal is answered, the release failure is logged loudly."""
