@@ -639,6 +639,7 @@ class TelegramCommandDispatcher(
             target=payload["target"],
             force=bool(payload.get("force", False)),
             watch_sec=float(payload.get("watch", DEFAULT_WATCH_SEC)),
+            auto_press=bool(payload.get("auto_press", True)),
         )
         # The join happened, so the command succeeded — and the row says what its
         # record lacks, in the key the queue status prints: a `failed` row reads as
@@ -649,6 +650,8 @@ class TelegramCommandDispatcher(
             notes.extend(result.watch.problems)
         if result.watch_error is not None:
             notes.append(f"the watch window failed: {result.watch_error}")
+        if result.pressed_text is not None:
+            notes.append(f"auto-pressed {result.pressed_text!r} on the challenge's button (#2297)")
         return {
             "phone": result.phone,
             "target": result.target,

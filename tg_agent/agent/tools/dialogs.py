@@ -352,6 +352,10 @@ def register(db, client_pool, embedding_service, **kwargs):
             if result.watch is not None:
                 verdict = f"\nВердикт: {result.watch.line}"
                 verdict += "".join(f"\n⚠️ {problem}" for problem in result.watch.problems)
+                if result.pressed_text is not None:
+                    verdict += f"\nНажато автоматически: {result.pressed_text!r}."
+            if result.press_error is not None and result.pressed_text is None:
+                verdict += f"\n⚠️ Кнопку челленджа нажать не удалось: {result.press_error}."
             if result.watch_error is not None:
                 verdict += f"\n⚠️ Окно слежения после вступления не удалось: {result.watch_error}."
             return _text_response(
@@ -371,7 +375,8 @@ def register(db, client_pool, embedding_service, **kwargs):
         "target accepts @username, t.me link, https://t.me link, private invite link, or tg://join link. "
         "Ask user for confirmation first. The call then holds for a 50 s anti-bot watch and ends "
         "with a 'Вердикт:' line (clean / challenge / restricted / kicked) — pass it to the user; "
-        "the button is theirs to press.",
+        "the challenge's matching button (text contains 'не бот') is pressed automatically, "
+        "and the verdict line stays the word of record.",
         join_channel_schema,
     )
     async def join_channel(args):

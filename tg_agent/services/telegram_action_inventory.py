@@ -53,6 +53,11 @@ TELEGRAM_ACTION_INVENTORY: tuple[TelegramActionInventoryItem, ...] = (
         backend_method="join_channel",
     ),
     TelegramActionInventoryItem(
+        action="press_callback_button",
+        cli="dialogs press",
+        backend_method="press_callback_button",
+    ),
+    TelegramActionInventoryItem(
         action="send_message",
         cli="dialogs send",
         web_command="dialogs.send",

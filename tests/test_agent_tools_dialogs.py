@@ -9,7 +9,14 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from telethon.errors import InviteRequestSentError
-from telethon.tl.types import ChannelParticipantSelf, PeerChannel
+from telethon.tl.types import (
+    ChannelParticipantSelf,
+    InlineButtonTypeCallback,
+    KeyboardInlineButton,
+    KeyboardInlineButtonRow,
+    PeerChannel,
+    ReplyInlineMarkup,
+)
 
 from tests.agent_tools_helpers import _get_tool_handlers, _text
 from tg_agent.services.join_watch import _JOIN_HEADROOM_SEC
@@ -389,10 +396,10 @@ class TestDialogsToolJoinChannel:
 
     @pytest.mark.anyio
     @pytest.mark.parametrize("tool_name", JOIN_TOOL_NAMES)
-    async def test_the_watch_verdict_rides_the_answer(self, mock_db, tool_name):
+    async def test_the_watch_verdict_rides_the_answer(self, mock_db, tool_name, monkeypatch):
         """(#2187) The tool runs the same watch as the CLI, for the module's default
         window, and the anti-bot's challenge of that window is its verdict; the journal
-        keeps the join and the challenge."""
+        keeps the join and the challenge — and the press that follows the verdict (#2297)."""
         mock_db.get_accounts = AsyncMock(
             return_value=[SimpleNamespace(phone="+79001234567", is_primary=True)]
         )
@@ -405,6 +412,17 @@ class TestDialogsToolJoinChannel:
         mock_client.get_participant = AsyncMock(return_value=SimpleNamespace(
             participant=ChannelParticipantSelf(user_id=1, inviter_id=1, date=datetime(2026, 12, 5, tzinfo=timezone.utc))
         ))
+        # The auto-press reads the challenge's message again and presses it (#2297).
+        markup = ReplyInlineMarkup(rows=[KeyboardInlineButtonRow(buttons=[
+            KeyboardInlineButton("Я не бот!", InlineButtonTypeCallback(b"yes")),
+        ])])
+
+        async def _iter_messages(entity, ids=None, **_kwargs):
+            yield SimpleNamespace(id=501, reply_markup=markup)
+
+        mock_client.iter_messages = _iter_messages
+        mock_client.press_callback_button = AsyncMock()
+        monkeypatch.setattr("tg_agent.services.telegram_actions._pause_before_press", AsyncMock())
         mock_pool = MagicMock()
         mock_pool.get_native_client_by_phone = AsyncMock(return_value=(mock_client, "+79001234567"))
         mock_pool.release_client = AsyncMock()
@@ -420,11 +438,12 @@ class TestDialogsToolJoinChannel:
         text = _text(result)
         assert "подписан/вступил" in text and "не удалось" not in text
         assert "Вердикт: challenge from @keeper_bot after" in text
+        assert "Нажато автоматически: 'Я не бот!'" in text
         # The subscription opened before the request, for the default window's length.
         ((op, fields),) = mock_pool.relay.calls
         assert op == "wait.messages" and fields["first_wait_sec"] == _JOIN_HEADROOM_SEC + 0.3
         journal = mock_db.repos.join_log.record.await_args_list
-        assert [call.kwargs["event"] for call in journal] == ["joined", "challenge"]
+        assert [call.kwargs["event"] for call in journal] == ["joined", "challenge", "pressed"]
 
     @pytest.mark.anyio
     @pytest.mark.parametrize("tool_name", JOIN_TOOL_NAMES)

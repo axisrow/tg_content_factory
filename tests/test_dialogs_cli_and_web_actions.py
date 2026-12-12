@@ -1242,6 +1242,54 @@ class TestCliArchiveUnarchiveMarkRead:
         assert exc_info.value.exit_code == 1
         assert "emoji is required unless --clear is used" in capsys.readouterr().err
 
+    def test_press_ok(self, cli_db, capsys):
+        from telethon.tl.types import (
+            InlineButtonTypeCallback, InlineButtonTypeUrl, KeyboardInlineButton,
+            KeyboardInlineButtonRow, ReplyInlineMarkup,
+        )
+
+        pool, client = _mock_pool()
+        client.get_input_entity = AsyncMock(return_value=SimpleNamespace(id=1))
+        markup = ReplyInlineMarkup(rows=[KeyboardInlineButtonRow(buttons=[
+            KeyboardInlineButton("Я не бот!", InlineButtonTypeCallback(b"yes")),
+            KeyboardInlineButton("Правила", InlineButtonTypeUrl(url="https://t.me/x")),
+        ])])
+
+        async def _iter_messages(entity, ids=None, **_kwargs):
+            yield SimpleNamespace(id=501, reply_markup=markup)
+
+        client.iter_messages = _iter_messages
+        client.press_callback_button = AsyncMock()
+        _run_cli("press", pool, cli_db, {
+            "phone": _PHONE, "chat_id": "@ch", "message_id": 501, "text": "не бот", "yes": True,
+        })
+        assert "Pressed 'Я не бот!'" in capsys.readouterr().out
+        client.press_callback_button.assert_awaited_once_with(SimpleNamespace(id=1), 501, b"yes")
+
+    def test_press_without_a_match_exits_nonzero(self, cli_db, capsys):
+        from telethon.tl.types import (
+            InlineButtonTypeCallback, KeyboardInlineButton, KeyboardInlineButtonRow, ReplyInlineMarkup,
+        )
+
+        pool, client = _mock_pool()
+        client.get_input_entity = AsyncMock(return_value=SimpleNamespace(id=1))
+        markup = ReplyInlineMarkup(rows=[KeyboardInlineButtonRow(buttons=[
+            KeyboardInlineButton("Подтвердить", InlineButtonTypeCallback(b"ok")),
+        ])])
+
+        async def _iter_messages(entity, ids=None, **_kwargs):
+            yield SimpleNamespace(id=501, reply_markup=markup)
+
+        client.iter_messages = _iter_messages
+        client.press_callback_button = AsyncMock()
+        with pytest.raises(typer.Exit):
+            _run_cli("press", pool, cli_db, {
+                "phone": _PHONE, "chat_id": "@ch", "message_id": 501, "text": "не бот", "yes": True,
+            })
+        err = capsys.readouterr().err
+        assert "no callback button matching" in err and "Подтвердить" in err
+        client.press_callback_button.assert_not_awaited()
+
 
 class TestCliTopics:
     """CLI dialogs topics."""

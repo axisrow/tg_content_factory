@@ -301,6 +301,7 @@ CLI_REAL_TG_MANUAL_OR_EXCLUDED_COMMANDS: dict[tuple[str, ...], str] = {
     ),
     ("dialogs", "edit-permissions"): "Telegram-visible permissions mutation",
     ("dialogs", "join"): "Telegram-visible join/subscribe action",
+    ("dialogs", "press"): "Telegram-visible callback-button press (an anti-bot's check)",
     ("dialogs", "kick"): "Telegram-visible participant mutation",
     ("dialogs", "delete"): "cleanup-only live CLI command; permanently deletes a channel/group created during the test",
     ("dialogs", "leave"): "cleanup-only live CLI command; leaves/deletes a channel created during the test",

@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import random
 import tempfile
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -22,7 +23,9 @@ from telethon.errors import (
 from telethon.tl.types import (
     ChannelParticipantBanned,
     ChannelParticipantLeft,
+    InlineButtonTypeCallback,
     InputPeerSelf,
+    ReplyInlineMarkup,
 )
 from telethon_floodgate import (
     HandledFloodWaitError,
@@ -234,6 +237,51 @@ class TelegramActionResult:
     note: str | None = None
 
 
+#: What the automatic press matches a challenge's button by (#2297): the substring
+#: of its text, case-insensitive. A challenge's button answers the check; anything
+#: else on the message is never pressed.
+AUTO_PRESS_TEXT = "не бот"
+
+#: The automatic press waits this long first — an answer inside the same second the
+#: challenge arrived reads as automation, one after a couple of seconds as a hand.
+_AUTO_PRESS_DELAY_SEC = (2.0, 5.0)
+
+
+async def _pause_before_press() -> None:
+    await asyncio.sleep(random.uniform(*_AUTO_PRESS_DELAY_SEC))
+
+
+def _match_callback_button(message: Any, text: str) -> tuple[bytes | None, str | None, tuple[str, ...]]:
+    """The first callback button of *message* whose text contains *text*
+    (case-insensitive), as ``(callback_data, button_text, all_button_texts)``.
+
+    Only inline markup is read, and only callback buttons match: a reply
+    keyboard's button would send a message in the account's name instead, and a
+    URL button opens a link — neither is what a challenge expects. The offered
+    texts come back either way, so a miss can report what was there.
+    """
+    markup = getattr(message, "reply_markup", None)
+    texts: list[str] = []
+    if isinstance(markup, ReplyInlineMarkup):
+        for row in markup.rows or []:
+            for button in row.buttons or []:
+                label = str(getattr(button, "text", "") or "")
+                texts.append(label)
+                kind = getattr(button, "type", None)
+                if isinstance(kind, InlineButtonTypeCallback) and text.lower() in label.lower():
+                    return kind.data, label, tuple(texts)
+    return None, None, tuple(texts)
+
+
+@dataclass(frozen=True)
+class PressCallbackResult:
+    phone: str
+    pressed_text: str | None = None
+    # What the message offered instead, when no button matched.
+    button_texts: tuple[str, ...] = ()
+    error: str | None = None
+
+
 @dataclass(frozen=True)
 class SendMessageResult:
     phone: str
@@ -314,6 +362,11 @@ class JoinDialogResult:
     # when the window itself failed, why. The join happened either way (#2173's rule).
     watch: Any | None = None
     watch_error: str | None = None
+    # The challenge's button, pressed automatically after the verdict (#2297):
+    # what was pressed, or why nothing was. An error never fails the join — the
+    # check still needs its press, and a caller can run `dialogs press` instead.
+    pressed_text: str | None = None
+    press_error: str | None = None
 
     def notes(self) -> list[str]:
         """What the caller is told on top of the join's own line (#2173): a join
@@ -337,6 +390,11 @@ class JoinDialogResult:
             notes.append(
                 f"Dialog cache not cleared after the join: {self.cache_error} — run "
                 f"`dialogs refresh --phone {self.phone}` before trusting `dialogs list`."
+            )
+        if self.press_error is not None:
+            notes.append(
+                f"The challenge's button was not pressed automatically: {self.press_error} — "
+                "the check still needs a human (`dialogs press` names the offered buttons)."
             )
         return notes
 
@@ -750,6 +808,53 @@ class TelegramActionService:
             )
             await client.send_reaction(entity, int(message_id), emoji)
             return TelegramActionResult(phone=acquired_phone)
+
+    async def press_callback_button(
+        self,
+        *,
+        phone: str | None,
+        chat_id: Any,
+        message_id: int,
+        text: str = AUTO_PRESS_TEXT,
+        native: bool = True,
+    ) -> PressCallbackResult:
+        """Press the callback button of *message_id* whose text contains *text*
+        (case-insensitive), as the account (#2297). Nothing is pressed when no
+        inline callback button matches — the offered button texts come back on
+        the result, and ``error`` says why not."""
+        async with self._client(phone=phone, native=native) as (client, acquired_phone):
+            entity = await self._resolve_entity(client, phone=acquired_phone, identifier=chat_id)
+            return await self._press_callback_with_client(
+                client, acquired_phone, entity=entity, message_id=message_id, text=text,
+            )
+
+    async def _press_callback_with_client(
+        self,
+        client,
+        acquired_phone: str,
+        *,
+        entity,
+        message_id: int,
+        text: str,
+    ) -> PressCallbackResult:
+        """The press itself over an already-acquired client. Shared by
+        :meth:`press_callback_button` and :meth:`join_dialog`'s automatic press,
+        which must not lease the account's client a second time — the pool hands
+        out an ephemeral connection for one."""
+        message = await self._fetch_message_with_flood_wait(
+            client, acquired_phone, entity, message_id,
+            operation_prefix="telegram_action_press_callback",
+        )
+        data, pressed_text, button_texts = _match_callback_button(message, text)
+        if data is None:
+            offered = ", ".join(button_texts) if button_texts else "none"
+            return PressCallbackResult(
+                phone=acquired_phone,
+                button_texts=button_texts,
+                error=f"no callback button matching {text!r}; the message's buttons: {offered}",
+            )
+        await client.press_callback_button(entity, int(message_id), data)
+        return PressCallbackResult(phone=acquired_phone, pressed_text=pressed_text)
 
     async def ensure_client(
         self,
@@ -1650,6 +1755,7 @@ class TelegramActionService:
         target: Any,
         force: bool = False,
         watch_sec: float | None = None,
+        auto_press: bool = True,
     ) -> JoinDialogResult:
         """Join a chat — the one funnel of the CLI, the queue and the agent tool (#2154).
 
@@ -1671,6 +1777,11 @@ class TelegramActionService:
         and a subscription opened after the answer loses the challenge to that race
         every time (#2188). The verdict rides the result (:attr:`watch`); a window
         that failed names why (:attr:`watch_error`) — the join happened either way.
+
+        A watch that saw a challenge ends with the automatic press of its button
+        (#2297): the inline callback button whose text contains the auto-press
+        needle, pressed after a short pause while the account's client is still
+        leased. ``auto_press=False`` leaves the check to a human.
         """
         reservation = await self._reserve_join_slot(phone, target=target, force=force)
         try:
@@ -1732,9 +1843,35 @@ class TelegramActionService:
                             )
                         except Exception as exc:
                             watch_error = error_text(exc)
+                # The automatic press runs while the client is still leased: a
+                # second lease would open an ephemeral connection (#2297). Nothing
+                # here raises — the join happened, and the press is its tail.
+                pressed_text: str | None = None
+                press_error: str | None = None
+                challenge = getattr(watch, "challenge", None) if watch is not None else None
+                challenge_message_id = getattr(challenge, "message_id", None)
+                if auto_press and challenge_message_id is not None:
+                    try:
+                        await _pause_before_press()
+                        entity = await self._resolve_entity(
+                            client, phone=acquired_phone, identifier=chat_id,
+                        )
+                        outcome = await self._press_callback_with_client(
+                            client, acquired_phone, entity=entity,
+                            message_id=int(challenge_message_id), text=AUTO_PRESS_TEXT,
+                        )
+                        pressed_text = outcome.pressed_text
+                        press_error = outcome.error
+                        if pressed_text is not None and press_error is None:
+                            press_error = await self._journal_pressed(
+                                acquired_phone, chat_id, watch, int(challenge_message_id),
+                            )
+                    except Exception as exc:
+                        press_error = error_text(exc)
                 return replace(
                     result, journal_error=journal_error, cache_error=cache_error,
                     watch=watch, watch_error=watch_error,
+                    pressed_text=pressed_text, press_error=press_error,
                 )
         except BaseException:
             # Nothing happened: the slot goes back before the refusal travels on.
@@ -1802,6 +1939,26 @@ class TelegramActionService:
             # One line, no traceback: the caller gets the reason on the result, and
             # the traceback this used to log was the only trace the CLI gave (#2173).
             logger.warning("join_log write failed for the %s join of %s: %s", result.status, result.phone, reason)
+            return reason
+        return None
+
+    async def _journal_pressed(
+        self, phone: str, chat_id: int | None, watch: Any, message_id: int,
+    ) -> str | None:
+        """One journal row per successful automatic press (#2297): the pair's chain
+        reads ``challenge`` → ``pressed`` → (a re-check's) ``clean``. A refused row
+        comes back as the press's error — the press happened, and the record must
+        say so (#2173)."""
+        if self._db is None:
+            return None
+        try:
+            await self._db.repos.join_log.record(
+                phone=phone, chat_id=chat_id, event="pressed",
+                bot_username=watch.bot_username, message_id=message_id,
+            )
+        except Exception as exc:
+            reason = error_text(exc)
+            logger.warning("join_log write failed for the pressed event of %s: %s", phone, reason)
             return reason
         return None
 

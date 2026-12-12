@@ -96,6 +96,9 @@ _GATE_OPERATION_CATEGORIES: dict[str, str] = {
     "telegram_unpin_message": "send",
     "telegram_delete_messages": "send",
     "telegram_delete_scheduled_messages": "send",
+    # Pressing a bot's callback button is a per-peer write of the same shape
+    # as the reaction family (#2297): one RPC per press, send's budget.
+    "telegram_press_callback_button": "send",
     # Saving a draft is a per-peer write of the same shape as edit_message.
     "telegram_save_draft": "send",
     # Dialog removal is a lifecycle mutation like delete_channel/delete_chat;
@@ -1446,6 +1449,27 @@ class TelegramTransportSession:
             )
         except ImportError:
             # Telethon not available (e.g. test env with stub backend)
+            return None
+
+    async def press_callback_button(self, entity: Any, message_id: int, data: bytes) -> Any:
+        """Press a callback inline button with the Telethon raw API (#2297).
+
+        ``None`` when the bot kept silent: the callback query reached Telegram either
+        way — telethon's own ``MessageButton.click`` reads the same timeout as
+        delivered, and so does this.
+        """
+        try:
+            from telethon.errors import BotResponseTimeoutError
+            from telethon.tl.functions.messages import GetBotCallbackAnswerRequest
+        except ImportError:
+            # Telethon not available (e.g. test env with stub backend)
+            return None
+        try:
+            return await self._run(
+                "telegram_press_callback_button",
+                self._client(GetBotCallbackAnswerRequest(peer=entity, msg_id=int(message_id), data=data)),
+            )
+        except BotResponseTimeoutError:
             return None
 
     async def fetch_message_reaction_users(self, peer: Any, message_id: int, *, limit: int) -> Any:
