@@ -18,7 +18,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, cast
 
 import pytest
-from telethon.errors import UsernameNotOccupiedError
+from telethon.errors import UsernameInvalidError, UsernameNotOccupiedError
 
 from tg_agent.collection_queue import CollectionFailureOutcome, CollectionQueue
 from tg_agent.database import Database
@@ -203,30 +203,25 @@ async def test_non_terminal_failure_is_not_stamped_and_gets_the_retry_pass(tmp_p
 
 
 @pytest.mark.anyio
-async def test_direct_path_telethon_permanent_error_stamps(tmp_path):
-    from telethon.errors import UsernameInvalidError
-
+@pytest.mark.parametrize(
+    "error", [UsernameInvalidError, UsernameNotOccupiedError], ids=lambda error: error.__name__
+)
+async def test_telethon_pair_is_terminal_failed_without_retry(tmp_path, error):
+    """The raw telethon pair ends like a resolver verdict: the terminal branch
+    stamps the row, fails the task on this pass and drops the retry budget —
+    the pair never reaches the retry pass (#2177)."""
     db, queue, channel, task_id = await _seed(tmp_path)
     try:
-        await queue._handle_collection_exception(
-            UsernameInvalidError(request=None),
-            task_id=task_id, channel=channel, force=False, full=False,
+        # A retry pass that meets the dead name: the budget of the pass before.
+        queue._retry_pass[task_id] = 1
+        outcome = await queue._handle_collection_exception(
+            error(request=None), task_id=task_id, channel=channel, force=False, full=False,
         )
-        assert (await _row(db, channel.id)).terminal_code == "UsernameInvalidError"
-    finally:
-        await queue.shutdown()
-        await db.close()
-
-
-@pytest.mark.anyio
-async def test_telethon_username_not_occupied_stamps(tmp_path):
-    db, queue, channel, task_id = await _seed(tmp_path)
-    try:
-        await queue._handle_collection_exception(
-            UsernameNotOccupiedError(request=None),
-            task_id=task_id, channel=channel, force=False, full=False,
-        )
-        assert (await _row(db, channel.id)).terminal_code == "UsernameNotOccupiedError"
+        assert outcome == CollectionFailureOutcome()
+        assert (await _row(db, channel.id)).terminal_code == error.__name__
+        assert queue._retry_pass == {}
+        task = await db.get_collection_task(task_id)
+        assert task is not None and task.status == "failed"
     finally:
         await queue.shutdown()
         await db.close()
