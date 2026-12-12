@@ -2747,3 +2747,98 @@ def test_pipeline_run_generation_pipeline_preserves_result_metadata(
     assert run_row.generated_text == "hello from graph"
     assert run_row.result_kind == "generated_items"
     assert run_row.result_count == 2
+
+
+def test_pipeline_run_with_an_unregistered_model_exits_1_and_leaves_a_failed_run(
+    tmp_path, cli_init_patch, capsys, telethon_cli_spy
+):
+    """#2292 through the CLI. A provider is registered, but not for the
+    pipeline's model: `pipeline run` exits 1 with the reason, the run is `failed`
+    with the same reason and no text, and `pipeline run-show` prints it as
+    `error=`."""
+    from tg_agent.services.provider_service import RuntimeProviderRegistry
+
+    telethon_cli_spy.default_client = FakeCliTelethonClient()
+    db_path = str(tmp_path / "cli_run_unregistered.db")
+    db = Database(db_path, session_encryption_secret="test-session-encryption-key")
+    asyncio.run(db.initialize())
+    _add_pipeline_prereqs(db)
+    pipeline_id = asyncio.run(
+        db.repos.content_pipelines.add(
+            pipeline=ContentPipeline(
+                name="UnregisteredModel",
+                prompt_template="Summarize {source_messages}",
+                llm_model="not-a-registered-model",
+                publish_mode="moderated",
+            ),
+            source_channel_ids=[1001],
+            targets=[
+                PipelineTarget(
+                    pipeline_id=0,
+                    phone="+100",
+                    dialog_id=77,
+                    title="Target A",
+                    dialog_type="channel",
+                )
+            ],
+        )
+    )
+    asyncio.run(db.close())
+
+    # A real registry: one provider is registered, and it is not the pipeline's.
+    registry = RuntimeProviderRegistry(env={})
+
+    async def offline(prompt=None, **kwargs):
+        return "never asked: nothing is registered for the pipeline's model"
+
+    registry.register_provider("offline", offline)
+    verify_db = Database(db_path, session_encryption_secret="test-session-encryption-key")
+    asyncio.run(verify_db.initialize())
+    with (
+        cli_init_patch(verify_db, *_PIPELINE_INIT_DB_TARGETS),
+        patch(
+            "tg_agent.services.provider_service.build_provider_service",
+            AsyncMock(return_value=registry),
+        ),
+    ):
+        from tg_agent.cli.commands.pipeline import run
+
+        with pytest.raises(typer.Exit) as excinfo:
+            run(
+                _ns(
+                    pipeline_action="run",
+                    id=pipeline_id,
+                    preview=False,
+                    publish=False,
+                    limit=20,
+                    max_tokens=256,
+                    temperature=0.0,
+                )
+            )
+        assert excinfo.value.exit_code == 1
+    asyncio.run(verify_db.close())
+
+    reason = "Model/provider 'not-a-registered-model' is not registered. Available providers: offline."
+    assert f"Generation failed: {reason}" in capsys.readouterr().err
+
+    verify_db2 = Database(db_path, session_encryption_secret="test-session-encryption-key")
+    asyncio.run(verify_db2.initialize())
+    with cli_init_patch(verify_db2, *_PIPELINE_INIT_DB_TARGETS):
+        from tg_agent.cli.commands.pipeline import run as cli_run
+
+        cli_run(_ns(pipeline_action="run-show", run_id=1))
+    asyncio.run(verify_db2.close())
+    assert f"error={reason}" in capsys.readouterr().out
+
+    verify_db3 = Database(db_path, session_encryption_secret="test-session-encryption-key")
+    asyncio.run(verify_db3.initialize())
+    runs = asyncio.run(
+        verify_db3.repos.generation_runs.list_by_pipeline(pipeline_id, limit=10)
+    )
+    asyncio.run(verify_db3.close())
+    assert len(runs) == 1
+    assert (runs[0].status, runs[0].generated_text, runs[0].metadata) == (
+        "failed",
+        None,
+        {"error": reason},
+    )

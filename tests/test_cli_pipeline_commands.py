@@ -1508,7 +1508,7 @@ class TestPipelineGenerateStream:
         provider = MagicMock()
         provider.load_db_providers = AsyncMock()
         provider.has_providers = MagicMock(return_value=True)
-        provider.get_provider_callable = MagicMock(return_value=AsyncMock())
+        provider.resolve_provider_callable = MagicMock(return_value=AsyncMock())
 
         db = _open_db(db_path)
         try:
@@ -1598,7 +1598,7 @@ class TestPipelineGenerateStream:
         provider = MagicMock()
         provider.load_db_providers = AsyncMock()
         provider.has_providers = MagicMock(return_value=True)
-        provider.get_provider_callable = MagicMock(return_value=AsyncMock())
+        provider.resolve_provider_callable = MagicMock(return_value=AsyncMock())
 
         db = _open_db(db_path)
         try:
@@ -1643,7 +1643,7 @@ class TestPipelineGenerateStream:
         provider = MagicMock()
         provider.load_db_providers = AsyncMock()
         provider.has_providers = MagicMock(return_value=True)
-        provider.get_provider_callable = MagicMock(return_value=AsyncMock())
+        provider.resolve_provider_callable = MagicMock(return_value=AsyncMock())
 
         db = _open_db(db_path)
         try:
@@ -1687,7 +1687,7 @@ class TestPipelineGenerateStream:
         provider = MagicMock()
         provider.load_db_providers = AsyncMock()
         provider.has_providers = MagicMock(return_value=True)
-        provider.get_provider_callable = MagicMock(return_value=AsyncMock())
+        provider.resolve_provider_callable = MagicMock(return_value=AsyncMock())
 
         db = _open_db(db_path)
         try:
@@ -1727,7 +1727,7 @@ class TestPipelineGenerateStream:
         provider = MagicMock()
         provider.load_db_providers = AsyncMock()
         provider.has_providers = MagicMock(return_value=True)
-        provider.get_provider_callable = MagicMock(return_value=AsyncMock())
+        provider.resolve_provider_callable = MagicMock(return_value=AsyncMock())
 
         db = _open_db(db_path)
         try:
@@ -2010,7 +2010,7 @@ class TestPipelineVariantsCommands:
 
         # No provider is contacted: the registry is a double that scores nothing.
         provider = MagicMock()
-        provider.get_provider_callable = MagicMock(return_value=AsyncMock())
+        provider.resolve_provider_callable = MagicMock(return_value=AsyncMock())
         with (
             patch(
                 "tg_agent.services.provider_service.build_provider_service",

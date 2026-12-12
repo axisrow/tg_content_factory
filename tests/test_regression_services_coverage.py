@@ -1225,7 +1225,7 @@ class TestABTestingServiceCoverage:
         with patch(
             "tg_agent.services.provider_service.RuntimeProviderRegistry"
         ) as mock_aps:
-            mock_aps.return_value.get_provider_callable.side_effect = RuntimeError("no provider")
+            mock_aps.return_value.resolve_provider_callable.side_effect = RuntimeError("no provider")
             variants = await svc.generate_variants(pipeline, "base text", num_variants=2)
             # Should return just the base text
             assert variants == ["base text"]

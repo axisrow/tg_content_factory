@@ -1117,15 +1117,17 @@ out is retried by the worker as a `draft_notify` task: sent once the notificatio
 recovers, or not at all once the run is moderated (#2061).
 
 A run is generated, or it is failed (#2292): with no provider behind the pipeline's
-model — none registered, or a `--llm-model` no provider answers for — `pipeline
-run`/`generate`/`generate-stream`, the scheduled `content_generate`/`pipeline_run`
-tasks and the `run_pipeline` tool end the run `failed` and publish nothing. The
-task carries the reason, and `pipeline run-show` prints it as `error=`
-(`Причина:` in `get_pipeline_run`). The registry's default stub —
-`DRAFT (default provider): …`, an echo of the prompt — is never saved as a run,
-and `pipeline publish` refuses a stored one with `Run text is the
-default-provider placeholder, not generated content` (exit 1; a batch names the
-run): reject the run. A DAG without an LLM node needs no provider.
+model — none registered, or a `--llm-model` no provider answers for — nothing is
+generated and nothing is published. The scheduled `content_generate`/`pipeline_run`
+tasks, the `run_pipeline` tool and `pipeline run`/`generate` end the run `failed`
+with the reason (the two CLI commands refuse before a run exists when nothing is
+registered at all), and `pipeline generate-stream` reports it as its `error` line
+and writes no run. The task carries the reason, and `pipeline run-show` prints it
+as `error=` (`Причина:` in `get_pipeline_run`). The registry's default stub —
+`DRAFT (default provider): …`, an echo of the prompt — is never saved as a run's
+text or among its A/B variants, and `pipeline publish` refuses a stored one with
+`Run text is the default-provider placeholder, not generated content` (exit 1; a
+batch names the run): reject the run. A DAG without an LLM node needs no provider.
 
 `pipeline approve | reject | bulk-approve | bulk-reject` are operator decisions
 (`moderation_origin='human'`, journaled in `decisions`): automation never overrides
