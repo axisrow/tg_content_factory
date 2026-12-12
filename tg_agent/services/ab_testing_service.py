@@ -83,7 +83,10 @@ class ABTestingService:
                     f"Вариант {i + 1}:\n\n{base_text}"
                 )
 
-                provider_callable = provider_service.get_provider_callable(pipeline.llm_model)
+                # Strict like the generation itself (#2292): the registry's stub
+                # is not a provider for the variants either. A model nothing
+                # answers for raises here and leaves the base text without them.
+                provider_callable = provider_service.resolve_provider_callable(pipeline.llm_model)
 
                 # Bind the loop-local prompt into the recovered call. A def (not a
                 # lambda with a default arg) keeps mypy's lambda inference happy.

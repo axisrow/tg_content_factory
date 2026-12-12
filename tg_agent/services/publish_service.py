@@ -10,6 +10,7 @@ from telethon_floodgate import HandledFloodWaitError, TelegramRateLimitedError
 
 from tg_agent.database import Database
 from tg_agent.models import ContentPipeline, GenerationRun, PipelinePublishMode, PipelineTarget
+from tg_agent.services.provider_service import DEFAULT_STUB_PREFIX
 from tg_agent.services.sent_registry import record_send
 from tg_agent.telegram.backends import adapt_transport_session
 from tg_agent.telegram.relay import RelayDeliveryUnconfirmedError
@@ -160,9 +161,24 @@ class PublishService:
         if run.id is None or pipeline.id is None:
             return [PublishResult(success=False, error="Missing run or pipeline id")]
 
-        if not (run.generated_text or "").strip():
+        text = (run.generated_text or "").strip()
+        if not text:
             logger.warning("Run %s has no generated_text, skipping publish", run.id)
             return [PublishResult(success=False, error="No generated text")]
+
+        # The registry's stub is not a generation (#2292): a run whose text is its
+        # echo — written before generation refused the stub — never reaches a
+        # channel, whoever approved it. The raw text is what is compared: the
+        # stub answers from position 0 and its prefix ends with a space, so the
+        # echo of an empty prompt is the bare prefix — which strip() would cut.
+        if (run.generated_text or "").startswith(DEFAULT_STUB_PREFIX):
+            logger.warning("Run %s carries the default-provider placeholder, refusing to publish", run.id)
+            return [
+                PublishResult(
+                    success=False,
+                    error="Run text is the default-provider placeholder, not generated content",
+                )
+            ]
 
         # Single, service-level guard against publishing a run whose generation
         # did not complete (issue #1036 review, Codex). publish_run is the one

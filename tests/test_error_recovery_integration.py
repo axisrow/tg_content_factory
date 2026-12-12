@@ -299,7 +299,8 @@ async def test_ab_variants_retry_transient(db):
     provider = _CountingProvider(transient_failures=1, success_text="variant")
 
     class _PS:
-        def get_provider_callable(self, model):
+        # Variants resolve strictly (#2292), like the generation itself.
+        def resolve_provider_callable(self, model):
             return provider
 
     svc = ABTestingService(db, provider_service=_PS(), error_recovery=_fast_recovery())

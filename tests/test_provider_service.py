@@ -104,6 +104,22 @@ def test_resolve_provider_callable_no_name_uses_first_real():
     assert asyncio.run(provider(prompt="x")) == "real"
 
 
+def test_resolve_provider_callable_refuses_the_stub_when_no_provider_is_registered():
+    """#2292: with no name and nothing registered the stub is all there is to
+    return — refused like an unknown name, never handed out as a provider."""
+    import pytest
+
+    svc = RuntimeProviderRegistry()
+
+    with pytest.raises(ValueError) as excinfo:
+        svc.resolve_provider_callable(None)
+    assert str(excinfo.value) == (
+        "No LLM provider is registered (only the default stub, which echoes the prompt "
+        "instead of generating). Add one with `tg-agent provider add` or set an API key "
+        "env var (e.g. OPENAI_API_KEY)."
+    )
+
+
 # === OpenAI provider tests ===
 
 

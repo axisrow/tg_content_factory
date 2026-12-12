@@ -35,7 +35,10 @@ def _build_real_generation_service(
     notification path is exercised as production code, not stubbed away.
     """
     provider_service = MagicMock()
-    provider_service.get_provider_callable = MagicMock(return_value=_provider_callable())
+    provider_callable = _provider_callable()
+    # Generation resolves strictly (#2292): a real provider answers both names.
+    provider_service.get_provider_callable = MagicMock(return_value=provider_callable)
+    provider_service.resolve_provider_callable = MagicMock(return_value=provider_callable)
     notification_service = (
         DraftNotificationService(db, notifier) if notifier is not None else None
     )

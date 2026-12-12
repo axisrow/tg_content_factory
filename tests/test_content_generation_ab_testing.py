@@ -91,6 +91,9 @@ class FakeProviderService:
 
         return _call
 
+    # Generation resolves strictly (#2292): a real provider answers both names.
+    resolve_provider_callable = get_provider_callable
+
     def has_providers(self) -> bool:
         return True
 
