@@ -294,8 +294,10 @@ def _make_simple_dag_pipeline(db: Database, name: str = "React DAG") -> int:
                         ),
                     ],
                     edges=[
-                        PipelineEdge(from_node="source_1", to_node="fetch_1"),
-                        PipelineEdge(from_node="fetch_1", to_node="react_1"),
+                        # Edge fields are aliased `from`/`to` (`from` is a keyword): built from
+                        # their JSON shape.
+                        PipelineEdge.model_validate({"from": "source_1", "to": "fetch_1"}),
+                        PipelineEdge.model_validate({"from": "fetch_1", "to": "react_1"}),
                     ],
                 ),
             ),
@@ -1437,7 +1439,7 @@ def test_pipeline_graph_cmd(tmp_path, cli_init_patch, capsys):
             PipelineNode(id="s", type=PipelineNodeType.SOURCE, name="src"),
             PipelineNode(id="f", type=PipelineNodeType.FETCH_MESSAGES, name="fetch"),
         ],
-        edges=[PipelineEdge(from_node="s", to_node="f")],
+        edges=[PipelineEdge.model_validate({"from": "s", "to": "f"})],
     )
     asyncio.run(db.repos.content_pipelines.set_pipeline_json(pid, graph))
 
@@ -1539,7 +1541,7 @@ def test_pipeline_node_remove(tmp_path, cli_init_patch, capsys):
             PipelineNode(id="a", type=PipelineNodeType.DELAY, name="d1"),
             PipelineNode(id="b", type=PipelineNodeType.DELAY, name="d2"),
         ],
-        edges=[PipelineEdge(from_node="a", to_node="b")],
+        edges=[PipelineEdge.model_validate({"from": "a", "to": "b"})],
     )
     asyncio.run(db.repos.content_pipelines.set_pipeline_json(pid, graph))
 
@@ -2528,7 +2530,7 @@ def test_pipeline_run_action_only_records_result_count(tmp_path, cli_init_patch,
             PipelineNode(id="src", type=PipelineNodeType.SOURCE, name="src", config={}),
             PipelineNode(id="react", type=PipelineNodeType.REACT, name="react", config={}),
         ],
-        edges=[PipelineEdge(from_node="src", to_node="react")],
+        edges=[PipelineEdge.model_validate({"from": "src", "to": "react"})],
     )
     pipeline_id = asyncio.run(
         db.repos.content_pipelines.add(
@@ -2633,7 +2635,7 @@ def test_pipeline_run_generation_pipeline_preserves_result_metadata(
                 id="gen", type=PipelineNodeType.LLM_GENERATE, name="gen", config={}
             ),
         ],
-        edges=[PipelineEdge(from_node="src", to_node="gen")],
+        edges=[PipelineEdge.model_validate({"from": "src", "to": "gen"})],
     )
     pipeline_id = asyncio.run(
         db.repos.content_pipelines.add(
