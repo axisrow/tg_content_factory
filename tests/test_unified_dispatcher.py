@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
@@ -637,6 +637,47 @@ async def test_handle_stats_all_reschedules_after_batch_limit(
     assert kwargs["messages_collected"] == 2
     assert 590 <= (kwargs["run_after"] - before).total_seconds() <= 610
     mock_tasks_repo.update_collection_task.assert_not_called()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("cancel", [True, False], ids=["cancelled", "continues"])
+async def test_stats_all_cancel_at_batch_reschedule(
+    db, mock_collector, mock_channel_bundle, monkeypatch, cancel
+):
+    tasks = db.repos.tasks
+    channel_ids = [100, 101, 102]
+    mock_channel_bundle.get_by_channel_id.side_effect = lambda cid: Channel(channel_id=cid, title=str(cid))
+    dispatcher = UnifiedDispatcher(
+        mock_collector,
+        mock_channel_bundle,
+        tasks,
+        config=cast("Any", SimpleNamespace(scheduler=SimpleNamespace(stats_all_max_channels_per_run=1))),
+    )
+    task_id = await tasks.create_stats_task(StatsAllTaskPayload(channel_ids=channel_ids))
+    reschedule = tasks.reschedule_stats_task
+
+    async def cancel_before_write(task_id, **kwargs):
+        assert await tasks.cancel_collection_task(task_id)
+        await reschedule(task_id, **kwargs)
+
+    if cancel:
+        monkeypatch.setattr(tasks, "reschedule_stats_task", cancel_before_write)
+
+    # Poll beyond every batch cooldown without waiting for wall-clock deadlines.
+    after_cooldown = datetime.now(timezone.utc) + timedelta(days=1)
+    for _ in channel_ids:
+        task = await tasks.claim_next_due_generic_task(after_cooldown, [CollectionTaskType.STATS_ALL.value])
+        if task is None:
+            break
+        await dispatcher._handle_stats_all(task)
+
+    final = await tasks.get_collection_task(task_id)
+    expected_ids = channel_ids[:1] if cancel else channel_ids
+    assert [call.args[0].channel_id for call in mock_collector.collect_channel_stats.await_args_list] == expected_ids
+    assert final.status == (CollectionTaskStatus.CANCELLED if cancel else CollectionTaskStatus.COMPLETED)
+    assert final.payload.remaining_channel_ids == (channel_ids[1:] if cancel else [])
+    assert final.messages_collected == len(expected_ids)
+    assert final.completed_at is not None
 
 
 @pytest.mark.anyio

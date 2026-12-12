@@ -40,6 +40,7 @@ from telethon.errors import (
     UsernameInvalidError,
     UsernameNotOccupiedError,
 )
+from telethon.tl.types import Channel as TLChannel
 from telethon.tl.types import ChannelForbidden, PeerChannel, PeerChat, PeerUser, TypeInputPeer
 from telethon_floodgate import (
     TRANSIENT_FLOOD_WAIT_RETRY_BUDGET_SEC,
@@ -52,7 +53,7 @@ from telethon_floodgate import (
 )
 
 from tg_agent.database.live_accounts import load_live_usable_accounts
-from tg_agent.parsers import bare_channel_id
+from tg_agent.parsers import bare_channel_id, marked_channel_id
 from tg_agent.telegram.backends import (
     TelegramTransportSession,
     adapt_transport_session,
@@ -60,11 +61,12 @@ from tg_agent.telegram.backends import (
 from tg_agent.telegram.collector_types import AllCollectionClientsFloodedError
 from tg_agent.telegram.dialog_snapshots import DialogSnapshotWriter
 from tg_agent.telegram.flood_scope import LOOKUP_FAMILIES
-from tg_agent.telegram.utils import normalize_utc
+from tg_agent.telegram.utils import marked_peer_id, normalize_utc
 from tg_agent.utils.errors import error_text
 
 if TYPE_CHECKING:
     from tg_agent.database import Database
+    from tg_agent.models import Channel
     from tg_agent.telegram.client_pool import ClientPool, StatsClientAvailability
 
 logger = logging.getLogger(__name__)
@@ -80,6 +82,26 @@ _POST_LINK_RE = re.compile(r"(t\.me/[^/\s]+)/\d+$")
 def normalize_post_link(identifier: str) -> str:
     """Strip a trailing post id: ``https://t.me/channel/123`` → ``https://t.me/channel``."""
     return _POST_LINK_RE.sub(r"\1", identifier)
+
+
+async def resolve_live_read_peer(pool: ClientPool, client: object, phone: str, target: object, local: Channel | None):
+    """Resolve a read on the selected account, verifying a cold channel by its stored username."""
+    async def resolve(peer):
+        return await pool.resolve_entity_with_warm(client, phone, peer, operation="cli_messages_read_resolve")
+
+    try:
+        return await resolve(target)
+    except (ChannelInvalidError, ValueError) as miss:
+        # Telethon translates CHANNEL_INVALID for a cold input peer into this ValueError.
+        if isinstance(miss, ValueError) and not error_text(miss).startswith("Could not find the input entity for "):
+            raise
+        if (local is None or not isinstance(target, PeerChannel)
+                or local.username_state != "known" or not local.username):
+            raise
+    entity = await resolve("@" + local.username.lstrip("@"))
+    if not isinstance(entity, TLChannel) or marked_peer_id(entity) != marked_channel_id(local.channel_id):
+        raise ValueError("Stored username no longer identifies the requested channel")
+    return entity
 
 
 WARM_ALL_PHONES_TOTAL_SEC = 150.0

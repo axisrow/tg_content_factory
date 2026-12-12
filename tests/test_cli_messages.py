@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import typer
+from telethon.errors import ChannelInvalidError, ChannelPrivateError
 from telethon.tl.types import Channel as TLChannel
 from telethon.tl.types import ChatPhotoEmpty, PeerChannel
 from telethon.tl.types import User as TLUser
@@ -15,7 +16,7 @@ from telethon.tl.types import User as TLUser
 from tests.helpers import cli_add_channel as _add_channel
 from tests.helpers import cli_ns as _ns
 from tg_agent.config import AppConfig
-from tg_agent.models import Account, Message
+from tg_agent.models import Account, Channel, Message
 
 NOW = __import__("datetime").datetime(
     2025, 1, 1, 12, 0, 0, tzinfo=__import__("datetime").timezone.utc
@@ -361,6 +362,45 @@ def test_messages_read_live_channel_pk_targets_the_channel(cli_db, capsys):
     assert isinstance(target, PeerChannel)
     assert target.channel_id == 9001
     assert "live hello" in out
+
+
+@pytest.mark.parametrize("miss", [
+    ChannelInvalidError(None), ValueError("Could not find the input entity for PeerChannel(channel_id=9001)"),
+])
+def test_live_channel_pk_reads_matching_stored_username(cli_db, capsys, miss):
+    pk = asyncio.run(cli_db.add_channel(Channel(channel_id=9001, title="Tracked", username="tracked_news")))
+    entity = TLChannel(id=9001, title="Tracked", photo=ChatPhotoEmpty(), date=NOW)
+    pool, out = _run_live(cli_db, str(pk), capsys=capsys, resolve_side_effect=[miss, entity])
+
+    numeric, username = pool.resolve_entity_with_warm.await_args_list
+    assert numeric.args[2] == PeerChannel(9001)
+    assert username.args == (*numeric.args[:2], "@tracked_news")
+    client = numeric.args[0]
+    assert client.iter_messages.call_args.args == (entity,)
+    assert "live hello" in out
+
+
+@pytest.mark.parametrize("responses", [
+    [ChannelInvalidError(None), TLUser(id=9001)],
+    [ChannelInvalidError(None), TLChannel(id=9002, title="Other", photo=ChatPhotoEmpty(), date=NOW)],
+    [TimeoutError("numeric timeout")],
+    [ChannelPrivateError(None)],
+])
+def test_live_channel_pk_stops_before_history(cli_db, capsys, responses):
+    pk = asyncio.run(cli_db.add_channel(Channel(channel_id=9001, title="Tracked", username="tracked_news")))
+    calls = []
+
+    def resolve(client, phone, peer, **kwargs):
+        calls.append(client)
+        response = responses[len(calls) - 1]
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+    with pytest.raises(typer.Exit):
+        _run_live(cli_db, str(pk), capsys=capsys, resolve_side_effect=resolve)
+    assert len(calls) == len(responses)
+    calls[0].iter_messages.assert_not_called()
 
 
 def test_messages_read_live_channel_id_targets_the_channel(cli_db, capsys):
