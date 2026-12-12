@@ -198,6 +198,42 @@ async def _wait_task(db: Database, task_id: int, *, settled: bool) -> Collection
         await asyncio.sleep(0.01)
 
 
+def _hold_at_deferral(monkeypatch, queue: CollectionQueue, db: Database) -> None:
+    """Pause the queue the moment a deferral is written.
+
+    The row then stays `pending` for as long as the test reads it. Polled
+    alone, a reader that stalls for the whole retry window sees the retry
+    that followed instead (PR 2174's first CI run, #2176). `queue.resume()`
+    lets the retry start."""
+    reschedule = db.repos.tasks.reschedule_collection_task
+
+    async def _pausing(task_id: int, **kwargs) -> None:
+        await reschedule(task_id, **kwargs)
+        queue.pause()
+
+    monkeypatch.setattr(db.repos.tasks, "reschedule_collection_task", _pausing)
+
+
+# How far past its retry time a held deferral is read.
+_HELD_READ_SEC = 0.1
+
+
+async def _wait_held_task(db: Database, task_id: int) -> CollectionTask:
+    """The task's deferral, read once its retry time has passed.
+
+    Only a queue that holds the retry (`_hold_at_deferral`) still has it then:
+    a reading this late finds the retry that followed — or its end — every
+    time, where a prompt one does once in a CI run (#2176)."""
+    waiting = await _wait_task(db, task_id, settled=True)
+    due_in = 0.0
+    if waiting.run_after is not None:
+        due_in = max(0.0, (waiting.run_after - datetime.now(timezone.utc)).total_seconds())
+    await asyncio.sleep(due_in + _HELD_READ_SEC)
+    held = await db.get_collection_task(task_id)
+    assert held is not None
+    return held
+
+
 # === channel collection: the stream idle timeout (#2015) ===
 
 
@@ -731,7 +767,7 @@ async def test_a_continued_pass_whose_cursor_write_refused_keeps_its_count(tmp_p
     """The retry of a continued pass rereads nothing: the count its saved
     place covers stays the base even when the cursor write refused — the
     retry reads on from the place, above what it stored (#2170, #2055)."""
-    from tests.test_unwritten_pass import _busy_cursor, _hold_at_deferral
+    from tests.test_unwritten_pass import _busy_cursor
 
     monkeypatch.setattr(CollectionQueue, "RETRY_PASS_DELAY_SEC", 0.3)
     db = Database(str(tmp_path / "queue.db"))
@@ -896,16 +932,18 @@ async def test_task_count_is_the_sum_of_its_passes(tmp_path, monkeypatch, capsys
 
         collector, _pool, requests = _stalling_collector(db, _answer)
         queue = CollectionQueue(collector, db)
+        _hold_at_deferral(monkeypatch, queue, db)
         task_id = await queue.enqueue(stored, force=True)
         assert task_id is not None
 
-        waiting = await _wait_task(db, task_id, settled=True)
+        waiting = await _wait_held_task(db, task_id)
 
         assert requests == [0]
         assert waiting.status == CollectionTaskStatus.PENDING
         assert waiting.messages_collected == 100
         assert "сохранено 100 сообщ." in (waiting.note or "")
 
+        queue.resume()
         task = await _wait_task(db, task_id, settled=False)
 
         assert requests == [0, 100]
@@ -951,15 +989,17 @@ async def test_limit_cut_pass_leaves_its_count_to_the_continuation(tmp_path, mon
 
         collector, _pool, requests = _stalling_collector(db, _answer)
         queue = CollectionQueue(collector, db)
+        _hold_at_deferral(monkeypatch, queue, db)
         task_id = await queue.enqueue(stored, force=True)
         assert task_id is not None
 
-        waiting = await _wait_task(db, task_id, settled=True)
+        waiting = await _wait_held_task(db, task_id)
 
         assert waiting.status == CollectionTaskStatus.PENDING
         assert waiting.messages_collected == 500  # the deferral keeps what the pass saved
         assert "rate-limited" in (waiting.note or "")
 
+        queue.resume()
         task = await _wait_task(db, task_id, settled=False)
 
         assert requests == [0, 500]
@@ -1066,9 +1106,11 @@ async def test_count_survives_a_restart_between_passes(tmp_path, monkeypatch):
 
         collector, _pool, _requests = _stalling_collector(db, _answer)
         first = CollectionQueue(collector, db)
+        _hold_at_deferral(monkeypatch, first, db)
         task_id = await first.enqueue(stored, force=True)
         assert task_id is not None
-        waiting = await _wait_task(db, task_id, settled=True)
+        waiting = await _wait_held_task(db, task_id)
+        assert waiting.status == CollectionTaskStatus.PENDING  # held: the retry is the next worker's pass
         assert waiting.messages_collected == 100
         await first.shutdown()
         first = None
