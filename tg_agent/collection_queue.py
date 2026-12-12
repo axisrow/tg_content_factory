@@ -76,20 +76,6 @@ def _is_transient_busy_error(exc: BaseException) -> bool:
     return False
 
 
-def _is_permanent_collection_error(exc: BaseException) -> bool:
-    """Username vacant/invalid = channel deleted or renamed; retrying is pointless.
-
-    ChannelPrivateError is deliberately absent: it never reaches the retry pass
-    (its own branch earlier in _handle_collection_exception handles the
-    deleted/kicked/made-private ambiguity via the streak-of-3 auto-deactivate).
-    ChannelInvalidError is deliberately retryable: in this deployment it is
-    usually the StringSession entity-cache loss after a restart (CLAUDE.md
-    "Entity cache") — the channel collects fine once dialogs are warmed; a truly
-    dead channel just exhausts its retry-pass attempts and stays FAILED.
-    """
-    return isinstance(exc, (UsernameNotOccupiedError, UsernameInvalidError))
-
-
 # Terminal username-failure codes (#1783): the stored username can never be
 # collected again until an operator fixes the row — a dead name, a reoccupied
 # name (now someone else's channel), or a resolve that returns nothing usable.
@@ -1248,16 +1234,15 @@ class CollectionQueue:
             )
         else:
             logger.exception("Collection failed for channel %d", channel.channel_id)
+        # Every failure that comes this far goes to the retry pass,
+        # ChannelInvalidError included: the channel collects once its dialogs are
+        # warmed, and a truly dead one exhausts the attempts and stays FAILED. A
+        # failure that is not to be retried ends in its own branch above.
         # FAILED is the final outcome only (#2134). A task with retry budget
         # left goes back to PENDING in one write. Written first, the terminal
         # status stood on the row until the deferral landed moments later: a
         # reader in between saw a finished task for a retry already due, and a
         # stop in that gap lost the retry.
-        if _is_permanent_collection_error(exc):
-            # Deleted/renamed channel: no point re-attempting this run.
-            self._retry_pass.pop(task_id, None)
-            await self._update_task_status_shutdown_safe(task_id, CollectionTaskStatus.FAILED, error=reason)
-            return CollectionFailureOutcome()
         attempts = self._retry_pass.get(task_id, 0) + 1
         if attempts >= self.RETRY_PASS_MAX_ATTEMPTS:
             self._retry_pass.pop(task_id, None)  # exhausted: terminal FAILED
