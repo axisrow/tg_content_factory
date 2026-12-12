@@ -1693,10 +1693,13 @@ class TelegramActionService:
                 watch: Any | None = None
                 watch_error: str | None = None
                 watch_window = None
+                # The journal the watch writes to, bound where the handle is known present.
+                join_log: Any = None
                 if watch_sec is not None and watch_sec > 0 and self._db is not None:
                     # Lazy: the watch module imports this one for the standing constants.
                     from tg_agent.services import join_watch
 
+                    join_log = self._db.repos.join_log
                     watch_window = join_watch.pre_join_watch(self._pool, phone=acquired_phone, watch_sec=watch_sec)
                 journal_error = cache_error = None
                 async with AsyncExitStack() as stack:
@@ -1740,7 +1743,7 @@ class TelegramActionService:
                         try:
                             arrivals, watched = await window.collect(joined=joined_at, chat_id=chat_id)
                             watch = await join_watch.evaluate_join_watch(
-                                self._pool, self._db.repos.join_log, phone=acquired_phone,
+                                self._pool, join_log, phone=acquired_phone,
                                 chat_id=chat_id, joined=joined_at, arrivals=arrivals, watched=watched,
                             )
                         except Exception as exc:
