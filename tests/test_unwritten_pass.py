@@ -28,11 +28,13 @@ from tests.test_interrupted_pass import (
     _TERMINAL,
     _ensure_db_open,
     _five_then_silence,
+    _hold_at_deferral,
     _no_daemon_patches,
     _posts,
     _seed_channel,
     _stalling_collector,
     _stored_message_ids,
+    _wait_held_task,
     _wait_task,
 )
 from tg_agent.collection_queue import CollectionQueue
@@ -264,22 +266,6 @@ def _busy_cursor(monkeypatch, db: Database, *, moving_to: int) -> None:
     monkeypatch.setattr(db, "update_channel_last_id", _locked_cursor)
 
 
-def _hold_at_deferral(monkeypatch, queue: CollectionQueue, db: Database) -> None:
-    """Pause the queue the moment a deferral is written.
-
-    The row then stays `pending` for as long as the test reads it. Polled
-    alone, a reader that stalls for the whole retry window sees the retry
-    that followed instead (PR 2174's first CI run). `queue.resume()` lets
-    the retry start."""
-    reschedule = db.repos.tasks.reschedule_collection_task
-
-    async def _pausing(task_id: int, **kwargs) -> None:
-        await reschedule(task_id, **kwargs)
-        queue.pause()
-
-    monkeypatch.setattr(db.repos.tasks, "reschedule_collection_task", _pausing)
-
-
 def _busy_progress(monkeypatch, db: Database, *, left: int) -> None:
     """Make the task's progress write answer ``DatabaseBusyError`` ``left`` times."""
     real = db.repos.tasks.update_collection_task_progress
@@ -309,10 +295,11 @@ async def test_a_busy_database_is_waited_for_not_failed(tmp_path, monkeypatch):
         )
         _busy_database(monkeypatch, db, left=1)
         queue = CollectionQueue(collector, db)
+        _hold_at_deferral(monkeypatch, queue, db)
         task_id = await queue.enqueue(stored, force=True)
         assert task_id is not None
 
-        waiting = await _wait_task(db, task_id, settled=True)
+        waiting = await _wait_held_task(db, task_id)
 
         assert waiting.status == CollectionTaskStatus.PENDING
         assert waiting.error is None
@@ -328,6 +315,7 @@ async def test_a_busy_database_is_waited_for_not_failed(tmp_path, monkeypatch):
         assert channel is not None and channel.archive_until is not None
         assert "archive_until" not in cast("dict[str, Any]", waiting.payload or {})
 
+        queue.resume()
         task = await _wait_task(db, task_id, settled=False)
 
         assert task.status == CollectionTaskStatus.COMPLETED
@@ -758,10 +746,11 @@ async def test_a_flush_refused_twice_mid_stream_is_reported_and_waited_out(tmp_p
         collector, _pool, requests = _stalling_collector(db, _answer)
         _busy_database(monkeypatch, db, left=2)
         queue = CollectionQueue(collector, db)
+        _hold_at_deferral(monkeypatch, queue, db)
         task_id = await queue.enqueue(stored, force=True)
         assert task_id is not None
 
-        waiting = await _wait_task(db, task_id, settled=True)
+        waiting = await _wait_held_task(db, task_id)
 
         assert waiting.status == CollectionTaskStatus.PENDING
         assert waiting.messages_collected == 0
@@ -769,6 +758,7 @@ async def test_a_flush_refused_twice_mid_stream_is_reported_and_waited_out(tmp_p
         assert "2 message(s) read by this pass were not stored" in (waiting.note or "")
         assert await _stored_message_ids(db, -100466) == []
 
+        queue.resume()
         task = await _wait_task(db, task_id, settled=False)
 
         assert task.status == CollectionTaskStatus.COMPLETED
