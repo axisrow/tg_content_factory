@@ -434,6 +434,23 @@ def test_the_window_ends_when_its_time_is_up():
     assert asyncio.run(scenario()) == []
 
 
+def test_a_late_reading_keeps_what_the_window_already_received():
+    """(#2288) An arrival pushed before the window's own deadline belongs to the window
+    even when the reading runs late — under load the deadline can pass before this
+    collector's first turn, and what is already in the queue must not be dropped:
+    that loss read a delivered challenge as a clean window."""
+
+    async def scenario():
+        queue: asyncio.Queue = asyncio.Queue()
+        queue.put_nowait(_push(501))
+        return await incoming_wait.collect_window(queue, seconds=0)
+
+    (at, item), = asyncio.run(scenario())
+
+    assert item.message_id == 501
+    assert isinstance(at, datetime)
+
+
 def test_the_window_reraises_a_dead_session_owner():
     async def scenario():
         queue: asyncio.Queue = asyncio.Queue()
