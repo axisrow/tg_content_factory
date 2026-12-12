@@ -30,7 +30,6 @@ from tg_agent.cli.commands.common import (
     stopped_collect_error,
 )
 from tg_agent.collection_queue import TERMINAL_CODE_MISMATCH, TERMINAL_USERNAME_CODES
-from tg_agent.database.bundles import ChannelBundle
 from tg_agent.filters.probe import ProbeMessage, probe_channel_snapshots
 from tg_agent.models import Channel, CollectionTaskStatus, StatsAllTaskPayload
 from tg_agent.parsers import deduplicate_identifiers, parse_file, parse_identifiers
@@ -43,7 +42,6 @@ from tg_agent.services.channel_onboarding import (
 )
 from tg_agent.services.channel_service import ChannelService
 from tg_agent.services.collection_service import (
-    CollectionService,
     _terminal_defer_active,
     terminal_defer_days,
 )
@@ -1504,10 +1502,7 @@ async def _handoff_collect_to_worker(
 ) -> None:
     """Enqueue a channel for the running worker instead of collecting here.
 
-    Uses ``CollectionService`` with no in-process queue, which is the same
-    DB-only path the web container takes: a PENDING row the worker's pull loop
-    ingests within seconds. The collector is never touched on that path, so no
-    Telegram connection — and therefore no session file — is opened at all.
+    The worker picks up the pending row using its own Telegram connection.
     """
     channels = await db.get_channels()
     ch = resolve_channel(channels, identifier)
@@ -1516,51 +1511,17 @@ async def _handoff_collect_to_worker(
             return
         cli_error(f"Channel '{identifier}' not found")
 
-    # force=True: an explicit collect is the operator's decision, so a filtered
-    # channel is queued here too. Only `collect --channel-id` refuses it, before
-    # the hand-off — the service's "filtered" answer never reaches this code.
-    service = CollectionService(ChannelBundle.from_database(db), None, collection_queue=None)
-    result = await service.enqueue_channel_by_pk(ch.id, force=True, full=full)
-
-    if result == "already_active":
+    task_id, created = await db.repos.tasks.get_or_create_collection_task(
+        ch.channel_id, ch.title, channel_username=ch.username, payload={"full": full, "force": True}
+    )
+    if created:
+        print(f"Сервер запущен: задача #{task_id} поставлена в очередь воркера ('{ch.title}').")
+    else:
         print(f"Канал '{ch.title}' уже стоит в очереди или собирается — новая задача не создана.")
-        if not wait:
-            return
-        # --wait promised a finished collection (#2305): returning 0 here reports
-        # success for a task this process never observed, and that task can still
-        # fail or be cancelled. Wait on the task that is already running instead.
-        active = await db.get_active_collection_tasks_for_channel(ch.channel_id)
-        if not active:
-            cli_error(
-                f"Канал '{ch.title}' уже собирается, но активную задачу найти не удалось — "
-                "дождаться её результата нельзя."
-            )
-        running = active[0]
-        print(f"Ожидание уже идущей задачи #{running.id}.")
-        await _wait_for_task(db, running.id)
-        return
-    if result == "not_found":
-        cli_error(f"Channel '{identifier}' not found")
-
-    task = await _latest_task_for_channel(db, ch.channel_id)
-    task_label = f" #{task.id}" if task else ""
-    print(f"Сервер запущен: задача{task_label} поставлена в очередь воркера ('{ch.title}').")
-
-    if wait and task is not None:
-        await _wait_for_task(db, task.id)
-
-
-async def _latest_task_for_channel(db, channel_id: int):
-    """Return the newest collection task for *channel_id*, if any.
-
-    ``CollectionService`` reports only whether a row was created, so the id is
-    read back here to show the user something they can follow.
-    """
-    tasks = await db.get_collection_tasks(limit=50)
-    for task in tasks:
-        if task.channel_id == channel_id:
-            return task
-    return None
+        if wait:
+            print(f"Ожидание уже идущей задачи #{task_id}.")
+    if wait:
+        await _wait_for_task(db, task_id)
 
 
 async def _wait_for_task(db, task_id: int) -> None:

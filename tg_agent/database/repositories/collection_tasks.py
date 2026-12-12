@@ -7,7 +7,7 @@
 как JSON и десериализуется в типизированную модель по полю ``task_kind``.
 
 Многие методы устойчивы к гонкам и сбоям: атомарный claim через UPDATE…RETURNING,
-создание «если нет активной» через INSERT…WHERE NOT EXISTS, восстановление
+создание «если нет активной» под BEGIN IMMEDIATE, восстановление
 зависших RUNNING-задач на старте, и защита терминального CANCELLED от перезаписи
 запоздалым апдейтом воркера (#633).
 """
@@ -234,7 +234,6 @@ class CollectionTasksRepository:
         )
         return cur.lastrowid or 0
 
-    @wake.notifies(wake.TASKS)
     async def create_collection_task_if_not_active(
         self,
         channel_id: int,
@@ -245,43 +244,50 @@ class CollectionTasksRepository:
         payload: dict[str, Any] | None = None,
         parent_task_id: int | None = None,
     ) -> int | None:
-        """Atomically create a collection task only if no active task exists.
+        """Return the new task ID, or None when this channel already has work."""
+        task_id, created = await self.get_or_create_collection_task(
+            channel_id, channel_title, channel_username=channel_username,
+            run_after=run_after, payload=payload, parent_task_id=parent_task_id,
+        )
+        return task_id if created else None
 
-        Returns the new task ID, or ``None`` if an active task already exists.
-        """
-        assert self._database is not None, (
-            "CollectionTasksRepository.create_collection_task_if_not_active requires a Database reference"
-        )
-        run_after_iso = run_after.astimezone(timezone.utc).isoformat() if run_after else None
-        created_at = datetime.now(timezone.utc).isoformat()
-        payload_json = self._serialize_payload(payload)
-        cur = await self._database.execute_write(
-            "INSERT INTO collection_tasks "
-            "(channel_id, channel_title, channel_username, task_type,"
-            " run_after, payload, parent_task_id, created_at) "
-            "SELECT ?, ?, ?, ?, ?, ?, ?, ? "
-            "WHERE NOT EXISTS ("
-            "  SELECT 1 FROM collection_tasks "
-            "  WHERE channel_id = ? AND task_type = ? AND status IN (?, ?)"
-            ")",
-            (
-                channel_id,
-                channel_title,
-                channel_username,
-                CollectionTaskType.CHANNEL_COLLECT.value,
-                run_after_iso,
-                payload_json,
-                parent_task_id,
-                created_at,
-                channel_id,
-                CollectionTaskType.CHANNEL_COLLECT.value,
-                CollectionTaskStatus.PENDING.value,
-                CollectionTaskStatus.RUNNING.value,
-            ),
-        )
-        if cur.rowcount == 1:
-            return cur.lastrowid or 0
-        return None
+    async def get_or_create_collection_task(
+        self,
+        channel_id: int,
+        channel_title: str | None,
+        *,
+        channel_username: str | None = None,
+        run_after: datetime | None = None,
+        payload: dict[str, Any] | None = None,
+        parent_task_id: int | None = None,
+    ) -> tuple[int, bool]:
+        """Return (task ID, created) from one write transaction, including on a duplicate."""
+        assert self._database is not None
+        async with self._database.transaction() as conn:
+            async with conn.execute(
+                "SELECT id FROM collection_tasks WHERE channel_id = ? AND task_type = ? "
+                "AND status IN (?, ?) ORDER BY id LIMIT 1",
+                (channel_id, CollectionTaskType.CHANNEL_COLLECT.value,
+                 CollectionTaskStatus.PENDING.value, CollectionTaskStatus.RUNNING.value),
+            ) as cur:
+                existing = await cur.fetchone()
+            if existing is not None:
+                return existing[0], False
+
+            async with conn.execute(
+                "INSERT INTO collection_tasks "
+                "(channel_id, channel_title, channel_username, task_type, "
+                "run_after, payload, parent_task_id, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (channel_id, channel_title, channel_username, CollectionTaskType.CHANNEL_COLLECT.value,
+                 run_after.astimezone(timezone.utc).isoformat() if run_after else None,
+                 self._serialize_payload(payload), parent_task_id, datetime.now(timezone.utc).isoformat()),
+            ) as cur:
+                task_id = cur.lastrowid
+                assert task_id is not None
+
+        await wake.notify(wake.TASKS)
+        return task_id, True
 
     @wake.notifies(wake.TASKS)
     async def create_stats_task(

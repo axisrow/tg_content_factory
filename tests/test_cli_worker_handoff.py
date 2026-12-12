@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import sqlite3
+from contextlib import closing
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pydantic.root_model  # noqa: F401
@@ -310,6 +312,40 @@ def test_handoff_wait_reports_completion_of_the_running_task(channel_cli, capsys
     _ensure_db_open(db)
     tasks = asyncio.run(db.get_collection_tasks(limit=5))
     assert len(tasks) == 1
+
+
+@pytest.mark.parametrize("status", ["completed", "cancelled"])
+def test_duplicate_wait_keeps_id_across_completion(channel_cli, capsys, status):
+    from tg_agent.cli.commands.channel import _handoff_collect_to_worker
+
+    db = channel_cli
+    pk = _add_channel(db, 5012, "Turnover")
+    original = asyncio.run(db.repos.tasks.create_collection_task_if_not_active(5012, "Turnover"))
+
+    def finish_after_dedup(message):
+        print(message)
+        if "новая задача не создана" in message:
+            # The duplicate is known. Commit worker changes before the CLI continues.
+            with closing(sqlite3.connect(db._db_path)) as worker, worker:
+                worker.execute(
+                    "UPDATE collection_tasks SET status=?, messages_collected=17 WHERE id=?", (status, original)
+                )
+                if status == "cancelled":
+                    worker.execute("INSERT INTO collection_tasks(channel_id) VALUES (5012)")
+
+    with (
+        patch("tg_agent.cli.commands.channel.print", finish_after_dedup),
+        patch("tg_agent.cli.commands.channel._HANDOFF_WAIT_TIMEOUT_SEC", 0),
+    ):
+        handoff = _handoff_collect_to_worker(db, identifier=str(pk), full=False, wait=True)
+        if status == "completed":
+            asyncio.run(handoff)
+            assert "Собрано 17 сообщений" in capsys.readouterr().out
+        else:
+            with pytest.raises(typer.Exit) as exc:
+                asyncio.run(handoff)
+            assert exc.value.exit_code == 1
+            assert f"Задача #{original} отменена" in capsys.readouterr().err
 
 
 def test_worker_picks_up_a_cli_enqueued_task(channel_cli):
