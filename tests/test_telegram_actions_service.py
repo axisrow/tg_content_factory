@@ -1,6 +1,7 @@
 """Tests for the shared TelegramActionService contract."""
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
@@ -12,6 +13,7 @@ from telethon.tl.types import InputPeerChannel
 
 from tg_agent.services.telegram_actions import (
     TelegramActionClientUnavailableError,
+    TelegramActionEntityResolutionError,
     TelegramActionMessageNotFoundError,
     TelegramActionService,
 )
@@ -1075,25 +1077,83 @@ async def test_delete_messages_of_a_verified_conversation_still_deletes(db):
 
 
 @pytest.mark.anyio
-async def test_delete_messages_with_an_unjudgeable_conversation_or_peer_still_deletes(db):
-    """(#2195) Best effort like ``_marked_id``: a conversation the read cannot
-    judge (Saved Messages whose own id is unavailable) and a peer the transport
-    does not describe delete as before — an unjudgeable target never breaks the
-    delete, Telegram decides."""
-    from telethon import types
+async def test_delete_messages_with_an_unjudgeable_conversation_still_deletes():
+    """(#2195) Best effort like ``_marked_id``: a peer the transport does not
+    describe is not judged — an id it does not answer deletes as before,
+    Telegram decides. Only such a conversation takes the fallback; Saved
+    Messages are judged by a request, and a request that failed is no verdict
+    that the conversation cannot be judged (#2214)."""
+    entity = object()
+    client = _client_with_messages(entity, {10: object()}.get)
 
-    self_peer = types.PeerUser(user_id=101)
-    client = _client_with_messages(types.InputPeerSelf(), {10: self_peer, 11: object()}.get)
-    client.get_me = AsyncMock(side_effect=RuntimeError("self id unavailable"))
-
-    result = await TelegramActionService(_pool_with_client(client), db=db).delete_messages(
-        phone="+1", chat_id="me", message_ids=[10, 11]
+    result = await TelegramActionService(_pool_with_client(client)).delete_messages(
+        phone="+1", chat_id="@a", message_ids=[10, 99]
     )
 
     assert result.count == 2
-    client.delete_messages.assert_awaited_once()
+    client.delete_messages.assert_awaited_once_with(entity, [10, 99])
+
+
+def _client_over_two_private_chats(profile_read):
+    """A client over an account's two private conversations — Saved Messages,
+    holding message 10, and another chat holding message 30 — whose profile is
+    answered by ``profile_read``. A private-chat delete names no chat: Telegram
+    takes the conversation from each id, so a foreign id removes that message
+    where it lives (#2214). Answers the client and the account's live ids."""
+    from telethon import types
+
+    client = _client_with_messages(types.InputPeerSelf(), {10: types.PeerUser(user_id=101)}.get)
+    live = {10, 30}
+    client.delete_messages = AsyncMock(side_effect=lambda conversation, ids: live.difference_update(ids))
+    client.get_me = profile_read
+    return client, live
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("profile_read", "failure"),
+    [
+        pytest.param(AsyncMock(side_effect=asyncio.TimeoutError()), asyncio.TimeoutError, id="timeout"),
+        pytest.param(AsyncMock(return_value=None), TelegramActionEntityResolutionError, id="unanswered"),
+    ],
+)
+async def test_a_saved_messages_delete_keeps_foreign_messages_when_the_profile_read_fails(
+    db, profile_read, failure
+):
+    """(#2214) Saved Messages are judged by one request — the account's own
+    profile — and it can fail. A conversation that cannot be judged is one
+    thing, a check that failed is another: left to the fallback, the peer-less
+    delete took the foreign id where it lived and reported a deletion. The
+    failure leaves as itself, before any message and before the journal."""
+    client, live = _client_over_two_private_chats(profile_read)
+
+    with pytest.raises(failure):
+        await TelegramActionService(_pool_with_client(client), db=db).delete_messages(
+            phone="+1", chat_id="me", message_ids=[30]
+        )
+
+    assert live == {10, 30}
     rows = await db.execute_fetchall("SELECT message_id FROM observed_deletions")
-    assert [tuple(row) for row in rows] == [(10,), (11,)]
+    assert rows == []
+
+
+@pytest.mark.anyio
+async def test_a_saved_messages_delete_refuses_a_foreign_message_once_the_profile_is_read(db):
+    """(#2195) The profile's answer is what the read-back is judged by: Saved
+    Messages do not answer the foreign id, and the whole command is refused
+    before anything is deleted."""
+    from tg_agent.services.telegram_actions import TelegramActionForeignMessageError
+
+    client, live = _client_over_two_private_chats(AsyncMock(return_value=SimpleNamespace(id=101)))
+
+    with pytest.raises(TelegramActionForeignMessageError):
+        await TelegramActionService(_pool_with_client(client), db=db).delete_messages(
+            phone="+1", chat_id="me", message_ids=[30]
+        )
+
+    assert live == {10, 30}
+    rows = await db.execute_fetchall("SELECT message_id FROM observed_deletions")
+    assert rows == []
 
 
 @pytest.mark.anyio

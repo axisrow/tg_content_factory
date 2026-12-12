@@ -365,9 +365,11 @@ search-query list | get | add | edit | delete | toggle | run | stats
   requested id is first read back and must be vouched for by the named
   conversation: an id of another conversation — and an id the conversation
   does not answer, which a peer-less delete would hit just as blindly —
-  refuses the whole command before anything is deleted (#2195). A
-  channel-scoped delete carries the channel and is not verified. The store
-  prunes deletions after 7 days.
+  refuses the whole command before anything is deleted (#2195). In Saved
+  Messages the conversation's own id is one profile read: when that read
+  fails, the command fails and nothing is deleted (#2214) — run it again once
+  the account answers. A channel-scoped delete carries the channel and is not
+  verified. The store prunes deletions after 7 days.
 - **Incoming long-poll (`messages wait --chat …`, #1871):** one blocking call
   instead of a `messages read --live` polling loop — send X, then wait for the
   peer's reply. `--chat` takes a chat id / `@username` / phone, or `any` for

@@ -1016,7 +1016,9 @@ class TelegramActionService:
         delete cannot miss (``channels.deleteMessages`` carries the channel)
         and is not verified; a conversation that cannot be judged deletes as
         before — best effort like ``_marked_id``, an unjudgeable target never
-        breaks the delete."""
+        breaks the delete. Saved Messages are not such a conversation: their
+        id is one request, and a request that failed ends the command here
+        (#2214)."""
         if not ids:
             return
         target = await self._conversation_id(client, entity)
@@ -1044,11 +1046,22 @@ class TelegramActionService:
     @staticmethod
     async def _conversation_id(client, entity: Any) -> int | None:
         """The marked id of the conversation ``entity`` names, or ``None`` when
-        it cannot be judged (#2195)."""
+        it cannot be judged (#2195).
+
+        Saved Messages alone are judged by a request — the account's own
+        profile — and a request that failed did not find the conversation
+        unjudgeable (#2214): let through, the peer-less delete would have taken
+        each id where it lived. Its failure leaves as itself, before any
+        message is touched."""
+        if isinstance(entity, InputPeerSelf):
+            me = await client.get_me()
+            if me is None:
+                raise TelegramActionEntityResolutionError(
+                    "Saved Messages could not be verified: the account's own profile is unavailable; "
+                    "nothing was deleted."
+                )
+            return int(me.id)
         try:
-            if isinstance(entity, InputPeerSelf):
-                me = await client.get_me()
-                return int(me.id)
             return marked_peer_id(entity)
         except Exception:
             return None
@@ -1680,10 +1693,13 @@ class TelegramActionService:
                 watch: Any | None = None
                 watch_error: str | None = None
                 watch_window = None
+                # The journal the watch writes to, bound where the handle is known present.
+                join_log: Any = None
                 if watch_sec is not None and watch_sec > 0 and self._db is not None:
                     # Lazy: the watch module imports this one for the standing constants.
                     from tg_agent.services import join_watch
 
+                    join_log = self._db.repos.join_log
                     watch_window = join_watch.pre_join_watch(self._pool, phone=acquired_phone, watch_sec=watch_sec)
                 journal_error = cache_error = None
                 async with AsyncExitStack() as stack:
@@ -1727,7 +1743,7 @@ class TelegramActionService:
                         try:
                             arrivals, watched = await window.collect(joined=joined_at, chat_id=chat_id)
                             watch = await join_watch.evaluate_join_watch(
-                                self._pool, self._db.repos.join_log, phone=acquired_phone,
+                                self._pool, join_log, phone=acquired_phone,
                                 chat_id=chat_id, joined=joined_at, arrivals=arrivals, watched=watched,
                             )
                         except Exception as exc:

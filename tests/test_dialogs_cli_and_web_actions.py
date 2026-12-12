@@ -658,6 +658,8 @@ class TestCliDeleteMessage:
         self_peer = types.InputPeerSelf()
         client.get_entity = AsyncMock(return_value=self_peer)
         client.get_input_entity = AsyncMock(return_value=self_peer)
+        # Saved Messages are judged by the account's own profile (#2214): it answers.
+        client.get_me = AsyncMock(return_value=SimpleNamespace(id=101))
         client.delete_messages = AsyncMock()
 
         await _dialogs_delete_message(
