@@ -928,6 +928,7 @@ async def _dialogs_export_history(args, db, pool) -> None:
     identifiers = parse_identifiers(args.chat_ids)
     if not identifiers:
         cli_error("No chat identifiers given.")
+    topic_id = args.topic_id
     try:
         report = await export_chat_history(
             TelegramActionService(pool),
@@ -937,6 +938,7 @@ async def _dialogs_export_history(args, db, pool) -> None:
             resume=args.resume,
             limit=args.limit,
             offset_date=args.offset_date,
+            topic_id=topic_id,
         )
     except TelegramActionClientUnavailableError:
         cli_error(f"Client for {phone} unavailable.")
@@ -945,8 +947,10 @@ async def _dialogs_export_history(args, db, pool) -> None:
     except Exception as exc:
         cli_error(f"Error exporting history: {error_text(exc)}")
         return
+    # A topic run says so (#2284): what it wrote is a topic, not the chat.
+    exported = "topic(s)" if topic_id is not None else "chat(s)"
     print(
-        f"Exported {report.chats_processed} chat(s), "
+        f"Exported {report.chats_processed} {exported}, "
         f"skipped {report.chats_skipped} (already exported), "
         f"{report.messages_exported} messages -> {report.output_path}"
     )
@@ -2143,6 +2147,9 @@ def dialogs_export_history(
     offset_date: str | None = typer.Option(
         None, "--offset-date", help="Only messages before this ISO date (YYYY-MM-DD[THH:MM:SS])"
     ),
+    topic_id: int | None = typer.Option(
+        None, "--topic-id", help="Export one forum topic of the chat by its id (1 = General), not the chat"
+    ),
     resume: bool = typer.Option(
         True, "--resume/--no-resume", help="Skip chats already present in the output file (default: resume)"
     ),
@@ -2155,11 +2162,17 @@ def dialogs_export_history(
     The output file doubles as resume state — re-run to skip exported chats.
     Next to a running daemon it reads on the daemon's connection (#1868);
     otherwise it connects the account itself.
+
+    --topic-id exports one forum topic of each chat instead (#2284): the
+    topic's own thread, page by page, written under {"topics": {<dialog id>:
+    {<topic id>: ...}}} and resumed by that pair — one topic never stands in
+    for another, nor for the chat. A topic that is not there, deleted, or a
+    chat that is no forum is an error (exit 1): nothing is exported for it.
     """
     output = caller_path(output)  # caller-relative, pre-chdir (#1959); the resume state lives there too
     _run_dialogs(
         ctx, "export-history", chat_ids=chat_ids, output=output, phone=phone,
-        limit=limit, offset_date=offset_date, resume=resume,
+        limit=limit, offset_date=offset_date, resume=resume, topic_id=topic_id,
     )
 
 

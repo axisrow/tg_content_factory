@@ -58,6 +58,10 @@ _RPC_OPERATION_TAGS: dict[str, str] = {
     # One member's standing in a chat (#2154): the same read as the registered
     # GetParticipantsRequest, one member instead of a page.
     "GetParticipantRequest": "rpc_default",
+    # One forum topic by its id (#2284) — the export's check of the topic it was
+    # asked for. A one-shot meta read of the GetParticipantRequest kind: one
+    # topic instead of a page, at the registered tag that read takes.
+    "GetForumTopicsByIDRequest": "rpc_default",
 }
 
 #: Read RPCs the installed floodgate does not list as read-only (``rpc_gate._READ_ONLY_NAMES``).

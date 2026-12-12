@@ -14,6 +14,7 @@ from typing import Any, Literal
 from urllib.parse import parse_qs, urlparse
 
 from telethon.errors import (
+    BadRequestError,
     ChannelPrivateError,
     InviteRequestSentError,
     MessageNotModifiedError,
@@ -22,6 +23,7 @@ from telethon.errors import (
 from telethon.tl.types import (
     ChannelParticipantBanned,
     ChannelParticipantLeft,
+    ForumTopic,
     InputPeerSelf,
 )
 from telethon_floodgate import (
@@ -105,6 +107,17 @@ class TelegramActionMessageNotFoundError(TelegramActionError):
 
 class TelegramActionNoMediaError(TelegramActionError):
     """Raised when a requested Telegram message has no downloadable media."""
+
+
+class TelegramActionTopicNotFoundError(TelegramActionError):
+    """(#2284) The id is no live forum topic of the chat: absent, deleted, or a chat
+    that is no forum. Nothing was exported for it."""
+
+    def __init__(self, chat_id: Any, topic_id: int, reason: str | None = None) -> None:
+        why = f"Telegram refused the lookup: {reason}" if reason else "absent, deleted, or the chat is no forum"
+        super().__init__(f"Topic {topic_id} of {chat_id} is not a forum topic ({why}); it was not exported")
+        self.chat_id = chat_id
+        self.topic_id = topic_id
 
 
 class TelegramActionPathEscapeError(TelegramActionError):
@@ -1192,6 +1205,7 @@ class TelegramActionService:
         chat_id: Any,
         limit: int = 50,
         offset_id: int = 0,
+        topic_id: int | None = None,
     ) -> MessagesResult:
         """Read live dialog history via tg_messenger, reusing the pool's own client.
 
@@ -1199,6 +1213,11 @@ class TelegramActionService:
         and ``offset_id`` is exclusive — only messages with a smaller id. A
         caller walking pages starts the next one at the page's smallest id,
         not at its last element (#2064).
+
+        ``topic_id`` reads one forum topic of the chat instead of its history
+        (#2284): the page is the topic's thread alone, asked for under the
+        topic's id on every request. The page says nothing about whether the
+        topic is there — :meth:`get_forum_topic` does.
 
         See `tg_agent/telegram/dm_history.py` for why this never opens a second
         Telethon connection on the same session.
@@ -1219,8 +1238,34 @@ class TelegramActionService:
                 peer=peer,
                 limit=limit,
                 offset_id=offset_id,
+                reply_to=topic_id,
             )
             return MessagesResult(phone=acquired_phone, dialog_id=peer, messages=messages)
+
+    async def get_forum_topic(self, *, phone: str, chat_id: Any, topic_id: int) -> TelegramActionResult:
+        """One forum topic by its id (#2284): the export's check that the topic it
+        was asked for is a live topic of the chat.
+
+        The page of an id that is no topic comes back as empty as the page of a
+        topic nobody posted in, so no page can tell them apart. One
+        ``messages.getForumTopicsByID`` can: its answer carries a live
+        ``ForumTopic`` for the id, or a ``ForumTopicDeleted``, or Telegram refuses
+        the lookup. Only the first is returned; the rest raise
+        :class:`TelegramActionTopicNotFoundError`, so nothing is ever exported
+        for them. A flood wait is no verdict of Telegram's and passes as itself.
+        """
+        async with self._client(phone=phone, native=True) as (client, acquired_phone):
+            entity = await self._resolve_entity(client, phone=acquired_phone, identifier=chat_id)
+            try:
+                answer = await client.fetch_forum_topic(entity, topic_id)
+            except BadRequestError as exc:
+                # MSG_ID_INVALID for an id that is no topic, CHANNEL_PRIVATE for a
+                # chat this account cannot read: the lookup's own refusal. Floods
+                # are FloodError, not bad requests — they never come this way.
+                raise TelegramActionTopicNotFoundError(chat_id, topic_id, error_text(exc)) from exc
+            if any(isinstance(topic, ForumTopic) and topic.id == topic_id for topic in answer.topics):
+                return TelegramActionResult(phone=acquired_phone)
+            raise TelegramActionTopicNotFoundError(chat_id, topic_id)
 
     async def get_broadcast_stats(
         self,

@@ -602,6 +602,7 @@ def test_cli_dialogs_export_history_runs_export(tmp_path, cli_db, capsys):
                 limit=None,
                 offset_date=None,
                 resume=True,
+                topic_id=None,
             ),
             pool,
             cli_db,
@@ -635,6 +636,7 @@ def test_cli_dialogs_export_history_rejects_bad_offset_date(tmp_path, cli_db, ca
                     limit=None,
                     offset_date="garbage",
                     resume=True,
+                    topic_id=None,
                 ),
                 pool,
                 cli_db,
@@ -642,6 +644,102 @@ def test_cli_dialogs_export_history_rejects_bad_offset_date(tmp_path, cli_db, ca
 
     err = capsys.readouterr().err
     assert "offset-date" in err
+
+
+def test_cli_dialogs_export_history_passes_the_topic(tmp_path, cli_db, capsys):
+    """#2284: `--topic-id` достигает экспорта, и итоговая строка говорит, что
+    экспортирован топик, а не чат."""
+    from tg_agent.services.chat_history_export import ChatHistoryExportReport
+
+    pool = _mock_pool()
+    report = ChatHistoryExportReport(
+        output_path=str(tmp_path / "t.json"),
+        chats_processed=1,
+        chats_skipped=0,
+        messages_exported=2,
+    )
+    with (
+        patch(
+            "tg_agent.cli.commands.dialogs.export_chat_history",
+            new_callable=AsyncMock,
+            return_value=report,
+        ) as fake_export,
+    ):
+        _run(
+            _ns(
+                dialogs_action="export-history",
+                phone="+1234567890",
+                chat_ids="100111",
+                output=str(tmp_path / "t.json"),
+                limit=None,
+                offset_date=None,
+                resume=True,
+                topic_id=11,
+            ),
+            pool,
+            cli_db,
+        )
+
+    assert fake_export.await_args is not None
+    assert fake_export.await_args.kwargs["topic_id"] == 11
+    out = capsys.readouterr().out
+    assert "Exported 1 topic(s), skipped 0 (already exported), 2 messages" in out
+    assert "chat(s)" not in out
+
+
+def test_cli_dialogs_export_history_missing_topic_fails_the_command(tmp_path, cli_db, capsys):
+    """#2284: топик, который Telegram не подтверждает, — exit 1 с причиной на
+    stderr; на stdout ничего не сказано «экспортировано»."""
+    from tg_agent.services.telegram_actions import TelegramActionTopicNotFoundError
+
+    pool = _mock_pool()
+    with (
+        patch(
+            "tg_agent.cli.commands.dialogs.export_chat_history",
+            new_callable=AsyncMock,
+            side_effect=TelegramActionTopicNotFoundError("100111", 11),
+        ),
+    ):
+        with pytest.raises(typer.Exit) as excinfo:
+            _run(
+                _ns(
+                    dialogs_action="export-history",
+                    phone="+1234567890",
+                    chat_ids="100111",
+                    output=str(tmp_path / "t.json"),
+                    limit=None,
+                    offset_date=None,
+                    resume=True,
+                    topic_id=11,
+                ),
+                pool,
+                cli_db,
+            )
+
+    assert excinfo.value.exit_code == 1
+    captured = capsys.readouterr()
+    assert "Topic 11" in captured.err and "100111" in captured.err
+    assert captured.out == ""
+
+
+def test_cli_dialogs_export_history_topic_rides_parsed(tmp_path):
+    """#2284: `--topic-id` разбирается Typer'ом и доезжает до действия; без
+    опции он не задан."""
+    from typer.testing import CliRunner
+
+    from tg_agent.cli.typer_app import app
+
+    output = str(tmp_path / "t.json")
+    with (
+        patch("tg_agent.cli.commands.dialogs._dispatch", new=MagicMock()) as dispatch,
+        patch("tg_agent.cli.commands.dialogs.run_async", new=MagicMock()),
+    ):
+        CliRunner().invoke(app, ["dialogs", "export-history", "100111", "--topic-id", "11", "--output", output])
+        named = dispatch.call_args.args[0]
+        CliRunner().invoke(app, ["dialogs", "export-history", "100111", "--output", output])
+
+    assert (named.topic_id, named.chat_ids) == (11, "100111")
+    assert dispatch.call_args.args[0].topic_id is None
 
 
 _ARCHIVE_RERUN_ADVICE = (

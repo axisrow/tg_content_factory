@@ -23,6 +23,7 @@ from tg_agent.services.chat_history_export import (
     export_chat_history,
     parse_export_offset_date,
 )
+from tg_agent.services.telegram_actions import TelegramActionTopicNotFoundError
 
 
 def _msg(msg_id: int, *, dialog_id: int = 1001, date: datetime | None = None) -> DialogMessage:
@@ -48,6 +49,11 @@ class FakeActions:
     it comes back oldest first — the order the real ``read_history`` answers
     (tg_messenger ``history()`` reverses the page), which the export walker
     used to misread (#2064).
+
+    A forum's threads are ``topics`` — ``{dialog id: {topic id: [messages]}}``
+    (#2284): a page asked for with ``topic_id`` is served from the thread
+    alone. ``get_forum_topic`` refuses the ids in ``missing_topics`` the way
+    Telegram's lookup answers no live topic for them.
     """
 
     def __init__(
@@ -63,20 +69,32 @@ class FakeActions:
         # set and changes it between runs.
         self.refuse = refuse if refuse is not None else set()
         self.calls: list[dict] = []
+        self.topics: dict[int, dict[int, list[DialogMessage]]] = {}
+        self.missing_topics: set[int] = set()
+        self.topic_checks: list[int] = []
 
-    async def read_history(self, *, phone, chat_id, limit=50, offset_id=0):
+    async def read_history(self, *, phone, chat_id, limit=50, offset_id=0, topic_id=None):
         self.calls.append(
-            {"chat_id": chat_id, "limit": limit, "offset_id": offset_id}
+            {"chat_id": chat_id, "limit": limit, "offset_id": offset_id, "topic_id": topic_id}
         )
         if chat_id in self.refuse:
             raise FloodWaitError(request=None, capture=68)
         dialog_id = self.resolve[chat_id]
-        messages = self._store.get(dialog_id, [])
+        if topic_id is None:
+            messages = self._store.get(dialog_id, [])
+        else:
+            messages = self.topics.get(dialog_id, {}).get(topic_id, [])
         page = [m for m in messages if m.id < offset_id] if offset_id else list(messages)
         page = page[:limit]
         if self._chronological:
             page.reverse()
         return MessagesResult(phone=phone, dialog_id=dialog_id, messages=page)
+
+    async def get_forum_topic(self, *, phone, chat_id, topic_id):
+        self.topic_checks.append(topic_id)
+        if topic_id in self.missing_topics:
+            raise TelegramActionTopicNotFoundError(chat_id, topic_id)
+        return None
 
     resolve: dict = {}
 
@@ -134,6 +152,8 @@ async def test_export_walks_full_history_in_pages(tmp_path, chronological):
     assert report.messages_exported == 250
     assert [call["offset_id"] for call in actions.calls] == [0, 151, 51]
     data = json.loads(out.read_text(encoding="utf-8"))
+    # Without a topic the file is what it always was (#2284): chats alone.
+    assert set(data) == {"chats"}
     chat = data["chats"]["1001"]
     assert chat["chat_id"] == 1001
     assert chat["messages_exported"] == 250
@@ -361,11 +381,11 @@ async def test_export_empty_chat_writes_empty_list(tmp_path):
 class _BoomOnSecondChat(FakeActions):
     """FakeActions whose walk of the second chat dies mid-run."""
 
-    async def read_history(self, *, phone, chat_id, limit=50, offset_id=0):
+    async def read_history(self, *, phone, chat_id, limit=50, offset_id=0, topic_id=None):
         if chat_id == "chat-2002":
             raise RuntimeError("boom")
         return await super().read_history(
-            phone=phone, chat_id=chat_id, limit=limit, offset_id=offset_id
+            phone=phone, chat_id=chat_id, limit=limit, offset_id=offset_id, topic_id=topic_id
         )
 
 
@@ -435,3 +455,274 @@ async def test_export_multiple_chats_and_subdir_output(tmp_path):
     assert report.messages_exported == 3
     data = json.loads(out.read_text(encoding="utf-8"))
     assert set(data["chats"]) == {"2001", "2002"}
+
+
+# ---------------------------------------------------------------------------
+# One forum topic (#2284)
+# ---------------------------------------------------------------------------
+
+#: One forum — the id Telethon marks a channel with — with two topics. A topic's
+#: posts are numbered in the chat's own sequence, so the topics' ids interleave.
+_FORUM = -1001900000107
+_OTHER_FORUM = -1001900000108
+_TOPIC_A = 11
+_TOPIC_B = 22
+
+
+def _forum_actions(
+    topics: dict[int, list[DialogMessage]], *, dialog_id: int = _FORUM, chronological: bool = True
+) -> FakeActions:
+    """FakeActions over a forum. ``topics`` is ``{topic id: [messages]}``; the
+    chat's own history holds every post of every topic — what a page asked
+    without the topic is answered from."""
+    every = sorted(
+        (message for messages in topics.values() for message in messages),
+        key=lambda message: message.id,
+        reverse=True,
+    )
+    actions = _fake_actions({dialog_id: every}, chronological=chronological)
+    actions.resolve = {str(dialog_id): dialog_id}
+    actions.topics = {dialog_id: topics}
+    return actions
+
+
+def _posts(count: int, *, first_id: int, step: int = 1) -> list[DialogMessage]:
+    """``count`` posts of a topic, newest first, ``step`` apart in the chat's ids."""
+    return [
+        _msg(message_id, dialog_id=_FORUM)
+        for message_id in range(first_id + step * (count - 1), first_id - 1, -step)
+    ]
+
+
+async def _export_topic(actions, out, topic_id, *, identifier=str(_FORUM), **options):
+    return await export_chat_history(
+        actions, phone="+7000", chat_identifiers=[identifier], output_path=out,
+        topic_id=topic_id, **options,
+    )
+
+
+def _exported_topics(out, dialog_id: int = _FORUM) -> dict:
+    """``{topic id: [message ids]}`` the file holds for one chat."""
+    return {
+        int(topic): [record["id"] for record in entry["messages"]]
+        for topic, entry in json.loads(out.read_text(encoding="utf-8"))["topics"][str(dialog_id)].items()
+    }
+
+
+async def test_export_topic_reads_its_thread_and_nothing_else_of_the_chat(tmp_path):
+    """#2284: `--topic-id` writes the one topic asked for. Every page is asked
+    for by the topic — a page that forgot it would be answered from the chat's
+    history, where the other topic's posts are."""
+    actions = _forum_actions({
+        _TOPIC_A: [_msg(30, dialog_id=_FORUM), _msg(10, dialog_id=_FORUM)],
+        _TOPIC_B: [_msg(29, dialog_id=_FORUM), _msg(11, dialog_id=_FORUM)],
+    })
+    out = tmp_path / "topic.json"
+
+    report = await _export_topic(actions, out, _TOPIC_A)
+
+    assert (report.chats_processed, report.chats_skipped, report.messages_exported) == (1, 0, 2)
+    data = json.loads(out.read_text(encoding="utf-8"))
+    assert set(data) == {"topics"}
+    entry = data["topics"][str(_FORUM)][str(_TOPIC_A)]
+    assert (entry["chat_id"], entry["topic_id"], entry["chat_title"]) == (_FORUM, _TOPIC_A, str(_FORUM))
+    assert [record["id"] for record in entry["messages"]] == [30, 10]
+    assert actions.calls == [
+        {"chat_id": str(_FORUM), "limit": 100, "offset_id": 0, "topic_id": _TOPIC_A}
+    ]
+    assert actions.topic_checks == [_TOPIC_A]
+
+
+@pytest.mark.parametrize("chronological", [True, False], ids=["oldest-first", "newest-first"])
+async def test_export_topic_pages_meet_without_a_gap_or_a_duplicate(tmp_path, chronological):
+    """250 posts of topic A interlaced with 250 of topic B in the chat's ids:
+    three pages, each starting below the smallest id of the page before, and
+    the file carries A's ids once each — none of B's where they interleave."""
+    actions = _forum_actions(
+        {_TOPIC_A: _posts(250, first_id=2, step=2), _TOPIC_B: _posts(250, first_id=1, step=2)},
+        chronological=chronological,
+    )
+    out = tmp_path / "topic.json"
+
+    report = await _export_topic(actions, out, _TOPIC_A)
+
+    assert report.messages_exported == 250
+    assert [(call["offset_id"], call["topic_id"]) for call in actions.calls] == [
+        (0, _TOPIC_A), (302, _TOPIC_A), (102, _TOPIC_A),
+    ]
+    assert _exported_topics(out) == {_TOPIC_A: list(range(500, 0, -2))}
+
+
+async def test_export_topic_limit_bounds_the_topic_and_sizes_each_request(tmp_path):
+    """`--limit` is the topic's bound, and every request asks for what the limit
+    still lacks (#2275): 110 posts are two requests, of 100 and of 10."""
+    actions = _forum_actions({_TOPIC_A: _posts(250, first_id=2, step=2)})
+    out = tmp_path / "topic.json"
+
+    report = await _export_topic(actions, out, _TOPIC_A, limit=110)
+
+    assert report.messages_exported == 110
+    assert _exported_topics(out) == {_TOPIC_A: list(range(500, 280, -2))}
+    assert [(call["limit"], call["offset_id"], call["topic_id"]) for call in actions.calls] == [
+        (100, 0, _TOPIC_A), (10, 302, _TOPIC_A),
+    ]
+
+
+async def test_export_topic_keeps_only_what_is_before_the_offset_date(tmp_path):
+    newer = datetime(2026, 3, 1, tzinfo=timezone.utc)
+    actions = _forum_actions({
+        _TOPIC_A: [_msg(i, dialog_id=_FORUM, date=newer if i > 250 else None) for i in range(500, 1, -2)]
+    })
+    out = tmp_path / "topic.json"
+
+    report = await _export_topic(actions, out, _TOPIC_A, offset_date="2026-02-01")
+
+    assert report.messages_exported == 125
+    assert _exported_topics(out) == {_TOPIC_A: list(range(250, 0, -2))}
+
+
+async def test_topics_of_one_chat_resume_separately(tmp_path):
+    """#2284: topic A is exported, then B into the same file, then both are asked
+    for again. Each keeps its own posts, and each re-run is skipped without a
+    request: a finished topic neither stands in for its chat's other topic nor
+    is replaced by it."""
+    actions = _forum_actions({
+        _TOPIC_A: [_msg(30, dialog_id=_FORUM), _msg(10, dialog_id=_FORUM)],
+        _TOPIC_B: [_msg(29, dialog_id=_FORUM), _msg(11, dialog_id=_FORUM)],
+    })
+    out = tmp_path / "forum.json"
+
+    await _export_topic(actions, out, _TOPIC_A)
+    report = await _export_topic(actions, out, _TOPIC_B)
+
+    assert (report.chats_processed, report.chats_skipped) == (1, 0)
+    assert _exported_topics(out) == {_TOPIC_A: [30, 10], _TOPIC_B: [29, 11]}
+
+    actions.calls.clear()
+    for topic_id in (_TOPIC_A, _TOPIC_B):
+        report = await _export_topic(actions, out, topic_id)
+        assert (report.chats_processed, report.chats_skipped) == (0, 1)
+    assert actions.calls == []
+    assert _exported_topics(out) == {_TOPIC_A: [30, 10], _TOPIC_B: [29, 11]}
+
+
+async def test_a_topic_listed_twice_in_one_run_is_exported_once(tmp_path):
+    """The resume key is one in the file and in the run: the entry a run has just
+    written is what its second listing is checked against — no page, no lookup."""
+    actions = _forum_actions({_TOPIC_A: [_msg(30, dialog_id=_FORUM)]})
+    out = tmp_path / "twice.json"
+
+    report = await export_chat_history(
+        actions, phone="+7000", chat_identifiers=[str(_FORUM), str(_FORUM)],
+        output_path=out, topic_id=_TOPIC_A,
+    )
+
+    assert (report.chats_processed, report.chats_skipped, report.messages_exported) == (1, 1, 1)
+    assert len(actions.calls) == 1
+    assert actions.topic_checks == [_TOPIC_A]
+
+
+async def test_the_same_topic_id_in_another_chat_is_another_export(tmp_path):
+    """The resume key is the pair (chat, topic): topic 11 exported from one
+    forum does not stand for topic 11 of another."""
+    first = _forum_actions({_TOPIC_A: [_msg(30, dialog_id=_FORUM)]})
+    second = _forum_actions(
+        {_TOPIC_A: [_msg(7, dialog_id=_OTHER_FORUM)]}, dialog_id=_OTHER_FORUM
+    )
+    out = tmp_path / "forums.json"
+
+    await _export_topic(first, out, _TOPIC_A)
+    report = await _export_topic(second, out, _TOPIC_A, identifier=str(_OTHER_FORUM))
+
+    assert (report.chats_processed, report.chats_skipped, report.messages_exported) == (1, 0, 1)
+    assert _exported_topics(out) == {_TOPIC_A: [30]}
+    assert _exported_topics(out, _OTHER_FORUM) == {_TOPIC_A: [7]}
+
+
+async def test_a_topic_neither_stands_for_its_chat_nor_the_chat_for_it(tmp_path):
+    """The two scopes are two locations in one file. After a topic export a
+    chat-wide run still reads the chat; after it the other topic is still read —
+    nothing is skipped across the scopes and nothing is replaced."""
+    actions = _forum_actions({
+        _TOPIC_A: [_msg(30, dialog_id=_FORUM), _msg(10, dialog_id=_FORUM)],
+        _TOPIC_B: [_msg(29, dialog_id=_FORUM), _msg(11, dialog_id=_FORUM)],
+    })
+    out = tmp_path / "scopes.json"
+
+    await _export_topic(actions, out, _TOPIC_A)
+    report = await export_chat_history(
+        actions, phone="+7000", chat_identifiers=[str(_FORUM)], output_path=out
+    )
+    assert (report.chats_processed, report.chats_skipped, report.messages_exported) == (1, 0, 4)
+    report = await _export_topic(actions, out, _TOPIC_B)
+    assert (report.chats_processed, report.chats_skipped) == (1, 0)
+
+    data = json.loads(out.read_text(encoding="utf-8"))
+    assert set(data) == {"chats", "topics"}
+    assert [record["id"] for record in data["chats"][str(_FORUM)]["messages"]] == [30, 29, 11, 10]
+    assert _exported_topics(out) == {_TOPIC_A: [30, 10], _TOPIC_B: [29, 11]}
+
+
+@pytest.mark.parametrize("exported_first", [(), (_TOPIC_B,)], ids=["fresh-file", "beside-an-exported-topic"])
+async def test_a_missing_topic_is_an_error_and_leaves_no_entry(tmp_path, exported_first):
+    """#2284: an id Telegram answers no live topic for is an error — never a
+    chat-wide export, never a successful empty topic. What the file held stays,
+    byte for byte — absent, when it held nothing."""
+    actions = _forum_actions({_TOPIC_B: [_msg(29, dialog_id=_FORUM)]})
+    actions.missing_topics.add(_TOPIC_A)
+    out = tmp_path / "missing.json"
+    for topic_id in exported_first:
+        await _export_topic(actions, out, topic_id)
+    actions.calls.clear()
+    actions.topic_checks.clear()
+    before = out.read_bytes() if out.exists() else None
+
+    with pytest.raises(TelegramActionTopicNotFoundError, match=str(_TOPIC_A)):
+        await _export_topic(actions, out, _TOPIC_A)
+
+    assert [call["topic_id"] for call in actions.calls] == [_TOPIC_A]
+    assert actions.topic_checks == [_TOPIC_A]
+    assert (out.read_bytes() if out.exists() else None) == before
+
+
+async def test_a_confirmed_topic_nobody_posted_in_is_an_empty_export(tmp_path):
+    """The page of an empty topic and that of a missing one come back alike:
+    the lookup is what tells them apart, and a topic it confirms is recorded."""
+    actions = _forum_actions({_TOPIC_A: []})
+    out = tmp_path / "empty.json"
+
+    report = await _export_topic(actions, out, _TOPIC_A)
+
+    assert (report.chats_processed, report.messages_exported) == (1, 0)
+    assert _exported_topics(out) == {_TOPIC_A: []}
+    assert actions.topic_checks == [_TOPIC_A]
+
+
+@pytest.mark.parametrize("topic_id", [0, -1])
+async def test_export_non_positive_topic_id_is_refused_before_any_request(tmp_path, topic_id):
+    actions = _forum_actions({_TOPIC_A: [_msg(30, dialog_id=_FORUM)]})
+    out = tmp_path / "refused.json"
+
+    with pytest.raises(ValueError, match="topic-id"):
+        await _export_topic(actions, out, topic_id)
+
+    assert actions.calls == []
+    assert actions.topic_checks == []
+    assert not out.exists()
+
+
+async def test_a_topic_asked_for_by_username_resumes_on_its_one_page(tmp_path):
+    """A chat asked for by its username is known to the file only once its page
+    answered the dialog id (#2081). That page is the whole cost of finding out:
+    an exported topic is neither paged again nor looked up again."""
+    actions = _forum_actions({_TOPIC_A: [_msg(30, dialog_id=_FORUM)]})
+    actions.resolve["@forum"] = _FORUM
+    out = tmp_path / "resume.json"
+    await _export_topic(actions, out, _TOPIC_A, identifier="@forum")
+    actions.calls.clear()
+
+    report = await _export_topic(actions, out, _TOPIC_A, identifier="@forum")
+
+    assert (report.chats_processed, report.chats_skipped) == (0, 1)
+    assert [call["topic_id"] for call in actions.calls] == [_TOPIC_A]
+    assert actions.topic_checks == [_TOPIC_A]

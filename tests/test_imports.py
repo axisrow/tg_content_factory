@@ -5,6 +5,8 @@ import pytest
 LAZY_IMPORTS = [
     # src/telegram/client_pool.py:419 — get_forum_topics()
     ("telethon.tl.functions.messages", "GetForumTopicsRequest"),
+    # tg_agent/telegram/backends.py — TelegramTransportSession.fetch_forum_topic() (#2284)
+    ("telethon.tl.functions.messages", "GetForumTopicsByIDRequest"),
     # src/search/telegram_search.py:45 — _check_search_quota_with_client()
     ("telethon.tl.functions.channels", "CheckSearchPostsFloodRequest"),
     # src/search/telegram_search.py:123-125 — _search_posts_global()

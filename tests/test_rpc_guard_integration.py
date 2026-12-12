@@ -84,6 +84,11 @@ def make_session(pool, *, flood=None, phone=PHONE, send_flood=0, pending_send=Fa
                                                              date=datetime.now(timezone.utc)),
                     chats=[], users=[],
                 )
+            elif isinstance(rpc, functions.messages.GetForumTopicsByIDRequest):
+                # A forum topic looked up by its id (#2284); this harness answers none.
+                result = types.messages.ForumTopics(
+                    topics=[], messages=[], chats=[], users=[], pts=0, count=0
+                )
             elif isinstance(rpc, (functions.channels.CheckSearchPostsFloodRequest,
                                   functions.channels.SearchPostsRequest)):
                 # The premium search RPCs: this harness only ever floods them.
@@ -279,6 +284,38 @@ def test_get_participant_is_a_registered_read_at_the_dispatch_boundary():
 
     assert GAP_RPC_POLICY.operation_for(request) == "rpc_default"
     assert TelegramRateLimitGate(strict_categories=True).category_for("rpc_default") == "default"
+
+
+def test_get_forum_topics_by_id_is_a_registered_read_at_the_dispatch_boundary():
+    """#2284: the export's lookup of the topic it was asked for. Without a row the
+    boundary derives ``rpc:GetForumTopicsByIDRequest`` — the #1903 warn-once line,
+    and a refusal under ``strict_categories``. A one-shot meta read, it takes the
+    budget of its kind."""
+    from telethon_floodgate import TelegramRateLimitGate
+
+    from tg_agent.telegram.rpc_guard import GAP_RPC_POLICY
+
+    request = functions.messages.GetForumTopicsByIDRequest(
+        peer=types.InputPeerChannel(channel_id=5, access_hash=5), topics=[11]
+    )
+
+    assert GAP_RPC_POLICY.operation_for(request) == "rpc_default"
+    assert TelegramRateLimitGate(strict_categories=True).category_for("rpc_default") == "default"
+
+
+@pytest.mark.asyncio
+async def test_fetch_forum_topic_is_one_lookup_of_that_id(caplog):
+    """#2284: the transport's topic lookup is one ``messages.getForumTopicsByID``
+    for that id alone, and the boundary says nothing of an unregistered RPC."""
+    pool = make_pool()
+    session, dispatched = make_session(pool)
+
+    with caplog.at_level(logging.WARNING):
+        await session.fetch_forum_topic(types.InputPeerChannel(channel_id=5, access_hash=5), 11)
+
+    assert [type(r).__name__ for r in dispatched] == ["GetForumTopicsByIDRequest"]
+    assert dispatched[0].topics == [11]
+    assert not [r for r in caplog.records if "not registered" in r.getMessage()]
 
 
 @pytest.mark.asyncio
