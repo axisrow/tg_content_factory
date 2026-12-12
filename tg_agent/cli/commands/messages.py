@@ -9,6 +9,9 @@ import sys
 import time
 
 import typer
+from telethon.errors import ChannelInvalidError
+from telethon.tl.types import Channel as TLChannel
+from telethon.tl.types import PeerChannel
 from telethon_floodgate import (
     HandledFloodWaitError,
     TelegramRateLimitedError,
@@ -255,6 +258,25 @@ def _refuse_db_only_filters_live(query: str, date_from: str | None, date_to: str
         )
 
 
+async def _resolve_live_read_peer(pool, client, phone, target, local):
+    async def resolve(peer):
+        return await pool.resolve_entity_with_warm(client, phone, peer, operation="cli_messages_read_resolve")
+
+    try:
+        return await resolve(target)
+    except (ChannelInvalidError, ValueError) as miss:
+        # Telethon translates CHANNEL_INVALID for a cold input peer into this ValueError.
+        if isinstance(miss, ValueError) and not str(miss).startswith("Could not find the input entity for "):
+            raise
+        if (local is None or not isinstance(target, PeerChannel)
+                or local.username_state != "known" or not local.username):
+            raise
+    entity = await resolve("@" + local.username.lstrip("@"))
+    if not isinstance(entity, TLChannel) or marked_peer_id(entity) != marked_channel_id(local.channel_id):
+        raise ValueError("Stored username no longer identifies the requested channel")
+    return entity
+
+
 async def messages_read_impl(
     config_path: str,
     *,
@@ -353,6 +375,7 @@ async def messages_read_impl(
                 except ValueError:
                     entity_id = None
                 resolve_target = entity_id if entity_id is not None else identifier
+                local = None
                 if entity_id is not None:
                     # A numeric identifier that names a local channel row
                     # (pk first, then channel_id — resolve_channel's DB-mode
@@ -363,9 +386,7 @@ async def messages_read_impl(
                     if local is not None:
                         resolve_target = _channel_peer(local, local.channel_id)
                 try:
-                    entity = await pool.resolve_entity_with_warm(
-                        client, phone, resolve_target, operation="cli_messages_read_resolve"
-                    )
+                    entity = await _resolve_live_read_peer(pool, client, phone, resolve_target, local)
                 except Exception as exc:
                     cli_error(
                         f"Cannot resolve '{identifier}' via account {phone}: {error_text(exc)}. "
