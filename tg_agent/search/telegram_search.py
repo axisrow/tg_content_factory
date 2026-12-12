@@ -35,6 +35,10 @@ class TelegramSearch:
     def __init__(self, pool: ClientPool | None, persistence: SearchPersistence):
         self._pool = pool
         self._persistence = persistence
+        # channel_id → the account that resolved it in this search. The lease
+        # pool hands consecutive picks to different accounts, and a closed
+        # channel is read by its members alone (#2290).
+        self._channel_phones: dict[int, str] = {}
 
     @staticmethod
     async def _collect_search_messages(
@@ -121,11 +125,12 @@ class TelegramSearch:
             await self._pool.release_client(phone)
 
     @asynccontextmanager
-    async def _acquire_search_client(self, query: str):
+    async def _acquire_search_client(self, query: str, *, prefer: str | None = None):
         """Yield an adapted (session, phone) for a live search, or an error SearchResult.
 
         Handles the shared prelude (no pool / no available client / transport
-        adaptation) and always releases the client on exit. Consumers must check
+        adaptation) and always releases the client on exit. ``prefer`` is the
+        account asked first while it is free (#2290). Consumers must check
         ``isinstance(acquired, SearchResult)`` to detect the error path before
         using the tuple.
         """
@@ -133,7 +138,7 @@ class TelegramSearch:
             yield self._error_result(query, "Нет подключённых Telegram-аккаунтов.")
             return
 
-        result = await self._pool.get_available_client()
+        result = await self._pool.get_available_client(prefer=prefer)
         if result is None:
             yield self._error_result(query, "Нет доступных Telegram-аккаунтов. Проверьте подключение.")
             return
@@ -628,8 +633,12 @@ class TelegramSearch:
     ) -> SearchResult:
         # Without a channel this reads the account's own dialogs — the scope of
         # search_my_chats, pinned to one account for the same reason (#2071).
-        acquire = self._acquire_own_account_client if channel_id is None else self._acquire_search_client
-        async with acquire(query) as acquired:
+        if channel_id is None:
+            acquired_client = self._acquire_own_account_client(query)
+        else:
+            # The account that resolved this channel before goes first (#2290).
+            acquired_client = self._acquire_search_client(query, prefer=self._channel_phones.get(channel_id))
+        async with acquired_client as acquired:
             if isinstance(acquired, SearchResult):
                 return acquired
             session, phone = acquired
@@ -652,7 +661,12 @@ class TelegramSearch:
                         )
                     except HandledFloodWaitError:
                         raise
-                    except Exception:
+                    except Exception as exc:
+                        if isinstance(exc, (ValueError, TypeError)):
+                            # A definitive miss, as the resolver sees it — not a
+                            # refusal (#2150): this account does not read the
+                            # channel, so the next query picks afresh.
+                            self._channel_phones.pop(channel_id, None)
                         logger.debug(
                             "PeerChannel(%s) not in cache, trying username fallback",
                             channel_id,
@@ -704,6 +718,10 @@ class TelegramSearch:
                                 query,
                                 f"Не удалось найти канал {channel_id} (нет username для fallback)",
                             )
+
+                    # Resolved through this account: a later query of the same
+                    # channel starts here — the pick would otherwise rotate (#2290).
+                    self._channel_phones[channel_id] = phone
 
                 messages, seen_channels = await run_with_flood_wait(
                     self._collect_search_messages(
