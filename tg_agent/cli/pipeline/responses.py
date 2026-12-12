@@ -175,6 +175,10 @@ def render_pipeline_run_show(args: requests.PipelineRunShowCommand, run: Any) ->
     print(f"result_kind={run.result_kind}")
     print(f"result_count={run.result_count}")
     print(f"created_at={run.created_at}")
+    metadata = run.metadata if isinstance(run.metadata, dict) else {}
+    if metadata.get("error"):
+        # Why a failed run failed (#2292).
+        print(f"error={metadata['error']}")
     if run.generated_text:
         print("--- GENERATED TEXT ---")
         print(run.generated_text[:500])
@@ -186,7 +190,6 @@ def render_pipeline_run_show(args: requests.PipelineRunShowCommand, run: Any) ->
         print(f"image_url={run.image_url}")
     if run.published_at:
         print(f"published_at={run.published_at}")
-    metadata = run.metadata if isinstance(run.metadata, dict) else {}
     unconfirmed_targets = metadata.get("unconfirmed_targets") or []
     if unconfirmed_targets:
         print(f"unconfirmed_targets={','.join(unconfirmed_targets)}")

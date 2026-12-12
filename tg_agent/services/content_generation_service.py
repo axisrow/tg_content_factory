@@ -8,6 +8,8 @@ from tg_agent.models import ContentPipeline, GenerationRun, PipelineGenerationBa
 from tg_agent.search.engine import SearchEngine
 from tg_agent.services.error_recovery_service import ErrorRecoveryService, for_llm
 from tg_agent.services.generation_service import GenerationService
+from tg_agent.services.pipeline_llm_requirements import pipeline_needs_llm
+from tg_agent.utils.errors import error_text
 
 if TYPE_CHECKING:
     from tg_agent.services.ab_testing_service import ABTestingService
@@ -419,7 +421,13 @@ class ContentGenerationService:
             run_id,
         )
         node_errors = getattr(exc, "node_errors", None)
-        meta = {"node_errors": node_errors} if node_errors else None
+        # The run says why (#2292): the reason joins what the run already
+        # carries — a failure after the text was saved keeps its citations.
+        run = await self._db.repos.generation_runs.get(run_id)
+        meta = dict((run.metadata if run is not None else None) or {})
+        meta["error"] = error_text(exc)
+        if node_errors:
+            meta["node_errors"] = node_errors
         await self._db.repos.generation_runs.set_status(run_id, "failed", metadata=meta)
 
     async def _run_generation(
@@ -458,7 +466,16 @@ class ContentGenerationService:
         from tg_agent.services.pipeline_executor import PipelineExecutor
         from tg_agent.services.pipeline_service import resolve_retrieval_scope
 
-        provider_callable = await self._get_provider_callable(pipeline.llm_model)
+        # A pipeline that needs an LLM gets a real provider or an error (#2292):
+        # the registry's stub echoes the prompt back as "DRAFT (default
+        # provider): …", and an AUTO run of that text reached the channel as a
+        # publication. A DAG without an LLM node never calls the provider and
+        # needs none.
+        provider_callable = (
+            await self._get_provider_callable(pipeline.llm_model)
+            if pipeline_needs_llm(pipeline)
+            else None
+        )
         list_sources = getattr(
             getattr(getattr(self._db, "repos", None), "content_pipelines", None),
             "list_sources",
@@ -680,9 +697,15 @@ class ContentGenerationService:
         return self._provider_service
 
     async def _get_provider_callable(self, model: str | None) -> Any:
-        """Resolve provider callable — prefer injected shared service, fall back to local."""
+        """Resolve provider callable — prefer injected shared service, fall back to local.
+
+        Strict (#2292): the registry's default stub is not a provider here. It
+        echoes the prompt back as ``DRAFT (default provider): …``; saved as a
+        completed run, that echo was approved and published. A model nothing
+        answers for, or an empty registry, raises instead.
+        """
         provider_service = await self._ensure_provider_service()
-        return provider_service.get_provider_callable(model)
+        return provider_service.resolve_provider_callable(model)
 
     async def _ensure_ab_testing_service(self) -> "ABTestingService":
         """Resolve or lazily build the A/B testing service.

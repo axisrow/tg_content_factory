@@ -652,10 +652,11 @@ search-query list | get | add | edit | delete | toggle | run | stats
   exits 1 before any prompt or deletion, and a channel that failed on the
   database exits 1 after its report (#1955).
   A generation that did not happen is a failure too: `pipeline run`/`generate`
-  exit 1 on a missing LLM provider or a failed generation;
-  `pipeline generate-stream` reports an unresolved source scope or a failed run
-  with its `error` JSON line, then exits 1; a missing LLM provider is refused
-  with a plain stderr line and exit 1 as well (#1952).
+  exit 1 on a missing LLM provider, a model no provider answers for or a failed
+  generation;
+  `pipeline generate-stream` reports an unresolved source scope, such a model or
+  a failed run with its `error` JSON line, then exits 1; a missing LLM provider
+  is refused with a plain stderr line and exit 1 as well (#1952, #2292).
   A translation that did not happen is a failure too: `translate message` and
   `translate run` exit 1 with the reason on stderr — no LLM provider, a failed
   provider call, an empty answer or one without the numbered lines; the
@@ -1114,6 +1115,17 @@ Flow: `pipeline generate` produces text (optionally an image) → run lands in m
 inspectable via `pipeline runs` / `run-show`. A MODERATED draft's alert that did not go
 out is retried by the worker as a `draft_notify` task: sent once the notification path
 recovers, or not at all once the run is moderated (#2061).
+
+A run is generated, or it is failed (#2292): with no provider behind the pipeline's
+model — none registered, or a `--llm-model` no provider answers for — `pipeline
+run`/`generate`/`generate-stream`, the scheduled `content_generate`/`pipeline_run`
+tasks and the `run_pipeline` tool end the run `failed` and publish nothing. The
+task carries the reason, and `pipeline run-show` prints it as `error=`
+(`Причина:` in `get_pipeline_run`). The registry's default stub —
+`DRAFT (default provider): …`, an echo of the prompt — is never saved as a run,
+and `pipeline publish` refuses a stored one with `Run text is the
+default-provider placeholder, not generated content` (exit 1; a batch names the
+run): reject the run. A DAG without an LLM node needs no provider.
 
 `pipeline approve | reject | bulk-approve | bulk-reject` are operator decisions
 (`moderation_origin='human'`, journaled in `decisions`): automation never overrides
