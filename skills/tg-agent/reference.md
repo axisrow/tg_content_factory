@@ -897,7 +897,7 @@ account and answers an unbuilt cache the same way — exit 1 with the reason on 
 stdout for `--json`; the cache is built per account (`dialogs refresh --phone …`, phones from
 `account list`) — and so does `photo-loader dialogs`, which used to print nothing at all
 (#1977); a phone that is not a connected account is refused as `dialogs list` refuses it.
-`dialogs export-history <chat_ids> --output FILE [--limit N] [--offset-date ISO] [--no-resume] [--phone P]`
+`dialogs export-history <chat_ids> --output FILE [--limit N] [--offset-date ISO] [--topic-id ID] [--no-resume] [--phone P]`
 exports live chat history to a structured JSON file ({"chats": {...}} keyed by dialog id),
 read-only: walks newest→oldest in pages of up to 100 messages through the established read
 path. `--limit` bounds messages per chat (default: full history) and sizes each history
@@ -905,6 +905,13 @@ request to what it still lacks; `--offset-date` keeps only messages before an IS
 output file doubles as resume state — a re-run skips already-exported chats (disable with
 `--no-resume`) without a request when they are given by numeric id, and a write the disk
 refuses leaves the exported chats in place.
+`--topic-id ID` exports one forum topic of each chat instead of the chat (#2284): only that
+topic's thread is read, page by page (`1` is the General topic), and it lands under
+`{"topics": {"<dialog id>": {"<topic id>": {chat_id, topic_id, chat_title, messages_exported,
+messages}}}}`. The resume key is the pair (chat, topic): one finished topic skips neither its
+chat's other topics nor the chat itself. A topic that is absent or deleted, or a chat that is
+no forum, is an error — exit 1, the reason on stderr, nothing exported for it; the summary
+line of a topic run says `topic(s)`.
 `dialogs transcribe <chat> <message-id> [--engine telegram|groq|openai|whisper]` returns the
 text of a voice note / video note, cached in the DB (a repeat call costs nothing). Engines:
 `groq` (default, needs GROQ_API_KEY — sends audio to a third party), `telegram` (native,

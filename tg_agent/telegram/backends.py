@@ -1930,6 +1930,19 @@ class TelegramTransportSession:
             )
         )
 
+    async def fetch_forum_topic(self, entity: Any, topic_id: int) -> Any:
+        """One forum topic by its id (#2284): ``messages.getForumTopicsByID``.
+
+        The answer (``messages.ForumTopics``) carries a live ``ForumTopic`` or a
+        ``ForumTopicDeleted`` for the id; an id that is no topic of the chat it
+        refuses. Judged by the caller, as ``fetch_forum_topics`` is.
+        """
+        from telethon.tl.functions.messages import GetForumTopicsByIDRequest
+
+        return await self.invoke_request(
+            GetForumTopicsByIDRequest(peer=entity, topics=[int(topic_id)])
+        )
+
 
 def adapt_transport_session(
     candidate: Any,

@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 from itertools import islice
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -23,6 +24,10 @@ from telethon_floodgate import FloodWaitInfo, HandledFloodWaitError, TelegramRpc
 from tests.helpers import cli_ns
 from tg_agent.config import AppConfig, TelegramRuntimeConfig
 from tg_agent.models import Account
+from tg_agent.services.telegram_actions import (
+    TelegramActionService,
+    TelegramActionTopicNotFoundError,
+)
 from tg_agent.telegram.backends import TelegramTransportSession
 from tg_agent.telegram.client_pool import ClientPool
 from tg_shared.auth import TelegramAuth
@@ -990,7 +995,7 @@ class TestCliExportHistory:
     def _export(self, pool, cli_db, out, limit=None, chat="@ch"):
         _run_cli("export-history", pool, cli_db, {
             "phone": _PHONE, "chat_ids": chat, "output": str(out),
-            "limit": limit, "offset_date": None, "resume": True,
+            "limit": limit, "offset_date": None, "resume": True, "topic_id": None,
         })
 
     @staticmethod
@@ -1048,6 +1053,267 @@ class TestCliExportHistory:
         assert "Error exporting history:" in err
         assert "flood wait 68s" in err
         assert not out.exists()
+
+
+def _live_topic(topic_id: int) -> types.ForumTopic:
+    """A topic as ``messages.getForumTopicsByID`` answers a live one."""
+    return types.ForumTopic(
+        id=topic_id,
+        date=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        peer=types.PeerChannel(777),
+        title="Announcements",
+        icon_color=0,
+        top_message=topic_id,
+        read_inbox_max_id=0,
+        read_outbox_max_id=0,
+        unread_count=0,
+        unread_mentions_count=0,
+        unread_reactions_count=0,
+        unread_poll_votes_count=0,
+        from_id=types.PeerUser(42),
+        notify_settings=types.PeerNotifySettings(),
+    )
+
+
+def _forum_topics(*topics: Any) -> types.messages.ForumTopics:
+    return types.messages.ForumTopics(
+        topics=list(topics), messages=[], chats=[], users=[], pts=0, count=len(topics)
+    )
+
+
+#: The dialog id Telethon's own marking gives ``PeerChannel(777)``.
+_FORUM = "-1000000000777"
+
+
+def _pool_over_forum(threads=None, *, lookup=None, phone: str | None = _PHONE):
+    """A pool whose one account reaches Telegram through a real transport
+    session (#2284).
+
+    ``threads`` is ``{topic id: [message ids, newest first]}``, the key
+    ``None`` being the chat's own history; ``lookup`` answers the topic lookup
+    (a live topic for every id unless given one); ``phone`` is what the session
+    is bound to. Synthetic: the Telethon iterator and the client's raw call.
+    Returns the pool and what was asked of the client — ``pages``: the
+    ``(offset_id, topic id)`` of every page; ``lookups``: the topic ids of
+    every lookup; ``others``: the type of every other request.
+    """
+    from tg_shared.auth import TelegramAuth
+
+    pool, client = _mock_pool()
+    pool._auth = TelegramAuth(12345, "fakehash")
+    peer = PeerChannel(777)
+    client.get_entity = AsyncMock(return_value=peer)
+    client.get_input_entity = AsyncMock(return_value=peer)
+    client.get_peer_id = AsyncMock(side_effect=get_peer_id)
+    pages: list[tuple[int, int | None]] = []
+    lookups: list[list[int]] = []
+    others: list[str] = []
+
+    def _iter_messages(peer, limit=50, offset_id=0, reply_to=None):
+        pages.append((offset_id, reply_to))
+        thread = (threads or {}).get(reply_to, [])
+
+        async def _gen():
+            older = (
+                message_id for message_id in thread if not offset_id or message_id < offset_id
+            )
+            for message_id in islice(older, limit):
+                yield SimpleNamespace(
+                    id=message_id, sender_id=42, out=False,
+                    date=datetime(2026, 1, 1, tzinfo=timezone.utc),
+                    text=f"m{message_id}", media=None, reply_to=None, forward=None, sender=None,
+                )
+
+        return _FakeGatedIterator(_gen(), client)
+
+    def _answer(request):
+        if not isinstance(request, functions.messages.GetForumTopicsByIDRequest):
+            others.append(type(request).__name__)
+            raise AssertionError(f"unexpected request {type(request).__name__}")
+        lookups.append(list(request.topics))
+        if lookup is not None:
+            return lookup(request)
+        return _forum_topics(*(_live_topic(topic_id) for topic_id in request.topics))
+
+    client.iter_messages = MagicMock(side_effect=_iter_messages)
+    client.side_effect = _answer
+    session = TelegramTransportSession(client, phone=phone, pool=pool)
+    pool.get_native_client_by_phone = AsyncMock(return_value=(session, _PHONE))
+    return pool, pages, lookups, others
+
+
+class TestCliExportHistoryTopic:
+    """CLI dialogs export-history --topic-id over the real seams (#2284).
+
+    Synthetic: the Telethon iterator and the client's raw call. Real: the
+    transport session (the page stream and ``messages.getForumTopicsByID``),
+    TelegramActionService, read_dialog_history, tg_messenger's iterator gate
+    and the export.
+    """
+
+    #: Two topics of the forum, their posts interlaced in the chat's ids.
+    _THREADS = {11: [30, 10], 22: [29, 11], None: [30, 29, 11, 10]}
+
+    def _export(self, pool, cli_db, out, topic_id):
+        _run_cli("export-history", pool, cli_db, {
+            "phone": _PHONE, "chat_ids": _FORUM, "output": str(out),
+            "limit": None, "offset_date": None, "resume": True, "topic_id": topic_id,
+        })
+
+    @staticmethod
+    def _exported(out) -> dict:
+        return {
+            topic: [record["id"] for record in entry["messages"]]
+            for topic, entry in json.loads(out.read_text(encoding="utf-8"))["topics"][_FORUM].items()
+        }
+
+    def test_the_export_reads_the_thread_alone_and_confirms_the_topic(self, cli_db, tmp_path, capsys):
+        pool, pages, lookups, others = _pool_over_forum(self._THREADS)
+        out = tmp_path / "topic.json"
+
+        self._export(pool, cli_db, out, 11)
+
+        assert self._exported(out) == {"11": [30, 10]}
+        assert pages == [(0, 11)]
+        assert lookups == [[11]]
+        assert others == []
+        assert "Exported 1 topic(s), skipped 0 (already exported), 2 messages" in capsys.readouterr().out
+
+    def test_a_long_topic_is_paged_on_its_own_thread(self, cli_db, tmp_path):
+        """250 posts of one topic with another topic's posts between them in the
+        chat's ids: three pages, each asked of the topic below the smallest id
+        of the page before — no gap and no double where the pages meet, and
+        none of the other topic's posts."""
+        threads = {
+            11: list(range(500, 0, -2)), 22: list(range(499, 0, -2)), None: list(range(500, 0, -1)),
+        }
+        pool, pages, lookups, others = _pool_over_forum(threads)
+        out = tmp_path / "long.json"
+
+        self._export(pool, cli_db, out, 11)
+
+        assert self._exported(out) == {"11": list(range(500, 0, -2))}
+        assert pages == [(0, 11), (302, 11), (102, 11)]
+        assert (lookups, others) == ([[11]], [])
+
+    def test_a_missing_topic_fails_the_export_and_writes_nothing(self, cli_db, tmp_path, capsys):
+        """The page of the missing id came back — empty, and of the thread
+        alone. The lookup is what refuses it: exit 1, the reason on stderr, no
+        file, and never a page of the chat."""
+        pool, pages, lookups, _ = _pool_over_forum(
+            self._THREADS, lookup=lambda request: _forum_topics(types.ForumTopicDeleted(id=11))
+        )
+        out = tmp_path / "missing.json"
+
+        with pytest.raises(typer.Exit) as excinfo:
+            self._export(pool, cli_db, out, 11)
+
+        assert excinfo.value.exit_code == 1
+        captured = capsys.readouterr()
+        assert f"Topic 11 of {_FORUM} is not a forum topic" in captured.err
+        assert "it was not exported" in captured.err
+        assert captured.out == ""
+        assert not out.exists()
+        assert (pages, lookups) == ([(0, 11)], [[11]])
+
+    def test_each_topic_of_the_chat_resumes_on_its_own(self, cli_db, tmp_path, capsys):
+        """Topic 11, then 22 into the same file, then both again: each keeps
+        its posts and each re-run is skipped with no page and no lookup."""
+        pool, pages, lookups, _ = _pool_over_forum(self._THREADS)
+        out = tmp_path / "forum.json"
+
+        for topic_id in (11, 22, 11, 22):
+            self._export(pool, cli_db, out, topic_id)
+
+        assert self._exported(out) == {"11": [30, 10], "22": [29, 11]}
+        assert pages == [(0, 11), (0, 22)]
+        assert lookups == [[11], [22]]
+        assert capsys.readouterr().out.count("skipped 1 (already exported), 0 messages") == 2
+
+
+class TestForumTopicLookup:
+    """``TelegramActionService.get_forum_topic`` (#2284): the export's check that
+    the id it was asked for is a live topic of the chat — one
+    ``messages.getForumTopicsByID``, and only a live ``ForumTopic`` passes."""
+
+    async def test_a_live_topic_passes_on_one_request(self):
+        pool, _, lookups, others = _pool_over_forum()
+
+        result = await TelegramActionService(pool).get_forum_topic(
+            phone=_PHONE, chat_id=_FORUM, topic_id=11
+        )
+
+        assert result.phone == _PHONE
+        assert (lookups, others) == ([[11]], [])
+
+    @pytest.mark.parametrize(
+        "answer",
+        [
+            lambda request: _forum_topics(types.ForumTopicDeleted(id=request.topics[0])),
+            lambda request: _forum_topics(),
+            lambda request: _forum_topics(_live_topic(request.topics[0] + 11)),
+        ],
+        ids=["deleted", "absent", "another-topic"],
+    )
+    async def test_no_live_topic_of_that_id_in_the_answer_is_not_found(self, answer):
+        """Deleted, not carried at all, or another topic's record in its place:
+        only the live topic of the id asked for confirms it."""
+        pool, _, lookups, _ = _pool_over_forum(lookup=answer)
+
+        with pytest.raises(TelegramActionTopicNotFoundError) as caught:
+            await TelegramActionService(pool).get_forum_topic(
+                phone=_PHONE, chat_id=_FORUM, topic_id=11
+            )
+
+        assert (caught.value.chat_id, caught.value.topic_id) == (_FORUM, 11)
+        assert "Topic 11" in str(caught.value) and "it was not exported" in str(caught.value)
+        assert lookups == [[11]]
+
+    @pytest.mark.parametrize(
+        "refusal",
+        [errors.MsgIdInvalidError, errors.ChannelPrivateError],
+        ids=["no-such-id", "chat-not-readable"],
+    )
+    async def test_telegrams_refusal_of_the_lookup_is_not_found_naming_it(self, refusal):
+        def _refuse(request):
+            raise refusal(request=request)
+
+        pool, _, lookups, _ = _pool_over_forum(lookup=_refuse)
+
+        with pytest.raises(TelegramActionTopicNotFoundError) as caught:
+            await TelegramActionService(pool).get_forum_topic(
+                phone=_PHONE, chat_id=_FORUM, topic_id=11
+            )
+
+        assert type(caught.value.__cause__) is refusal
+        assert "Telegram refused the lookup" in str(caught.value)
+        assert lookups == [[11]]
+
+    @pytest.mark.parametrize(
+        ("make", "expected", "bound"),
+        [
+            (lambda request: FloodWaitError(request=request, capture=68), HandledFloodWaitError, True),
+            (lambda request: FloodWaitError(request=request, capture=68), FloodWaitError, False),
+            (lambda request: errors.RpcCallFailError(request=request), errors.RpcCallFailError, True),
+        ],
+        ids=["flood-wait", "raw-flood-wait", "server-error"],
+    )
+    async def test_what_telegram_did_not_answer_is_no_verdict(self, make, expected, bound):
+        """A wait or a failing server says nothing about the topic: it passes
+        as itself (a phone-bound session translates the wait), never as found
+        and never as missing."""
+
+        def _raise(request):
+            raise make(request)
+
+        pool, _, lookups, _ = _pool_over_forum(lookup=_raise, phone=_PHONE if bound else None)
+
+        with pytest.raises(expected):
+            await TelegramActionService(pool).get_forum_topic(
+                phone=_PHONE, chat_id=_FORUM, topic_id=11
+            )
+
+        assert lookups == [[11]]
 
 
 class TestCliEditAdmin:

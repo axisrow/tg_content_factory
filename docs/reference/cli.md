@@ -217,6 +217,7 @@ python -m tg_agent.main dialogs refresh [--phone PHONE]
 python -m tg_agent.main dialogs resolve IDENTIFIER [--phone PHONE]
 python -m tg_agent.main dialogs leave DIALOG_ID [DIALOG_ID ...] [--phone PHONE] [--yes]
 python -m tg_agent.main dialogs topics --channel-id ID [--phone PHONE]
+python -m tg_agent.main dialogs export-history CHAT_IDS --output FILE [--limit N] [--offset-date ISO] [--topic-id ID] [--no-resume] [--phone PHONE]   # live chat history to a JSON file that doubles as resume state; --topic-id takes one forum topic of each chat (#2284)
 python -m tg_agent.main dialogs cache-status
 python -m tg_agent.main dialogs cache-clear [--phone PHONE]
 python -m tg_agent.main dialogs send RECIPIENT TEXT [--phone PHONE] [--yes]
