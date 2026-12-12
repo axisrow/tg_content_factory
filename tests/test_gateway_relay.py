@@ -959,12 +959,20 @@ async def test_a_waiting_recovery_reads_what_is_still_waiting_from_its_first_bou
         await db.close()
 
 
+@pytest.mark.parametrize("first_write_refused", [False, True], ids=["first-pass", "after-state-write-refusal"])
 async def test_a_pass_killed_after_archiving_keeps_its_boundary_for_the_restart(
-    gateway, tmp_path, monkeypatch
+    gateway, tmp_path, monkeypatch, first_write_refused
 ):
     """A pass that archived a message and died before its sweep stored the inputs must
     not leave the restart to take newer ones: they were stored before anything was
-    read, and the restarted worker continues from that boundary (#2193)."""
+    read, and the restarted worker continues from that boundary (#2193).
+
+    The same holds when SQLite refused that first write (#2217): the same worker's
+    retry archives nothing before its inputs are stored. A recovery object kept over
+    the refused write let the retry archive with no stored boundary behind it, and
+    the restart — taking what that pass archived for "seen" — passed by the second
+    account's first missed dialog, older than the first account's archived message,
+    then acknowledged the boundary."""
     db_path = str(tmp_path / "project.db")
     db = Database(db_path, session_encryption_secret="test-session-encryption-key")
     await db.initialize()
@@ -996,11 +1004,23 @@ async def test_a_pass_killed_after_archiving_keeps_its_boundary_for_the_restart(
         consumer = GatewayEventConsumer(pool, db, TelegramGatewayClient(await gateway.connect(TOKEN_A)))
         await _expire_the_event_cursor(gateway)
 
+        if first_write_refused:
+            await db.execute_write(
+                "CREATE TRIGGER refuse_recovery_state BEFORE INSERT ON settings "
+                "WHEN NEW.key = 'gateway_recovery' "
+                "BEGIN SELECT RAISE(ABORT, 'recovery-state write refused'); END"
+            )
+            monkeypatch.setattr(event_consumer, "_RECOVERY_RETRY_SEC", 0.0)  # the retry's pause is over
+            with pytest.raises(sqlite3.IntegrityError, match="recovery-state write refused"):
+                await consumer.consume()
+            assert reads == []  # nothing was read behind the refused write
+            await db.execute_write("DROP TRIGGER refuse_recovery_state")
+
         with pytest.raises(RuntimeError):  # PHONE's message is archived, then the pass dies
             await consumer.consume()
 
         assert await _rows(db, "SELECT message_id FROM dm_messages ORDER BY message_id") == [(1,), (2,)]
-        assert await db.get_setting("gateway_recovery") is not None
+        stored_before_the_restart = await db.get_setting("gateway_recovery")
 
         await db.close()
         db = Database(db_path, session_encryption_secret="test-session-encryption-key")
@@ -1010,12 +1030,17 @@ async def test_a_pass_killed_after_archiving_keeps_its_boundary_for_the_restart(
 
         await consumer.consume()
 
-        assert reads == [(PHONE, 5, 1, None), (PHONE, 5, 2, None), (PHONE, 5, 2, None),
-                         (OTHER, 8, 0, archive_date), (OTHER, 8, 4, None)]
+        # Both accounts' missed messages, each once — the second account's first dialog too.
         assert await _rows(
             db, "SELECT phone,chat_id,message_id FROM dm_messages ORDER BY phone,message_id"
         ) == [(PHONE, 5, 1), (PHONE, 5, 2), (OTHER, 8, 4)]
+        assert reads == [(PHONE, 5, 1, None), (PHONE, 5, 2, None), (PHONE, 5, 2, None),
+                         (OTHER, 8, 0, archive_date), (OTHER, 8, 4, None)]
+        assert stored_before_the_restart is not None  # the pass archived behind a stored boundary
         assert consumer.status()["resync_required"] is False
+        assert await db.get_setting("gateway_event_cursor") == "1"
+        assert await _acknowledged(gateway.store, PROJECT_A) == 1
+        assert await db.get_setting("gateway_recovery") is None
     finally:
         await db.close()
 
