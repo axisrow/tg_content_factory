@@ -85,6 +85,26 @@ def test_serialize_payload_stats_all():
 # create_collection_task tests
 
 
+@pytest.mark.aiosqlite_serial
+async def test_concurrent_collection_requests_return_same_task_id(tmp_path):
+    path = str(tmp_path / "collection.db")
+    first = Database(path, session_encryption_secret=None)
+    second = Database(path, session_encryption_secret=None)
+    try:
+        await first.initialize()
+        await second.initialize()
+        requests = await asyncio.gather(
+            first.repos.tasks.get_or_create_collection_task(42, "Channel"),
+            second.repos.tasks.get_or_create_collection_task(42, "Channel"),
+        )
+        tasks = await first.get_collection_tasks(limit=5)
+        assert len(tasks) == 1
+        assert sorted(requests) == [(tasks[0].id, False), (tasks[0].id, True)]
+    finally:
+        await second.close()
+        await first.close()
+
+
 async def test_generic_task_keys_persist_and_dedupe_across_connections(tmp_path):
     path = str(tmp_path / "tasks.db")
     first = Database(path)

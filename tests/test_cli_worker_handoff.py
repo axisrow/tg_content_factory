@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pydantic.root_model  # noqa: F401
@@ -222,6 +223,39 @@ def test_handoff_reports_already_active_task(channel_cli, capsys):
     _ensure_db_open(db)
     tasks = asyncio.run(db.get_collection_tasks(limit=5))
     assert len(tasks) == 1
+
+
+def test_duplicate_wait_reports_original_cancellation_after_replacement(channel_cli, capsys):
+    from tg_agent.cli.commands.channel import _handoff_collect_to_worker
+    from tg_agent.database import Database
+
+    db = channel_cli
+    pk = _add_channel(db, 5005, "Replaced")
+    original = asyncio.run(db.repos.tasks.create_collection_task_if_not_active(5005, "Replaced"))
+    worker = Database(db._db_path, session_encryption_secret=None)
+
+    async def replace():
+        await worker.initialize()
+        try:
+            await worker.update_collection_task(original, CollectionTaskStatus.CANCELLED)
+            replacement = await worker.repos.tasks.create_collection_task_if_not_active(5005, "Replaced")
+            assert replacement is not None and replacement != original
+            await worker.update_collection_task(replacement, CollectionTaskStatus.COMPLETED, messages_collected=42)
+        finally:
+            await worker.close()
+
+    def on_message(message):
+        print(message)
+        if "уже" in message and "новая задача" in message:
+            # A separate SQLite connection finishes the task at the hand-off boundary.
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                executor.submit(asyncio.run, replace()).result(timeout=5)
+
+    with patch("tg_agent.cli.commands.channel.print", on_message), pytest.raises(typer.Exit) as exc:
+        asyncio.run(_handoff_collect_to_worker(db, identifier=str(pk), full=False, wait=True))
+
+    assert exc.value.exit_code == 1
+    assert f"Задача #{original} отменена" in capsys.readouterr().err
 
 
 def test_worker_picks_up_a_cli_enqueued_task(channel_cli):
