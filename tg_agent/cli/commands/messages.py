@@ -31,6 +31,7 @@ from tg_agent.parsers import marked_channel_id
 from tg_agent.services.account_service import resolve_default_phone
 from tg_agent.telegram.collector_resolve import _channel_peer
 from tg_agent.telegram.incoming_wait import DEFAULT_SETTLE_MS, DEFAULT_WAIT_TIMEOUT_SEC
+from tg_agent.telegram.pool_dialogs import resolve_live_read_peer
 from tg_agent.telegram.reactions import (
     fetch_message_reaction_users,
     format_message_reactions,
@@ -353,6 +354,7 @@ async def messages_read_impl(
                 except ValueError:
                     entity_id = None
                 resolve_target = entity_id if entity_id is not None else identifier
+                local = None
                 if entity_id is not None:
                     # A numeric identifier that names a local channel row
                     # (pk first, then channel_id — resolve_channel's DB-mode
@@ -363,9 +365,7 @@ async def messages_read_impl(
                     if local is not None:
                         resolve_target = _channel_peer(local, local.channel_id)
                 try:
-                    entity = await pool.resolve_entity_with_warm(
-                        client, phone, resolve_target, operation="cli_messages_read_resolve"
-                    )
+                    entity = await resolve_live_read_peer(pool, client, phone, resolve_target, local)
                 except Exception as exc:
                     cli_error(
                         f"Cannot resolve '{identifier}' via account {phone}: {error_text(exc)}. "
