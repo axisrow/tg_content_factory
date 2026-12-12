@@ -818,13 +818,15 @@ class CollectionTasksRepository:
             "UPDATE collection_tasks "
             "SET status = ?, payload = ?, run_after = ?, messages_collected = ?, "
             "    started_at = NULL, completed_at = NULL, error = NULL "
-            "WHERE id = ?",
+            "WHERE id = ? AND status IN (?, ?)",
             (
                 CollectionTaskStatus.PENDING.value,
                 self._serialize_payload(payload),
                 run_after.astimezone(timezone.utc).isoformat(),
                 messages_collected,
                 task_id,
+                CollectionTaskStatus.PENDING.value,
+                CollectionTaskStatus.RUNNING.value,
             ),
         )
 
