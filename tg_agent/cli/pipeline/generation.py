@@ -185,7 +185,13 @@ async def _pipeline_generate_stream(
         print("Pipeline has no LLM nodes; nothing to stream.")
         return
 
-    provider_callable = provider_service.get_provider_callable(pipeline.llm_model)
+    # The stream persists what the provider answers as a run (#2292): the stub's
+    # echo is not an answer — an unregistered model is refused like a missing one.
+    try:
+        provider_callable = provider_service.resolve_provider_callable(pipeline.llm_model)
+    except ValueError as exc:
+        responses.emit_json_line({"event": "error", "error": error_text(exc)})
+        raise typer.Exit(1) from None
     engine = services.search_engine(db)
     gen = GenerationService(engine, provider_callable=provider_callable)
     # Fail-closed (#1077): never widen a failed source-scope lookup to

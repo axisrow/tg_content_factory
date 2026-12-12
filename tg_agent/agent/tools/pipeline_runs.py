@@ -177,14 +177,19 @@ def register_pipeline_run_tools(db: Any, client_pool: Any, config: Any, ctx: Any
             run = await db.repos.generation_runs.get(int(run_id))
             if run is None:
                 return _text_response(f"Run id={run_id} не найден.")
+            metadata = run.metadata if isinstance(getattr(run, "metadata", None), dict) else {}
             lines = [
                 f"Run id={run.id} (pipeline_id={run.pipeline_id})",
                 f"  Статус: {run.status}",
+            ]
+            if metadata.get("error"):
+                # Why a failed run failed (#2292).
+                lines.append(f"  Причина: {metadata['error']}")
+            lines += [
                 f"  Модерация: {run.moderation_status}",
                 f"  Качество: "
                 f"{run.quality_score if hasattr(run, 'quality_score') and run.quality_score else 'n/a'}",
             ]
-            metadata = run.metadata if isinstance(getattr(run, "metadata", None), dict) else {}
             unconfirmed_targets = metadata.get("unconfirmed_targets") or []
             if unconfirmed_targets:
                 lines.append(f"  Неподтверждённые цели: {', '.join(unconfirmed_targets)}")

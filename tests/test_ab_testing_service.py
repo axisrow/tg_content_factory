@@ -100,7 +100,7 @@ async def test_ab_testing_service_generate_variants_includes_base_text(db, monke
 
     monkeypatch.setattr(
         provider_service.RuntimeProviderRegistry,
-        "get_provider_callable",
+        "resolve_provider_callable",
         lambda self, model: fake_provider,
     )
 
@@ -108,6 +108,35 @@ async def test_ab_testing_service_generate_variants_includes_base_text(db, monke
 
     assert variants[0] == "base text"
     assert len(variants) == 3
+
+
+@pytest.mark.anyio
+async def test_generate_variants_leaves_the_base_text_for_an_unregistered_model(db):
+    """#2292: the registry's stub is not a provider for the variants either. A
+    provider is registered, but not for the pipeline's model — on the deep_agents
+    backend the base text comes from elsewhere, so this is the one way the stub
+    still reached a run. No variant is made; the base text stands alone."""
+    from tg_agent.services.provider_service import RuntimeProviderRegistry
+
+    registry = RuntimeProviderRegistry(env={})
+
+    async def offline(prompt=None, **kwargs):
+        return "a variant"
+
+    registry.register_provider("offline", offline)
+    service = ABTestingService(db, provider_service=registry)
+    pipeline = ContentPipeline(
+        id=1,
+        name="Digest",
+        prompt_template="Summarize {source_messages}",
+        llm_model="not-a-registered-model",
+        generation_backend=PipelineGenerationBackend.DEEP_AGENTS,
+        publish_mode=PipelinePublishMode.MODERATED,
+    )
+
+    variants = await service.generate_variants(pipeline, "base from the agent", num_variants=3)
+
+    assert variants == ["base from the agent"]
 
 
 @pytest.mark.anyio
@@ -316,7 +345,7 @@ async def test_generate_variants_builds_provider_service_with_config(db):
     )
 
     mock_registry = MagicMock()
-    mock_registry.get_provider_callable.return_value = AsyncMock(return_value="variant-x")
+    mock_registry.resolve_provider_callable.return_value = AsyncMock(return_value="variant-x")
     builder = AsyncMock(return_value=mock_registry)
 
     with patch("tg_agent.services.provider_service.build_provider_service", builder):
@@ -332,7 +361,7 @@ async def test_generate_variants_accepts_injected_provider_service(db):
     from unittest.mock import AsyncMock, MagicMock, patch
 
     injected = MagicMock()
-    injected.get_provider_callable.return_value = AsyncMock(return_value="variant-y")
+    injected.resolve_provider_callable.return_value = AsyncMock(return_value="variant-y")
     service = ABTestingService(db, provider_service=injected)
     pipeline = ContentPipeline(
         id=1,
