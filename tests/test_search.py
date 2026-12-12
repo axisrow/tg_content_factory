@@ -19,7 +19,7 @@ from tg_agent.cli.commands.search import search_impl
 from tg_agent.cli.main import main
 from tg_agent.config import AppConfig
 from tg_agent.database import Database
-from tg_agent.models import Account, Message
+from tg_agent.models import Account, Channel, Message
 from tg_agent.search import telegram_search as telegram_search_module
 from tg_agent.search.engine import SearchEngine
 from tg_agent.services.embedding_service import EmbeddingService
@@ -1052,6 +1052,56 @@ async def test_channel_search_keeps_the_remembered_account_when_another_account_
     assert result.error is None
     assert [message.text for message in result.messages] == ["found"]
     assert [outsider.get_entity.call_count for outsider in outsiders] == asked  # nobody else was asked
+
+
+PUBLIC_CHANNEL_ID = 2000000001
+
+
+def _public_channel_account(text: str, msg_id: int) -> FakeCliTelethonClient:
+    """A channel with a username: every account resolves it; this one answers with ``text``."""
+    return FakeCliTelethonClient(
+        dialogs=[],
+        entity_resolver=lambda _peer: make_channel_entity(PUBLIC_CHANNEL_ID, username="public_channel"),
+        iter_messages_factory=lambda *args, **kwargs: AsyncIterMessages(
+            [
+                _make_resolved_message(
+                    chat_id=PUBLIC_CHANNEL_ID,
+                    chat_title="Public Test Channel",
+                    chat_username="public_channel",
+                    msg_id=msg_id,
+                    text=text,
+                )
+            ]
+        ),
+    )
+
+
+@pytest.mark.anyio
+async def test_channel_search_lets_a_username_channel_keep_the_round_robin(db, real_pool_harness_factory):
+    """Only a channel without a username is bound to one account. One with a username
+    is readable from every account, so consecutive queries keep taking their turn
+    over them — and the history budget of each — as they did before."""
+    first = _public_channel_account("from the first account", msg_id=81)
+    second = _public_channel_account("from the second account", msg_id=82)
+    harness = real_pool_harness_factory()
+    await _connect_search_account(
+        harness, phone=PRIMARY_PHONE, session_string="session-1", client=first
+    )
+    await _connect_second_account(harness, second)
+    # The channel is known to the store: the first query discovers nothing, so
+    # no metadata read takes a pick between the two queries.
+    await db.add_channel(
+        Channel(channel_id=PUBLIC_CHANNEL_ID, title="Public Test Channel", username="public_channel")
+    )
+    engine = SearchEngine(db, pool=harness.pool)
+
+    results = [await engine.search_in_channel(PUBLIC_CHANNEL_ID, query) for query in ("first", "second")]
+
+    assert [result.error for result in results] == [None, None]
+    assert [[message.text for message in result.messages] for result in results] == [
+        ["from the first account"],
+        ["from the second account"],
+    ]
 
 
 # ---------------------------------------------------------------------------

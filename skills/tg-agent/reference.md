@@ -776,6 +776,15 @@ search-query list | get | add | edit | delete | toggle | run | stats
   channel (a vacated name was re-claimed), the command reports the mismatch
   naming both ids and exits 1 — it searches and caches nothing from the other
   channel. Refresh the channel (`channel refresh-meta`) or fix the row, then retry.
+- **A batch keeps the account that resolved a closed channel (#2290):** with
+  `--mode channel --channel-id N` and several queries, a channel without a
+  username is searched through the account that resolved it for the first
+  query — the accounts are otherwise tried in turn, and a closed channel is
+  read by its members alone. A channel with a username is readable from any
+  account and keeps taking its turn. A batch on a closed channel only one
+  account can read therefore answers every query where it used to fail the
+  second one; the first query of a fresh run still takes the account tried
+  first (the primary).
 - **The Premium search pause outlives the process (#2053):** a FloodWait on
   `--mode telegram` is stored per account (family `premium_search`) and every
   later run honours it until the deadline, a restarted daemon and a new CLI

@@ -723,9 +723,12 @@ class TelegramSearch:
                                 f"Не удалось найти канал {channel_id} (нет username для fallback)",
                             )
 
-                    # Resolved through this account: a later query of the same
-                    # channel starts here — the pick would otherwise rotate (#2290).
-                    self._channel_phones[channel_id] = phone
+                    # A channel without a username is read by its members alone, so a later
+                    # query of it starts on this account — the pick would otherwise rotate
+                    # (#2290). One with a username is readable from any account and keeps
+                    # the pool's round robin.
+                    if not getattr(entity, "username", None):
+                        self._channel_phones[channel_id] = phone
 
                 messages, seen_channels = await run_with_flood_wait(
                     self._collect_search_messages(
