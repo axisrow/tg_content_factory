@@ -240,15 +240,16 @@ class NotificationMatcher:
         """Write the ledger rows before the send (#2199).
 
         Returns the (channel_id, message_ids) groups written. A write that
-        fails releases the groups already written — nothing was sent, and a
-        half-written reservation would silence those alerts — and re-raises.
+        fails releases every registered group — nothing was sent, and a
+        reservation left behind would silence those alerts — and re-raises.
 
         A group is registered for that release before its write is awaited
         (#2218): a cancellation that lands after the ledger committed but
         before the write answered used to release zero groups, and the
-        committed row silenced an alert that never went out. A registered
-        group whose write committed nothing is released too — its removal
-        matches no row.
+        committed row silenced an alert that never went out; a write that
+        fails may have committed part of its group for the same reason (the
+        connection is autocommit). A registered group that committed nothing
+        is released too — its removal matches no row.
         """
         if self._notified_store is None:
             return []

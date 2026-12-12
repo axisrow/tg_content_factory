@@ -785,6 +785,34 @@ async def test_a_partial_ledger_write_releases_what_it_wrote():
     assert store.recorded == set()
 
 
+@pytest.mark.anyio
+async def test_a_reservation_that_committed_partly_is_released_with_the_failure():
+    """#2218, the failure half: a group registered for release only once its
+    write answered stayed behind when the write committed part of it and then
+    failed. The write connection is autocommit, so an insert refused at row i
+    leaves rows 1..i-1 as reservations nothing answers for; registered before
+    the write, the group goes with the failure."""
+    notifier = AsyncMock()
+    store = _FakeNotifiedStore()
+
+    async def _partly_committed_record(query_id, channel_id, message_ids):
+        store.recorded.add((query_id, channel_id, message_ids[0]))
+        raise RuntimeError("database is locked")
+
+    store.record = _partly_committed_record
+    matcher = NotificationMatcher(notifier, notified_store=store)
+    messages = [
+        make_message("hello one", message_id=1),
+        make_message("hello two", message_id=2),
+    ]
+
+    with pytest.raises(RuntimeError, match="database is locked"):
+        await matcher.match_and_notify(messages, [make_query("hello")])
+
+    notifier.notify.assert_not_called()
+    assert store.recorded == set()
+
+
 # === a delivered send confirms the reservation (#2209 2b) ===
 
 
