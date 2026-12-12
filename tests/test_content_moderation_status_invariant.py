@@ -108,7 +108,10 @@ def _provider(text: str = "generated content"):
 def _build_real_service(ctx) -> ContentGenerationService:
     """Real ContentGenerationService over the real db, provider stubbed."""
     provider_service = MagicMock()
-    provider_service.get_provider_callable = MagicMock(return_value=_provider())
+    provider_callable = _provider()
+    # Generation resolves strictly (#2292): a real provider answers both names.
+    provider_service.get_provider_callable = MagicMock(return_value=provider_callable)
+    provider_service.resolve_provider_callable = MagicMock(return_value=provider_callable)
     return ContentGenerationService(
         ctx.db,
         ctx.search_engine,

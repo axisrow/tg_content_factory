@@ -1535,6 +1535,39 @@ class TestPipelineGenerateStream:
         assert status == "completed"
         assert generated == "Hello world"
 
+    def test_an_unregistered_model_is_refused_before_a_run_is_created(self, tmp_path, cli_init_patch, capsys):
+        """#2292: the stream persists the provider's answer as a run. For a model
+        nothing answers for the registry hands out its stub, whose echo of the
+        prompt is not an answer — the command reports the model, writes no run
+        and exits 1, as it does for a missing provider."""
+        db_path = _empty_db_path(tmp_path, "pipeline_gen_stream_unregistered.db")
+        pid = _seed_pipeline_with_graph(db_path, name="UnregisteredDAG")
+        _exec_sql(db_path, ["UPDATE content_pipelines SET llm_model = 'not-a-registered-model'"])
+
+        refused = "Model/provider 'not-a-registered-model' is not registered. Available providers: offline."
+        provider = MagicMock()
+        provider.load_db_providers = AsyncMock()
+        provider.has_providers = MagicMock(return_value=True)
+        provider.resolve_provider_callable = MagicMock(side_effect=ValueError(refused))
+
+        db = _open_db(db_path)
+        try:
+            with cli_init_patch(db, _PIPELINE_INIT_DB_TARGET, fresh_database=True), patch(
+                "tg_agent.services.provider_service.RuntimeProviderRegistry",
+                return_value=provider,
+            ):
+                with pytest.raises(typer.Exit) as excinfo:
+                    run(_gen_stream_ns(id=pid))
+            assert excinfo.value.exit_code == 1
+        finally:
+            _close_db(db)
+
+        out = capsys.readouterr().out
+        lines = [json.loads(ln) for ln in out.strip().splitlines() if ln.strip()]
+        assert lines == [{"event": "error", "error": refused}]
+        assert _max_run_id(db_path) is None
+        provider.resolve_provider_callable.assert_called_once_with("not-a-registered-model")
+
     def test_midstream_break_marks_run_failed_not_completed(self, tmp_path, cli_init_patch, capsys):
         """A graceful mid-stream break (partial/stream_error final update) must
         persist the run as 'failed', not 'completed' (issue #1034, cycle-review).

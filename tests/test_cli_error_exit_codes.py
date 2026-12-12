@@ -1935,7 +1935,9 @@ class TestFailedGenerationExitCodes:
         """The third failure path of the stream: the `error` event is the report, no run exists."""
         reason = "Could not resolve source scope"
         with_provider = AsyncMock(
-            return_value=SimpleNamespace(has_providers=lambda: True, get_provider_callable=lambda _model: AsyncMock())
+            return_value=SimpleNamespace(
+                has_providers=lambda: True, resolve_provider_callable=lambda _model: AsyncMock()
+            )
         )
         pid = asyncio.run(_seed_pipeline(cli_env, DAG_GRAPH))
 

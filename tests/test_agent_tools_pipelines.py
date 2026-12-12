@@ -478,6 +478,27 @@ class TestPipelinesToolGetPipelineRun:
         assert "approved" in text
 
     @pytest.mark.anyio
+    async def test_failed_run_shows_its_reason(self, mock_db):
+        """#2292: a failed run says why — ``metadata.error`` is on the line after its status."""
+        run = SimpleNamespace(
+            id=6,
+            pipeline_id=2,
+            status="failed",
+            moderation_status="pending",
+            quality_score=None,
+            created_at="2026-01-01",
+            updated_at="2026-01-01",
+            generated_text=None,
+            metadata={"error": "No LLM provider is registered"},
+        )
+        mock_db.repos = MagicMock()
+        mock_db.repos.generation_runs.get = AsyncMock(return_value=run)
+        handlers = _get_tool_handlers(mock_db)
+        result = await handlers["get_pipeline_run"]({"run_id": 6})
+        text = _text(result)
+        assert "  Статус: failed\n  Причина: No LLM provider is registered\n" in text
+
+    @pytest.mark.anyio
     async def test_run_not_found_new(self, mock_db):
         mock_db.repos.generation_runs.get = AsyncMock(return_value=None)
         handlers = _get_tool_handlers(mock_db, config=MagicMock())

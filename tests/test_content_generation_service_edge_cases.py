@@ -1,6 +1,7 @@
 """Tests for ContentGenerationService edge cases and collaborator interactions."""
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -1082,7 +1083,78 @@ async def test_mark_generation_failed_keeps_node_errors_in_metadata():
 
     await service._mark_generation_failed(3, pipeline, exc)
 
-    assert calls == [(3, "failed", {"node_errors": node_errors})]
+    assert calls == [(3, "failed", {"error": "Graph execution failed", "node_errors": node_errors})]
+
+
+@pytest.mark.anyio
+async def test_mark_generation_failed_names_the_reason_and_keeps_the_saved_metadata():
+    """#2292: the failed run says why. A failure after the text was saved keeps
+    what the run already carried — here the citations — and adds the reason;
+    with no node errors on the exception the reason is the whole addition."""
+    engine = DummySearchEngine([_make_msg()])
+    db = FakeDB()
+    service = ContentGenerationService(db, engine)
+
+    pipeline = ContentPipeline(
+        id=1,
+        name="Test",
+        prompt_template="prompt",
+        llm_model="m",
+        generation_backend=PipelineGenerationBackend.CHAIN,
+        publish_mode=PipelinePublishMode.MODERATED,
+    )
+    repo = db.repos.generation_runs
+    run_id = await repo.create_run(1, "prompt")
+    await repo.save_result(run_id, "saved text", {"citations": [{"message_id": 7}], "result_count": 1})
+
+    calls = []
+
+    async def spy_set_status(run_id, status, metadata=None):
+        calls.append((run_id, status, metadata))
+
+    repo.set_status = spy_set_status  # type: ignore[method-assign]
+
+    await service._mark_generation_failed(run_id, pipeline, RuntimeError("database is locked"))
+
+    assert calls == [
+        (
+            run_id,
+            "failed",
+            {
+                "citations": [{"message_id": 7}],
+                "result_count": 1,
+                "error": "database is locked",
+            },
+        )
+    ]
+
+
+@pytest.mark.anyio
+async def test_mark_generation_failed_names_the_class_of_a_message_less_error():
+    """#2292: an exception raised without a message still leaves a reason on
+    the run — its class name (#1968), never an empty string."""
+    engine = DummySearchEngine([_make_msg()])
+    db = FakeDB()
+    service = ContentGenerationService(db, engine)
+
+    pipeline = ContentPipeline(
+        id=1,
+        name="Test",
+        prompt_template="prompt",
+        llm_model="m",
+        generation_backend=PipelineGenerationBackend.CHAIN,
+        publish_mode=PipelinePublishMode.MODERATED,
+    )
+    calls = []
+
+    async def spy_set_status(run_id, status, metadata=None):
+        calls.append((run_id, status, metadata))
+
+    db.repos.generation_runs.set_status = spy_set_status  # type: ignore[method-assign]
+
+    await service._mark_generation_failed(4, pipeline, asyncio.TimeoutError())
+
+    assert calls == [(4, "failed", {"error": "TimeoutError"})]
 
 
 @pytest.mark.anyio

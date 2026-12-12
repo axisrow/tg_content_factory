@@ -2441,6 +2441,34 @@ def test_pipeline_run_show_prints_node_errors(tmp_path, cli_init_patch, capsys):
     assert "react_1" in out
 
 
+def test_pipeline_run_show_prints_the_failure_reason(tmp_path, cli_init_patch, capsys):
+    """#2292: a failed run says why — run-show prints ``metadata.error``."""
+    db_path = str(tmp_path / "cli_show_reason.db")
+    db = Database(db_path, session_encryption_secret="test-session-encryption-key")
+    asyncio.run(db.initialize())
+    pipeline_id = _add_pipeline_and_return_id(db, name="Reason")
+    run_id = asyncio.run(db.repos.generation_runs.create_run(pipeline_id, "prompt"))
+    asyncio.run(
+        db.repos.generation_runs.set_status(
+            run_id, "failed", metadata={"error": "No LLM provider is registered"}
+        )
+    )
+    asyncio.run(db.close())
+
+    verify_db = Database(db_path, session_encryption_secret="test-session-encryption-key")
+    asyncio.run(verify_db.initialize())
+    with cli_init_patch(verify_db, *_PIPELINE_INIT_DB_TARGETS):
+        from tg_agent.cli.commands.pipeline import run as cli_run
+
+        cli_run(_ns(pipeline_action="run-show", run_id=run_id))
+    asyncio.run(verify_db.close())
+
+    out = capsys.readouterr().out
+    assert "status=failed\n" in out
+    assert "error=No LLM provider is registered\n" in out
+    assert "GENERATED TEXT" not in out
+
+
 def test_pipeline_run_show_no_errors_section_when_clean(tmp_path, cli_init_patch, capsys):
     """A clean run must not print an empty Ошибки нод: section."""
     db_path = str(tmp_path / "cli_show_clean.db")
@@ -2671,6 +2699,9 @@ def test_pipeline_run_generation_pipeline_preserves_result_metadata(
         h.execute.side_effect = _execute
         return h
 
+    async def provider(prompt=None, **kwargs):
+        return "never asked: the LLM node above is a double"
+
     verify_db = Database(db_path, session_encryption_secret="test-session-encryption-key")
     asyncio.run(verify_db.initialize())
     with (
@@ -2682,6 +2713,11 @@ def test_pipeline_run_generation_pipeline_preserves_result_metadata(
         patch(
             "tg_agent.services.provider_service.RuntimeProviderRegistry.has_providers",
             lambda self: True,
+        ),
+        # The pipeline's model is registered (#2292: generation refuses the stub).
+        patch(
+            "tg_agent.services.provider_service.RuntimeProviderRegistry.get_provider_callable",
+            lambda self, name=None: provider,
         ),
     ):
         from tg_agent.cli.commands.pipeline import run
