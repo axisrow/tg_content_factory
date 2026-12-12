@@ -73,10 +73,16 @@ still wins over the stored secret.
 ### 3. Authorize an account (interactive, once)
 
 ```bash
-tg-agent account add
+read -r -p "Phone number (include country code): " phone
+tg-agent account send-code --phone "$phone"
+read -rs -p "Login code from Telegram: " login_code
+printf '\n' >&2
+tg-agent account verify-code --phone "$phone" --code "$login_code"
+unset login_code
+tg-agent account list
 ```
 
-You will receive a Telegram login code — enter it yourself. Verify with `tg-agent account list`.
+If verification reports that two-step verification is enabled, repeat the verify-code step with the additional `--password` option. Check that your phone appears in the account list.
 
 ### 4. Just ask your agent
 
