@@ -720,8 +720,9 @@ class TelegramSearch:
                     timeout=90.0,
                 )
 
+                has_more = limit > 0 and len(messages) >= limit
                 messages = await self._persistence.cache_messages_and_channels(seen_channels, messages)
-                return SearchResult(messages=messages, total=len(messages), query=query)
+                return SearchResult(messages=messages, total=len(messages), has_more=has_more, query=query)
             except HandledFloodWaitError as exc:
                 return self._error_result(query, exc.info.detail, flood_wait=exc.info)
             except Exception as exc:
