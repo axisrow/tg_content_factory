@@ -20,6 +20,7 @@ the wiring from CLI tokens to the body is what is under test.
 from __future__ import annotations
 
 import os
+import re
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -353,6 +354,18 @@ def test_messages_read_rejects_non_canonical_dates():
         mock_impl.assert_not_called()
 
 
+def _flat(rendered: str) -> str:
+    """A usage error as a person reads it: no colour, the box drawn as spaces, one line.
+
+    Typer renders the error as a Rich panel: wrapped at the console's width and
+    coloured under CI, a phrase is split across two lines with a border and ANSI
+    resets between its words — a raw ``in`` on the rendering holds at one width
+    and fails at another (#2321).
+    """
+    text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", rendered)  # any CSI escape
+    return " ".join(re.sub(r"[\u2500-\u257f]", " ", text).split())  # box drawing
+
+
 #: Every Typer command that takes ``--date-from``/``--date-to`` — the argv reaches
 #: the command; each body is stubbed by its ``*_impl``/dispatch target below.
 _DATE_WINDOW_COMMANDS = {
@@ -403,8 +416,8 @@ def test_reversed_date_window_is_a_usage_error_on_every_dated_command(command):
 
     assert result.exit_code == 2, f"{command}: {result.exit_code}\n{result.output}"
     assert result.stdout == "", f"{command}: {result.stdout!r}"
-    shown = " ".join(result.output.split())
-    assert "Invalid value" in shown
+    shown = _flat(result.output)
+    assert "Invalid value" in shown, ascii(shown)
     assert "--date-from 2026-12-12" in shown, ascii(shown)
     assert "--date-to 2026-12-10" in shown, ascii(shown)
     mock_impl.assert_not_called()

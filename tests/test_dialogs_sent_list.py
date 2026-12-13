@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock, patch
 
@@ -101,6 +102,18 @@ def _ids(cli_env, *argv) -> list[int]:
 
 def _by_id(items: list[dict], message_id: int) -> dict:
     return next(item for item in items if item["message_id"] == message_id)
+
+
+def _flat(rendered: str) -> str:
+    """A usage error as a person reads it: no colour, the box drawn as spaces, one line.
+
+    Typer renders the error as a Rich panel: wrapped at the console's width and
+    coloured under CI, a phrase is split across two lines with a border and ANSI
+    resets between its words — a raw ``in`` on the rendering holds at one width
+    and fails at another (#2321).
+    """
+    text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", rendered)  # any CSI escape
+    return " ".join(re.sub(r"[\u2500-\u257f]", " ", text).split())  # box drawing
 
 
 # --------------------------------------------------------------------------- #
@@ -390,7 +403,7 @@ def test_a_reversed_date_window_is_a_usage_error_not_an_empty_registry(cli_env):
 
     assert reversed_window.exit_code == 2, reversed_window.output
     assert reversed_window.stdout == "", ascii(reversed_window.stdout)
-    shown = " ".join(reversed_window.output.split())
+    shown = _flat(reversed_window.output)
     assert "No sent messages." not in shown
     # Both bounds as the command would have read them: the canonical spelling.
     assert "--date-from 2026-12-04" in shown, ascii(shown)
