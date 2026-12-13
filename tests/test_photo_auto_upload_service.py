@@ -596,6 +596,14 @@ def test_validate_folder_valid(tmp_path):
     PhotoAutoUploadService._validate_folder(str(tmp_path))
 
 
+@pytest.mark.parametrize("blank", ["", "  "], ids=["empty", "blank"])
+def test_validate_folder_refuses_an_empty_path(blank):
+    """#2376: ``Path("")`` is ``.`` — an empty path exists and is a directory, so
+    the existence check alone let it through as the working directory."""
+    with pytest.raises(ValueError, match="Folder not given"):
+        PhotoAutoUploadService._validate_folder(blank)
+
+
 # ---------------------------------------------------------------------------
 # Recurring-cycle integration test (fake-clock, stateful in-memory bundle)
 # ---------------------------------------------------------------------------
@@ -1040,3 +1048,72 @@ async def test_a_paused_job_still_owns_its_folder(tmp_path):
 
         with pytest.raises(ValueError, match="Auto job #1 already watches folder"):
             await worker.create_job(request)
+
+
+# ---------------------------------------------------------------------------
+# #2376: an empty folder is no folder
+# ---------------------------------------------------------------------------
+# `Path("")` is the working directory, so an empty folder path passed
+# `_validate_folder` and a job was armed on whatever the directory of the
+# process that ran it holds. It is refused where the folder is checked:
+# create_job, update_job (the `update_auto_upload` tool passes `""` through)
+# and the turn of a job registered with it before this rule.
+
+_BLANKS = ["", "  "]
+
+
+@pytest.mark.parametrize("blank", _BLANKS, ids=["empty", "blank"])
+async def test_create_job_refuses_an_empty_folder(service, bundle, tmp_path, monkeypatch, blank):
+    """#2376: `auto-create --folder ""` reached the service as the command's
+    working directory and was stored as the job's folder. Nothing is written."""
+    monkeypatch.chdir(tmp_path)  # the empty path named this directory
+
+    with pytest.raises(ValueError, match="Folder not given"):
+        await service.create_job(_make_job(folder_path=blank, phone=_ACCOUNT, target_dialog_id=_DIALOG))
+
+    bundle.create_auto_job.assert_not_awaited()
+
+
+@pytest.mark.parametrize("blank", _BLANKS, ids=["empty", "blank"])
+async def test_update_job_refuses_an_empty_folder(service, bundle, tmp_path, monkeypatch, blank):
+    """#2376: `auto-update <id> --folder ""` — and the `update_auto_upload` tool
+    with `folder_path=""` — moved the job onto the working directory the same
+    way. It is refused and the job keeps its folder."""
+    monkeypatch.chdir(tmp_path)
+    bundle.get_auto_job.return_value = _job_on(tmp_path, id=2)
+
+    with pytest.raises(ValueError, match="Folder not given"):
+        await service.update_job(2, folder_path=blank)
+
+    bundle.update_auto_job.assert_not_awaited()
+
+
+@pytest.mark.parametrize("dry_run", [False, True], ids=["run", "dry-run"])
+async def test_a_job_armed_on_the_empty_folder_uploads_nothing(tmp_path, monkeypatch, dry_run):
+    """A job registered with the empty folder before this rule — the issue's
+    `auto-create --folder ""` — read the working directory of whoever ran it.
+    Its turn now fails with the reason on its row (a dry run only says it) and
+    nothing of the directory is sent."""
+    monkeypatch.chdir(tmp_path)  # a directory with an image at its top level
+    (tmp_path / "photo.png").write_bytes(b"\x89PNG")
+    async with _one_folder_stand(tmp_path) as (worker, publisher, _folder):
+        # The row as the command wrote it before the rule: the working directory.
+        job_id = await worker._bundle.create_auto_job(_saved_messages_job(tmp_path, folder_path=""))
+        assert job_id == 1
+        before = await worker._bundle.get_auto_job(job_id)
+
+        with pytest.raises(ValueError, match="Folder not given"):
+            if dry_run:
+                await worker.run_job(job_id, dry_run=True)
+            else:
+                await worker.run_due()
+
+        row = await worker._bundle.get_auto_job(job_id)
+        assert row is not None
+        if dry_run:
+            # A preview writes nothing: the row reads as it did before.
+            assert (row.error, row.last_run_at) == (before.error, before.last_run_at)
+        else:
+            assert "Folder not given" in (row.error or "")
+            assert row.last_run_at is not None
+        assert publisher.sent_paths == []

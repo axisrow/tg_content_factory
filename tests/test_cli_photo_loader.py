@@ -815,6 +815,98 @@ def test_auto_update_refuses_the_folder_of_another_job(tmp_path, cli_init_patch,
     assert "Traceback" not in captured.err
 
 
+def test_auto_create_refuses_an_empty_folder(tmp_path, cli_init_patch, capsys, monkeypatch):
+    """#2376: `auto-create --folder ""` was accepted — `Created auto job #N` on
+    the working directory of the command, whose top-level images the next due
+    pass uploaded. It is a usage error (exit 2), as an empty `--files` is for
+    `send`: the pool is not opened and no job exists. The real service and
+    store."""
+    monkeypatch.chdir(tmp_path)  # the issue's scratch directory; it holds an image
+    (tmp_path / "photo.png").write_bytes(b"\x89PNG")
+    db_path = str(tmp_path / "photo_auto_create_empty_folder.db")
+    db = Database(db_path)
+
+    async def fake_init_pool(_config, _db):
+        pool = MagicMock()
+        pool.disconnect_all = AsyncMock()
+        return MagicMock(), pool
+
+    with (
+        cli_init_patch(db, _PHOTO_LOADER_INIT_DB_TARGET),
+        patch(
+            "tg_agent.cli.commands.photo_loader.runtime.init_pool", side_effect=fake_init_pool
+        ) as init_pool,
+    ):
+        from tg_agent.cli.commands.photo_loader import run
+
+        with pytest.raises(typer.BadParameter) as raised:
+            run(
+                _ns(
+                    photo_loader_action="auto-create",
+                    phone="+79000000001",
+                    target="-1002000000001",
+                    folder="",
+                    mode="album",
+                    caption=None,
+                    interval=60,
+                )
+            )
+
+    assert raised.value.exit_code == 2
+    assert "Invalid value for --folder" in raised.value.format_message()
+    init_pool.assert_not_called()  # refused before anything was opened
+    asyncio.run(db.initialize())  # the handler never opened it
+    assert asyncio.run(db.repos.photo_loader.list_auto_jobs()) == []
+    assert capsys.readouterr().out == ""
+
+
+def test_auto_update_refuses_an_empty_folder(tmp_path, cli_init_patch, capsys, monkeypatch):
+    """#2376: `auto-update <id> --folder ""` moved the job onto the working
+    directory of the command the same way. It is a usage error (exit 2) — for a
+    blank value too — and the job keeps its folder. The real service and store."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "photo.png").write_bytes(b"\x89PNG")
+    folder = tmp_path / "shots"
+    folder.mkdir()
+    db_path = str(tmp_path / "photo_auto_update_empty_folder.db")
+    db = Database(db_path)
+
+    async def fake_init_pool(_config, _db):
+        pool = MagicMock()
+        pool.disconnect_all = AsyncMock()
+        return MagicMock(), pool
+
+    with (
+        cli_init_patch(db, _PHOTO_LOADER_INIT_DB_TARGET),
+        patch("tg_agent.cli.commands.photo_loader.runtime.init_pool", side_effect=fake_init_pool),
+    ):
+        from tg_agent.cli.commands.photo_loader import run
+
+        run(
+            _ns(
+                photo_loader_action="auto-create",
+                phone="+79000000001",
+                target="-1002000000001",
+                folder=str(folder),
+                mode="album",
+                caption=None,
+                interval=5,
+            )
+        )
+        codes = []
+        for blank in ("", "  "):
+            with pytest.raises(typer.BadParameter) as raised:
+                run(_ns(photo_loader_action="auto-update", id=1, folder=blank))
+            codes.append(raised.value.exit_code)
+
+    asyncio.run(db.initialize())  # the handler closed its own connection
+    job = asyncio.run(db.repos.photo_loader.get_auto_job(1))
+
+    assert job is not None and job.folder_path == str(folder)
+    assert codes == [2, 2]
+    assert "Updated auto job" not in capsys.readouterr().out
+
+
 def test_auto_list_action(tmp_path, cli_init_patch, capsys):
     """Test auto-list action lists auto jobs."""
     db_path = str(tmp_path / "photo_auto_list.db")
