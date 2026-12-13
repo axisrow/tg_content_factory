@@ -666,6 +666,57 @@ def test_cli_dialogs_export_history_runs_export(tmp_path, cli_db, capsys):
     assert fake_export.await_args.kwargs["resume"] is True
 
 
+@pytest.mark.parametrize(
+    ("report_kwargs", "line"),
+    [
+        (
+            {"chats_processed": 2, "chats_skipped": 1, "messages_exported": 7},
+            "Exported 2 chat(s), skipped 1 (already exported), 7 messages",
+        ),
+        (
+            {"chats_processed": 0, "chats_skipped": 0, "messages_exported": 0, "chats_empty": 1},
+            "Exported 0 chat(s), skipped 0 (already exported), 0 messages, 1 empty",
+        ),
+    ],
+    ids=["nothing-empty", "an-empty-result"],
+)
+def test_cli_dialogs_export_history_line_separates_empty_results(
+    tmp_path, cli_db, capsys, report_kwargs, line
+):
+    """#2346: a chat from which nothing was kept is `N empty` in the summary
+    line, not one of the `Exported N chat(s)`; a run with no empty result
+    prints the line it always did."""
+    from tg_agent.services.chat_history_export import ChatHistoryExportReport
+
+    pool = _mock_pool()
+    output = str(tmp_path / "h.json")
+    report = ChatHistoryExportReport(output_path=output, **report_kwargs)
+    with (
+        patch(
+            "tg_agent.cli.commands.dialogs.export_chat_history",
+            new_callable=AsyncMock,
+            return_value=report,
+        ) as fake_export,
+    ):
+        _run(
+            _ns(
+                dialogs_action="export-history",
+                phone="+1234567890",
+                chat_ids="100111",
+                output=output,
+                limit=None,
+                offset_date=None,
+                resume=True,
+                topic_id=None,
+            ),
+            pool,
+            cli_db,
+        )
+
+    assert fake_export.await_args is not None
+    assert capsys.readouterr().out.strip() == f"{line} -> {output}"
+
+
 def test_cli_dialogs_export_history_rejects_bad_offset_date(tmp_path, cli_db, capsys):
     """Мусорная --offset-date — дружелюбное сообщение, а не traceback."""
     pool = _mock_pool()

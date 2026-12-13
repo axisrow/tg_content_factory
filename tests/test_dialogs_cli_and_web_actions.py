@@ -1137,6 +1137,26 @@ class TestCliExportHistory:
         assert offsets == [0]
         assert "skipped 1 (already exported), 0 messages" in capsys.readouterr().out
 
+    def test_a_wider_limit_reads_the_chat_again(self, cli_db, tmp_path, capsys):
+        """#2346: the file holds the chat read with `--limit 5`; `--limit 100`
+        asks for what that entry does not cover — the chat is read again and
+        the file holds the whole history. The same request once more is
+        skipped without a page."""
+        pool, offsets = self._pool_over_history(12)
+        out = tmp_path / "history.json"
+
+        self._export(pool, cli_db, out, limit=5, chat="777")
+        self._export(pool, cli_db, out, limit=100, chat="777")
+
+        assert offsets == [0, 0]
+        assert self._exported_ids(out) == list(range(12, 0, -1))
+        assert "Exported 1 chat(s), skipped 0 (already exported), 12 messages" in capsys.readouterr().out
+
+        self._export(pool, cli_db, out, limit=100, chat="777")
+
+        assert offsets == [0, 0]
+        assert "skipped 1 (already exported), 0 messages" in capsys.readouterr().out
+
     def test_blocking_flood_on_a_later_page_fails_the_export(self, cli_db, tmp_path, capsys):
         """A 68 s FloodWait ends the export with exit 1 after the refused
         request — nothing is retried or worked around, and the chat is not
