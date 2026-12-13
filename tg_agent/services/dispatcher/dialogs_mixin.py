@@ -2,7 +2,8 @@
 
 Domain: ``dialogs.*`` — message send/edit/delete/forward, pin/unpin, reactions
 (with the per-phone rate-limit gate), participants, broadcast stats, admin and
-permission edits, kick, archive/unarchive, mark-read, channel creation, cache
+permission edits, kick, the membership writes (add a member, export an invite
+link), archive/unarchive, mark-read, channel creation, cache
 refresh/clear, leave, and resolve.
 
 Two ``dialogs.*`` handlers deliberately stay on the facade class, not here:
@@ -529,6 +530,24 @@ class DialogsCommandsMixin(_Base):
             user_id=payload["user_id"],
         )
         return {"phone": result.phone}
+
+    async def _handle_dialogs_add_member(self, payload: dict[str, Any]) -> dict[str, Any]:
+        result = await TelegramActionService(self._pool).add_member(
+            phone=str(payload["phone"]),
+            chat_id=payload["chat_id"],
+            user_id=payload["user_id"],
+        )
+        return {"phone": result.phone}
+
+    async def _handle_dialogs_export_invite(self, payload: dict[str, Any]) -> dict[str, Any]:
+        result = await TelegramActionService(self._pool).export_invite(
+            phone=str(payload["phone"]),
+            chat_id=payload["chat_id"],
+            title=payload.get("title") or None,
+            expire_date=parse_required_datetime(payload["expire_date"]) if payload.get("expire_date") else None,
+            usage_limit=int(payload["usage_limit"]) if payload.get("usage_limit") is not None else None,
+        )
+        return {"phone": result.phone, "link": result.link}
 
     async def _handle_dialogs_create_channel(
         self, payload: dict[str, Any], steps: StepJournal | None = None

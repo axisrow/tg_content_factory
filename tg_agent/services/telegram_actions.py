@@ -36,7 +36,11 @@ from tg_agent.database import Database
 from tg_agent.models import MessagesResult
 from tg_agent.parsers import bare_channel_id
 from tg_agent.services.sent_registry import record_deletion, record_send
-from tg_agent.telegram.backends import explicit_admin_rights, require_explicit_admin_grant_support
+from tg_agent.telegram.backends import (
+    explicit_admin_rights,
+    require_explicit_admin_grant_support,
+    require_membership_write_support,
+)
 from tg_agent.telegram.client_pool import ClientPool
 from tg_agent.telegram.dm_history import read_dialog_history
 from tg_agent.telegram.outgoing_text import parse_outgoing_text, unparse_outgoing_html
@@ -47,7 +51,7 @@ from tg_agent.telegram.transcription import (
     marked_chat_id,
     transcribe_cached,
 )
-from tg_agent.telegram.utils import is_channel_peer_id, marked_peer_id
+from tg_agent.telegram.utils import is_channel_peer_id, marked_peer_id, normalize_utc
 from tg_agent.utils.errors import error_text
 from tg_agent.utils.introspection import explicit_pool_method
 from tg_agent.utils.sanitize import sanitize_user_content
@@ -286,6 +290,13 @@ class ParticipantsResult:
 class BroadcastStatsResult:
     phone: str
     stats: Any
+
+
+@dataclass(frozen=True)
+class ExportInviteResult:
+    phone: str
+    # The link Telegram exported — a new one on every call (#2301).
+    link: str
 
 
 @dataclass(frozen=True)
@@ -1396,6 +1407,40 @@ class TelegramActionService:
             user = await self._resolve_entity(client, phone=acquired_phone, identifier=user_id, is_user=True)
             await client.kick_participant(entity, user)
             return TelegramActionResult(phone=acquired_phone)
+
+    async def add_member(self, *, phone: str, chat_id: Any, user_id: Any) -> TelegramActionResult:
+        """Add one user to a basic group, a supergroup or a channel (#2301). The account needs the
+        right to add members there: Telegram's refusal is the failure. A chat that is none of
+        them, or a member that is no user, is refused with nothing sent."""
+        require_membership_write_support("add_member")
+        async with self._client(phone=phone, native=True) as (client, acquired_phone):
+            chat = await self._resolve_entity(client, phone=acquired_phone, identifier=chat_id)
+            user = await self._resolve_entity(client, phone=acquired_phone, identifier=user_id, is_user=True)
+            await client.add_member(chat, user)
+            return TelegramActionResult(phone=acquired_phone)
+
+    async def export_invite(
+        self,
+        *,
+        phone: str,
+        chat_id: Any,
+        title: str | None = None,
+        expire_date: datetime | None = None,
+        usage_limit: int | None = None,
+    ) -> ExportInviteResult:
+        """Export a new invite link of a basic group, a supergroup or a channel (#2301): named by
+        ``title``, ending at ``expire_date`` (a naive moment is UTC), admitting ``usage_limit``
+        accounts — without the limits the link never expires and admits anyone."""
+        require_membership_write_support("export_invite")
+        async with self._client(phone=phone, native=True) as (client, acquired_phone):
+            chat = await self._resolve_entity(client, phone=acquired_phone, identifier=chat_id)
+            exported = await client.export_invite(
+                chat,
+                title=title,
+                expire_date=normalize_utc(expire_date),
+                usage_limit=usage_limit,
+            )
+            return ExportInviteResult(acquired_phone, exported.link)
 
     async def _fetch_message_with_flood_wait(
         self,

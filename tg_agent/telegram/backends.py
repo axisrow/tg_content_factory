@@ -9,7 +9,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, 
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from types import ModuleType, SimpleNamespace
-from typing import Any, NamedTuple, cast
+from typing import Any, Literal, NamedTuple, cast
 
 from telethon import TelegramClient
 from telethon.errors import FloodWaitError
@@ -32,7 +32,15 @@ from telethon.tl.functions.messages import (
     SendMultiMediaRequest,
 )
 from telethon.tl.functions.photos import GetUserPhotosRequest
-from telethon.tl.types import UpdateNewChannelMessage, UpdateNewMessage, UpdateShort
+from telethon.tl.types import (
+    InputChannel,
+    InputPeerChannel,
+    InputPeerChat,
+    UpdateNewChannelMessage,
+    UpdateNewMessage,
+    UpdateShort,
+)
+from telethon.utils import get_input_user
 from telethon_floodgate import (
     FloodCircuitBreaker,
     HandledFloodWaitError,
@@ -144,6 +152,11 @@ _GATE_OPERATION_CATEGORIES: dict[str, str] = {
     "telegram_stream_participants": "default",
     "telegram_get_admin_log": "default",
     "telegram_stream_admin_log": "default",
+    # Membership writes (#2301): the family of their registered siblings ``telegram_edit_admin``
+    # and ``telegram_kick_participant``. A FloodWait on one pauses the whole account, never a
+    # read family alone — and a read family's pause does not refuse the write.
+    "telegram_add_member": "admin_action",
+    "telegram_export_invite": "admin_action",
 }
 
 # Physical page-request types Telethon 1.45 dispatches through
@@ -589,6 +602,48 @@ def require_explicit_admin_grant_support() -> None:
             "the installed telethon-cli cannot carry an explicit admin grant — it offers no "
             + ", ".join(lacking)
             + ". Nothing was sent and no wider grant stands in: it needs a telethon-cli that offers them."
+        )
+
+
+class MembershipTargetError(ValueError):
+    """(#2301) A membership write was asked for a target that cannot carry it — a chat that is
+    no basic group, supergroup or channel, or a member that is no user. Nothing was sent."""
+
+
+def _group_or_channel(peer: Any) -> Any:
+    """The peer a membership write addresses: a basic group's or a channel's (#2301). Anything
+    else is refused here, before a request leaves — Telethon would reject it while sending,
+    which counts as a request sent."""
+    if not isinstance(peer, (InputPeerChat, InputPeerChannel)):
+        raise MembershipTargetError(f"{peer!r} is not a group or a channel: nothing was sent")
+    return peer
+
+
+def _member(peer: Any) -> Any:
+    """The user a membership write adds, as ``InputUser``; refused the same way when no user."""
+    try:
+        return get_input_user(peer)
+    except TypeError:
+        raise MembershipTargetError(f"{peer!r} is not a user: nothing was sent") from None
+
+
+def require_membership_write_support(operation: Literal["add_member", "export_invite"]) -> None:
+    """Refuse a membership write unless the installed telethon-cli lists its public command
+    (#2301): ``chats add-member`` for ``add_member``, ``chats export-invite`` for ``export_invite``.
+    The request itself is raw RPC on the pool's client; the public command is what says the
+    dependency carries the operation (#2282's rule). A package without it cannot — nothing is
+    sent."""
+    require_telethon_cli()
+    offered = {
+        command.name
+        for command in cast(ModuleType, telethon_cli_registry).discover_public_commands()
+        if command.group == "chats"
+    }
+    if operation not in offered:
+        raise UnsupportedBackendOperationError(
+            f"the installed telethon-cli offers no chats {operation.replace('_', '-')} command, so it "
+            f"cannot carry this membership write. Nothing was sent: it needs a telethon-cli that "
+            f"offers the command."
         )
 
 
@@ -1637,6 +1692,44 @@ class TelegramTransportSession:
         return await self._run(
             "telegram_kick_participant",
             self._client.kick_participant(entity, user),
+        )
+
+    async def add_member(self, chat: Any, user: Any) -> Any:
+        """Add one user to a chat (#2301): ``messages.addChatUser`` for a basic group, with no
+        history of it forwarded to the newcomer; ``channels.inviteToChannel`` for a supergroup or
+        a channel. Both peers are resolved and checked before a request leaves."""
+        from telethon.tl.functions.channels import InviteToChannelRequest
+        from telethon.tl.functions.messages import AddChatUserRequest
+
+        peer = _group_or_channel(await self.resolve_input_entity(chat))
+        member = _member(await self.resolve_input_entity(user))
+        if isinstance(peer, InputPeerChat):
+            request: Any = AddChatUserRequest(chat_id=peer.chat_id, user_id=member, fwd_limit=0)
+        else:
+            request = InviteToChannelRequest(InputChannel(peer.channel_id, peer.access_hash), [member])
+        return await self._run("telegram_add_member", self._client(request))
+
+    async def export_invite(
+        self,
+        chat: Any,
+        *,
+        title: str | None = None,
+        expire_date: datetime | None = None,
+        usage_limit: int | None = None,
+    ) -> Any:
+        """Export a new invite link of a chat (#2301), ``messages.exportChatInvite``: named by
+        ``title``, ending at ``expire_date`` (an aware moment — Telethon writes its Unix time on
+        the wire), admitting ``usage_limit`` accounts — without the limits the link never expires
+        and admits anyone. Every call exports a new link; the links a chat already has are not
+        read."""
+        from telethon.tl.functions.messages import ExportChatInviteRequest
+
+        peer = _group_or_channel(await self.resolve_input_entity(chat))
+        return await self._run(
+            "telegram_export_invite",
+            self._client(
+                ExportChatInviteRequest(peer, title=title, expire_date=expire_date, usage_limit=usage_limit)
+            ),
         )
 
     async def edit_folder(self, entity: Any, folder: int) -> Any:

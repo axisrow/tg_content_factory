@@ -7,6 +7,7 @@ import io
 import json
 import time
 from collections.abc import Awaitable, Callable
+from datetime import datetime
 from enum import Enum
 
 import typer
@@ -54,7 +55,7 @@ from tg_agent.telegram.reactions import (
 )
 from tg_agent.telegram.rpc_guard import describe_rpc_failure
 from tg_agent.telegram.transcription import default_engine
-from tg_agent.utils.datetime import parse_required_datetime
+from tg_agent.utils.datetime import parse_required_datetime, parse_required_utc_datetime
 from tg_agent.utils.errors import error_text
 from tg_agent.utils.text_safety import csv_safe_cell
 
@@ -1055,6 +1056,21 @@ def _explicit_rights(value: str | None, *, is_admin: bool) -> dict[str, bool] | 
     return {name: True for name in named}
 
 
+def _expire_date(value: str | None) -> datetime | None:
+    """``--expire-date`` as the moment an invite link ends (#2301). A date Telegram would refuse
+    is refused here, before the command opens anything: a limit it cannot serialize fails while
+    sending, which counts as a request sent."""
+    if value is None:
+        return None
+    try:
+        moment = parse_required_utc_datetime(value)
+    except ValueError:
+        raise typer.BadParameter(f"not an ISO datetime: {value!r}", param_hint="--expire-date") from None
+    if not time.time() < moment.timestamp() < 2**31:
+        raise typer.BadParameter("it must be in the future and before 2038", param_hint="--expire-date")
+    return moment
+
+
 async def _grant_admin_rights(args, pool, phone: str, rights: dict[str, bool]) -> None:
     """The explicit grant of ``--rights`` (#2282): Telegram's own record answers the command."""
     asked = f"Grant {args.user_id} in {args.chat_id} the right to {', '.join(sorted(rights))} alone"
@@ -1165,6 +1181,44 @@ async def _dialogs_kick(args, db, pool) -> None:
         cli_error(f"Client for {phone} unavailable.")
     except Exception as exc:
         cli_error(f"Error kicking participant: {error_text(exc)}")
+
+
+async def _dialogs_add_member(args, db, pool) -> None:
+    phone = await _resolve_phone(db, pool, args)
+    if phone is None:
+        return
+    if not _confirm_or_abort(args, f"Add {args.user_id} to {args.chat_id}"):
+        return
+    try:
+        await TelegramActionService(pool).add_member(
+            phone=phone,
+            chat_id=args.chat_id,
+            user_id=args.user_id,
+        )
+        print(f"{args.user_id} added to {args.chat_id}.")
+    except TelegramActionClientUnavailableError:
+        cli_error(f"Client for {phone} unavailable.")
+    except Exception as exc:
+        cli_error(f"Error adding member: {error_text(exc)}")
+
+
+async def _dialogs_export_invite(args, db, pool) -> None:
+    phone = await _resolve_phone(db, pool, args)
+    if phone is None:
+        return
+    try:
+        result = await TelegramActionService(pool).export_invite(
+            phone=phone,
+            chat_id=args.chat_id,
+            title=args.title or None,
+            expire_date=args.expire_date,
+            usage_limit=args.usage_limit,
+        )
+        print(f"Invite link for {args.chat_id}: {result.link}")
+    except TelegramActionClientUnavailableError:
+        cli_error(f"Client for {phone} unavailable.")
+    except Exception as exc:
+        cli_error(f"Error exporting invite link: {error_text(exc)}")
 
 
 async def _dialogs_broadcast_stats(args, db, pool) -> None:
@@ -1644,6 +1698,8 @@ _DIALOGS_HANDLERS: dict[str, tuple[Callable[..., Awaitable[None]], bool]] = {
     "edit-admin": (_dialogs_edit_admin, False),
     "edit-permissions": (_dialogs_edit_permissions, False),
     "kick": (_dialogs_kick, False),
+    "add-member": (_dialogs_add_member, False),
+    "export-invite": (_dialogs_export_invite, False),
     "broadcast-stats": (_dialogs_broadcast_stats, False),
     "archive": (_dialogs_archive, False),
     "unarchive": (_dialogs_unarchive, False),
@@ -1737,8 +1793,8 @@ def run(args: argparse.Namespace) -> None:
 # dialogs → list / refresh / resolve / leave / join / topics / cache-clear /
 #   cache-status / sent-list / join-status / send / forward / edit-message / delete-message /
 #   create-channel / create-group / pin-message / react / unpin-message /
-#   download-media / participants / edit-admin / edit-permissions / kick /
-#   broadcast-stats / archive / unarchive / mark-read /
+#   download-media / participants / edit-admin / edit-permissions / kick / add-member /
+#   export-invite / broadcast-stats / archive / unarchive / mark-read /
 #   queue (NESTED depth-2: status/cancel/clear-pending)
 #
 # Every dialogs leaf reuses the shared async ``_dispatch`` body by
@@ -2286,6 +2342,40 @@ def dialogs_kick(
 ) -> None:
     """Kick a participant from a chat."""
     _run_dialogs(ctx, "kick", chat_id=chat_id, user_id=user_id, phone=phone, yes=yes)
+
+
+@dialogs_app.command("add-member", context_settings=_NEG_ID_POSITIONAL)
+def dialogs_add_member(
+    ctx: typer.Context,
+    chat_id: str = typer.Argument(..., help="Chat ID or @username"),
+    user_id: str = typer.Argument(..., help="User ID or @username to add"),
+    phone: str | None = typer.Option(None, "--phone", help="Account phone (default: primary account)"),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt"),
+) -> None:
+    """Add a user or a bot to a group or a channel (the account needs the right to add members)."""
+    _run_dialogs(ctx, "add-member", chat_id=chat_id, user_id=user_id, phone=phone, yes=yes)
+
+
+@dialogs_app.command("export-invite", context_settings=_NEG_ID_POSITIONAL)
+def dialogs_export_invite(
+    ctx: typer.Context,
+    chat_id: str = typer.Argument(..., help="Chat ID or @username"),
+    phone: str | None = typer.Option(None, "--phone", help="Account phone (default: primary account)"),
+    title: str | None = typer.Option(None, "--title", help="Name of the link"),
+    expire_date: str | None = typer.Option(
+        None,
+        "--expire-date",
+        help="When the link stops working: an ISO datetime, e.g. 2026-12-31T12:00+03:00 (a naive one is UTC)",
+    ),
+    usage_limit: int | None = typer.Option(
+        None, "--usage-limit", min=1, max=2_147_483_647, help="How many accounts can join through the link"
+    ),
+) -> None:
+    """Export a new invite link of a group or channel. Every run exports a new link."""
+    _run_dialogs(
+        ctx, "export-invite", chat_id=chat_id, phone=phone, title=title,
+        expire_date=_expire_date(expire_date), usage_limit=usage_limit,
+    )
 
 
 @dialogs_app.command("broadcast-stats", context_settings=_NEG_ID_POSITIONAL)

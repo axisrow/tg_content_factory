@@ -62,6 +62,13 @@ _RPC_OPERATION_TAGS: dict[str, str] = {
     # asked for. A one-shot meta read of the GetParticipantRequest kind: one
     # topic instead of a page, at the registered tag that read takes.
     "GetForumTopicsByIDRequest": "rpc_default",
+    # A member added to a basic group and an invite link exported (#2301) — membership writes
+    # floodgate has no row for; ``InviteToChannelRequest``, the same add on a supergroup or a
+    # channel, is their registered sibling at ``rpc_admin_action``. telethon-cli prices the two
+    # for the clients of its own CLI (``runtime.CHAT_WRITE_OPERATIONS``); a pooled client runs
+    # this policy instead after the #2287 hand-off and would fall to the permissive default.
+    "AddChatUserRequest": "rpc_admin_action",
+    "ExportChatInviteRequest": "rpc_admin_action",
 }
 
 #: Read RPCs the installed floodgate does not list as read-only (``rpc_gate._READ_ONLY_NAMES``).
