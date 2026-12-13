@@ -27,6 +27,7 @@ from tg_agent.models import (
     SeedingThread,
     SeedingThreadStatus,
 )
+from tg_agent.services.seeding_publisher import SeedingPublisherService
 
 CHAT_ID = -100999
 
@@ -573,6 +574,16 @@ def test_list_impl_status_filter_before_limit(cli_db, capsys):
     assert "неизвестный статус" in capsys.readouterr().err
 
 
+def test_list_impl_status_hint_names_the_failed_thread_status(cli_db, capsys):
+    """Подсказка ``--status`` называет ``failed`` — терминальный статус треда, чьи реплики все
+    упали (#2356)."""
+    with pytest.raises(typer.Exit):
+        _run_impl(
+            lambda: seeding_cli.list_impl("cfg", status="bogus", limit=50), cli_db, capsys
+        )
+    assert "draft|scheduled|active|done|failed|cancelled" in capsys.readouterr().err
+
+
 def test_list_impl_empty(cli_db, capsys):
     _seed_chat(cli_db)
 
@@ -733,6 +744,26 @@ def test_approve_impl_empty_thread(cli_db, capsys):
     with pytest.raises(typer.Exit):
         _run_impl(lambda: seeding_cli.approve_impl("cfg", thread_id=thread_id), cli_db, capsys)
     assert "нечего утверждать" in capsys.readouterr().err
+
+
+def test_approve_impl_empty_thread_stays_draft_and_takes_the_scenario(cli_db, capsys, tmp_path):
+    """Вариант комментария (#2356): отказ апрува треда без реплик пишется ДО перехода. Тред
+    оказывался ``scheduled`` с нулём реплик, и совет отказа («seeding add») отвергался в свою
+    очередь — завершить тред мог лишь ``seeding cancel``."""
+    base = _seed_chat(cli_db)
+    thread_id = _make_thread(cli_db)
+
+    with pytest.raises(typer.Exit):
+        _run_impl(lambda: seeding_cli.approve_impl("cfg", thread_id=thread_id), cli_db, capsys)
+    assert "нечего утверждать" in capsys.readouterr().err
+    _reopen(cli_db)
+    assert asyncio.run(cli_db.repos.seeding.get_thread(thread_id)).status.value == "draft"
+
+    # The refusal's advice holds: the scenario goes in, and the approve passes.
+    ids, _ = _add(cli_db, tmp_path, thread_id, capsys, base)
+    assert len(ids) == 2
+    approved, _ = _run_impl(lambda: seeding_cli.approve_impl("cfg", thread_id=thread_id), cli_db, capsys)
+    assert approved == 2
 
 
 def _approve(cli_db, tmp_path, thread_id, capsys, base, start=None):
@@ -946,6 +977,52 @@ def test_status_impl_does_not_pass_another_threads_task_off_as_this_threads(cli_
 
     assert "scheduled: 2" in out
     assert "SEED_DUE-задача: нет — реплик scheduled без задачи: 2; старт воркера перевзведёт цепочку" in out
+
+
+class _RefusingTransport:
+    """Контракт ``TelegramActionService.send_message`` при отказе: аккаунту нечем отправить (#2356)."""
+
+    def __init__(self):
+        self.calls = 0
+
+    async def send_message(
+        self, *, phone, recipient, text, link_preview=False, reply_to=None, source="unknown", ref=None
+    ):
+        self.calls += 1
+        raise RuntimeError("CHAT_WRITE_FORBIDDEN")
+
+
+def test_status_impl_reports_a_thread_whose_every_replica_failed(cli_db, capsys, tmp_path):
+    """Шаги вопроса (#2356): каждая реплика упала на отправке. ``status`` говорит ``failed``, а
+    не ``scheduled`` без задачи; список идущих к отправке тредов его не называет, и отменять
+    уже нечего."""
+    base = _seed_round_clock_chat(cli_db)
+    thread_id = _make_thread(cli_db)
+    first = _future_start()
+    _schedule_and_read_task_id(cli_db, tmp_path, thread_id, capsys, base, first)
+    transport = _RefusingTransport()
+    publisher = SeedingPublisherService(cli_db, transport)
+    clock = first + timedelta(minutes=20)  # the whole dialogue is overdue
+    _reopen(cli_db)
+    for _ in range(2):  # one replica per run (#2357)
+        assert asyncio.run(publisher.run_due(now=clock)) == 0
+        clock += timedelta(seconds=20)
+    assert transport.calls == 2
+
+    _, out = _run_impl(lambda: seeding_cli.status_impl("cfg", thread_id=thread_id), cli_db, capsys)
+
+    assert "status=failed" in out
+    assert "0/2 sent, 2 failed" in out
+    assert "статусы реплик: failed: 2" in out
+    assert "SEED_DUE-задача: нет" in out
+
+    _, out = _run_impl(lambda: seeding_cli.list_impl("cfg", status="scheduled", limit=50), cli_db, capsys)
+    assert "No seeding threads." in out
+    _, out = _run_impl(lambda: seeding_cli.list_impl("cfg", status="failed", limit=50), cli_db, capsys)
+    assert str(thread_id) in out and "0/2" in out
+    with pytest.raises(typer.Exit):
+        _run_impl(lambda: seeding_cli.cancel_impl("cfg", thread_id=thread_id), cli_db, capsys)
+    assert "терминальный" in capsys.readouterr().err
 
 
 def test_status_impl_unknown_thread(cli_db, capsys):
