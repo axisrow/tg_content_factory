@@ -743,7 +743,8 @@ async def test_dialogs_join_carries_the_watch_verdict():
     assert result["status"] == "joined"
     assert "challenge from @keeper_bot after 0 s" in result["detail"] and "the standing lied" in result["detail"]
     # The watch is on by default for the queue (50 s, #2187); a payload may turn it off.
-    assert svc_cls.return_value.join_dialog.await_args.kwargs["watch_sec"] == 50.0
+    awaited = svc_cls.return_value.join_dialog.await_args
+    assert awaited is not None and awaited.kwargs["watch_sec"] == 50.0
 
 
 async def test_dialogs_resolve():
