@@ -356,6 +356,67 @@ def test_load_config_error_never_shows_a_secret_looking_value(tmp_path):
     assert "12345678" not in message
 
 
+# --- stop / restart / daemon status locate a daemon on a refused file (#2353) ---
+
+
+def test_load_control_config_is_the_config_of_a_valid_file(tmp_path, caplog, no_fallback_model_env):
+    from tg_agent.config import load_control_config
+
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text("database:\n  path: data/prod.db\n")
+    caplog.set_level("WARNING")
+
+    config = load_control_config(config_file)
+
+    assert config.database.path == "data/prod.db"
+    assert _config_warnings(caplog) == []
+
+
+def test_load_control_config_keeps_the_paths_of_a_refused_file(tmp_path, caplog, no_fallback_model_env):
+    """The refusal that stops the worker must not stop `stop`: said once as a
+    warning, with the database path the file names."""
+    from tg_agent.config import load_control_config
+
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(
+        "database:\n  path: data/prod.db\nscheduler:\n  collect_interval_minutes: -5\n"
+    )
+    caplog.set_level("WARNING")
+
+    config = load_control_config(config_file)
+
+    assert config.database.path == "data/prod.db"
+    warnings = _config_warnings(caplog)
+    assert len(warnings) == 1, warnings
+    assert str(config_file) in warnings[0]
+    assert "scheduler.collect_interval_minutes = -5" in warnings[0]
+
+
+@pytest.mark.parametrize(
+    ("body", "expected_path"),
+    [
+        ("database:\n  path: data/prod.db\n  cache_size_kb: 0\n", "data/prod.db"),
+        ("database:\n  cache_size_kb: 0\n", "data/tg_search.db"),
+        ("database: 5\n", "data/tg_search.db"),
+    ],
+)
+def test_load_control_config_keeps_the_path_of_a_refused_database_section(
+    tmp_path, caplog, no_fallback_model_env, body, expected_path
+):
+    """A database section the model refuses still names where the PID file sits;
+    without a path the default store answers."""
+    from tg_agent.config import load_control_config
+
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(body)
+    caplog.set_level("WARNING")
+
+    config = load_control_config(config_file)
+
+    assert config.database.path == expected_path
+    assert len(_config_warnings(caplog)) == 1
+
+
 def test_shipped_config_yaml_web_host_overridable_via_env(monkeypatch):
     """The repo's own config.yaml must let WEB_HOST override the loopback
     default, or Docker (which bind-mounts this exact file) can never expose
