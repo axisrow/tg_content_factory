@@ -385,3 +385,16 @@ def test_a_deleted_send_still_carries_its_link_and_the_deletion(cli_env):
 
     assert item["url"] == "https://t.me/somenews/77"
     assert item["deleted_at"] is not None
+
+
+def test_a_mistyped_source_is_a_usage_error_not_an_empty_report(cli_env):
+    """#2347: ``--source foobar`` is refused (exit 2) — an empty table with exit 0 read
+    as "nothing was sent through that feature"."""
+    _seed(cli_env)
+
+    assert _ids(cli_env, "--source", "dm_draft") == [7]
+    typo = _run(cli_env, "--source", "foobar")
+
+    assert typo.exit_code == 2
+    assert "foobar" in typo.output
+    assert "No sent messages." not in typo.stdout

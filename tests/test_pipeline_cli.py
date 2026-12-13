@@ -3063,3 +3063,141 @@ def test_pipeline_ai_edit_with_registered_provider_updates_pipeline(tmp_path, cl
         asyncio.run(verify_db.close())
     assert pipeline is not None and pipeline.pipeline_json is not None
     assert pipeline.pipeline_json.nodes[0].name == "UpdatedNode"
+
+
+# ── Issue #2347: a filter is applied before the limit, and a typo is not "none" ──
+
+
+def _add_runs_pipeline(db: Database) -> int:
+    return asyncio.run(
+        db.repos.content_pipelines.add(
+            pipeline=ContentPipeline(
+                name="Runs Outside The Newest",
+                prompt_template="Test",
+                publish_mode="moderated",
+            ),
+            source_channel_ids=[1001],
+            targets=[],
+        )
+    )
+
+
+def test_pipeline_runs_status_filter_counts_toward_the_limit(tmp_path, cli_init_patch, capsys):
+    """#2347: ``--status`` is applied before ``--limit``. A failed run that is not among
+    the newest N must still be answered by ``--limit 1 --status failed``."""
+    db_path = str(tmp_path / "cli_pipeline_runs_filter_before_limit.db")
+    db = Database(db_path, session_encryption_secret="test-session-encryption-key")
+    asyncio.run(db.initialize())
+    _add_pipeline_prereqs(db)
+    pipeline_id = _add_runs_pipeline(db)
+    older = asyncio.run(db.repos.generation_runs.create_run(pipeline_id, "prompt"))
+    asyncio.run(db.repos.generation_runs.save_result(older, "a draft that went wrong"))
+    asyncio.run(db.repos.generation_runs.set_status(older, "failed"))
+    newest = asyncio.run(db.repos.generation_runs.create_run(pipeline_id, "prompt"))
+    asyncio.run(db.repos.generation_runs.save_result(newest, "the newest draft"))
+    asyncio.run(db.close())
+
+    def listed(status: str | None, limit: int) -> str:
+        verify_db = Database(db_path, session_encryption_secret="test-session-encryption-key")
+        asyncio.run(verify_db.initialize())
+        try:
+            with cli_init_patch(verify_db, *_PIPELINE_INIT_DB_TARGETS):
+                from tg_agent.cli.commands.pipeline import run
+
+                run(_ns(pipeline_action="runs", id=pipeline_id, limit=limit, status=status))
+        finally:
+            asyncio.run(verify_db.close())
+        return capsys.readouterr().out
+
+    def listed_ids(output: str) -> set[int]:
+        """The runs the table lists: the ids in its first column."""
+        return {int(line.split()[0]) for line in output.splitlines() if line[:1].isdigit()}
+
+    assert listed_ids(listed(None, 1)) == {newest}
+
+    failed = listed("failed", 1)
+    assert listed_ids(failed) == {older}, failed
+    assert "failed" in failed
+    assert "No generation runs found." not in failed
+
+
+def test_pipeline_runs_unknown_status_is_a_usage_error(tmp_path, cli_init_patch, capsys):
+    """#2347: a typo in ``--status`` is refused (exit 2), not answered as «No generation runs found.»."""
+    from typer.testing import CliRunner
+
+    from tg_agent.cli.typer_app import app
+
+    db_path = str(tmp_path / "cli_pipeline_runs_bogus_status.db")
+    db = Database(db_path, session_encryption_secret="test-session-encryption-key")
+    asyncio.run(db.initialize())
+    _add_pipeline_prereqs(db)
+    pipeline_id = _add_runs_pipeline(db)
+    run_id = asyncio.run(db.repos.generation_runs.create_run(pipeline_id, "prompt"))
+    asyncio.run(db.repos.generation_runs.save_result(run_id, "draft"))
+
+    with cli_init_patch(db, *_PIPELINE_INIT_DB_TARGETS):
+        # The control: the pipeline exists and its run is listed without the filter.
+        control = CliRunner().invoke(app, ["pipeline", "runs", str(pipeline_id)])
+        assert control.exit_code == 0, control.output
+        listed_ids = {int(line.split()[0]) for line in control.stdout.splitlines() if line[:1].isdigit()}
+        assert listed_ids == {run_id}
+
+        bogus = CliRunner().invoke(app, ["pipeline", "runs", str(pipeline_id), "--status", "bogus"])
+
+    assert bogus.exit_code == 2, bogus.output
+    assert "No generation runs found." not in bogus.stdout
+    assert "--status" in bogus.output and "bogus" in bogus.output
+
+
+def test_pipeline_runs_unknown_status_is_refused_on_the_namespace_path(tmp_path, cli_init_patch, capsys):
+    """The same refusal on the argparse ``run(args)`` wrapper: the typed request carries
+    the value, so an unknown one is refused there too — before any row is read."""
+    db_path = str(tmp_path / "cli_pipeline_runs_bogus_ns.db")
+    db = Database(db_path, session_encryption_secret="test-session-encryption-key")
+    asyncio.run(db.initialize())
+    _add_pipeline_prereqs(db)
+    pipeline_id = _add_runs_pipeline(db)
+    run_id = asyncio.run(db.repos.generation_runs.create_run(pipeline_id, "prompt"))
+    asyncio.run(db.repos.generation_runs.save_result(run_id, "draft"))
+
+    with cli_init_patch(db, *_PIPELINE_INIT_DB_TARGETS):
+        from tg_agent.cli.commands.pipeline import run
+
+        with pytest.raises(typer.BadParameter) as excinfo:
+            run(_ns(pipeline_action="runs", id=pipeline_id, limit=20, status="bogus"))
+
+    assert "bogus" in excinfo.value.message
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "No generation runs found." not in captured.out
+
+
+def test_pipeline_moderation_list_refuses_an_unknown_pipeline_id(tmp_path, cli_init_patch, capsys):
+    """#2347: ``moderation-list --pipeline-id`` names a pipeline that does not exist the way
+    its sibling ``queue`` does — a refusal, not «No pending moderation runs.»."""
+    from typer.testing import CliRunner
+
+    from tg_agent.cli.typer_app import app
+
+    db_path = str(tmp_path / "cli_pipeline_moderation_list_unknown.db")
+    db = Database(db_path, session_encryption_secret="test-session-encryption-key")
+    asyncio.run(db.initialize())
+    _add_pipeline_prereqs(db)
+    pipeline_id = _add_runs_pipeline(db)
+    run_id = asyncio.run(db.repos.generation_runs.create_run(pipeline_id, "prompt"))
+    asyncio.run(db.repos.generation_runs.save_result(run_id, "a pending draft"))
+
+    with cli_init_patch(db, *_PIPELINE_INIT_DB_TARGETS):
+        runner = CliRunner().invoke
+        every = runner(app, ["pipeline", "moderation-list"])
+        own = runner(app, ["pipeline", "moderation-list", "--pipeline-id", str(pipeline_id)])
+        missing = runner(app, ["pipeline", "moderation-list", "--pipeline-id", "999"])
+
+    def moderation_ids(output: str) -> set[int]:
+        return {int(line.split()[0]) for line in output.splitlines() if line[:1].isdigit()}
+
+    assert every.exit_code == 0 and moderation_ids(every.stdout) == {run_id}
+    assert own.exit_code == 0 and moderation_ids(own.stdout) == {run_id}
+    assert missing.exit_code == 1
+    assert "Pipeline id=999 not found" in missing.stderr
+    assert missing.stdout == ""

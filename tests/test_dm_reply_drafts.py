@@ -585,6 +585,42 @@ def test_cli_list_prints_drafts(cli_db, capsys):
     assert "draft" in out
 
 
+def _drafts_list(cli_db, *argv):
+    """The Typer command's result: exit 2 for a usage error is decided at that layer (#2347)."""
+    from typer.testing import CliRunner
+
+    from tg_agent.cli.typer_app import app
+
+    _reopen(cli_db)
+    config = AppConfig()
+
+    async def fake_init_db(_):
+        return config, cli_db
+
+    # The command body closes the DB in its ``finally``; one DB for every call of a test.
+    with (
+        patch("tg_agent.cli.commands.dm.runtime.init_db", side_effect=fake_init_db),
+        patch.object(cli_db, "close", new=AsyncMock()),
+    ):
+        return CliRunner().invoke(app, ["dm", "drafts", "list", *argv])
+
+
+def test_cli_list_mistyped_status_is_a_usage_error_not_an_empty_list(cli_db):
+    """#2347: ``--status aproved`` is refused with exit 2; the declared name still filters."""
+    draft_id = asyncio.run(_make_draft(cli_db))
+
+    listed = _drafts_list(cli_db, "--status", "draft")
+    assert listed.exit_code == 0, listed.output
+    # The table's first column is the draft id.
+    assert {int(line.split()[0]) for line in listed.stdout.splitlines() if line[:1].isdigit()} == {draft_id}
+
+    typo = _drafts_list(cli_db, "--status", "aproved")
+
+    assert typo.exit_code == 2
+    assert "aproved" in typo.output
+    assert "No reply drafts found." not in typo.stdout
+
+
 # --------------------------------------------------------------------------- #
 # #1581: черновик разбирает журнальную строку; статус слушателя/догона в CLI
 # --------------------------------------------------------------------------- #
