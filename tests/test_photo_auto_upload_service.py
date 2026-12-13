@@ -48,6 +48,7 @@ def _make_bundle():
     # is granted.
     bundle.photo_loader.claim_auto_files = AsyncMock(side_effect=lambda _job_id, paths: list(paths))
     bundle.photo_loader.release_auto_files = AsyncMock()
+    bundle.photo_loader.unreadable_auto_jobs = AsyncMock(return_value=[])  # no row the model refuses (#2355)
     return bundle
 
 
@@ -1155,6 +1156,10 @@ async def test_update_job_validates_the_job_it_would_write(service, bundle, tmp_
     assert (written["caption"], written["interval_minutes"]) == ("shots", 1)
 
 
+# What a row stored at 0 says about itself, on one line.
+_REASON = "interval_minutes: Input should be greater than or equal to 1"
+
+
 async def _store_interval_zero(db: Database, job_id: int) -> None:
     """Store job ``job_id`` with the interval the model forbids. The row as
     ``auto-update --interval 0`` wrote it before #2355: a raw write past the
@@ -1194,7 +1199,7 @@ async def test_a_row_nobody_can_parse_is_listed_with_its_error(tmp_path, caplog)
             jobs = await worker.list_jobs()
 
     assert [job.id for job in jobs] == [2]
-    assert "job #1" in caplog.text and "interval_minutes" in caplog.text
+    assert "job #1" in caplog.text and _REASON in caplog.text
 
 
 async def test_a_row_nobody_can_parse_does_not_stop_the_other_jobs(tmp_path):
@@ -1211,7 +1216,7 @@ async def test_a_row_nobody_can_parse_does_not_stop_the_other_jobs(tmp_path):
             failure = str(exc)
 
     assert publisher.sent_paths == [str(tmp_path / "other" / "photo.png")]  # the healthy job ran
-    assert failure is not None and "job #1" in failure and "interval_minutes" in failure
+    assert failure is not None and f"job #1: its row does not read ({_REASON})" in failure
 
 
 async def test_a_row_nobody_can_parse_can_be_repaired_and_deleted(tmp_path):

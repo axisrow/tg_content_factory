@@ -923,6 +923,7 @@ def test_auto_list_action(tmp_path, cli_init_patch, capsys):
 
     fake_task, fake_auto = _create_fake_services(
         auto_methods={
+            "unreadable_jobs": AsyncMock(return_value=[]),  # no row the model refuses (#2355)
             "list_jobs": AsyncMock(
                 return_value=[
                     MagicMock(
@@ -1326,6 +1327,7 @@ def test_auto_delete_action(tmp_path, cli_init_patch, capsys):
     fake_task, fake_auto = _create_fake_services(
         auto_methods={
             "get_job": AsyncMock(return_value=MagicMock(id=1, is_active=True)),
+            "job_exists": AsyncMock(return_value=True),  # asked by id, not read (#2355)
             "delete_job": AsyncMock(return_value=None),
         }
     )
@@ -1399,6 +1401,7 @@ def test_auto_update_action(tmp_path, cli_init_patch, capsys):
     fake_task, fake_auto = _create_fake_services(
         auto_methods={
             "get_job": AsyncMock(return_value=MagicMock(id=1, is_active=True)),
+            "job_exists": AsyncMock(return_value=True),  # asked by id, not read (#2355)
             "update_job": AsyncMock(return_value=None),
         }
     )
@@ -1428,6 +1431,8 @@ def test_auto_update_action(tmp_path, cli_init_patch, capsys):
     assert "Updated auto job #1" in out
 
 
+# The one line a row stored at 0 says about itself.
+_REASON = "interval_minutes: Input should be greater than or equal to 1"
 _AUTO_JOB_DB = "photo_auto_jobs.db"
 
 
@@ -1536,8 +1541,11 @@ def test_a_row_nobody_can_parse_stops_no_command(auto_job_stand, tmp_path, capsy
     captured = capsys.readouterr()
     assert (listed, planned, repaired, removed) == (0, 0, 0, 0)
     assert "1 validation error" not in captured.err and "Traceback" not in captured.err
-    assert "#1 " in captured.out and "#2 " in captured.out  # the list names both rows
-    assert captured.out.count("    - ") == 2  # the plan carries a file per job
+    assert f"#1 unreadable: its row does not read ({_REASON})" in captured.out  # the row, named
+    assert "#2 target=" in captured.out  # the list names the healthy job too
+    # The plan is the healthy job's alone: a row that does not read has no plan
+    # to preview, and the dry run does not fail for it.
+    assert captured.out.count("    - ") == 1 and "other/photo.png" in captured.out
     assert "Updated auto job #1" in captured.out and "Deleted auto job #1" in captured.out
     assert left == [2]
 
@@ -1552,4 +1560,4 @@ def test_auto_list_says_why_a_row_cannot_be_read(auto_job_stand, tmp_path, capsy
 
     captured = capsys.readouterr()
     assert code == 0
-    assert "#1 " in captured.out and "interval_minutes" in captured.out
+    assert "#1 unreadable: " in captured.out and _REASON in captured.out

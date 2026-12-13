@@ -7,6 +7,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from pydantic import ValidationError
+
 from tg_agent.database.bundles import PhotoLoaderBundle
 from tg_agent.models import PhotoAutoUploadJob, PhotoSendMode
 from tg_agent.parsers import bare_channel_id
@@ -87,8 +89,23 @@ class PhotoAutoUploadService:
     async def list_jobs(self, active_only: bool = False) -> list[PhotoAutoUploadJob]:
         return await self._bundle.list_auto_jobs(active_only)
 
+    async def unreadable_jobs(self, active_only: bool = False) -> list[tuple[int, str]]:
+        """``(id, reason)`` of the jobs whose stored row the model does not accept
+        (#2355). ``list_jobs`` leaves them out; a reader that shows the list
+        shows these with it — a row no command reads is one the operator must
+        see, to repair or delete it by id."""
+        return await self._bundle.photo_loader.unreadable_auto_jobs(active_only)
+
     async def get_job(self, job_id: int) -> PhotoAutoUploadJob | None:
         return await self._bundle.get_auto_job(job_id)
+
+    async def job_exists(self, job_id: int) -> bool:
+        """Whether a job of that id is stored — asked without reading it.
+
+        A row the model does not accept exists and cannot be read: the commands
+        that need its id alone — the repair and the removal — ask this, so a
+        row no command reads is not locked out of its own fix (#2355)."""
+        return await self._bundle.photo_loader.has_auto_job(job_id)
 
     async def update_job(
         self,
@@ -100,15 +117,32 @@ class PhotoAutoUploadService:
         interval_minutes: int | None = None,
         is_active: bool | None = None,
     ) -> None:
+        """Change the named fields of job ``job_id``.
+
+        The job as it would be written goes through the model first (#2355):
+        ``update_auto_job`` sets columns with raw SQL, and ``auto-update <id>
+        --interval 0`` stored what ``PhotoAutoUploadJob`` forbids — a row no
+        command could read from then on. A value the model refuses is refused
+        here, before anything is written, as ``create_job`` refuses it; the
+        reason is the model's own. A row that does not read is repaired through
+        this same door: the new values are judged on their own."""
         if folder_path is not None:
             self._validate_folder(folder_path)
-            job = await self._bundle.get_auto_job(job_id)
+            job = await self._job_or_none(job_id)
             if job is not None:
                 # The account and the dialog are the job's own: the folder is
                 # refused against the jobs that share them, itself left out.
                 await self._refuse_watched_folder(
                     job.phone, job.target_dialog_id, folder_path, except_job_id=job_id
                 )
+        self._validate_changes(
+            await self._job_or_none(job_id),
+            folder_path=folder_path,
+            send_mode=send_mode,
+            caption=caption,
+            interval_minutes=interval_minutes,
+            is_active=is_active,
+        )
         await self._bundle.update_auto_job(
             job_id,
             folder_path=folder_path,
@@ -117,6 +151,51 @@ class PhotoAutoUploadService:
             interval_minutes=interval_minutes,
             is_active=is_active,
         )
+
+    async def _job_or_none(self, job_id: int) -> PhotoAutoUploadJob | None:
+        """The job, or ``None`` — for a job that is not there, and for a row
+        the model does not accept (#2355): that one is changed by this service
+        without being read, or it could never be repaired."""
+        try:
+            return await self._bundle.get_auto_job(job_id)
+        except ValidationError:
+            return None
+
+    @staticmethod
+    def _validate_changes(
+        job: PhotoAutoUploadJob | None,
+        *,
+        folder_path: str | None,
+        send_mode: PhotoSendMode | None,
+        caption: str | None,
+        interval_minutes: int | None,
+        is_active: bool | None,
+    ) -> None:
+        """Refuse a change the model would not store, before it is stored
+        (#2355). The job as the write would leave it is built and validated:
+        the stored job with the named fields replaced. A row that does not
+        read is no base — the named fields are judged on a bare job, so a
+        repair passes and a second bad value does not.
+
+        ``model_copy(update=…)`` is no check at all: pydantic takes the update
+        on trust, so the result is validated here field by field."""
+        changes: dict[str, object] = {}
+        if folder_path is not None:
+            changes["folder_path"] = folder_path
+        if send_mode is not None:
+            changes["send_mode"] = send_mode
+        if caption is not None:
+            changes["caption"] = caption
+        if interval_minutes is not None:
+            changes["interval_minutes"] = interval_minutes
+        if is_active is not None:
+            changes["is_active"] = is_active
+        if not changes:
+            return
+        base: dict[str, object] = (
+            job.model_dump() if job is not None else {"phone": "", "target_dialog_id": 0, "folder_path": ""}
+        )
+        PhotoAutoUploadJob.model_validate({**base, **changes})
 
     async def _refuse_watched_folder(
         self,
@@ -150,7 +229,27 @@ class PhotoAutoUploadService:
         )
 
     async def delete_job(self, job_id: int) -> None:
+        """Delete job ``job_id`` with its sent-file ledger.
+
+        The row is not read first: one the model does not accept is deleted by
+        its id the same way (#2355) — it is the way out of a row no command
+        reads."""
         await self._bundle.delete_auto_job(job_id)
+
+    async def _due_jobs(self) -> tuple[list[PhotoAutoUploadJob], list[str]]:
+        """The due jobs, and the active rows that do not read as failures.
+
+        The list is the one every reader sees (#2355): a row the model does not
+        accept is left out of it, and comes back here by id with its reason —
+        it is no job to run, and is reported as a failure of its own, so the
+        run names it (#2048) while the due jobs behind it still run."""
+        now = datetime.now(timezone.utc)
+        due = [job for job in await self._bundle.list_auto_jobs(active_only=True) if self._is_due(job, now)]
+        unreadable = [
+            f"job #{job_id}: its row does not read ({reason})"
+            for job_id, reason in await self.unreadable_jobs(active_only=True)
+        ]
+        return due, unreadable
 
     async def run_due(
         self,
@@ -163,19 +262,30 @@ class PhotoAutoUploadService:
         A job paused after it was listed is skipped and not counted (#2181).
 
         A job that could not run does not stop the jobs behind it (#2048): its
-        reason stays on its own row, and the run ends in a failure naming it."""
-        jobs = await self._bundle.list_auto_jobs(active_only=True)
-        now = datetime.now(timezone.utc)
-        due_jobs = [job for job in jobs if self._is_due(job, now)]
+        reason stays on its own row, and the run ends in a failure naming it.
+        A row the model does not accept is one such job (#2355): named in that
+        failure, while the jobs that read still run. A dry run previews the
+        jobs that read and does not fail for the row that does not — it sends
+        nothing, so there is nothing it failed to send; the row is said by the
+        list it was skipped from."""
+        due_jobs, failures = await self._due_jobs()
+        unreadable = len(failures)  # counted once each: they are due, and not run
         if dry_run:
             previews: list[PhotoAutoPreview] = []
             for job in due_jobs:
                 preview = await self.run_job(job.id or 0, dry_run=True)
                 assert isinstance(preview, PhotoAutoPreview)  # narrow for type-checkers
                 previews.append(preview)
+            if failures:
+                # Nothing was to be sent, so nothing failed; but a plan that
+                # leaves a job out without a word reads as "nothing due" for it.
+                logger.warning(
+                    "Photo auto upload dry run skipped %d active job(s) whose row does not read: %s",
+                    len(failures),
+                    "; ".join(failures),
+                )
             return previews
         processed = 0
-        failures: list[str] = []
         for job in due_jobs:
             try:
                 run = await self.run_job(job.id or 0)
@@ -189,7 +299,8 @@ class PhotoAutoUploadService:
                 on_progress(processed, len(due_jobs))
         if failures:
             raise ValueError(
-                f"{len(failures)} of {len(due_jobs)} due auto job(s) failed: " + "; ".join(failures)
+                f"{len(failures)} of {len(due_jobs) + unreadable} due auto job(s) failed: "
+                + "; ".join(failures)
             )
         return processed
 

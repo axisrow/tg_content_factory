@@ -640,7 +640,19 @@ search-query list | get | add | edit | delete | toggle | run | stats
   not given: …` on the job's row (`auto-list` prints it as `error=…`), and
   the `update_auto_upload` tool answers with the same reason for an empty
   `folder_path` — give the job a folder with `auto-update <id> --folder
-  <dir>` or delete it. A relative file path in
+  <dir>` or delete it. An `--interval` below 1 is a usage error (#2355):
+  `auto-update <id> --interval 0` exits 2 with `Invalid value for
+  --interval: …` — the job's interval must be 1 minute or more, and a value
+  past that rule was stored raw and left a row no command could read. The
+  service refuses it for every caller (the `update_auto_upload` tool
+  included), and a stored row that does not read stops no other job:
+  `auto-list` prints it as `#<id> unreadable: its row does not read (…)` and
+  the healthy jobs as before; `run-due` runs the jobs that read and then
+  exits 1 naming it in `N of M due auto job(s) failed: job #<id>: its row
+  does not read (…)` (`--dry-run` previews the jobs that read and skips it
+  without failing). Repair it with `auto-update <id> --interval <n>` or
+  delete it with `auto-delete <id>` — both take the id without reading the
+  row, so a broken job is never locked out of its own fix. A relative file path in
   a `batch-create` manifest is read from the manifest's own directory and
   stored absolute (#2090, anchored since #1959) — the item is sent from the
   worker's directory.
