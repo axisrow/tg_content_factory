@@ -377,6 +377,25 @@ def test_a_garbage_date_or_format_is_a_usage_error(cli_env):
     assert _run(cli_env, "--limit", "0").exit_code == 2
 
 
+def test_a_reversed_date_window_is_a_usage_error_not_an_empty_registry(cli_env):
+    """The sends are in the store; a window that ends before it starts used to
+    answer "No sent messages." with exit 0 — an empty project to the program that
+    swapped the two arguments. It is refused like a malformed date (#2321)."""
+    _seed(cli_env)
+
+    # The control: the two days in order list every send.
+    assert _ids(cli_env, "--date-from", "2026-12-3", "--date-to", "2026-12-4") == [700684, 77, 910, 5, 6, 7]
+
+    reversed_window = _run(cli_env, "--date-from", "2026-12-4", "--date-to", "2026-12-3")
+
+    assert reversed_window.exit_code == 2, reversed_window.output
+    assert reversed_window.stdout == "", ascii(reversed_window.stdout)
+    shown = " ".join(reversed_window.output.split())
+    assert "No sent messages." not in shown
+    assert "--date-from 2026-12-4" in shown, ascii(shown)
+    assert "--date-to 2026-12-3" in shown, ascii(shown)
+
+
 def test_a_deleted_send_still_carries_its_link_and_the_deletion(cli_env):
     _seed(cli_env)
     asyncio.run(cli_env.repos.observed_deletions.record_many(PHONE, _mark(NEWS), [77]))
