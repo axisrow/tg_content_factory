@@ -450,10 +450,13 @@ class _NoJobs:
         return [] if kwargs.get("dry_run") else 0
 
 
-async def _run_due_from_cli(tasks: PhotoTaskService, *, item_id: int | None = None, dry_run: bool = False) -> int:
-    """Exit code of the real ``photo-loader run-due`` body run over ``tasks``."""
+async def _run_due_from_cli(
+    tasks: PhotoTaskService, *, auto: Any = None, item_id: int | None = None, dry_run: bool = False
+) -> int:
+    """Exit code of the real ``photo-loader run-due`` body run over ``tasks``
+    (and ``auto``, the auto-upload service: no job unless the test brings one)."""
     async def _run(_config_path, body):
-        await body(SimpleNamespace(tasks=tasks, auto=_NoJobs()))
+        await body(SimpleNamespace(tasks=tasks, auto=auto if auto is not None else _NoJobs()))
 
     with patch.object(photo_loader, "_run_with_services", _run):
         try:
@@ -1158,3 +1161,104 @@ async def test_a_confirmation_read_never_waits_out_a_flood(
     assert row.status is PhotoBatchStatus.SCHEDULED
     assert telegram.reads == []  # nothing left for Telegram
     assert await _registry(db) == []
+
+
+@pytest.mark.anyio
+async def test_run_due_dry_run_with_item_id_mirrors_the_targeted_run(
+    db, tmp_path, clock, real_pool_harness_factory, capsys
+):
+    """`run-due --item-id N` processes at most that item and runs no auto job.
+    Its dry run says the same — the item's own due or scheduled line alone,
+    and no auto-job plan (a review finding on #2330)."""
+    telegram = _Telegram(clock)
+    service = await _photo_service(real_pool_harness_factory, db, telegram)
+    image = tmp_path / "one.jpg"
+    image.write_bytes(b"x")
+    scheduled = await _schedule(service, clock, [str(image)], 60)
+    minute_ago = datetime.fromtimestamp(clock["now"], tz=timezone.utc) - timedelta(minutes=1)
+    batch_id = await service.create_batch(
+        phone="+7000",
+        target=PhotoTarget(dialog_id=-1001),
+        entries=[{"files": [str(image)], "at": minute_ago.isoformat()}],
+    )
+    assert await service.publish_batch(batch_id) == 1
+    due = (await service._bundle.list_items_for_batch(batch_id))[0]
+    assert scheduled.id is not None and due.id is not None and scheduled.schedule_at is not None
+    _time_is_up(clock, scheduled)
+    auto = SimpleNamespace(run_due=AsyncMock(return_value=[]))
+
+    # The scheduled item: nothing of it is due to send, and the chat would be
+    # read for it alone — not for any other, and no auto job would run.
+    assert await _run_due_from_cli(service, auto=auto, item_id=scheduled.id, dry_run=True) == 0
+
+    out = capsys.readouterr().out
+    since = scheduled.schedule_at.astimezone(timezone.utc).isoformat()
+    assert "[dry-run] Would process 0 due photo item(s); nothing sent.\n" in out
+    assert (
+        "[dry-run] Would read the chat for 1 scheduled photo item(s) past their time: "
+        f"#{scheduled.id} (since {since})"
+    ) in out
+    assert "auto job" not in out
+    auto.run_due.assert_not_awaited()
+
+    # The due item: it alone would be sent, and no chat would be read.
+    assert await _run_due_from_cli(service, auto=auto, item_id=due.id, dry_run=True) == 0
+
+    assert capsys.readouterr().out == "[dry-run] Would process 1 due photo item(s); nothing sent.\n"
+    auto.run_due.assert_not_awaited()
+
+    # An id that is neither due nor scheduled: nothing would be done.
+    assert await _run_due_from_cli(service, auto=auto, item_id=due.id + 1000, dry_run=True) == 0
+
+    assert capsys.readouterr().out == "[dry-run] Would process 0 due photo item(s); nothing sent.\n"
+    auto.run_due.assert_not_awaited()
+    assert telegram.reads == []
+
+
+@pytest.mark.anyio
+async def test_run_due_dry_run_names_no_item_whose_reads_have_ended(
+    db, tmp_path, clock, real_pool_harness_factory, capsys
+):
+    """An item the chat could not confirm ends its reads with a note on the
+    row (#2330). The run never reads for it again, and the preview does not
+    name it: both take the same list off the store (a review finding on #2330)."""
+    telegram = _Telegram(clock)
+    service = await _photo_service(real_pool_harness_factory, db, telegram)
+    image = tmp_path / "one.jpg"
+    image.write_bytes(b"x")
+    ended = await _schedule(service, clock, [str(image)], 60)
+    assert ended.id is not None and ended.schedule_at is not None
+    telegram.scheduled.clear()  # its own post never goes out …
+    for offset in range(2):  # … while two other posts of the account stand at its time
+        telegram.chat.insert(0, _members_photo(ended.schedule_at, 2001 + offset, own=True))
+    _time_is_up(clock, ended)
+    clock["now"] += 24 * 60 * 60
+
+    assert await service.run_due() == 0
+
+    row, _batch = await _stored(db, ended.id)
+    assert row.status is PhotoBatchStatus.SCHEDULED
+    assert row.error is not None and "stays scheduled" in row.error  # its reads are over
+
+    waiting = await _schedule(service, clock, [str(image)], 60)
+    assert waiting.id is not None and waiting.schedule_at is not None
+    telegram.holds_back = True
+    _time_is_up(clock, waiting)
+    now = datetime.fromtimestamp(clock["now"], tz=timezone.utc)
+
+    assert await _run_due_from_cli(service, dry_run=True) == 0
+
+    out = capsys.readouterr().out
+    since = waiting.schedule_at.astimezone(timezone.utc).isoformat()
+    assert (
+        "[dry-run] Would read the chat for 1 scheduled photo item(s) past their time: "
+        f"#{waiting.id} (since {since})"
+    ) in out
+    assert f"#{ended.id}" not in out
+    # One rule for the run and the preview: the store lists the item still read for alone.
+    listed = await db.repos.photo_loader.list_scheduled_past(now)
+    assert [item.id for item in listed] == [waiting.id]
+    reads = len(telegram.reads)
+
+    assert await service.run_due() == 0
+    assert len(telegram.reads) == reads + 1  # read for the waiting item, not for the ended one
