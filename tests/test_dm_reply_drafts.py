@@ -21,6 +21,7 @@ import pytest
 import typer
 from telethon_floodgate import TelegramRateLimitedError
 
+from tests.helpers import plain_terminal_text
 from tg_agent.cli.commands import dm as dm_cli
 from tg_agent.config import AppConfig
 from tg_agent.models import Account, IncomingDm, TelegramCommand, TelegramCommandStatus
@@ -617,7 +618,10 @@ def test_cli_list_mistyped_status_is_a_usage_error_not_an_empty_list(cli_db):
     typo = _drafts_list(cli_db, "--status", "aproved")
 
     assert typo.exit_code == 2
-    assert "aproved" in typo.output
+    # Rich draws the usage error — on CI with every dash of the flag styled apart and
+    # wrapped in a box: the refusal is read without the rendering (#2347).
+    shown = plain_terminal_text(typo.output)
+    assert "--status" in shown and "aproved" in shown
     assert "No reply drafts found." not in typo.stdout
 
 

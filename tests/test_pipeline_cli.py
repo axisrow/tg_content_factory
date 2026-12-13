@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import typer
 
-from tests.helpers import FakeCliTelethonClient
+from tests.helpers import FakeCliTelethonClient, plain_terminal_text
 from tg_agent.database import Database
 from tg_agent.models import (
     Account,
@@ -3146,7 +3146,10 @@ def test_pipeline_runs_unknown_status_is_a_usage_error(tmp_path, cli_init_patch,
 
     assert bogus.exit_code == 2, bogus.output
     assert "No generation runs found." not in bogus.stdout
-    assert "--status" in bogus.output and "bogus" in bogus.output
+    # Rich draws the usage error — on CI with every dash of the flag styled apart and
+    # wrapped in a box: the refusal is read without the rendering (#2347).
+    shown = plain_terminal_text(bogus.output)
+    assert "--status" in shown and "bogus" in shown
 
 
 def test_pipeline_runs_unknown_status_is_refused_on_the_namespace_path(tmp_path, cli_init_patch, capsys):

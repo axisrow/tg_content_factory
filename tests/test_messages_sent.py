@@ -6,6 +6,8 @@ import asyncio
 import json
 from datetime import datetime, timedelta, timezone
 
+from tests.helpers import plain_terminal_text
+
 
 def _seed(db, phone, chat_id, message_id, *, chat_type="channel", source="dialogs_send", sent_at=None):
     asyncio.run(
@@ -149,5 +151,8 @@ def test_a_mistyped_source_is_a_usage_error_not_an_empty_report(cli_env, cli_db)
     typo = _sent_result(cli_env, "--source", "dialogs_sned")
 
     assert typo.exit_code == 2
-    assert "dialogs_sned" in typo.output
+    # Rich draws the usage error — on CI with every dash of the flag styled apart and
+    # wrapped in a box: the refusal is read without the rendering (#2347).
+    shown = plain_terminal_text(typo.output)
+    assert "--source" in shown and "dialogs_sned" in shown
     assert "No sent messages." not in typo.stdout

@@ -13,6 +13,8 @@ from unittest.mock import AsyncMock, patch
 
 from typer.testing import CliRunner
 
+from tests.helpers import plain_terminal_text
+
 # The link builder is reached through its module: before the command existed, each
 # test below went red on its own, not with one import error at collection.
 from tg_agent.cli.commands import dialogs
@@ -396,5 +398,8 @@ def test_a_mistyped_source_is_a_usage_error_not_an_empty_report(cli_env):
     typo = _run(cli_env, "--source", "foobar")
 
     assert typo.exit_code == 2
-    assert "foobar" in typo.output
+    # Rich draws the usage error — on CI with every dash of the flag styled apart and
+    # wrapped in a box: the refusal is read without the rendering (#2347).
+    shown = plain_terminal_text(typo.output)
+    assert "--source" in shown and "foobar" in shown
     assert "No sent messages." not in typo.stdout
