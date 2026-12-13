@@ -1689,3 +1689,29 @@ async def test_engine_search_telegram_routes_parsed_bounds(monkeypatch):
         "min_date": datetime(2026, 10, 19, tzinfo=tz.utc),
         "max_date": datetime(2026, 11, 3, tzinfo=tz.utc),
     }
+
+
+@pytest.mark.aiosqlite_serial
+@pytest.mark.parametrize("count, expected_more", [(0, False), (1, False), (2, True)])
+@pytest.mark.parametrize("queries", [("needle",), ("needle", "another")])
+def test_cli_channel_search_reports_full_pages(
+    tmp_path, telethon_cli_spy, capsys, count, expected_more, queries
+):
+    """Real CLI/pool/persistence path exposes a lower bound for every query."""
+    db_path = str(tmp_path / "cli.db")
+    client = _authorized_store(db_path, telethon_cli_spy)
+    messages = [_make_resolved_message(chat_id=123, msg_id=i + 1) for i in range(count)]
+    client.iter_messages.side_effect = lambda *args, **kwargs: AsyncIterMessages(messages)
+    code = _run_search_command(
+        db_path, _cli_config(tmp_path), *queries, "--mode", "channel",
+        "--channel-id", "123", "--limit", "2", "--format", "json",
+    )
+    captured = capsys.readouterr()
+    assert code == 0, captured.err
+    result = json.loads(captured.out)
+    pages = [result] if len(queries) == 1 else result["queries"]
+    assert len(pages) == len(queries)
+    for page in pages:
+        assert len(page["messages"]) == count
+        assert page["total"] == count
+        assert page["has_more"] is expected_more
