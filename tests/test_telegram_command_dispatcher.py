@@ -1736,6 +1736,36 @@ async def test_dialogs_kick():
     assert r["phone"] == "+1"
 
 
+async def test_dialogs_membership_writes_pass_the_payload_to_the_service():
+    """``dialogs.add_member`` / ``dialogs.export_invite`` (#2301): the payload's fields as the
+    service takes them, and the link it exports comes back."""
+    expires = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
+    d = _dispatcher()
+    with patch.object(dialogs_mixin, "TelegramActionService") as service:
+        service.return_value.add_member = AsyncMock(return_value=SimpleNamespace(phone="+1"))
+        service.return_value.export_invite = AsyncMock(
+            return_value=SimpleNamespace(phone="+1", link="https://t.me/+link")
+        )
+
+        added = await d._handle_dialogs_add_member({"phone": "+1", "chat_id": -100, "user_id": 42})
+        exported = await d._handle_dialogs_export_invite(
+            {"phone": "+1", "chat_id": -100, "title": "QA", "expire_date": "2026-12-20T12:00:00Z", "usage_limit": 5}
+        )
+        bare = await d._handle_dialogs_export_invite({"phone": "+1", "chat_id": -100, "title": ""})
+
+    assert added == {"phone": "+1"}
+    assert exported == {"phone": "+1", "link": "https://t.me/+link"}
+    assert bare == {"phone": "+1", "link": "https://t.me/+link"}
+    service.return_value.add_member.assert_awaited_once_with(phone="+1", chat_id=-100, user_id=42)
+    assert service.return_value.export_invite.await_count == 2
+    service.return_value.export_invite.assert_any_await(
+        phone="+1", chat_id=-100, title="QA", expire_date=expires, usage_limit=5
+    )
+    service.return_value.export_invite.assert_any_await(
+        phone="+1", chat_id=-100, title=None, expire_date=None, usage_limit=None
+    )
+
+
 async def test_dialogs_archive_unarchive():
     pool = _mock_pool()
     c = _client_mock()
