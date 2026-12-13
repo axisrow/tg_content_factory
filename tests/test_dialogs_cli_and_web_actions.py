@@ -54,6 +54,18 @@ class _FakeGatedIterator:
 
 _SVC_DIALOGS = "tg_agent.services.channel_service.ChannelService.get_my_dialogs"
 
+# A channel the account created: the sweep records ``is_own`` from ``entity.creator``
+# (#2341). Synthetic id per rule #1453.
+_OWN_ID = 1900000107
+_OWN_DIALOG = {
+    "channel_id": _OWN_ID,
+    "title": "Own Channel",
+    "username": None,
+    "channel_type": "channel",
+    "deactivate": False,
+    "is_own": True,
+}
+
 _FAKE_DIALOGS = [
     {
         "channel_id": -100111,
@@ -1692,6 +1704,52 @@ class TestCliLeave:
         captured = capsys.readouterr()
         assert "Invalid dialog ID" in captured.err
         assert "1 left" not in captured.out
+
+    @pytest.mark.parametrize("yes", [True, False])
+    def test_leave_own_channel_refused_before_the_prompt(self, yes, cli_db, capsys):
+        """#2341: the creator of a channel does not leave it. The dialog cache's
+        ``is_own`` refuses the whole list (#1965) — before the prompt, before any
+        request — and the reason says what to do instead."""
+        pool, _ = _mock_pool()
+        with (
+            patch(_SVC_DIALOGS, new_callable=AsyncMock, return_value=[_OWN_DIALOG, _FAKE_DIALOGS[1]]),
+            patch("builtins.input", return_value="y") as prompt,
+            pytest.raises(typer.Exit) as excinfo,
+        ):
+            _run_cli("leave", pool, cli_db, {
+                "phone": _PHONE, "dialog_ids": [str(_OWN_ID), "-100222"], "yes": yes,
+            })
+        assert excinfo.value.exit_code == 1
+        pool.leave_channels.assert_not_awaited()
+        prompt.assert_not_called()
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert captured.err.strip() == (
+            f"{_OWN_ID} Own Channel: this account created it — the creator does not leave. "
+            "Transfer ownership first, or delete it with `dialogs delete`. Nothing was done."
+        )
+
+    def test_leave_names_every_own_channel_of_the_list(self, cli_db, capsys):
+        """#2341: two own channels among the ids — the refusal names both."""
+        pool, _ = _mock_pool()
+        second_own = _OWN_DIALOG | {"channel_id": _OWN_ID + 1, "title": "Second Own Channel"}
+        with (
+            patch(_SVC_DIALOGS, new_callable=AsyncMock, return_value=[_OWN_DIALOG, second_own]),
+            pytest.raises(typer.Exit) as excinfo,
+        ):
+            _run_cli("leave", pool, cli_db, {
+                "phone": _PHONE, "dialog_ids": [str(_OWN_ID), str(_OWN_ID + 1), "-100222"],
+                "yes": True,
+            })
+        assert excinfo.value.exit_code == 1
+        pool.leave_channels.assert_not_awaited()
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert captured.err.strip() == (
+            f"{_OWN_ID} Own Channel, {_OWN_ID + 1} Second Own Channel: this account created them — "
+            "the creator does not leave. Transfer ownership first, or delete them with "
+            "`dialogs delete`. Nothing was done."
+        )
 
     def test_leave_no_accounts(self, cli_db, capsys):
         pool, _ = _mock_pool(clients={})

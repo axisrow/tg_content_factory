@@ -7,7 +7,7 @@ import logging
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -622,6 +622,35 @@ async def test_dialogs_leave():
     })
     assert r["left"] == 1
     assert r["failed"] == 1
+
+
+async def test_dialogs_leave_own_channel_is_not_left():
+    """#2341: a queued leave of a channel this account created ends with the channel
+    counted as not left and no leave request — the pool's creator guard is the one
+    the queued command meets (the web form has no early refusal)."""
+    from tg_agent.telegram.client_pool import ClientPool
+
+    own_id = 1900000107
+    pool = _mock_pool()
+    client = MagicMock()
+    client.delete_dialog = AsyncMock()
+    pool.get_client_by_phone = AsyncMock(return_value=(client, "+79000000001"))
+    pool.release_client = AsyncMock()
+    pool._db = MagicMock()
+    pool._db.repos.dialog_cache.clear_dialogs = AsyncMock()
+    # The full entity the channel leave resolves carries ``creator``.
+    pool.resolve_entity_with_warm = AsyncMock(return_value=SimpleNamespace(id=own_id, creator=True))
+    pool.leave_channels = MethodType(ClientPool.leave_channels, pool)
+    d = _dispatcher(pool=pool)
+
+    r = await d._handle_dialogs_leave({
+        "phone": "+79000000001", "dialogs": [{"dialog_id": own_id, "title": "Own Channel"}],
+    })
+
+    assert r == {"left": 0, "failed": 1}
+    # The own channel's full entity was resolved; the leave itself never left.
+    pool.resolve_entity_with_warm.assert_awaited_once()
+    client.delete_dialog.assert_not_awaited()
 
 
 async def test_dialogs_delete():
