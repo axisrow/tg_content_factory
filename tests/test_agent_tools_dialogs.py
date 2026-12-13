@@ -13,6 +13,7 @@ from telethon.tl.types import ChannelParticipantSelf, PeerChannel
 
 from tests.agent_tools_helpers import _get_tool_handlers, _text
 from tg_agent.services.join_watch import _JOIN_HEADROOM_SEC
+from tg_agent.telegram.dialog_removal import DialogRemoval
 
 
 class SnapshotClientPool:
@@ -246,6 +247,37 @@ class TestDialogsToolLeaveDialogs:
         # remove the wrong peer (the same numeric id as a user). Regression for #842 review.
         assert passed[1900182999] == "channel"
 
+    @pytest.mark.anyio
+    async def test_lists_each_dialog_the_gate_deferred_with_its_deadline(self, mock_db):
+        """#2337: a leave the local gate refused before anything left is listed
+        per dialog with its deadline — not folded into a failure count."""
+        mock_db.get_accounts = AsyncMock(
+            return_value=[SimpleNamespace(phone="+79001234567", is_primary=True)]
+        )
+        mock_db.get_setting = AsyncMock(return_value=None)
+        ch_svc = MagicMock()
+        ch_svc.get_my_dialogs = AsyncMock(return_value=[])
+        deferred = DialogRemoval(False, "deferred_by_gate", "deferred by gate: channel_lifecycle, retry in 91 s")
+        action = MagicMock()
+        action.leave_dialogs = AsyncMock(
+            return_value=SimpleNamespace(
+                success_count=1, results={1900000109: False, 1900000110: True},
+                outcomes={1900000109: deferred, 1900000110: DialogRemoval(True, "done")},
+            )
+        )
+        with (
+            patch("tg_agent.services.channel_service.ChannelService", return_value=ch_svc),
+            patch("tg_agent.agent.tools.dialogs.TelegramActionService", return_value=action),
+        ):
+            handlers = _get_tool_handlers(mock_db, client_pool=MagicMock())
+            result = await handlers["leave_dialogs"](
+                {"phone": "+79001234567", "dialog_ids": "1900000109,1900000110", "confirm": True}
+            )
+        text = _text(result)
+        assert "1/2" in text
+        assert "1900000109: deferred by gate: channel_lifecycle, retry in 91 s" in text
+        assert "1900000110" not in text.split("1/2", 1)[1]
+
 
 class TestDialogsToolDeleteDialogs:
     @pytest.mark.anyio
@@ -298,6 +330,44 @@ class TestDialogsToolDeleteDialogs:
         assert passed[-1001900182000] == "supergroup"
         # Unknown id falls back to "channel" (parity with leave).
         assert passed[1900182999] == "channel"
+
+    @pytest.mark.anyio
+    async def test_lists_each_dialog_that_was_not_deleted_with_its_word(self, mock_db):
+        """#2337: a delete the local gate refused, a chat that is already gone
+        and one Telegram refused are each named with their own word."""
+        mock_db.get_accounts = AsyncMock(
+            return_value=[SimpleNamespace(phone="+79001234567", is_primary=True)]
+        )
+        mock_db.get_setting = AsyncMock(return_value=None)
+        ch_svc = MagicMock()
+        ch_svc.get_my_dialogs = AsyncMock(return_value=[])
+        action = MagicMock()
+        action.delete_dialogs = AsyncMock(
+            return_value=SimpleNamespace(
+                success_count=0,
+                results={1900000109: False, 1900000110: False, 1900000111: False},
+                outcomes={
+                    1900000109: DialogRemoval(
+                        False, "deferred_by_gate", "deferred by gate: channel_lifecycle, retry in 191 s"
+                    ),
+                    1900000110: DialogRemoval(False, "not_found", "not found"),
+                    1900000111: DialogRemoval(False, "refused", "Chat admin required"),
+                },
+            )
+        )
+        with (
+            patch("tg_agent.services.channel_service.ChannelService", return_value=ch_svc),
+            patch("tg_agent.agent.tools.dialogs.TelegramActionService", return_value=action),
+        ):
+            handlers = _get_tool_handlers(mock_db, client_pool=MagicMock())
+            result = await handlers["delete_dialogs"](
+                {"phone": "+79001234567", "dialog_ids": "1900000109,1900000110,1900000111", "confirm": True}
+            )
+        text = _text(result)
+        assert "0/3" in text
+        assert "1900000109: deferred by gate: channel_lifecycle, retry in 191 s" in text
+        assert "1900000110: not found" in text
+        assert "1900000111: refused: Chat admin required" in text
 
 
 JOIN_TOOL_NAMES = ("join_channel", "join_chat", "subscribe_channel")

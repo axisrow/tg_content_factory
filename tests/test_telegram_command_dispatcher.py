@@ -38,6 +38,7 @@ from tg_agent.services.telegram_actions import JoinDialogResult
 from tg_agent.services.telegram_command_dispatcher import TelegramCommandDispatcher, TelegramCommandRetryLaterError
 from tg_agent.services.telegram_command_service import TelegramCommandService
 from tg_agent.telegram.backends import SchedulePublishedImmediatelyError
+from tg_agent.telegram.dialog_removal import OWN_CHANNEL_REASON
 from tg_agent.telegram.relay import RelayDeliveryUnconfirmedError
 
 
@@ -647,7 +648,8 @@ async def test_dialogs_leave_own_channel_is_not_left():
         "phone": "+79000000001", "dialogs": [{"dialog_id": own_id, "title": "Own Channel"}],
     })
 
-    assert r == {"left": 0, "failed": 1}
+    assert r["left"] == 0 and r["failed"] == 0
+    assert r["outcomes"] == {str(own_id): f"own_channel: {OWN_CHANNEL_REASON}"}
     # The own channel's full entity was resolved; the leave itself never left.
     pool.resolve_entity_with_warm.assert_awaited_once()
     client.delete_dialog.assert_not_awaited()
@@ -716,11 +718,75 @@ async def test_dialogs_leave_and_delete_marked_channel_id():
             "dialogs": [{"dialog_id": marked_id, "channel_type": "supergroup"}],
         })
 
-    assert left == {"left": 1, "failed": 0}
-    assert deleted == {"deleted": 1, "failed": 0}
+    assert left == {"left": 1, "failed": 0, "outcomes": {str(marked_id): "done"}}
+    assert deleted == {"deleted": 1, "failed": 0, "outcomes": {str(marked_id): "done"}}
     assert resolved_peers == [PeerChannel(bare_id), PeerChannel(bare_id)]
     client.delete_dialog.assert_awaited_once_with(entity)
     assert len([r for r in invoked if isinstance(r, DeleteChannelRequest)]) == 1
+
+
+@pytest.mark.parametrize(
+    ("handler", "counted"),
+    [("_handle_dialogs_leave", "left"), ("_handle_dialogs_delete", "deleted")],
+)
+async def test_dialogs_removal_deferred_by_the_local_gate_names_it_in_the_result(handler, counted):
+    """#2337: a queued leave/delete the local gate refused before anything left
+    is not a failure of the command — the row keeps the deferral with its
+    deadline per dialog in ``outcomes``, for whoever reads the queue."""
+    from tg_agent.telegram.client_pool import ClientPool
+
+    own_id = 1900000109
+    deferred = TelegramRpcDeferredError(
+        "+79000000001", "rpc_channel_lifecycle", 90.7, "LeaveChannelRequest",
+        category="channel_lifecycle", budget="gate",
+    )
+    pool = _mock_pool()
+
+    # Both requests a removal sends — a dm's remove_dialog and a channel's
+    # DeleteChannelRequest — are refused by the guard before anything leaves.
+    async def _refuse(_request):
+        raise deferred
+
+    client = MagicMock(side_effect=_refuse)
+    client.delete_dialog = AsyncMock(side_effect=deferred)
+    pool.get_client_by_phone = AsyncMock(return_value=(client, "+79000000001"))
+    pool.release_client = AsyncMock()
+    pool._db = MagicMock()
+    pool._db.repos.dialog_cache.clear_dialogs = AsyncMock()
+    pool.resolve_entity_with_warm = AsyncMock(return_value=SimpleNamespace(id=own_id, creator=False))
+    pool.leave_channels = MethodType(ClientPool.leave_channels, pool)
+    pool.delete_dialogs = MethodType(ClientPool.delete_dialogs, pool)
+    d = _dispatcher(pool=pool)
+
+    with patch("tg_agent.telegram.pool_dialogs.asyncio.sleep", AsyncMock()):
+        r = await getattr(d, handler)({
+            "phone": "+79000000001",
+            "dialogs": [{"dialog_id": own_id, "title": "Joined Channel"}],
+        })
+
+    assert r[counted] == 0 and r["failed"] == 0
+    assert r["outcomes"] == {str(own_id): "deferred_by_gate: deferred by gate: channel_lifecycle, retry in 91 s"}
+
+
+@pytest.mark.parametrize(
+    ("handler", "counted"),
+    [("_handle_dialogs_leave", "left"), ("_handle_dialogs_delete", "deleted")],
+)
+async def test_dialogs_removal_pool_double_of_booleans_keeps_its_counts(handler, counted):
+    """#2337: a pool that answers plain booleans is counted as before, and its
+    ``outcomes`` are read off them."""
+    pool = _mock_pool()
+    pool.leave_channels = AsyncMock(return_value={100: True, 200: False})
+    pool.delete_dialogs = AsyncMock(return_value={100: True, 200: False})
+    d = _dispatcher(pool=pool)
+
+    r = await getattr(d, handler)({
+        "phone": "+1",
+        "dialogs": [{"dialog_id": 100, "title": "Ch1"}, {"dialog_id": 200, "title": "Ch2"}],
+    })
+
+    assert r[counted] == 1 and r["failed"] == 1
+    assert r["outcomes"] == {"100": "done", "200": "failed: failed"}
 
 
 async def test_dialogs_send():
