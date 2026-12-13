@@ -316,8 +316,9 @@ class PublishService:
             # Releasing the claim after losing the uncertainty marker would make
             # the next publish retry a possibly delivered message. Leave the
             # claim held so the run fails closed until an operator repairs it.
-            # The mark of the send in flight stays on the row, so the claim is
-            # kept after this process is gone as well (#2344).
+            # The mark of the send in flight stays on the row: once this process
+            # is gone and the lease has passed, the claim is released with that
+            # target recorded as unconfirmed (#2344) — the write that failed here.
             claim_active = False
             raise
         finally:
@@ -439,8 +440,8 @@ class PublishService:
             # blindly.
             # The send is leaving: the claim says so until the write that records
             # its outcome (#2344). A publisher that dies in between leaves the
-            # mark on the row, and a claim with a send unaccounted for is never
-            # released by age — the post may already be out.
+            # mark on the row, and the release of its claim then records the
+            # target as unconfirmed — the post may already be out (#1383).
             await self._db.repos.generation_runs.mark_publish_in_flight(run.id, _target_key(target))
             send_task = asyncio.create_task(_send())
             try:

@@ -147,8 +147,9 @@ def render_pipeline_publishing(runs: Any) -> None:
         line = f"run id={run.id} pipeline={run.pipeline_id} publishing since {since}"
         unaccounted = publish_send_unaccounted(run.metadata)
         if unaccounted is not None:
-            # Such a claim is never released by age: the post may already be out.
-            line += f"; a send to {unaccounted} has no recorded outcome — the claim is kept"
+            # When this claim is released, the target is recorded as unconfirmed:
+            # the post may already be out, and a retry does not send to it again.
+            line += f"; a send to {unaccounted} has no recorded outcome"
         print(line)
 
 

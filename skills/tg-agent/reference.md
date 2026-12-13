@@ -1362,17 +1362,20 @@ stdout) and leaves it out of its count — `approve | reject` print no `Approved
 
 A run left `publishing` by a publisher that died is a lease that ends (#2344): the
 claim names its holder, and a claim older than ten minutes whose holder is gone is
-released back to `approved` — at the worker's start and by its tick, at most once a
-minute. A claim held by a live publisher stays, however long its send waits. A
-publisher that died while a send was out is never released by age — the post may
-already be delivered and nothing records it (#1383): `--publishing` names the row
-with `a send to <target> has no recorded outcome — the claim is kept`, and it
-stays until an operator settles it. Such a
-run is in neither moderation list until then: `pipeline moderation-list --publishing
-[--pipeline-id ID] [--limit N]` names each one (`run id=N pipeline=M publishing since
-<time>`, the claim's last renewal in UTC; `No runs are publishing.` when none), and
-`pipeline queue` lists it again once it is released. With no worker running, the
-release waits for the next worker start.
+released — at the worker's start and by its tick, at most once a minute — back to the
+status it was taken from: `approved`, or `published` for a re-publish. A claim held by
+a live publisher stays, however long its send waits. A publisher that died while a
+send was out leaves a post that may already be delivered (#1383): the release records
+that target in `unconfirmed_targets`, the way the publisher records its own timeout,
+so `pipeline publish` never sends to it again (`Unconfirmed delivery — manual check
+required`, exit 1) while the other targets still get their post. Check the target and
+settle it with `pipeline resolve-unconfirmed <run> <PHONE:DIALOG_ID> --action
+delivered|failed`. Such a run is in neither moderation list until it is released:
+`pipeline moderation-list --publishing [--pipeline-id ID] [--limit N]` names each one
+(`run id=N pipeline=M publishing since <time>`, the claim's last renewal in UTC, and
+`a send to <target> has no recorded outcome` for a send to check; `No runs are
+publishing.` when none), and `pipeline queue` lists it again once it is released. With
+no worker running, the release waits for the next worker start.
 
 `scheduler task-cancel` on a still-generating CONTENT_GENERATE or PIPELINE_RUN task
 also withdraws its AUTO draft (#2043, #2194, #2208): when the generation finishes,

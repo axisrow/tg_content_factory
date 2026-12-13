@@ -39,7 +39,10 @@ _MODERATION_UPDATE_SQL = (
 # The run's metadata as the JSON functions read it: a NULL or invalid blob is ``{}``.
 _METADATA_JSON = "CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END"
 # The keys a claim writes on the run; a release takes them all back.
-_CLAIM_KEYS_SQL = "'$.publish_recovery_guard', '$.publish_claim', '$.publish_in_flight'"
+_CLAIM_KEYS = ("publish_recovery_guard", "publish_claim", "publish_in_flight")
+_CLAIM_KEYS_SQL = ", ".join(f"'$.{key}'" for key in _CLAIM_KEYS)
+# The statuses a claim is taken from — and so the ones a release gives back.
+_CLAIMED_FROM_STATUSES = ("approved", "published")
 # A publish claim is a lease (#2344): past this age a claim whose publisher is
 # gone is released. The publish loop renews updated_at before each target, and
 # ten minutes is well above the 120-second Telegram send timeout.
@@ -54,13 +57,23 @@ def _publish_holder_alive(metadata: object) -> bool:
     return holder_alive(claim.get("pid"), claim.get("start_identity"))
 
 
+def _publish_claimed_from(metadata: object) -> str:
+    """The status a claimed run's claim was taken from; ``approved`` where the claim does not say."""
+    claim = metadata.get("publish_claim") if isinstance(metadata, dict) else None
+    if isinstance(claim, dict) and claim.get("previous_status") in _CLAIMED_FROM_STATUSES:
+        return str(claim["previous_status"])
+    return "approved"
+
+
 def publish_send_unaccounted(metadata: object) -> str | None:
     """The target of a claimed run's send that left with no recorded outcome, or ``None``.
 
     A publisher marks the claim with the target it is sending to and the write
     that records the outcome — delivered or unconfirmed — takes the mark back
-    (#2344). A mark that is still there names a send that may already be out:
-    releasing such a claim would let a retry post it a second time (#1383).
+    (#2344). A mark that is still there names a send that may already be out,
+    so the release of such a claim records the target as unconfirmed before
+    the claim goes (#1383): a retry never sends to it again, and
+    ``pipeline resolve-unconfirmed`` is the operator's verb (#1261).
     """
     if not isinstance(metadata, dict):
         return None
@@ -257,13 +270,18 @@ class GenerationRunsRepository:
         The claim names its holder (#2344): ``$.publish_claim`` carries the
         pid and start identity of the claiming process (the #2125 pair), so
         :meth:`release_expired_publish_claims` tells a publisher that is still
-        sending from one whose process is gone.
+        sending from one whose process is gone — and the status the claim was
+        taken from, ``approved`` or ``published``, which a release gives back.
         """
         assert self._database is not None, (
             "GenerationRunsRepository.claim_for_publish requires a Database reference"
         )
         holder = safe_json_dumps(
-            {"pid": os.getpid(), "start_identity": process_start_identity(os.getpid())},
+            {
+                "pid": os.getpid(),
+                "start_identity": process_start_identity(os.getpid()),
+                "previous_status": expected_status,
+            },
             ensure_ascii=False,
         )
         cur = await self._database.execute_write(
@@ -641,10 +659,12 @@ class GenerationRunsRepository:
         wait). So the claims past :data:`PUBLISH_CLAIM_LEASE_SECONDS` are read
         and each goes by its holder (``$.publish_claim``, the #2125 pair): a
         process still running keeps its claim, a holder that is gone — or a
-        row from before the holder was written — is released to ``approved``.
-        A claim whose send left with no recorded outcome is kept whatever its
-        age (:func:`publish_send_unaccounted`): the post may already be out,
-        and the run fails closed until an operator settles it (#1383).
+        row from before the holder was written — is released to the status
+        the claim was taken from (:func:`_publish_claimed_from`). A send that
+        left with no recorded outcome is first written into
+        ``unconfirmed_targets`` (:func:`publish_send_unaccounted`), so the
+        released run is never sent there twice (#1383) and the operator
+        settles it with ``pipeline resolve-unconfirmed`` (#1261).
         ``moderation_origin`` is not written: the release gives back what the
         claim took and decides nothing (#1307).
         """
@@ -656,19 +676,50 @@ class GenerationRunsRepository:
             "AND updated_at < datetime('now', ?)",
             (f"-{PUBLISH_CLAIM_LEASE_SECONDS} seconds",),
         )
-        gone = []
-        for row in await cur.fetchall():
-            metadata = safe_json_loads(row["metadata"])
-            if not _publish_holder_alive(metadata) and publish_send_unaccounted(metadata) is None:
-                gone.append(row["id"])
+        gone = [
+            row["id"]
+            for row in await cur.fetchall()
+            if not _publish_holder_alive(safe_json_loads(row["metadata"]))
+        ]
         if not gone:
             return 0
-        cur = await self._database.executemany_write(
-            ("UPDATE generation_runs SET moderation_status = 'approved', "
-             f"metadata = json_remove({_METADATA_JSON}, {_CLAIM_KEYS_SQL}), "
-             "updated_at = datetime('now') "
-             "WHERE moderation_status = 'publishing' AND id = ?"),
-            [(run_id,) for run_id in gone],
+        released = 0
+        async with self._database.transaction() as conn:
+            for run_id in gone:
+                released += await self._release_dead_claim(conn, run_id)
+        return released
+
+    async def _release_dead_claim(self, conn: aiosqlite.Connection, run_id: int) -> int:
+        """Release one expired claim of a gone publisher inside the caller's transaction (#2344).
+
+        The row is read under the lock and written whole, so a resolution an
+        operator writes meanwhile is not overwritten. A send that left with no
+        recorded outcome is written into ``unconfirmed_targets`` first — the
+        write the publisher makes on its own timeout path — and the run goes
+        back to the status the claim was taken from.
+        """
+        cur = await conn.execute(
+            "SELECT metadata FROM generation_runs WHERE id = ? AND moderation_status = 'publishing' "
+            "AND updated_at < datetime('now', ?)",
+            (run_id, f"-{PUBLISH_CLAIM_LEASE_SECONDS} seconds"),
+        )
+        row = await cur.fetchone()
+        if row is None:
+            return 0  # released, settled or renewed since the candidates were read
+        metadata = safe_json_loads(row["metadata"])
+        metadata = dict(metadata) if isinstance(metadata, dict) else {}
+        claimed_from = _publish_claimed_from(metadata)
+        unaccounted = publish_send_unaccounted(metadata)
+        for key in _CLAIM_KEYS:
+            metadata.pop(key, None)
+        if unaccounted is not None:
+            metadata["unconfirmed_targets"] = sorted(
+                set(metadata.get("unconfirmed_targets") or []) | {unaccounted}
+            )
+        cur = await conn.execute(
+            "UPDATE generation_runs SET moderation_status = ?, metadata = ?, updated_at = datetime('now') "
+            "WHERE id = ? AND moderation_status = 'publishing'",
+            (claimed_from, safe_json_dumps(metadata, ensure_ascii=False), run_id),
         )
         return cur.rowcount or 0
 
