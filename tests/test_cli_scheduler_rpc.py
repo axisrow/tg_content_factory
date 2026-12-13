@@ -18,6 +18,7 @@ from tg_agent.models import (
     SeedingMessage,
     SeedingMessageStatus,
     SeedingThread,
+    SeedingThreadStatus,
     TelegramCommandStatus,
 )
 
@@ -100,7 +101,11 @@ async def _scheduled_thread(db) -> int:
     """A thread on the schedule: two `scheduled` replicas of one account (#2357)."""
     now = datetime.now(timezone.utc)
     thread_id = await db.repos.seeding.create_thread(
-        SeedingThread(chat_channel_id=1900000001, personas={"Аня": "+79000000001"})
+        SeedingThread(
+            chat_channel_id=1900000001,
+            personas={"Аня": "+79000000001"},
+            status=SeedingThreadStatus.SCHEDULED,
+        )
     )
     await db.repos.seeding.create_messages(
         thread_id,
@@ -161,6 +166,29 @@ async def test_task_cancel_keeps_the_schedule_while_another_seed_due_is_active(
 
     assert f"Task {task_id} cancelled" in out
     assert "seeding replicas" not in out
+    rows = await db.repos.seeding.list_messages_for_thread(thread_id)
+    assert [r.status for r in rows] == [SeedingMessageStatus.SCHEDULED] * 2
+
+
+async def test_task_cancel_leaves_an_active_threads_rest_scheduled(patch_init_db, capsys):
+    """A thread that already sent cannot be scheduled again (the rails want it `scheduled`): what it
+    still has `scheduled` stays so, and the command says the next worker start re-arms it (#2357)."""
+    db = patch_init_db
+    thread_id = await _scheduled_thread(db)
+    await db.repos.seeding.set_thread_status(thread_id, SeedingThreadStatus.ACTIVE)
+    now = datetime.now(timezone.utc)
+    task_id = await db.repos.tasks.create_generic_task(
+        CollectionTaskType.SEED_DUE, run_after=now + timedelta(minutes=30)
+    )
+
+    await scheduler_cmd.task_cancel_impl("config.yaml", task_id=task_id)
+    out = capsys.readouterr().out
+
+    assert "seeding replicas returned" not in out
+    assert (
+        "2 scheduled replica(s) of active threads stay — the next worker start re-arms them "
+        "(seeding cancel <thread> stops a thread)."
+    ) in out
     rows = await db.repos.seeding.list_messages_for_thread(thread_id)
     assert [r.status for r in rows] == [SeedingMessageStatus.SCHEDULED] * 2
 

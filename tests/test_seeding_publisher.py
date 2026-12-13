@@ -348,7 +348,8 @@ async def test_chain_enqueues_next_seed_due_on_remaining_planned_at(db):
 
 async def _list_seed_due_tasks(db) -> list[dict]:
     cur = await db.db.execute(
-        "SELECT id, task_type, run_after, status FROM collection_tasks WHERE task_type = 'seed_due'"
+        "SELECT id, task_type, run_after, status FROM collection_tasks "
+        "WHERE task_type = 'seed_due' ORDER BY id"
     )
     return [dict(row) for row in await cur.fetchall()]
 
@@ -524,6 +525,34 @@ async def test_cancelling_the_last_seed_due_returns_scheduled_replicas_to_approv
         SeedingMessageStatus.APPROVED,
     ]
     assert await db.repos.seeding.schedule_thread_messages(thread_id) == 2  # schedule принимает снова
+
+
+@pytest.mark.anyio
+async def test_cancelling_the_last_seed_due_leaves_an_active_threads_rest_scheduled(db):
+    """Тред, который уже отправлял (active), ``seeding schedule`` не примет: его остаток остаётся
+    scheduled — перевзведёт его reconcile старта воркера (#2357)."""
+    now = datetime.now(timezone.utc)
+    thread_id = await _armed_thread(
+        db,
+        [_row(1, planned_at=now - timedelta(minutes=10)), _row(2, planned_at=now + timedelta(hours=1))],
+    )
+    await SeedingPublisherService(db, FakeActions()).run_due(now=now)  # the first replica is out
+    assert (await db.repos.seeding.get_thread(thread_id)).status is SeedingThreadStatus.ACTIVE
+    (task,) = await _list_seed_due_tasks(db)
+
+    async with db.transaction() as conn:
+        assert await db.repos.tasks.cancel_collection_task(task["id"], conn=conn)
+        assert await db.repos.seeding.release_scheduled_without_task(conn=conn) == 0
+        assert await db.repos.seeding.count_scheduled(conn=conn) == 1
+
+    assert [m.status for m in await db.repos.seeding.list_messages_for_thread(thread_id)] == [
+        SeedingMessageStatus.SENT,
+        SeedingMessageStatus.SCHEDULED,
+    ]
+    # The next worker start re-arms what is left of the dialogue.
+    await SeedingPublisherService(db, FakeActions()).reconcile_on_startup()
+
+    assert [t["status"] for t in await _list_seed_due_tasks(db)] == ["cancelled", "pending"]
 
 
 @pytest.mark.anyio
