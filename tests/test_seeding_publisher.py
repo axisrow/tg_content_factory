@@ -316,15 +316,50 @@ async def test_thread_transitions_active_then_done(db):
 
 
 @pytest.mark.anyio
-async def test_thread_stays_scheduled_when_everything_failed(db):
+async def test_thread_ends_failed_when_every_replica_failed(db):
+    """Ни одна реплика не ушла (#2356): тред закрывается в ``failed``. С нулём отправленных в
+    ``done`` ему было не перейти (легальный источник ``done`` — только ``active``), и он
+    оставался ``scheduled`` навсегда: все реплики терминальны, задачи нет, ничего уже не придёт."""
     now = datetime.now(timezone.utc)
     past = now - timedelta(minutes=5)
-    thread_id = await _armed_thread(db, [_row(1, planned_at=past, phone=PHONE_B)])
-    actions = FakeActions(fail_phones=frozenset({PHONE_B}))
-    await SeedingPublisherService(db, actions).run_due(now=now)
+    thread_id = await _armed_thread(
+        db, [_row(position, planned_at=past, phone=PHONE_B) for position in (1, 2, 3)]
+    )
+    publisher = SeedingPublisherService(db, FakeActions(fail_phones=frozenset({PHONE_B})))
+
+    clock = now
+    for _ in range(2):  # one replica per run (#2357)
+        assert await publisher.run_due(now=clock) == 0
+        clock += timedelta(seconds=CROSS_PERSONA_MIN_GAP_SECONDS)
+    # One replica is still waiting: the thread is not settled yet.
+    assert (await db.repos.seeding.get_thread(thread_id)).status is SeedingThreadStatus.SCHEDULED
+
+    assert await publisher.run_due(now=clock) == 0
 
     thread = await db.repos.seeding.get_thread(thread_id)
-    assert thread.status is SeedingThreadStatus.SCHEDULED
+    assert thread.status.value == "failed"
+    assert [m.status for m in await db.repos.seeding.list_messages_for_thread(thread_id)] == (
+        [SeedingMessageStatus.FAILED] * 3
+    )
+    assert await db.repos.seeding.earliest_scheduled_planned_at() is None
+
+
+@pytest.mark.anyio
+async def test_thread_with_a_sent_and_a_failed_replica_ends_done(db):
+    """Контраст комментария (#2356): отправленная реплика переводит тред в ``active``, и
+    упавшая последняя закрывает его в ``done`` — отправленное не выдаётся за провал."""
+    now = datetime.now(timezone.utc)
+    past = now - timedelta(minutes=5)
+    thread_id = await _armed_thread(
+        db, [_row(1, planned_at=past), _row(2, planned_at=past, phone=PHONE_B)]
+    )
+    publisher = SeedingPublisherService(db, FakeActions(fail_phones=frozenset({PHONE_B})))
+
+    assert await publisher.run_due(now=now) == 1
+    assert (await db.repos.seeding.get_thread(thread_id)).status is SeedingThreadStatus.ACTIVE
+    assert await publisher.run_due(now=now + timedelta(seconds=CROSS_PERSONA_MIN_GAP_SECONDS)) == 0
+
+    assert (await db.repos.seeding.get_thread(thread_id)).status is SeedingThreadStatus.DONE
 
 
 @pytest.mark.anyio
@@ -390,6 +425,31 @@ async def test_reconcile_fails_stuck_sending_without_resend(db):
     msg = await db.repos.seeding.get_message(msg_id)
     assert msg.status is SeedingMessageStatus.FAILED
     assert "перезапущен" in msg.error_text
+
+
+@pytest.mark.anyio
+async def test_reconcile_settles_the_threads_of_the_replicas_it_fails(db):
+    """Старт воркера (#2356): зависшая ``sending`` — та же последняя живая реплика треда, что и
+    реплика упавшего прогона. Провалив её, старт закрывает тред тем же правилом: ``done``, если
+    что-то уже ушло, ``failed`` — если нет; иначе он оставался active/scheduled с терминальными
+    репликами навсегда — ни один прогон его больше не тронет."""
+    now = datetime.now(timezone.utc)
+    past = now - timedelta(minutes=5)
+    sent_one = await _armed_thread(db, [_row(1, planned_at=past), _row(2, planned_at=past)])
+    assert await SeedingPublisherService(db, FakeActions()).run_due(now=now) == 1
+    nothing_sent = await _armed_thread(db, [_row(1, planned_at=past)])
+    for thread_id in (sent_one, nothing_sent):
+        rows = await db.repos.seeding.list_messages_for_thread(thread_id)
+        # The dead worker's claim: the replica it never wrote an outcome for.
+        assert await db.repos.seeding.set_message_status(rows[-1].id, SeedingMessageStatus.SENDING)
+
+    stuck = await SeedingPublisherService(db, FakeActions()).reconcile_on_startup()
+
+    assert stuck == 2
+    assert (await db.repos.seeding.get_thread(sent_one)).status.value == "done"
+    assert (await db.repos.seeding.get_thread(nothing_sent)).status.value == "failed"
+    messages = await db.repos.seeding.list_messages_for_thread(sent_one)
+    assert [m.status for m in messages] == [SeedingMessageStatus.SENT, SeedingMessageStatus.FAILED]
 
 
 @pytest.mark.anyio
