@@ -12,6 +12,8 @@ python -m tg_agent.main dialogs refresh --phone +79001234567
 python -m tg_agent.main dialogs leave 123456 789012 --phone +79001234567 --yes
 ```
 
+`dialogs leave` не выходит из канала или супергруппы, которые создал этот аккаунт (#2341): запрос отклоняется целиком до подтверждения и до любого обращения к Telegram (exit 1, причина на stderr). Передайте права владельца или удалите канал командой `dialogs delete`.
+
 ## Сообщения
 
 ```bash

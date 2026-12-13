@@ -110,7 +110,10 @@ Sending a wrong message or kicking a wrong member is not reversible by you.
   `create-channel`, `create-group`, `channel delete`, `filter purge*`/`hard-delete`): always ask
   an explicit yes/no confirmation naming the exact target before running, even if the user
   described the intent. `dialogs delete` is permanent (DeleteChannel/DeleteChat): on an owned
-  channel it deletes the channel itself for all members, not just a local entry.
+  channel it deletes the channel itself for all members, not just a local entry. `dialogs leave`
+  never leaves a channel/supergroup this account created (#2341): refused whole before the prompt
+  when the dialog cache knows it (exit 1, nothing sent), otherwise that channel is `failed` with
+  no leave request — transfer ownership first, or `dialogs delete` when the channel should go.
   `dialogs edit-admin` without `--rights` grants **all** admin rights; for a grant that is
   less than that — a bot that should only publish in a channel — pass the rights:
   `dialogs edit-admin CHAT @bot --rights post_messages --yes` switches every other right off
