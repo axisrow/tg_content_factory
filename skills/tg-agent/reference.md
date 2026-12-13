@@ -858,7 +858,9 @@ nothing on stdout, nothing sent. Where the cache does not know the channel (a
 stale cache, an id in another form) the pool reads `creator` off the live
 entity: the channel is `failed` in the table and no leave request is sent.
 Transfer ownership first, or `dialogs delete` when the channel should go; DMs,
-bots and groups the account merely joined are left.
+bots and groups the account merely joined are left. Both `dialogs leave` and
+`dialogs delete` accept either a bare positive id or Telegram's marked `-100…`
+channel/supergroup form (as `dialogs join-status` prints) (#2336).
 `dialogs topics --channel-id <id>` reads forum topics live; rows served from
 the local store (live read empty or failed) are labeled `(stored)` in the
 output header, and a failed live read exits 1 with the reason on stderr even

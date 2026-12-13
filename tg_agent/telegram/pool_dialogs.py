@@ -2067,6 +2067,10 @@ class DialogsMixin:
         outcome is ``False`` and no leave request is sent. DMs, bots, Saved
         Messages and legacy groups keep the cached InputPeer of #1842, which
         costs no request (a user has no ``creator``).
+
+        Marked ``-100<bare>`` channel/supergroup ids are normalised with
+        ``bare_channel_id`` when building peers, while ``outcomes`` stays keyed
+        by the id as passed (#2336).
         """
         result = await self.get_client_by_phone(phone)
         if not result:
@@ -2082,10 +2086,12 @@ class DialogsMixin:
                         full_entity = False
                     elif ctype == "group":
                         # Legacy small groups are PeerChat, not PeerChannel.
-                        peer = PeerChat(abs(cid))
+                        peer = PeerChat(bare_channel_id(cid))
                         full_entity = False
                     else:
-                        peer = PeerChannel(abs(cid))
+                        # Marked ``-100<bare>`` channel/supergroup ids must build
+                        # ``PeerChannel(bare)``, not ``PeerChannel(100<bare>)`` (#2336).
+                        peer = PeerChannel(bare_channel_id(cid))
                         full_entity = True
 
                     async def _remove_dialog(
@@ -2150,7 +2156,9 @@ class DialogsMixin:
         * dm/bot/saved → ``delete_dialog`` (clears the conversation history)
 
         dialogs: list of (channel_id, channel_type) as produced by
-        ``get_dialogs_for_phone``.
+        ``get_dialogs_for_phone``. Marked ``-100<bare>`` channel/supergroup ids
+        are normalised with ``bare_channel_id`` when building peers, while
+        ``outcomes`` stays keyed by the id as passed (#2336).
         """
         result = await self.get_client_by_phone(phone)
         if not result:
@@ -2165,9 +2173,11 @@ class DialogsMixin:
                         peer: object = PeerUser(cid)
                     elif ctype == "group":
                         # Legacy small groups are PeerChat, not PeerChannel.
-                        peer = PeerChat(abs(cid))
+                        peer = PeerChat(bare_channel_id(cid))
                     else:
-                        peer = PeerChannel(abs(cid))
+                        # Marked ``-100<bare>`` channel/supergroup ids must build
+                        # ``PeerChannel(bare)``, not ``PeerChannel(100<bare>)`` (#2336).
+                        peer = PeerChannel(bare_channel_id(cid))
 
                     async def _delete(peer: object = peer, ctype: str = ctype, cid: int = cid) -> None:
                         # Resolve the entity only where it is actually needed. A legacy
@@ -2176,7 +2186,7 @@ class DialogsMixin:
                         # whose entity can't be resolved (migrated to supergroup, stale
                         # entity cache).
                         if ctype == "group":
-                            await session.delete_chat(abs(cid))
+                            await session.delete_chat(bare_channel_id(cid))
                             return
                         entity = await self.resolve_entity_with_warm(
                             session,
