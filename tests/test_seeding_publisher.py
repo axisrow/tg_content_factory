@@ -8,6 +8,7 @@ guarded-исход: повторный due-прогон не может отпр
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -552,6 +553,67 @@ async def test_cancelling_the_last_seed_due_leaves_an_active_threads_rest_schedu
     # The next worker start re-arms what is left of the dialogue.
     await SeedingPublisherService(db, FakeActions()).reconcile_on_startup()
 
+    assert [t["status"] for t in await _list_seed_due_tasks(db)] == ["cancelled", "pending"]
+
+
+@pytest.mark.anyio
+async def test_cancelling_the_last_seed_due_mid_send_leaves_the_rest_scheduled(db):
+    """Отмена RUNNING-задачи, пока её RPC в полёте (находка ревью #2357): реплика ``sending`` —
+    возврат в approved запрещён. Иначе отправка приземляется, тред становится active поверх
+    approved-остатка, и хвост рана не находит ничего — остаток не поднялся бы ничем."""
+
+    class _HeldTransport(FakeActions):
+        """Держит RPC в полёте, пока тест не отпустит."""
+
+        def __init__(self):
+            super().__init__()
+            self.entered = asyncio.Event()
+            self.gate = asyncio.Event()
+
+        async def send_message(self, **kwargs):
+            self.entered.set()
+            await self.gate.wait()
+            return await super().send_message(**kwargs)
+
+    now = datetime.now(timezone.utc)
+    thread_id = await _armed_thread(
+        db,
+        [
+            _row(1, planned_at=now - timedelta(minutes=1)),
+            _row(2, planned_at=now + timedelta(hours=1)),
+            _row(3, planned_at=now + timedelta(hours=2)),
+        ],
+    )
+    task_id = await db.repos.tasks.create_generic_task(CollectionTaskType.SEED_DUE, run_after=now)
+    claimed = await db.repos.tasks.claim_next_due_generic_task(now, ["seed_due"])
+    assert claimed is not None and claimed.id == task_id  # the live worker's claim
+    transport = _HeldTransport()
+    run = asyncio.create_task(SeedingPublisherService(db, transport).run_due(now=now))
+    await transport.entered.wait()  # the first replica is `sending`, its RPC in flight
+    assert [m.status for m in await db.repos.seeding.list_messages_for_thread(thread_id)] == [
+        SeedingMessageStatus.SENDING,
+        SeedingMessageStatus.SCHEDULED,
+        SeedingMessageStatus.SCHEDULED,
+    ]
+
+    async with db.transaction() as conn:
+        assert await db.repos.tasks.cancel_collection_task(task_id, conn=conn)
+        assert await db.repos.seeding.release_scheduled_without_task(conn=conn) == 0
+    assert [m.status for m in await db.repos.seeding.list_messages_for_thread(thread_id)] == [
+        SeedingMessageStatus.SENDING,
+        SeedingMessageStatus.SCHEDULED,
+        SeedingMessageStatus.SCHEDULED,
+    ]
+
+    transport.gate.set()
+    assert await run == 1  # the send lands: the thread goes active, the run's tail re-arms the rest
+
+    assert (await db.repos.seeding.get_thread(thread_id)).status is SeedingThreadStatus.ACTIVE
+    assert [m.status for m in await db.repos.seeding.list_messages_for_thread(thread_id)] == [
+        SeedingMessageStatus.SENT,
+        SeedingMessageStatus.SCHEDULED,
+        SeedingMessageStatus.SCHEDULED,
+    ]
     assert [t["status"] for t in await _list_seed_due_tasks(db)] == ["cancelled", "pending"]
 
 

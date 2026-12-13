@@ -14,6 +14,7 @@ import typer
 
 from tg_agent.cli.commands import scheduler as scheduler_cmd
 from tg_agent.models import (
+    CollectionTaskStatus,
     CollectionTaskType,
     SeedingMessage,
     SeedingMessageStatus,
@@ -207,3 +208,31 @@ async def test_clear_pending_deletes_rows_and_enqueues_drain(patch_init_db, caps
     )
     assert len(commands) == 1
     assert f"#{commands[0].id}" in out
+
+
+async def test_task_cancel_mid_send_says_the_rest_stays_scheduled(patch_init_db, capsys):
+    """A send is in flight (the live worker's run holds a `sending` replica): the cancel of its
+    RUNNING task releases nothing and says so (#2357) — the remaining replicas stay scheduled for
+    the run's tail or the next worker start instead of turning `approved` under an active thread."""
+    db = patch_init_db
+    thread_id = await _scheduled_thread(db)
+    first = (await db.repos.seeding.list_messages_for_thread(thread_id))[0]
+    assert await db.repos.seeding.set_message_status(first.id, SeedingMessageStatus.SENDING)
+    now = datetime.now(timezone.utc)
+    task_id = await db.repos.tasks.create_generic_task(
+        CollectionTaskType.SEED_DUE, run_after=now
+    )
+    claimed = await db.repos.tasks.claim_next_due_generic_task(now, ["seed_due"])  # the worker's claim
+    assert claimed is not None and claimed.status is CollectionTaskStatus.RUNNING
+
+    await scheduler_cmd.task_cancel_impl("config.yaml", task_id=task_id)
+    out = capsys.readouterr().out
+
+    assert f"Task {task_id} cancelled" in out
+    assert "seeding replicas returned" not in out
+    assert (
+        "a seeding send is in flight: 1 scheduled replica(s) stay scheduled — the chain re-arms "
+        "them (the next run, or the next worker start); seeding cancel <thread> stops a thread."
+    ) in out
+    rows = await db.repos.seeding.list_messages_for_thread(thread_id)
+    assert [r.status for r in rows] == [SeedingMessageStatus.SENDING, SeedingMessageStatus.SCHEDULED]
