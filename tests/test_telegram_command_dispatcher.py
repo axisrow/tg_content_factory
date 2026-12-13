@@ -672,6 +672,57 @@ async def test_dialogs_delete():
     )
 
 
+async def test_dialogs_leave_and_delete_marked_channel_id():
+    """#2336: queued ``dialogs.leave`` and ``dialogs.delete`` carrying a marked
+    ``-100<bare>`` channel id resolve ``PeerChannel(bare)`` in the pool."""
+    from telethon.tl.functions.channels import DeleteChannelRequest
+    from telethon.tl.types import PeerChannel
+
+    from tg_agent.telegram.client_pool import ClientPool
+
+    bare_id, marked_id = 1900182000, -1001900182000
+    entity = SimpleNamespace(id=bare_id, creator=False)
+    resolved_peers: list[object] = []
+    invoked: list[object] = []
+
+    async def _invoke(request):
+        invoked.append(request)
+
+    async def _resolve(session, phone, peer, *, operation, use_input_entity):
+        resolved_peers.append(peer)
+        if peer != PeerChannel(bare_id):
+            raise ValueError(f"Could not find the input entity for {peer!r}")
+        return entity
+
+    pool = _mock_pool()
+    client = MagicMock(side_effect=_invoke)
+    client.delete_dialog = AsyncMock()
+    pool.get_client_by_phone = AsyncMock(return_value=(client, "+79000000001"))
+    pool.release_client = AsyncMock()
+    pool._db = MagicMock()
+    pool._db.repos.dialog_cache.clear_dialogs = AsyncMock()
+    pool.resolve_entity_with_warm = _resolve
+    pool.leave_channels = MethodType(ClientPool.leave_channels, pool)
+    pool.delete_dialogs = MethodType(ClientPool.delete_dialogs, pool)
+    d = _dispatcher(pool=pool)
+
+    with patch("tg_agent.telegram.pool_dialogs.asyncio.sleep", AsyncMock()):
+        left = await d._handle_dialogs_leave({
+            "phone": "+79000000001",
+            "dialogs": [{"dialog_id": marked_id, "title": "Marked Channel"}],
+        })
+        deleted = await d._handle_dialogs_delete({
+            "phone": "+79000000001",
+            "dialogs": [{"dialog_id": marked_id, "channel_type": "supergroup"}],
+        })
+
+    assert left == {"left": 1, "failed": 0}
+    assert deleted == {"deleted": 1, "failed": 0}
+    assert resolved_peers == [PeerChannel(bare_id), PeerChannel(bare_id)]
+    client.delete_dialog.assert_awaited_once_with(entity)
+    assert len([r for r in invoked if isinstance(r, DeleteChannelRequest)]) == 1
+
+
 async def test_dialogs_send():
     pool = _mock_pool()
     c = _client_mock()

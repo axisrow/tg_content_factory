@@ -418,6 +418,122 @@ async def test_leave_channels_creator_is_not_left(ctype, megagroup, caplog):
 
 
 @pytest.mark.anyio
+async def test_leave_channels_marked_channel_id_resolves_bare_peer(caplog):
+    """#2336: a Telegram-marked ``-100<bare>`` channel/supergroup id builds
+    ``PeerChannel(bare)``, not ``PeerChannel(100<bare>)`` — including a bare id
+    that starts with ``100`` — leaves with one remove_dialog, and keeps outcomes
+    keyed by the id as passed."""
+    from telethon.tl.types import PeerChannel
+
+    from tg_agent.telegram.client_pool import ClientPool
+
+    bare_a, marked_a = 1900182000, -1001900182000
+    bare_b, marked_b = 1001900182, -1001001900182
+    ch_a = _channel_entity(bare_a, title="Public Channel", creator=False, megagroup=False)
+    ch_b = _channel_entity(bare_b, title="Public Supergroup", creator=False, megagroup=True)
+    pool, mock_client, resolved = _creator_guard_pool({bare_a: ch_a, bare_b: ch_b})
+
+    with (
+        patch("tg_agent.telegram.pool_dialogs.asyncio.sleep", AsyncMock()),
+        caplog.at_level("WARNING", logger="tg_agent.telegram.pool_dialogs"),
+    ):
+        result = await ClientPool.leave_channels(
+            pool, _GUARD_PHONE, [(marked_a, "channel"), (marked_b, "supergroup")]
+        )
+
+    assert result == {marked_a: True, marked_b: True}
+    assert resolved == [(PeerChannel(bare_a), False), (PeerChannel(bare_b), False)]
+    assert mock_client.delete_dialog.await_args_list == [((ch_a,), {}), ((ch_b,), {})]
+    assert not caplog.records
+
+
+@pytest.mark.anyio
+async def test_leave_channels_marked_own_channel_still_refused_by_creator_guard(caplog):
+    """#2336 + #2341: normalising a marked ``-100<bare>`` id keeps the creator guard
+    working — an own channel given in marked form resolves its bare PeerChannel,
+    reads ``creator=True`` and is not left, while a joined supergroup is left."""
+    from telethon.tl.types import PeerChannel
+
+    from tg_agent.telegram.client_pool import ClientPool
+
+    own_marked = -(1_000_000_000_000 + _OWN_BARE)
+    member_marked = -(1_000_000_000_000 + _MEMBER_BARE)
+    own = _channel_entity(_OWN_BARE, title="Own Channel", creator=True, megagroup=False)
+    member = _channel_entity(_MEMBER_BARE, title="Member Supergroup", creator=False, megagroup=True)
+    pool, mock_client, resolved = _creator_guard_pool({_OWN_BARE: own, _MEMBER_BARE: member})
+
+    with (
+        patch("tg_agent.telegram.pool_dialogs.asyncio.sleep", AsyncMock()),
+        caplog.at_level("WARNING", logger="tg_agent.telegram.pool_dialogs"),
+    ):
+        result = await ClientPool.leave_channels(
+            pool, _GUARD_PHONE, [(own_marked, "channel"), (member_marked, "supergroup")]
+        )
+
+    assert result == {own_marked: False, member_marked: True}
+    assert resolved == [(PeerChannel(_OWN_BARE), False), (PeerChannel(_MEMBER_BARE), False)]
+    mock_client.delete_dialog.assert_awaited_once_with(member)
+    assert [record.getMessage() for record in caplog.records if "this account created" in record.getMessage()] == [
+        f"leave_channels: {own_marked} is a channel this account created — not left; "
+        "transfer ownership or delete it"
+    ]
+    assert not [record.getMessage() for record in caplog.records if "failed for" in record.getMessage()]
+
+
+@pytest.mark.anyio
+async def test_delete_dialogs_marked_channel_id_resolves_bare_peer(caplog):
+    """#2336: ``delete_dialogs`` builds ``PeerChannel(bare)`` for a marked
+    ``-100<bare>`` id, invokes DeleteChannelRequest, and keys outcomes by the id
+    as passed."""
+    from telethon.tl.functions.channels import DeleteChannelRequest
+    from telethon.tl.types import PeerChannel
+
+    from tg_agent.telegram.client_pool import ClientPool
+
+    bare_a, marked_a = 1900182000, -1001900182000
+    bare_b, marked_b = 1001900182, -1001001900182
+    entities = {
+        bare_a: _channel_entity(bare_a, title="Owned Channel", creator=True),
+        bare_b: _channel_entity(bare_b, title="Owned Supergroup", creator=True, megagroup=True),
+    }
+
+    pool = MagicMock(spec=ClientPool)
+    invoked_requests = []
+    resolved_peers = []
+
+    async def _invoke(request):
+        invoked_requests.append(request)
+
+    async def _resolve(session, phone, peer, *, operation, use_input_entity):
+        resolved_peers.append(peer)
+        if not isinstance(peer, PeerChannel) or peer.channel_id not in entities:
+            raise ValueError(f"Could not find the input entity for {peer!r}")
+        return entities[peer.channel_id]
+
+    mock_client = MagicMock(side_effect=_invoke)
+    mock_client.delete_dialog = AsyncMock()
+    pool.resolve_entity_with_warm = _resolve
+    pool.get_client_by_phone = AsyncMock(return_value=(mock_client, _GUARD_PHONE))
+    pool.release_client = AsyncMock()
+    pool._db = MagicMock()
+    pool._db.repos.dialog_cache.clear_dialogs = AsyncMock()
+    pool.invalidate_dialogs_cache = MagicMock()
+
+    with (
+        patch("tg_agent.telegram.pool_dialogs.asyncio.sleep", AsyncMock()),
+        caplog.at_level("WARNING", logger="tg_agent.telegram.pool_dialogs"),
+    ):
+        result = await ClientPool.delete_dialogs(
+            pool, _GUARD_PHONE, [(marked_a, "channel"), (marked_b, "supergroup")]
+        )
+
+    assert result == {marked_a: True, marked_b: True}
+    assert resolved_peers == [PeerChannel(bare_a), PeerChannel(bare_b)]
+    assert len([r for r in invoked_requests if isinstance(r, DeleteChannelRequest)]) == 2
+    assert not caplog.records
+
+
+@pytest.mark.anyio
 async def test_delete_dialogs_dispatches_request_per_type():
     """delete_dialogs picks the right TL request per dialog type:
     channel/supergroup → DeleteChannelRequest, legacy group → DeleteChatRequest,
