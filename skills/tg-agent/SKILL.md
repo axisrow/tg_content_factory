@@ -49,9 +49,11 @@ tg-agent --version
 - `config.yaml` is read from the same root. A key or section nothing reads is ignored with one
   WARNING on stderr naming the key and the file — the value you meant is not applied (a typo
   such as `colect_interval_minutes`). A value the configuration refuses —
-  `scheduler.collect_interval_minutes` below 1 — exits 1 from every command, the worker and
-  `serve` included: `Error: <file>: invalid configuration — scheduler.collect_interval_minutes
-  = -5: …` (#2353). Boolean switches set with `settings set` (`auto_delete_filtered`,
+  `scheduler.collect_interval_minutes` below 1 — exits 1 from every command that loads it, the
+  worker and `serve` included: `Error: <file>: invalid configuration —
+  scheduler.collect_interval_minutes = -5: …` (#2353). `stop`, `restart` (its stop half) and
+  `daemon status` keep working on such a file: the refusal is logged as a warning and the
+  daemon is looked up beside the `database.path` the file still names. Boolean switches set with `settings set` (`auto_delete_filtered`,
   `auto_delete_on_collect`, `translation_auto_on_collect`, `agent_dev_mode_enabled`, beside
   the pause gate and the scheduler keys) take true/false, yes/no, 1/0, on/off and are stored
   as `1`/`0`; any other spelling exits 1.

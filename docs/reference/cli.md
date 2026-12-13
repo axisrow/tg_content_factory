@@ -362,8 +362,11 @@ number of minutes within 1–1440 the same way (#2051).
 
 A key or section of `config.yaml` that nothing reads is ignored with one WARNING on stderr
 naming the key and the file; a value the configuration refuses —
-`scheduler.collect_interval_minutes` below 1 — exits 1 from every command, `worker` and
-`serve` included, with `Error: <file>: invalid configuration — <key> = <value>: …` (#2353).
+`scheduler.collect_interval_minutes` below 1 — exits 1 from every command that loads it,
+`worker` and `serve` included, with `Error: <file>: invalid configuration — <key> = <value>: …`
+(#2353). `stop`, `restart` (its stop half) and `daemon status` need the root's paths alone:
+on such a file they log the refusal as a warning and keep working, looking the daemon up beside
+the `database.path` the file still names.
 
 ## debug
 

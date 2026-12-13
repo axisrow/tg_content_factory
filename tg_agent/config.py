@@ -28,6 +28,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from tg_agent.security.masking import CREDENTIALS_MASK
 from tg_agent.security.secret_store import backend_name, read_stored_key
+from tg_agent.utils.errors import error_text
 
 logger = logging.getLogger(__name__)
 
@@ -37,7 +38,8 @@ class ConfigError(click.ClickException):
 
     `ClickException`: каждая точка входа, читающая конфиг — команда, `worker`,
     `serve`, — уходит через `main()` одной строкой `Error: …` на stderr с exit 1,
-    а не traceback.
+    а не traceback. Не читают его так только `stop`, `restart` и
+    `daemon status` — им нужны пути проекта, см. `load_control_config`.
     """
 
 
@@ -619,6 +621,46 @@ def load_config(path: str | Path = "config.yaml", *, apply_marker: bool = True) 
             "will stay disabled until it is corrected.",
             config.agent.fallback_model,
         )
+    if apply_marker:
+        apply_global_store(config)
+    return config
+
+
+def load_control_config(
+    path: str | Path = "config.yaml", *, apply_marker: bool = True
+) -> AppConfig:
+    """Конфиг, по которому `stop`, `restart` и `daemon status` находят демона (#2353).
+
+    Им нужны только пути проекта: PID-файл лежит рядом с `database.path`.
+    Файл, который `load_config` отвергает, не даёт воркеру на нём запуститься —
+    но не должен отбирать у оператора способ остановить или осмотреть демона,
+    уже работающего на прежнем файле: отказ произносится одним предупреждением,
+    а ответом служат дефолты с секцией `database` из файла — её путь остаётся
+    и тогда, когда секция целиком отвергнута, — и с маркером хранилища как
+    обычно.
+    """
+    path = Path(path)
+    try:
+        return load_config(path, apply_marker=apply_marker)
+    except ConfigError as exc:
+        logger.warning(
+            "%s Stop, restart and daemon status go on with the paths the file still names.",
+            error_text(exc),
+        )
+    config = AppConfig()
+    if path.exists():
+        with open(path) as f:
+            raw = yaml.safe_load(f) or {}
+        sections = _walk_and_substitute(raw)
+        database = sections.get("database") if isinstance(sections, dict) else None
+        if isinstance(database, dict):
+            try:
+                config.database = DatabaseConfig.model_validate(database)
+            except ValidationError:
+                # The section is refused as a whole; its path still says where
+                # the PID file sits.
+                if isinstance(database.get("path"), str) and database["path"]:
+                    config.database.path = database["path"]
     if apply_marker:
         apply_global_store(config)
     return config
