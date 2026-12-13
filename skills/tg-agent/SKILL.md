@@ -46,6 +46,15 @@ tg-agent --version
   never from the current directory (#1959): a deliberate `--config` makes its directory the
   root; otherwise `--root`/`TG_AGENT_ROOT` names it; otherwise `~/.tg-agent` when configured.
   Without a root the command fails with a one-line cause instead of inventing state.
+- `config.yaml` is read from the same root. A key or section nothing reads is ignored with one
+  WARNING on stderr naming the key and the file — the value you meant is not applied (a typo
+  such as `colect_interval_minutes`). A value the configuration refuses —
+  `scheduler.collect_interval_minutes` below 1 — exits 1 from every command, the worker and
+  `serve` included: `Error: <file>: invalid configuration — scheduler.collect_interval_minutes
+  = -5: …` (#2353). Boolean switches set with `settings set` (`auto_delete_filtered`,
+  `auto_delete_on_collect`, `translation_auto_on_collect`, `agent_dev_mode_enabled`, beside
+  the pause gate and the scheduler keys) take true/false, yes/no, 1/0, on/off and are stored
+  as `1`/`0`; any other spelling exits 1.
 - If Telegram connections time out (MTProto IPs blocked on this network), set
   `TG_PROXY=socks5://user:pass@host:port` (no-auth `socks5://host:port`, or
   `http://host:port`) in `.env`. Unset/empty = direct connection.
