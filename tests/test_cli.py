@@ -647,6 +647,26 @@ class TestCLIChannelRefusals:
         assert "Added: 0, Skipped: 0, Failed: 1" in captured.out
         assert "1 of 1 dialog id(s) are not in this account's dialogs." in captured.err
 
+    def test_add_bulk_takes_a_marked_channel_id(
+        self, cli_env, pool_with_client, capsys
+    ):
+        """#2336: a marked ``-100<bare>`` dialog id — the form `dialogs join-status`
+        prints — finds the bare-positive dialog cache row and is added."""
+        from tg_agent.cli.commands.channel import add_bulk_impl
+
+        pool_with_client.fetch_channel_meta = AsyncMock(return_value=None)
+        asyncio.run(
+            cli_env.repos.dialog_cache.replace_dialogs(
+                "+70001112233",
+                [{"channel_id": 1900182000, "title": "Marked", "username": None, "channel_type": "channel"}],
+            )
+        )
+        asyncio.run(add_bulk_impl("config.yaml", phone="+70001112233", dialog_ids="-1001900182000"))
+        captured = capsys.readouterr()
+        assert "OK: Marked (1900182000)" in captured.out
+        assert "Added: 1, Skipped: 0, Failed: 0" in captured.out
+        assert captured.err == ""
+
     @pytest.mark.parametrize(
         ("task", "fragment"),
         [

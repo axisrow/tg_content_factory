@@ -221,13 +221,13 @@ class TestDialogsToolLeaveDialogs:
         ch_svc = MagicMock()
         ch_svc.get_my_dialogs = AsyncMock(
             return_value=[
-                {"channel_id": 777, "channel_type": "bot", "title": "B"},
-                {"channel_id": -100123, "channel_type": "channel", "title": "C"},
+                {"channel_id": 900000001, "channel_type": "bot", "title": "B"},
+                {"channel_id": 1900182000, "channel_type": "supergroup", "title": "S"},
             ]
         )
         action = MagicMock()
         action.leave_dialogs = AsyncMock(
-            return_value=SimpleNamespace(success_count=2, results={777: True, -100123: True})
+            return_value=SimpleNamespace(success_count=2, results={900000001: True, -1001900182000: True})
         )
         with (
             patch("tg_agent.services.channel_service.ChannelService", return_value=ch_svc),
@@ -235,16 +235,16 @@ class TestDialogsToolLeaveDialogs:
         ):
             handlers = _get_tool_handlers(mock_db, client_pool=MagicMock())
             await handlers["leave_dialogs"](
-                {"phone": "+79001234567", "dialog_ids": "777,-100123,999", "confirm": True}
+                {"phone": "+79001234567", "dialog_ids": "900000001,-1001900182000,1900182999", "confirm": True}
             )
         passed = dict(action.leave_dialogs.await_args.kwargs["dialogs"])
-        assert passed[777] == "bot"
-        assert passed[-100123] == "channel"
+        assert passed[900000001] == "bot"
+        assert passed[-1001900182000] == "supergroup"
         # An id absent from the dialog listing (stale/empty cache, or a manually supplied id)
         # must fall back to "channel" -> PeerChannel, NOT a guessed "dm" -> PeerUser. Channel
         # ids here are bare-positive, so guessing "dm" for an unknown positive id would try to
         # remove the wrong peer (the same numeric id as a user). Regression for #842 review.
-        assert passed[999] == "channel"
+        assert passed[1900182999] == "channel"
 
 
 class TestDialogsToolDeleteDialogs:
@@ -278,12 +278,12 @@ class TestDialogsToolDeleteDialogs:
         ch_svc.get_my_dialogs = AsyncMock(
             return_value=[
                 {"channel_id": 777, "channel_type": "group", "title": "G"},
-                {"channel_id": -100123, "channel_type": "channel", "title": "C"},
+                {"channel_id": 1900182000, "channel_type": "supergroup", "title": "S"},
             ]
         )
         action = MagicMock()
         action.delete_dialogs = AsyncMock(
-            return_value=SimpleNamespace(success_count=2, results={777: True, -100123: True})
+            return_value=SimpleNamespace(success_count=2, results={777: True, -1001900182000: True})
         )
         with (
             patch("tg_agent.services.channel_service.ChannelService", return_value=ch_svc),
@@ -291,13 +291,13 @@ class TestDialogsToolDeleteDialogs:
         ):
             handlers = _get_tool_handlers(mock_db, client_pool=MagicMock())
             await handlers["delete_dialogs"](
-                {"phone": "+79001234567", "dialog_ids": "777,-100123,999", "confirm": True}
+                {"phone": "+79001234567", "dialog_ids": "777,-1001900182000,1900182999", "confirm": True}
             )
         passed = dict(action.delete_dialogs.await_args.kwargs["dialogs"])
         assert passed[777] == "group"
-        assert passed[-100123] == "channel"
+        assert passed[-1001900182000] == "supergroup"
         # Unknown id falls back to "channel" (parity with leave).
-        assert passed[999] == "channel"
+        assert passed[1900182999] == "channel"
 
 
 JOIN_TOOL_NAMES = ("join_channel", "join_chat", "subscribe_channel")
