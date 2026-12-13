@@ -21,6 +21,7 @@ tokens to the body is what is under test.
 from __future__ import annotations
 
 import os
+import re
 from unittest.mock import MagicMock, patch
 
 from typer.testing import CliRunner
@@ -28,6 +29,30 @@ from typer.testing import CliRunner
 from tg_agent.cli.typer_app import app
 
 runner = CliRunner()
+
+# A copy of ``tests.helpers.plain_terminal_text`` (PR #2387), which this branch's
+# base lacks: the one usage-error test of this module reads a Rich-rendered
+# refusal through it. Drop the copy once the helper is on main.
+#: The CSI escape sequences Rich draws with: every styled span opens and closes
+#: with one.
+_CSI_ESCAPES = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+#: Box drawing and block elements — the frame of a Rich panel (│ ─ ╭ ╰ and the like).
+_BOX_CHARACTERS = re.compile(r"[─-▟]")
+
+
+def plain_terminal_text(text: str) -> str:
+    """*text* as one line with its terminal rendering taken out (#2347).
+
+    Typer shows a usage error through Rich, and on CI the console is forced to
+    a terminal (``GITHUB_ACTIONS``, like ``FORCE_COLOR``): the flag is drawn
+    with every dash styled apart and the message is wrapped inside a box at
+    the console width, so no phrase of it is a substring of the raw output.
+    Escape sequences are dropped, the box characters removed and the whitespace
+    collapsed. The exit code stays the assertion that does not depend on the
+    rendering at all.
+    """
+    unframed = _BOX_CHARACTERS.sub("", _CSI_ESCAPES.sub("", text))
+    return " ".join(unframed.split())
 
 
 # --------------------------------------------------------------------------- #
@@ -475,6 +500,25 @@ def test_scheduler_queue_status_passes_format():
         result = runner.invoke(app, ["scheduler", "queue-status", "--format", "json"])
     assert result.exit_code == 0
     mock_impl.assert_called_once_with("config.yaml", output_format="json")
+
+
+def test_scheduler_queue_status_unknown_format_is_a_usage_error():
+    """#2348: ``--format`` holds — anything but text/json is a usage error (exit 2),
+    never the text report with exit 0 reading as the format that was asked for."""
+    for bad_format in ("csv", "yaml", "jso", "JSON"):
+        mock_impl = MagicMock()
+        with (
+            patch("tg_agent.cli.typer_commands.scheduler_cmd.queue_status_impl", mock_impl),
+            patch("tg_agent.cli.typer_commands.run_async"),
+        ):
+            result = runner.invoke(app, ["scheduler", "queue-status", "--format", bad_format])
+        assert result.exit_code == 2, bad_format
+        mock_impl.assert_not_called()
+        assert result.stdout == ""
+        # Rich draws the usage error — on CI with every dash of the flag styled apart
+        # and wrapped in a box: the refusal is read without the rendering (#2347).
+        shown = plain_terminal_text(result.output)
+        assert "--format" in shown and bad_format in shown
 
 
 def test_scheduler_no_arg_subcommands_delegate():
