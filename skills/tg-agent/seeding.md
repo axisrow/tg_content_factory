@@ -167,7 +167,9 @@ tg-agent seeding cancel <thread-id>
 ```
 
 - `approve` is the owner's YES: thread `draft→scheduled`, messages
-  `draft→approved` (atomic). It does NOT send anything.
+  `draft→approved` (atomic). It does NOT send anything. A thread with no
+  replicas is refused before any write and stays `draft` (exit 1, `Тред #<id>
+  без реплик — нечего утверждать`) — record the scenario first.
 - `schedule` runs the safety rails and puts the scenario on the schedule +
   enqueues a SEED_DUE worker task of its own (armed at the earliest `planned_at`
   across threads — a task already pending for a later time never stands in for
@@ -190,7 +192,12 @@ tg-agent seeding cancel <thread-id>
   its startup reconcile re-arms a schedule even when the dead worker's
   SEED_DUE row is still `running`. A worker restart mid-send fails the
   in-flight replica honestly (`sending→failed`, verify the chat manually)
-  instead of re-sending.
+  instead of re-sending. A thread with nothing left to send closes by itself
+  (#2356): `done` once every replica is terminal and at least one was sent,
+  `failed` when every replica ended without a send — after the run, or at
+  the worker start that fails the replicas a dead worker left `sending`.
+  Both are terminal: the thread leaves `seeding list --status scheduled`, and
+  `seeding cancel` no longer applies to it.
 - `scheduler task-cancel` on the last active SEED_DUE task returns the
   `scheduled` replicas of the threads that have not sent yet to `approved`
   and says so (`N seeding replicas returned to approved — seeding schedule
@@ -209,7 +216,9 @@ tg-agent seeding cancel <thread-id>
   перевзведёт цепочку` when only another thread's later task is active —
   run it instead of guessing.
 - Escalate `failed` replicas to the owner: check the chat, then decide —
-  cancel the thread or re-record. There is no CLI reschedule verb (yet).
+  cancel the thread or re-record. There is no CLI reschedule verb (yet). A
+  thread whose every replica ended without a send is already closed as
+  `failed` — re-record it in a fresh thread.
 
 Offline evidence of each gate in the chain, no Telegram: a worked synthetic
 example — an invented chat history, the personas file and a scenario for it
