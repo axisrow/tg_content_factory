@@ -912,6 +912,25 @@ async def test_a_post_the_answer_names_past_the_schedule_time_is_not_uncertain(
 
 
 @pytest.mark.anyio
+async def test_a_post_the_cancel_answer_names_is_in_the_registry(db, tmp_path, real_pool_harness_factory):
+    """#2330: the cancel found the post out (#2076). It is a delivered photo
+    like any other — ``messages sent`` lists it, under the item that sent it."""
+    answer = types.UpdateShort(update=_flush({501: 901}), date=_ANSWER_DATE)
+    service, _client, item_id = await _scheduled_photo(real_pool_harness_factory, db, tmp_path, answer=answer)
+
+    assert await service.cancel_item(item_id) is False
+
+    row, _batch = await _stored(db, item_id)
+    assert row.status is PhotoBatchStatus.COMPLETED
+    registry = await db.execute_fetchall(
+        "SELECT message_id, source, ref FROM sent_messages ORDER BY message_id"
+    )
+    assert [(entry["message_id"], entry["source"], entry["ref"]) for entry in registry] == [
+        (901, "photo_publish", f"photo_item:{item_id}")
+    ]
+
+
+@pytest.mark.anyio
 async def test_nothing_confirms_or_resends_an_item_left_uncertain(db, tmp_path, real_pool_harness_factory):
     """#2076: the row still reads ``scheduled``, so a caller runs the cancel
     again, and the time is past. The answer is the same, the due queue has

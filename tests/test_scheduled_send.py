@@ -6,22 +6,32 @@ answers with the update of a normal message
 handle of a scheduled item, and a time too close must not reach Telegram at
 all: the lead is checked before ``send_file`` and again where its request
 leaves, after the upload.
+
+Once Telegram publishes a schedule at its time, the item does not stay a
+schedule for ever (#2330): a due run reads the chat for the post and completes
+the item with the live ids.
 """
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+import logging
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from telethon import TelegramClient, types
+import typer
+from telethon import TelegramClient, errors, types
+from telethon.extensions import markdown
 from telethon.tl.functions.messages import SendMediaRequest, SendMultiMediaRequest
 
-from tests.helpers import FakeCliTelethonClient
+from tests.helpers import AsyncIterMessages, FakeCliTelethonClient
+from tg_agent.cli.commands import photo_loader
 from tg_agent.database.bundles import PhotoLoaderBundle
-from tg_agent.models import PhotoBatchStatus, PhotoSendMode
+from tg_agent.models import PhotoBatchItem, PhotoBatchStatus, PhotoSendMode
+from tg_agent.services import photo_task_service as service_mod
 from tg_agent.services.photo_publish_service import PhotoPublishService
 from tg_agent.services.photo_task_service import PhotoTarget, PhotoTaskService
 from tg_agent.telegram import backends
@@ -44,15 +54,58 @@ def _unix(value: Any) -> int:
     return int(value)
 
 
+def _photo(stamp: datetime) -> types.MessageMediaPhoto:
+    return types.MessageMediaPhoto(
+        photo=types.Photo(id=1, access_hash=1, file_reference=b"", date=stamp, sizes=[], dc_id=1)
+    )
+
+
+def _as_telegram_stores(caption: str) -> str:
+    """The caption as the sent message carries it: the client's default Markdown
+    takes its marks off (``cap **bold**`` is stored as ``cap bold``)."""
+    try:
+        return markdown.parse(caption)[0]
+    except ValueError:
+        return caption
+
+
+@dataclass
+class _Queued:
+    """What one request left on Telegram: when it is due, the text of each of
+    its messages and — for an album — the group they share."""
+
+    date: int
+    texts: list[str]
+    grouped_id: int | None = None
+
+
 class _Telegram:
     """What Telegram answers a schedule: a date less than ten seconds ahead is
     published at once, as a normal message; a later one is queued and answered
-    as ``updateNewScheduledMessage``."""
+    as ``updateNewScheduledMessage``.
+
+    A read of the chat (``iter_messages``) first lets every queued message whose
+    time the clock passed out, as a live post dated at its schedule time (#2330).
+    """
 
     def __init__(self, clock: dict, *, ahead: float = 0.0) -> None:
         self.clock = clock
         self.ahead = ahead  # how far the server clock runs ahead of the local one
         self.requests: list[Any] = []
+        #: What Telegram still holds scheduled, and what the chat holds, newest first.
+        self.scheduled: list[_Queued] = []
+        self.chat: list[types.Message] = []
+        #: The keyword arguments of every read of the chat.
+        self.reads: list[dict[str, Any]] = []
+        #: Set to keep a due post in the queue — a schedule Telegram has not published.
+        self.holds_back = False
+        #: How long a read of the chat takes on the local clock.
+        self.read_seconds = 0.0
+        #: How many reads of the chat meet a FloodWait before one is answered.
+        self.refused_reads = 0
+        self._live = 1000
+        self._groups = 0
+        self._scheduled_ids = 500
 
     # The double is the side effect of the fake's ``invoke``, which awaits it
     # no further: the answer is returned, not a coroutine.
@@ -61,8 +114,10 @@ class _Telegram:
         date = _unix(request.schedule_date)
         now = int(self.clock["now"] + self.ahead)
         queued = date >= now + 10
-        count = len(request.multi_media) if isinstance(request, SendMultiMediaRequest) else 1
-        base = 501 if queued else 901
+        album = isinstance(request, SendMultiMediaRequest)
+        count = len(request.multi_media) if album else 1
+        # Scheduled ids are never reused; a post published at once is live from here.
+        base = self._next_scheduled(count) if queued else 901
         stamp = datetime.fromtimestamp(date if queued else now, tz=timezone.utc)
         messages = [
             types.Message(id=base + offset, peer_id=_CHANNEL, message="", date=stamp) for offset in range(count)
@@ -72,7 +127,60 @@ class _Telegram:
             if queued
             else [types.UpdateNewChannelMessage(message=message, pts=1, pts_count=1) for message in messages]
         )
+        # Telethon's album: the caption reads on the first photo alone.
+        if album:
+            self._groups += 1
+        held = _Queued(
+            # A post Telegram publishes at once went out now, not at the time it asked for.
+            date=date if queued else now,
+            texts=(
+                [_as_telegram_stores(media.message) for media in request.multi_media]
+                if album
+                else [_as_telegram_stores(request.message)]
+            ),
+            grouped_id=self._groups if album else None,
+        )
+        if queued:
+            self.scheduled.append(held)
+        else:
+            self._release(held)
         return types.Updates(updates=updates, users=[], chats=[], date=None, seq=0)
+
+    def _next_scheduled(self, count: int) -> int:
+        """The first of ``count`` scheduled ids no request was answered with yet."""
+        base = self._scheduled_ids + 1
+        self._scheduled_ids += count
+        return base
+
+    def _release(self, held: _Queued) -> None:
+        """A post goes out: the chat holds it as a live message, dated at its schedule time."""
+        stamp = datetime.fromtimestamp(held.date, tz=timezone.utc)
+        for text in held.texts:
+            self._live += 1
+            self.chat.insert(
+                0,
+                types.Message(
+                    id=self._live, peer_id=_CHANNEL, message=text, date=stamp,
+                    media=_photo(stamp), out=True, grouped_id=held.grouped_id,
+                ),
+            )
+
+    def iter_messages(self, entity: Any, **kwargs: Any) -> AsyncIterMessages:
+        """The chat as a client reads it: the messages at or before ``offset_date``, newest first."""
+        self.reads.append(kwargs)
+        self.clock["now"] += self.read_seconds
+        if self.refused_reads:
+            self.refused_reads -= 1
+            raise errors.FloodWaitError(request=None, capture=67)
+        if not self.holds_back:
+            now = int(self.clock["now"] + self.ahead)
+            due = [held for held in self.scheduled if held.date <= now]
+            self.scheduled = [held for held in self.scheduled if held.date > now]
+            for held in due:
+                self._release(held)
+        until = kwargs.get("offset_date")
+        held_back = [message for message in self.chat if until is None or message.date < until]
+        return AsyncIterMessages(held_back[: kwargs.get("limit")])
 
 
 class _SchedulingClient(FakeCliTelethonClient):
@@ -92,15 +200,22 @@ class _SchedulingClient(FakeCliTelethonClient):
 
     async def send_file(self, entity: Any, files: Any, **kwargs: Any) -> Any:
         schedule = kwargs.get("schedule")
+        caption = kwargs.get("caption") or ""
         if isinstance(files, (list, tuple)):
-            # Telethon's album helper: every file uploaded, then one request
+            # Telethon's album helper: every file uploaded, then one request —
+            # the caption on the first photo of the album alone.
             for file in files:
                 await self._upload(file)
-            media = [types.InputSingleMedia(types.InputMediaEmpty(), message="") for _ in files]
+            media = [
+                types.InputSingleMedia(types.InputMediaEmpty(), message=caption if offset == 0 else "")
+                for offset in range(len(files))
+            ]
             request: Any = SendMultiMediaRequest(peer=_PEER, multi_media=media, schedule_date=schedule)
         else:
             await self._upload(files)
-            request = SendMediaRequest(peer=_PEER, media=types.InputMediaEmpty(), message="", schedule_date=schedule)
+            request = SendMediaRequest(
+                peer=_PEER, media=types.InputMediaEmpty(), message=caption, schedule_date=schedule
+            )
         messages = [SimpleNamespace(id=update.message.id) for update in (await self(request)).updates]
         # a single file answers with one message, an album with the list
         return messages if isinstance(files, (list, tuple)) else messages[0]
@@ -143,9 +258,16 @@ class _TelethonBase:
 
 @pytest.fixture
 def clock(monkeypatch) -> dict:
-    """A frozen local clock — the one the guard and the doubles read."""
+    """A frozen local clock — the one the guard, the doubles and the due run read."""
     state = {"now": 1_800_000_000.0}
     monkeypatch.setattr(backends, "_now", lambda: state["now"])
+
+    class _Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromtimestamp(state["now"], tz=tz or timezone.utc)
+
+    monkeypatch.setattr(service_mod, "datetime", _Clock)
     return state
 
 
@@ -263,6 +385,7 @@ async def _photo_service(harness_factory, db, telegram: _Telegram, *, upload_sec
             telegram,
             upload_seconds=upload_seconds,
             input_entity_resolver=lambda peer: _CHANNEL,
+            iter_messages_factory=telegram.iter_messages,
         ),
     )
     await harness.connect_account("+7000", session_string="s", is_primary=True)
@@ -270,19 +393,74 @@ async def _photo_service(harness_factory, db, telegram: _Telegram, *, upload_sec
     return PhotoTaskService(PhotoLoaderBundle.from_database(db), publish)
 
 
-async def _schedule(service: PhotoTaskService, clock: dict, files: list[str], seconds_ahead: float):
+async def _schedule(
+    service: PhotoTaskService,
+    clock: dict,
+    files: list[str],
+    seconds_ahead: float,
+    *,
+    mode: PhotoSendMode = PhotoSendMode.SEPARATE,
+    caption: str | None = None,
+):
     return await service.schedule_send(
         phone="+7000",
         target=PhotoTarget(dialog_id=-1001),
         file_paths=files,
-        mode=PhotoSendMode.SEPARATE,
+        mode=mode,
         schedule_at=_at(clock, seconds_ahead),
+        caption=caption,
     )
 
 
 async def _registry(db) -> list[int]:
     rows = await db.execute_fetchall("SELECT message_id FROM sent_messages ORDER BY message_id")
     return [row["message_id"] for row in rows]
+
+
+async def _registry_rows(db) -> list[tuple]:
+    """The sent-messages registry as ``(message_id, source, ref)`` rows."""
+    rows = await db.execute_fetchall("SELECT message_id, source, ref FROM sent_messages ORDER BY message_id")
+    return [(row["message_id"], row["source"], row["ref"]) for row in rows]
+
+
+def _images(tmp_path, count: int) -> list[str]:
+    paths = [tmp_path / f"{index}.jpg" for index in range(count)]
+    for path in paths:
+        path.write_bytes(b"x")
+    return [str(path) for path in paths]
+
+
+async def _stored(db, item_id: int):
+    """``(item, batch)`` as the store holds them now."""
+    row = await db.repos.photo_loader.get_item(item_id)
+    assert row is not None and row.batch_id is not None
+    return row, await db.repos.photo_loader.get_batch(row.batch_id)
+
+
+def _time_is_up(clock: dict, item: PhotoBatchItem, seconds: float = 30.0) -> None:
+    """Move the clock ``seconds`` past the item's schedule time."""
+    assert item.schedule_at is not None
+    clock["now"] = item.schedule_at.timestamp() + seconds
+
+
+class _NoJobs:
+    """The auto-upload service as ``run-due`` sees it with no job due."""
+
+    async def run_due(self, *args, **kwargs):
+        return [] if kwargs.get("dry_run") else 0
+
+
+async def _run_due_from_cli(tasks: PhotoTaskService, *, item_id: int | None = None, dry_run: bool = False) -> int:
+    """Exit code of the real ``photo-loader run-due`` body run over ``tasks``."""
+    async def _run(_config_path, body):
+        await body(SimpleNamespace(tasks=tasks, auto=_NoJobs()))
+
+    with patch.object(photo_loader, "_run_with_services", _run):
+        try:
+            await photo_loader.run_due_impl("config.yaml", item_id=item_id, dry_run=dry_run)
+        except typer.Exit as exc:
+            return exc.exit_code
+    return 0
 
 
 @pytest.mark.anyio
@@ -335,6 +513,13 @@ async def test_a_photo_with_room_stays_a_cancellable_schedule(db, tmp_path, cloc
     assert item.status is PhotoBatchStatus.SCHEDULED
     assert item.telegram_message_ids == [501]
     assert [_unix(request.schedule_date) for request in telegram.requests] == [_unix(_at(clock, 57))]
+    assert await _registry(db) == []
+    # Its time is still to come: a due run neither claims it (#2076) nor reads
+    # the chat for it (#2330) — the chat holds nothing of it yet.
+    assert await service.run_due() == 0
+    assert telegram.reads == []
+    row, _batch = await _stored(db, item.id or 0)
+    assert row.status is PhotoBatchStatus.SCHEDULED
     assert await _registry(db) == []
 
 
@@ -470,3 +655,506 @@ async def test_a_late_cancel_of_a_partial_schedule_keeps_the_note_of_what_was_li
     assert row.error is not None
     assert row.error.splitlines()[0] == item.error
     assert "902" in row.error
+
+
+# ── #2330: a read of the chat completes the schedule Telegram published ──────
+#
+# A ``scheduled`` row is no due work (#2076): the claim takes ``pending`` only,
+# so after its time nothing looked at the item, and the post Telegram published
+# left it ``scheduled`` for ever — no live id on the row, nothing in
+# ``messages sent``, the batch still ``scheduled``. The due run now reads the
+# chat for it.
+
+
+def _members_photo(stamp: datetime, message_id: int, *, own: bool) -> types.Message:
+    """A photo post in the target chat at ``stamp`` — another member's, or the account's own."""
+    return types.Message(
+        id=message_id,
+        peer_id=_CHANNEL,
+        message="",
+        date=stamp,
+        media=_photo(stamp),
+        out=own,
+    )
+
+
+@pytest.mark.anyio
+async def test_a_scheduled_photo_is_completed_once_the_chat_holds_it(
+    db, tmp_path, clock, real_pool_harness_factory
+):
+    """#2330: Telegram published the post at its time. The due run claims
+    nothing and reads the chat for the item instead: ``completed`` with the live
+    id — what a photo Telegram published at once gets (#2077) — a row in
+    ``messages sent``, and the batch with it."""
+    telegram = _Telegram(clock)
+    telegram.read_seconds = 4.0
+    service = await _photo_service(real_pool_harness_factory, db, telegram)
+    image = tmp_path / "one.jpg"
+    image.write_bytes(b"x")
+    item = await _schedule(service, clock, [str(image)], 60, caption="cap")
+    assert item.id is not None
+    _time_is_up(clock, item)
+
+    assert await service.run_due() == 0  # nothing was due: the claim stays pending-only
+
+    row, batch = await _stored(db, item.id)
+    assert row.status is PhotoBatchStatus.COMPLETED
+    assert row.telegram_message_ids == [1001]
+    assert row.error is None
+    # The clock is read where the row is written (#2291): after the chat read.
+    assert row.completed_at == item.schedule_at + timedelta(seconds=30 + 4)
+    assert batch.status is PhotoBatchStatus.COMPLETED
+    assert await _registry_rows(db) == [(1001, "photo_publish", f"photo_item:{item.id}")]
+    assert service.last_run_settled == 1
+    assert len(telegram.reads) == 1
+    # Nothing left for Telegram but the schedule itself: no send, no unschedule.
+    assert [type(request) for request in telegram.requests] == [SendMediaRequest]
+
+
+@pytest.mark.anyio
+async def test_a_scheduled_album_is_completed_with_the_whole_group(
+    db, tmp_path, clock, real_pool_harness_factory
+):
+    """#2330, the album report: three photos queued as one album go out as one
+    group. The item takes all three live ids — an album is one post."""
+    telegram = _Telegram(clock)
+    service = await _photo_service(real_pool_harness_factory, db, telegram)
+    item = await _schedule(service, clock, _images(tmp_path, 3), 60, mode=PhotoSendMode.ALBUM)
+    assert item.id is not None
+    assert item.telegram_message_ids == [501, 502, 503]
+    _time_is_up(clock, item)
+
+    assert await service.run_due() == 0
+
+    row, batch = await _stored(db, item.id)
+    assert row.status is PhotoBatchStatus.COMPLETED
+    assert row.telegram_message_ids == [1001, 1002, 1003]
+    assert batch.status is PhotoBatchStatus.COMPLETED
+    assert await _registry(db) == [1001, 1002, 1003]
+
+
+@pytest.mark.anyio
+async def test_a_long_scheduled_album_is_completed_as_its_groups(
+    db, tmp_path, clock, real_pool_harness_factory
+):
+    """#2330 on #1981: twelve photos are two Telegram albums, ten and two, the
+    caption on the first photo of the first. Both groups are the item's post."""
+    telegram = _Telegram(clock)
+    service = await _photo_service(real_pool_harness_factory, db, telegram)
+    item = await _schedule(service, clock, _images(tmp_path, 12), 60, mode=PhotoSendMode.ALBUM, caption="cap")
+    assert item.id is not None
+    assert item.telegram_message_ids == list(range(501, 513))
+    _time_is_up(clock, item)
+
+    assert await service.run_due() == 0
+
+    row, batch = await _stored(db, item.id)
+    assert row.status is PhotoBatchStatus.COMPLETED
+    assert row.telegram_message_ids == list(range(1001, 1013))
+    assert batch.status is PhotoBatchStatus.COMPLETED
+    assert await _registry(db) == list(range(1001, 1013))
+
+
+@pytest.mark.anyio
+async def test_a_caption_in_markdown_is_read_as_telegram_stored_it(
+    db, tmp_path, clock, real_pool_harness_factory
+):
+    """The caption goes through the client's Markdown before Telegram stores it
+    (the #2116 lesson): ``cap **bold**`` is in the chat as ``cap bold``. The
+    post is the item's all the same; the registry keeps the caption as given."""
+    telegram = _Telegram(clock)
+    service = await _photo_service(real_pool_harness_factory, db, telegram)
+    image = tmp_path / "one.jpg"
+    image.write_bytes(b"x")
+    item = await _schedule(service, clock, [str(image)], 60, caption="cap **bold**")
+    assert item.id is not None
+    _time_is_up(clock, item)
+
+    assert await service.run_due() == 0
+
+    row, _batch = await _stored(db, item.id)
+    assert row.status is PhotoBatchStatus.COMPLETED
+    assert row.telegram_message_ids == [1001]
+    rows = await db.execute_fetchall("SELECT message_id, text FROM sent_messages ORDER BY message_id")
+    assert [(entry["message_id"], entry["text"]) for entry in rows] == [(1001, "cap **bold**")]
+
+
+@pytest.mark.anyio
+async def test_a_post_the_chat_does_not_hold_yet_leaves_the_item_scheduled(
+    db, tmp_path, clock, real_pool_harness_factory
+):
+    """A chat without the post so near the time says nothing: the item keeps
+    its cancel handle, nothing is recorded, no reason is written. The next run
+    finds the post."""
+    telegram = _Telegram(clock)
+    service = await _photo_service(real_pool_harness_factory, db, telegram)
+    image = tmp_path / "one.jpg"
+    image.write_bytes(b"x")
+    item = await _schedule(service, clock, [str(image)], 60)
+    assert item.id is not None
+    telegram.holds_back = True
+    _time_is_up(clock, item)
+
+    assert await service.run_due() == 0
+
+    row, batch = await _stored(db, item.id)
+    assert row.status is PhotoBatchStatus.SCHEDULED
+    assert row.telegram_message_ids == [501]
+    assert row.error is None
+    assert batch.status is PhotoBatchStatus.SCHEDULED
+    assert await _registry(db) == []
+    assert service.last_run_settled == 0
+
+    telegram.holds_back = False  # the post is out now
+
+    assert await service.run_due() == 0
+    row, _batch = await _stored(db, item.id)
+    assert row.status is PhotoBatchStatus.COMPLETED
+    assert row.telegram_message_ids == [1001]
+
+
+@pytest.mark.anyio
+async def test_another_members_post_at_the_schedule_time_is_not_taken(
+    db, tmp_path, clock, real_pool_harness_factory
+):
+    """Every discriminator stays: another member's photo sits in the chat at
+    the very second, and it is not the item's post. The item's own photo, once
+    it lands next to it, is the one taken."""
+    telegram = _Telegram(clock)
+    service = await _photo_service(real_pool_harness_factory, db, telegram)
+    image = tmp_path / "one.jpg"
+    image.write_bytes(b"x")
+    item = await _schedule(service, clock, [str(image)], 60)
+    assert item.id is not None and item.schedule_at is not None
+    telegram.holds_back = True
+    telegram.chat.insert(0, _members_photo(item.schedule_at, 2001, own=False))
+    _time_is_up(clock, item)
+
+    assert await service.run_due() == 0
+
+    row, _batch = await _stored(db, item.id)
+    assert row.status is PhotoBatchStatus.SCHEDULED
+    assert await _registry(db) == []
+    assert service.last_run_settled == 0
+
+    telegram.holds_back = False  # the scheduled photo lands in the same second
+
+    assert await service.run_due() == 0
+    row, _batch = await _stored(db, item.id)
+    assert row.status is PhotoBatchStatus.COMPLETED
+    assert row.telegram_message_ids == [1001]
+    assert await _registry(db) == [1001]
+
+
+@pytest.mark.anyio
+async def test_another_members_post_at_the_schedule_time_is_no_proof_that_nothing_was_sent(
+    db, tmp_path, clock, real_pool_harness_factory
+):
+    """The day-old verdict, guarded: in a channel the account is not the only
+    one who posts, and ``out`` is the one word on whose post it is. A photo
+    another member has at the very second does not let the item be declared
+    never sent — it stays ``scheduled`` with the note, never ``cancelled``."""
+    telegram = _Telegram(clock)
+    service = await _photo_service(real_pool_harness_factory, db, telegram)
+    image = tmp_path / "one.jpg"
+    image.write_bytes(b"x")
+    item = await _schedule(service, clock, [str(image)], 60)
+    assert item.id is not None and item.schedule_at is not None
+    telegram.scheduled.clear()  # taken out of the queue before its time
+    telegram.chat.insert(0, _members_photo(item.schedule_at, 2001, own=False))
+    _time_is_up(clock, item)
+    clock["now"] += 24 * 60 * 60
+
+    assert await service.run_due() == 0
+
+    row, batch = await _stored(db, item.id)
+    assert row.status is PhotoBatchStatus.SCHEDULED
+    assert row.error is not None
+    assert "stays scheduled" in row.error
+    assert batch.status is PhotoBatchStatus.SCHEDULED
+    assert await _registry(db) == []
+
+
+@pytest.mark.anyio
+async def test_a_schedule_removed_on_telegrams_side_is_cancelled_after_a_day(
+    db, tmp_path, clock, real_pool_harness_factory
+):
+    """Nothing was sent for it, and no verb could close the row (#2076: past
+    the time a cancel is uncertain). A day after the time the read has the last
+    word: the chat holds nothing of the account near the time, so the schedule
+    was removed on Telegram's side — the item is ``cancelled``, and a caller may
+    schedule the files again."""
+    telegram = _Telegram(clock)
+    service = await _photo_service(real_pool_harness_factory, db, telegram)
+    image = tmp_path / "one.jpg"
+    image.write_bytes(b"x")
+    item = await _schedule(service, clock, [str(image)], 60)
+    assert item.id is not None
+    telegram.scheduled.clear()  # taken out of the queue before its time
+    _time_is_up(clock, item)
+
+    assert await service.run_due() == 0
+    row, _batch = await _stored(db, item.id)
+    assert row.status is PhotoBatchStatus.SCHEDULED  # so near the time: read again next run
+    assert row.error is None
+
+    clock["now"] += 24 * 60 * 60
+
+    assert await service.run_due() == 0
+
+    row, batch = await _stored(db, item.id)
+    assert row.status is PhotoBatchStatus.CANCELLED
+    assert row.error is not None
+    assert "nothing was sent" in row.error and "removed on Telegram's side" in row.error
+    assert batch.status is PhotoBatchStatus.CANCELLED
+    assert await _registry(db) == []
+    # Nothing was sent or unscheduled for it, and nothing is read any more.
+    assert [type(request) for request in telegram.requests] == [SendMediaRequest]
+    assert len(telegram.reads) == 2
+    assert await service.run_due() == 0
+    assert len(telegram.reads) == 2
+
+
+@pytest.mark.anyio
+async def test_a_read_the_flood_refused_leaves_the_item_scheduled_without_a_traceback(
+    db, tmp_path, clock, real_pool_harness_factory, caplog
+):
+    """A read of the chat is a request like any other: the flood can refuse
+    it. One warning and no traceback, nothing on the row — and the item is read
+    again on the next run. The wait that read earned is account-wide, and a
+    confirmation does not wait it out: the next run takes no client for the
+    account, and nothing leaves for Telegram."""
+    telegram = _Telegram(clock)
+    telegram.refused_reads = 1
+    service = await _photo_service(real_pool_harness_factory, db, telegram)
+    image = tmp_path / "one.jpg"
+    image.write_bytes(b"x")
+    item = await _schedule(service, clock, [str(image)], 60)
+    assert item.id is not None
+    _time_is_up(clock, item)
+    logger = "tg_agent.services.photo_task_service"
+
+    with caplog.at_level(logging.WARNING, logger=logger):
+        assert await service.run_due() == 0  # the due items are not the read's to fail
+        assert len(telegram.reads) == 1
+        assert await service.run_due() == 0
+
+    row, batch = await _stored(db, item.id)
+    assert row.status is PhotoBatchStatus.SCHEDULED
+    assert row.telegram_message_ids == [501]
+    assert row.error is None
+    assert batch.status is PhotoBatchStatus.SCHEDULED
+    assert await _registry(db) == []
+    # The second read never left: the account is under the flood wait, and the
+    # confirmation takes no client rather than wait it out.
+    assert len(telegram.reads) == 1
+    warnings = [record for record in caplog.records if record.name == logger]
+    assert len(warnings) == 2
+    assert all(record.levelno == logging.WARNING and record.exc_info is None for record in warnings)
+    assert all(f"photo item #{item.id}" in record.getMessage() for record in warnings)
+    assert "Telegram FloodWait" in warnings[0].getMessage()
+    assert warnings[1].getMessage().endswith(": no_client")
+
+
+@pytest.mark.anyio
+async def test_the_queued_half_of_a_partial_schedule_is_completed_on_its_own(
+    db, tmp_path, clock, real_pool_harness_factory
+):
+    """#2330 on #2077: two files, the first queued and the second published at
+    once. The row holds one scheduled id and the note that the other photo is
+    live. One post goes out at the time and it is the item's — the row's own
+    count says how many to expect, not the number of files."""
+    service, item = await _partial_schedule(real_pool_harness_factory, db, tmp_path, clock)
+    assert item.id is not None
+    assert await _registry(db) == [901]
+    _time_is_up(clock, item)
+
+    assert await service.run_due() == 0
+
+    row, batch = await _stored(db, item.id)
+    assert row.status is PhotoBatchStatus.COMPLETED
+    # 1001 is the photo Telegram published at once, in the chat since eleven
+    # seconds in; the queued one went out at the time as 1002.
+    assert row.telegram_message_ids == [1002]
+    assert row.error == item.error  # the note that 901 is live stays
+    assert batch.status is PhotoBatchStatus.COMPLETED
+    assert await _registry(db) == [901, 1002]
+
+
+@pytest.mark.anyio
+async def test_another_post_of_the_account_at_the_schedule_time_leaves_the_item_unconfirmed(
+    db, tmp_path, clock, real_pool_harness_factory
+):
+    """Two of the account's own photos sit at the schedule time and the item
+    expects one. Neither is taken for the item's — and the item is not
+    cancelled either: the chat does hold the account's posts there. A day later
+    the row says so, and it is read no more."""
+    telegram = _Telegram(clock)
+    service = await _photo_service(real_pool_harness_factory, db, telegram)
+    image = tmp_path / "one.jpg"
+    image.write_bytes(b"x")
+    item = await _schedule(service, clock, [str(image)], 60)
+    assert item.id is not None and item.schedule_at is not None
+    telegram.holds_back = True  # the scheduled photo itself never goes out
+    for offset in range(2):
+        telegram.chat.insert(0, _members_photo(item.schedule_at, 2001 + offset, own=True))
+    _time_is_up(clock, item)
+
+    assert await service.run_due() == 0
+    row, _batch = await _stored(db, item.id)
+    assert row.status is PhotoBatchStatus.SCHEDULED
+    assert row.error is None
+
+    clock["now"] += 24 * 60 * 60
+
+    assert await service.run_due() == 0
+
+    row, batch = await _stored(db, item.id)
+    assert row.status is PhotoBatchStatus.SCHEDULED
+    assert row.error is not None
+    assert "stays scheduled" in row.error
+    assert batch.status is PhotoBatchStatus.SCHEDULED
+    assert await _registry(db) == []
+    reads = len(telegram.reads)
+
+    assert await service.run_due() == 0
+    assert len(telegram.reads) == reads  # the row's note is where the reads stop
+
+
+@pytest.mark.anyio
+async def test_run_due_dry_run_names_the_scheduled_item(
+    db, tmp_path, clock, real_pool_harness_factory, capsys
+):
+    """#2330, the dry-run report: the preview showed the auto jobs alone. It
+    names the scheduled items past their time the run would read the chat for,
+    and the due items it would send — and it reads nothing."""
+    telegram = _Telegram(clock)
+    service = await _photo_service(real_pool_harness_factory, db, telegram)
+    image = tmp_path / "one.jpg"
+    image.write_bytes(b"x")
+    item = await _schedule(service, clock, [str(image)], 60)
+    assert item.id is not None
+    minute_ago = datetime.fromtimestamp(clock["now"], tz=timezone.utc) - timedelta(minutes=1)
+    batch_id = await service.create_batch(
+        phone="+7000",
+        target=PhotoTarget(dialog_id=-1001),
+        entries=[{"files": [str(image)], "at": minute_ago.isoformat()}],
+    )
+    assert await service.publish_batch(batch_id) == 1
+    _time_is_up(clock, item)
+
+    assert await _run_due_from_cli(service, dry_run=True) == 0
+
+    out = capsys.readouterr().out
+    since = item.schedule_at.astimezone(timezone.utc).isoformat()
+    assert (
+        "[dry-run] Would read the chat for 1 scheduled photo item(s) past their time: "
+        f"#{item.id} (since {since})"
+    ) in out
+    assert "[dry-run] Would process 1 due photo item(s); nothing sent." in out
+    assert "[dry-run] Would process 0 due auto job(s); nothing sent." in out
+    assert telegram.reads == []
+    row, _batch = await _stored(db, item.id)
+    assert row.status is PhotoBatchStatus.SCHEDULED
+
+
+@pytest.mark.anyio
+async def test_run_due_item_id_settles_a_scheduled_item(
+    db, tmp_path, clock, real_pool_harness_factory, capsys
+):
+    """#2330, the issue's own steps: ``run-due --item-id`` on the scheduled
+    item past its time. Nothing is due to send; the post is found in the chat,
+    and its own line says so — the pinned summary line stays as it was."""
+    telegram = _Telegram(clock)
+    service = await _photo_service(real_pool_harness_factory, db, telegram)
+    image = tmp_path / "one.jpg"
+    image.write_bytes(b"x")
+    item = await _schedule(service, clock, [str(image)], 60)
+    assert item.id is not None
+    _time_is_up(clock, item)
+
+    assert await _run_due_from_cli(service, item_id=item.id) == 0
+
+    out = capsys.readouterr().out
+    assert "Processed due photo items=0 auto_jobs=0 failed=0 deferred=0" in out
+    assert "Scheduled posts confirmed in the chat=1" in out
+    row, batch = await _stored(db, item.id)
+    assert row.status is PhotoBatchStatus.COMPLETED
+    assert row.telegram_message_ids == [1001]
+    assert batch.status is PhotoBatchStatus.COMPLETED
+    assert await _registry(db) == [1001]
+
+
+@pytest.mark.anyio
+async def test_a_read_that_keeps_failing_is_not_retried_for_ever(
+    db, tmp_path, clock, real_pool_harness_factory, caplog
+):
+    """A chat that cannot be read is no verdict either. So near the time the
+    read is retried on each run; a day later the row takes the note that ends
+    the reads — the warning is not repeated on every tick for ever."""
+    telegram = _Telegram(clock)
+    telegram.refused_reads = 10**6  # every read meets the flood
+    service = await _photo_service(real_pool_harness_factory, db, telegram)
+    image = tmp_path / "one.jpg"
+    image.write_bytes(b"x")
+    item = await _schedule(service, clock, [str(image)], 60)
+    assert item.id is not None
+    _time_is_up(clock, item)
+    logger = "tg_agent.services.photo_task_service"
+
+    with caplog.at_level(logging.WARNING, logger=logger):
+        assert await service.run_due() == 0
+    row, _batch = await _stored(db, item.id)
+    assert row.status is PhotoBatchStatus.SCHEDULED
+    assert row.error is None  # so near the time: read again next run
+    assert len([record for record in caplog.records if record.name == logger]) == 1
+    caplog.clear()
+
+    clock["now"] += 24 * 60 * 60
+
+    with caplog.at_level(logging.WARNING, logger=logger):
+        assert await service.run_due() == 0
+        row, batch = await _stored(db, item.id)
+        assert row.status is PhotoBatchStatus.SCHEDULED
+        assert row.error is not None
+        assert "stays scheduled" in row.error and "kept failing" in row.error
+        assert batch.status is PhotoBatchStatus.SCHEDULED
+        assert await _registry(db) == []
+        assert len([record for record in caplog.records if record.name == logger]) == 1
+        # The row's note is where the reads stop: nothing is tried, nothing logged.
+        assert await service.run_due() == 0
+    assert len([record for record in caplog.records if record.name == logger]) == 1
+
+
+@pytest.mark.anyio
+async def test_a_confirmation_read_never_waits_out_a_flood(
+    db, tmp_path, clock, real_pool_harness_factory, monkeypatch
+):
+    """The sweep runs before the due items are claimed, so its read must not
+    hold them up: a flooded account is not waited for. The item stays
+    ``scheduled`` for the next run."""
+    telegram = _Telegram(clock)
+    service = await _photo_service(real_pool_harness_factory, db, telegram)
+    image = tmp_path / "one.jpg"
+    image.write_bytes(b"x")
+    item = await _schedule(service, clock, [str(image)], 60)
+    assert item.id is not None
+    _time_is_up(clock, item)
+    pool = service._publish._pool
+    acquire = pool.get_client_by_phone
+    asked: list = []
+
+    async def _asking(phone, **kwargs):
+        asked.append(kwargs.get("wait_for_flood"))
+        return await acquire(phone, **kwargs)
+
+    monkeypatch.setattr(pool, "get_client_by_phone", _asking)
+    await pool.report_flood("+7000", 600)
+
+    assert await service.run_due() == 0
+
+    assert asked == [False]
+    row, _batch = await _stored(db, item.id)
+    assert row.status is PhotoBatchStatus.SCHEDULED
+    assert telegram.reads == []  # nothing left for Telegram
+    assert await _registry(db) == []

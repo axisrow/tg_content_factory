@@ -2336,6 +2336,32 @@ async def test_photo_run_due_reports_items_that_were_not_sent():
     assert r == {"processed_items": 3, "failed_items": 2, "deferred_items": 1, "processed_jobs": 1}
 
 
+async def test_photo_run_due_names_the_scheduled_posts_confirmed_in_the_chat():
+    """#2330: a scheduled photo item past its time is no due work (#2076); the
+    run reads the chat for it and completes it. The receipt counts those apart
+    from the items it sent."""
+    db = _mock_db()
+    pool = _mock_pool()
+    d = _dispatcher(db=db, pool=pool)
+    mock_task_svc = MagicMock()
+    mock_task_svc.run_due = AsyncMock(return_value=0)
+    mock_task_svc.last_run_failed = 0
+    mock_task_svc.last_run_deferred = 0
+    mock_task_svc.last_run_settled = 1
+    mock_auto_svc = MagicMock()
+    mock_auto_svc.run_due = AsyncMock(return_value=0)
+    with patch.object(type(d), "_photo_task_service", return_value=mock_task_svc), \
+         patch.object(type(d), "_photo_auto_upload_service", return_value=mock_auto_svc):
+        r = await d._handle_photo_run_due({})
+    assert r == {
+        "processed_items": 0,
+        "failed_items": 0,
+        "deferred_items": 0,
+        "settled_items": 1,
+        "processed_jobs": 0,
+    }
+
+
 async def test_photo_run_due_dry_run_returns_plan_without_sending():
     """dry_run payload previews auto jobs, serializes them, and never runs the item path."""
     from tg_agent.models import PhotoSendMode
