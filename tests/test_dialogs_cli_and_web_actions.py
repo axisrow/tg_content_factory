@@ -1800,6 +1800,158 @@ class TestCliLeave:
         assert f"{marked_own}: failed" in captured.out
         assert f"1 of 1 dialog(s) failed: {marked_own}" in captured.err
 
+    def test_leave_deferred_by_the_local_gate_prints_the_deadline(self, cli_db, capsys, caplog):
+        """#2337: the issue's own steps — the gate's window closed, the leave is
+        refused before anything leaves. The result line says so with the
+        deadline, the command exits 1 with the id and the reason on stderr, and
+        no traceback is logged."""
+        pool, mock_client = _mock_pool()
+        pool.get_client_by_phone = AsyncMock(return_value=(mock_client, _PHONE))
+        pool.release_client = AsyncMock()
+        pool._db = cli_db
+        pool.resolve_entity_with_warm = AsyncMock(return_value=SimpleNamespace(id=_OWN_ID, creator=False))
+        mock_client.delete_dialog = AsyncMock(
+            side_effect=TelegramRpcDeferredError(
+                _PHONE, "rpc_channel_lifecycle", 90.7, "LeaveChannelRequest",
+                category="channel_lifecycle", budget="gate",
+            )
+        )
+        pool.leave_channels = MethodType(ClientPool.leave_channels, pool)
+        cached = [_OWN_DIALOG | {"is_own": False, "title": "Joined Channel"}]
+
+        with (
+            patch(_SVC_DIALOGS, new_callable=AsyncMock, return_value=cached),
+            patch("tg_agent.telegram.pool_dialogs.asyncio.sleep", AsyncMock()),
+            caplog.at_level("WARNING", logger="tg_agent.telegram.pool_dialogs"),
+            pytest.raises(typer.Exit) as excinfo,
+        ):
+            _run_cli("leave", pool, cli_db, {
+                "phone": _PHONE, "dialog_ids": [str(_OWN_ID)], "yes": True,
+            })
+
+        assert excinfo.value.exit_code == 1
+        mock_client.delete_dialog.assert_awaited_once()
+        captured = capsys.readouterr()
+        out = captured.out.splitlines()
+        assert f"  {_OWN_ID}: deferred by gate: channel_lifecycle, retry in 91 s" in out
+        assert "Done: 0 left, 0 failed." in out
+        assert not [line for line in out if line.strip().endswith(": failed")]
+        assert captured.err.strip() == (
+            f"1 of 1 dialog(s) not left: {_OWN_ID} (deferred by gate: channel_lifecycle, retry in 91 s)"
+        )
+        # The log carries the same line and no traceback under it.
+        pool_records = [r for r in caplog.records if r.name == "tg_agent.telegram.pool_dialogs"]
+        assert [r.getMessage() for r in pool_records] == [
+            f"leave_channels: {_OWN_ID} deferred by gate: channel_lifecycle, retry in 91 s"
+        ]
+        assert [r.getMessage() for r in pool_records if r.exc_info is not None] == []
+
+    def test_leave_a_chat_the_account_is_already_out_of_exits_0(self, cli_db, capsys, caplog):
+        """#2337 (comment): `dialogs leave <a chat the account already left>`
+        answered `UserNotParticipantError` as `failed`, exit 1; the account is
+        not in the chat, which is the goal — `already not a member`, exit 0."""
+        from telethon.errors import UserNotParticipantError
+
+        pool, mock_client = _mock_pool()
+        pool.get_client_by_phone = AsyncMock(return_value=(mock_client, _PHONE))
+        pool.release_client = AsyncMock()
+        pool._db = cli_db
+        pool.resolve_entity_with_warm = AsyncMock(return_value=SimpleNamespace(id=_OWN_ID, creator=False))
+        mock_client.delete_dialog = AsyncMock(side_effect=UserNotParticipantError(request=None))
+        pool.leave_channels = MethodType(ClientPool.leave_channels, pool)
+        cached = [_OWN_DIALOG | {"is_own": False}]
+
+        with (
+            patch(_SVC_DIALOGS, new_callable=AsyncMock, return_value=cached),
+            patch("tg_agent.telegram.pool_dialogs.asyncio.sleep", AsyncMock()),
+            caplog.at_level("WARNING", logger="tg_agent.telegram.pool_dialogs"),
+        ):
+            _run_cli("leave", pool, cli_db, {
+                "phone": _PHONE, "dialog_ids": [str(_OWN_ID)], "yes": True,
+            })
+
+        captured = capsys.readouterr()
+        out = captured.out.splitlines()
+        assert f"  {_OWN_ID}: already not a member" in out
+        assert "Done: 0 left, 0 failed." in out
+        assert captured.err == ""
+        assert not [r.getMessage() for r in caplog.records if r.exc_info is not None]
+
+    def test_leave_an_id_that_names_nothing_is_not_found(self, cli_db, capsys):
+        """#2337 (comment): `dialogs leave <an id that names nothing>` answered
+        `Could not find the input entity` as `failed`, exit 1; it is `not
+        found`, exit 0."""
+        pool, mock_client = _mock_pool()
+        pool.get_client_by_phone = AsyncMock(return_value=(mock_client, _PHONE))
+        pool.release_client = AsyncMock()
+        pool._db = cli_db
+        unknown_id = _OWN_ID + 3
+
+        async def _resolve(session, phone, peer, *, operation, use_input_entity):
+            raise ValueError(f"Could not find the input entity for {peer!r}")
+
+        pool.resolve_entity_with_warm = _resolve
+        pool.leave_channels = MethodType(ClientPool.leave_channels, pool)
+
+        with (
+            patch(_SVC_DIALOGS, new_callable=AsyncMock, return_value=[]),
+            patch("tg_agent.telegram.pool_dialogs.asyncio.sleep", AsyncMock()),
+        ):
+            _run_cli("leave", pool, cli_db, {
+                "phone": _PHONE, "dialog_ids": [str(unknown_id)], "yes": True,
+            })
+
+        captured = capsys.readouterr()
+        out = captured.out.splitlines()
+        assert f"  {unknown_id}: not found" in out
+        assert "Done: 0 left, 0 failed." in out
+        assert captured.err == ""
+        mock_client.delete_dialog.assert_not_awaited()
+
+    def test_delete_deferred_by_the_local_gate_prints_the_deadline(self, cli_db, capsys, caplog):
+        """#2337 (comment): `dialogs delete` met the same local deferral on
+        `DeleteChannelRequest` and printed `failed`; it prints the deferral with
+        its deadline and exits 1."""
+        pool, mock_client = _mock_pool()
+        invoked: list[object] = []
+
+        async def _invoke(request):
+            invoked.append(request)
+            raise TelegramRpcDeferredError(
+                _PHONE, "rpc_channel_lifecycle", 190.9, "DeleteChannelRequest",
+                category="channel_lifecycle", budget="gate",
+            )
+
+        mock_client.side_effect = _invoke
+        pool.get_client_by_phone = AsyncMock(return_value=(mock_client, _PHONE))
+        pool.release_client = AsyncMock()
+        pool._db = cli_db
+        pool.resolve_entity_with_warm = AsyncMock(return_value=SimpleNamespace(id=_OWN_ID, creator=True))
+        pool.delete_dialogs = MethodType(ClientPool.delete_dialogs, pool)
+        cached = [_OWN_DIALOG]
+
+        with (
+            patch(_SVC_DIALOGS, new_callable=AsyncMock, return_value=cached),
+            patch("tg_agent.telegram.pool_dialogs.asyncio.sleep", AsyncMock()),
+            caplog.at_level("WARNING", logger="tg_agent.telegram.pool_dialogs"),
+            pytest.raises(typer.Exit) as excinfo,
+        ):
+            _run_cli("delete", pool, cli_db, {
+                "phone": _PHONE, "dialog_ids": [str(_OWN_ID)], "yes": True,
+            })
+
+        assert excinfo.value.exit_code == 1
+        assert len(invoked) == 1  # not retried in place (#2117: nothing was dispatched)
+        captured = capsys.readouterr()
+        out = captured.out.splitlines()
+        assert f"  {_OWN_ID}: deferred by gate: channel_lifecycle, retry in 191 s" in out
+        assert "Done: 0 deleted, 0 failed." in out
+        assert not [line for line in out if line.strip().endswith(": failed")]
+        assert captured.err.strip() == (
+            f"1 of 1 dialog(s) not deleted: {_OWN_ID} (deferred by gate: channel_lifecycle, retry in 191 s)"
+        )
+        assert not [r.getMessage() for r in caplog.records if r.exc_info is not None]
+
     def test_leave_marked_channel_id_ignores_dm_cache_collision(self, cli_db, capsys):
         """#2336: a marked ``-100<bare>`` channel id must not inherit ``dm`` from a
         cached user dialog that happens to share the same bare number."""

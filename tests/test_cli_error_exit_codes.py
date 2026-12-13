@@ -57,6 +57,7 @@ from tg_agent.services.telegram_actions import (
     TelegramActionClientUnavailableError,
     TelegramActionNoMediaError,
 )
+from tg_agent.telegram.dialog_removal import OWN_CHANNEL_REASON, DialogRemoval
 
 try:
     # The helper lands in tests/helpers.py with PR #2387; the copy below serves until then.
@@ -69,6 +70,7 @@ except ImportError:
         """*text* as one line with its terminal rendering taken out (#2347)."""
         unframed = _BOX_CHARACTERS.sub("", _CSI_ESCAPES.sub("", text))
         return " ".join(unframed.split())
+
 
 
 pytestmark = pytest.mark.aiosqlite_serial
@@ -933,6 +935,12 @@ def _channel_service_cls(dialogs_info=()):
 
 _LEAVE_DELETE = [("_dialogs_leave", "leave_dialogs"), ("_dialogs_delete", "delete_dialogs")]
 
+# (handler, service method, the table's verb, the summary line) of #2337's outcome tests.
+_LEAVE_DELETE_OUTCOME_CASES = [
+    ("_dialogs_leave", "leave_dialogs", "left", "Done: 1 left, 0 failed."),
+    ("_dialogs_delete", "delete_dialogs", "deleted", "Done: 1 deleted, 0 failed."),
+]
+
 
 class TestExitCodesWave4:
     # -- photo-loader: a missing batch / job is not a success -----------------
@@ -1065,7 +1073,12 @@ class TestExitCodesWave4:
         from tg_agent.cli.commands import dialogs
 
         svc = MagicMock()
-        result = SimpleNamespace(results={100: True, 200: False}, success_count=1, failed_count=1)
+        result = SimpleNamespace(
+            results={100: True, 200: False},
+            outcomes={100: DialogRemoval(True, "done"), 200: DialogRemoval(False, "failed", "boom")},
+            success_count=1,
+            failed_count=1,
+        )
         svc.leave_dialogs = AsyncMock(return_value=result)
         svc.delete_dialogs = AsyncMock(return_value=result)
         args = _dlg_args(dialog_ids=["100,200"], yes=True)
@@ -1082,6 +1095,118 @@ class TestExitCodesWave4:
         assert done in captured.out
         assert "200" in captured.err
         assert "100" not in captured.err
+
+    @pytest.mark.parametrize(("handler_name", "method", "verb", "done"), _LEAVE_DELETE_OUTCOME_CASES)
+    def test_leave_delete_deferred_by_the_local_gate_prints_the_deadline(
+        self, handler_name, method, verb, done, capsys
+    ):
+        """#2337: a removal the local gate refused is a deferral with its deadline
+        on the result line — not `failed` — and the command exits 1 with the id
+        and the reason on stderr."""
+        from tg_agent.cli.commands import dialogs
+
+        deferred = DialogRemoval(False, "deferred_by_gate", "deferred by gate: channel_lifecycle, retry in 91 s")
+        svc = MagicMock()
+        result = SimpleNamespace(
+            results={100: True, 200: False},
+            outcomes={100: DialogRemoval(True, "done"), 200: deferred},
+            success_count=1,
+            failed_count=0,
+        )
+        setattr(svc, method, AsyncMock(return_value=result))
+        args = _dlg_args(dialog_ids=["100,200"], yes=True)
+        with pytest.raises(typer.Exit) as excinfo, patch.object(
+            dialogs, "TelegramActionService", return_value=svc
+        ):
+            asyncio.run(
+                getattr(dialogs, handler_name)(
+                    args, MagicMock(), _dlg_pool(), channel_service_cls=_channel_service_cls()
+                )
+            )
+        assert excinfo.value.exit_code == 1
+        captured = capsys.readouterr()
+        deferred_line = "deferred by gate: channel_lifecycle, retry in 91 s"
+        assert f"  200: {deferred_line}" in captured.out
+        assert done in captured.out
+        assert "200: failed" not in captured.out
+        assert captured.err.strip() == f"1 of 2 dialog(s) not {verb}: 200 ({deferred_line})"
+
+    @pytest.mark.parametrize(("handler_name", "method", "verb"), [case[:3] for case in _LEAVE_DELETE_OUTCOME_CASES])
+    def test_leave_delete_a_chat_the_account_is_not_in_is_exit_0(self, handler_name, method, verb, capsys):
+        """#2337: a chat already left and an id that names nothing are misses, not
+        failures: their own line, exit 0, nothing on stderr."""
+        from tg_agent.cli.commands import dialogs
+
+        svc = MagicMock()
+        result = SimpleNamespace(
+            results={100: False, 200: False},
+            outcomes={
+                100: DialogRemoval(False, "not_a_member", "already not a member"),
+                200: DialogRemoval(False, "not_found", "not found"),
+            },
+            success_count=0,
+            failed_count=0,
+        )
+        setattr(svc, method, AsyncMock(return_value=result))
+        args = _dlg_args(dialog_ids=["100,200"], yes=True)
+        with patch.object(dialogs, "TelegramActionService", return_value=svc):
+            asyncio.run(
+                getattr(dialogs, handler_name)(
+                    args, MagicMock(), _dlg_pool(), channel_service_cls=_channel_service_cls()
+                )
+            )
+        captured = capsys.readouterr()
+        lines = captured.out.splitlines()
+        assert "  100: already not a member" in lines
+        assert "  200: not found" in lines
+        assert f"Done: 0 {verb}, 0 failed." in lines
+        assert not [line for line in lines if line.strip().endswith(": failed")]
+        assert captured.err == ""
+
+    @pytest.mark.parametrize(("handler_name", "method", "verb", "done"), _LEAVE_DELETE_OUTCOME_CASES)
+    def test_leave_delete_name_each_undone_dialog_with_its_reason(
+        self, handler_name, method, verb, done, capsys
+    ):
+        """#2337: stderr lists every dialog the command did not finish, each with
+        its own word — an own channel, a deferral, a refusal and a failure in one
+        run — and the summary counts the failures alone."""
+        from tg_agent.cli.commands import dialogs
+
+        svc = MagicMock()
+        result = SimpleNamespace(
+            results={100: False, 200: False, 300: False, 400: True},
+            outcomes={
+                100: DialogRemoval(False, "own_channel", OWN_CHANNEL_REASON),
+                200: DialogRemoval(False, "deferred_by_gate", "deferred by gate: channel_lifecycle, retry in 91 s"),
+                300: DialogRemoval(False, "refused", "Chat admin required"),
+                400: DialogRemoval(True, "done"),
+            },
+            success_count=1,
+            failed_count=1,
+        )
+        setattr(svc, method, AsyncMock(return_value=result))
+        args = _dlg_args(dialog_ids=["100,200,300,400"], yes=True)
+        with pytest.raises(typer.Exit) as excinfo, patch.object(
+            dialogs, "TelegramActionService", return_value=svc
+        ):
+            asyncio.run(
+                getattr(dialogs, handler_name)(
+                    args, MagicMock(), _dlg_pool(), channel_service_cls=_channel_service_cls()
+                )
+            )
+        assert excinfo.value.exit_code == 1
+        captured = capsys.readouterr()
+        assert f"  100: not {verb}: {OWN_CHANNEL_REASON}" in captured.out
+        assert "  300: refused: Chat admin required" in captured.out
+        # One refusal is the one failure; the own channel and the deferral are not counted as failures.
+        assert f"Done: 1 {verb}, 1 failed." in captured.out
+        err = captured.err.strip()
+        assert err == (
+            f"3 of 4 dialog(s) not {verb}: "
+            f"100 (not {verb}: {OWN_CHANNEL_REASON}), "
+            "200 (deferred by gate: channel_lifecycle, retry in 91 s), "
+            "300 (refused: Chat admin required)"
+        )
 
     @pytest.mark.parametrize(
         ("message_ids", "fragment"),
