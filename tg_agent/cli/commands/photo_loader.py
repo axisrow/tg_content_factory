@@ -331,6 +331,22 @@ async def _auto_job_or_missing(s: _Services, job_id: int):
     return job
 
 
+def _folder_option(value: str) -> str:
+    """``--folder`` as the caller spelled it, or a usage error for an empty one (#2376).
+
+    Called BEFORE ``caller_path``: that resolves ``""`` to the working directory
+    of the command, and a job armed on it uploads whatever lies there on its
+    next due pass — a project folder, a downloads folder. A blank value names
+    nothing; ``.`` names the directory the caller is in."""
+    if not value.strip():
+        raise typer.BadParameter(
+            "an empty value is the working directory of the command — the job would upload "
+            "whatever lies there; name the folder",
+            param_hint="--folder",
+        )
+    return value
+
+
 async def publish_impl(config_path: str, *, batch_id: int) -> None:
     """Publish a held photo batch into the due queue."""
     async def _body(s: _Services) -> None:
@@ -599,7 +615,7 @@ def run(args: argparse.Namespace) -> None:
                 args.config,
                 phone=args.phone,
                 target=args.target,
-                folder=args.folder,
+                folder=_folder_option(args.folder),
                 interval=args.interval,
                 mode=getattr(args, "mode", "album"),
                 caption=getattr(args, "caption", None),
@@ -608,11 +624,12 @@ def run(args: argparse.Namespace) -> None:
     elif action == "auto-list":
         asyncio.run(auto_list_impl(args.config))
     elif action == "auto-update":
+        folder = getattr(args, "folder", None)
         asyncio.run(
             auto_update_impl(
                 args.config,
                 job_id=args.id,
-                folder=getattr(args, "folder", None),
+                folder=_folder_option(folder) if folder is not None else None,
                 interval=getattr(args, "interval", None),
                 mode=getattr(args, "mode", None),
                 caption=getattr(args, "caption", None),
@@ -786,7 +803,7 @@ def photo_loader_auto_create(
     caption: str | None = typer.Option(None, "--caption", help="Caption"),
 ) -> None:
     """Create auto-upload job."""
-    folder = caller_path(folder)  # caller-relative, pre-chdir (#1959)
+    folder = caller_path(_folder_option(folder))  # caller-relative, pre-chdir (#1959)
     apply_startup(ctx)
     run_async(
         auto_create_impl(
@@ -821,7 +838,7 @@ def photo_loader_auto_update(
 ) -> None:
     """Update auto-upload job."""
     if folder is not None:
-        folder = caller_path(folder)  # caller-relative, pre-chdir (#1959)
+        folder = caller_path(_folder_option(folder))  # caller-relative, pre-chdir (#1959)
     apply_startup(ctx)
     run_async(
         auto_update_impl(

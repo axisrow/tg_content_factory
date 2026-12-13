@@ -319,6 +319,13 @@ class PhotoAutoUploadService:
 
     @staticmethod
     def _validate_folder(folder_path: str) -> None:
+        if not folder_path.strip():
+            # `Path("")` is `.`, which exists: an empty path was taken for the
+            # working directory of whichever process runs the job (#2376).
+            raise ValueError(
+                "Folder not given: an empty path would be read as the working directory "
+                "of the process that runs the job"
+            )
         path = Path(folder_path)
         if not path.exists() or not path.is_dir():
             raise ValueError(f"Folder not found: {folder_path}")

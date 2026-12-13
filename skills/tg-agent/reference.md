@@ -631,7 +631,16 @@ search-query list | get | add | edit | delete | toggle | run | stats
   same way for a folder another job of the same account and target watches,
   and the `create_auto_upload` / `update_auto_upload` tools answer with the
   same reason. Two jobs registered on one folder before this rule keep
-  posting twice until one is deleted (`auto-delete`). A relative file path in
+  posting twice until one is deleted (`auto-delete`). An empty `--folder` is
+  a usage error (#2376): `auto-create --folder ""` and `auto-update <id>
+  --folder ""` exit 2 with `Invalid value for --folder: …` — the empty value
+  was the working directory of the command, and the job uploaded whatever lay
+  there; `.` names the directory you are in. A job whose stored folder is
+  empty (armed before this rule) does not run: its turn fails with `Folder
+  not given: …` on the job's row (`auto-list` prints it as `error=…`), and
+  the `update_auto_upload` tool answers with the same reason for an empty
+  `folder_path` — give the job a folder with `auto-update <id> --folder
+  <dir>` or delete it. A relative file path in
   a `batch-create` manifest is read from the manifest's own directory and
   stored absolute (#2090, anchored since #1959) — the item is sent from the
   worker's directory.
