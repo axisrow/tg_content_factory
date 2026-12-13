@@ -17,6 +17,7 @@ from tests.helpers import cli_ns as _ns
 from tg_agent.cli.commands.export import telegram_impl
 from tg_agent.database import Database
 from tg_agent.models import Message
+from tg_agent.parsers import marked_channel_id
 
 NOW = __import__("datetime").datetime(
     2025, 1, 1, 12, 0, 0, tzinfo=__import__("datetime").timezone.utc
@@ -260,6 +261,68 @@ def test_telegram_export_with_media_unknown_channel_exits_1_without_task(export_
     assert excinfo.value.exit_code == 1
     assert "channel 999 not found" in capsys.readouterr().err
     assert asyncio.run(export_db.repos.tasks.get_collection_tasks()) == []
+
+
+# ── an export that names a channel reads that channel (#2375) ──────────────
+
+
+def _filter_channel(db, pk):
+    """Mark a stored channel filtered, as ``filter toggle <pk>`` does."""
+    asyncio.run(db.repos.channels.set_channel_filtered(pk, True, origin="auto"))
+
+
+@pytest.mark.parametrize("action", ["json", "csv", "rss"])
+def test_export_of_a_filtered_channel_reads_its_stored_posts(export_db, capsys, action):
+    """#2375: the filter flag hides a channel from the cross-channel export, not from its own."""
+    pk = _add_channel(export_db, channel_id=1900000107)
+    _add_message(export_db, channel_id=1900000107, message_id=1, text="still stored")
+    _filter_channel(export_db, pk)
+
+    _export(action, channel_id=1900000107)
+
+    assert "still stored" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("action", ["json", "csv", "rss"])
+def test_export_of_a_filtered_channel_to_file_carries_its_posts(export_db, tmp_path, action):
+    """With --output a filtered channel's export is its posts, not an empty file over the previous one."""
+    pk = _add_channel(export_db, channel_id=1900000107)
+    _add_message(export_db, channel_id=1900000107, message_id=1, text="still stored")
+    _filter_channel(export_db, pk)
+    output_path = str(tmp_path / "export.out")
+
+    _export(action, channel_id=1900000107, output=output_path)
+
+    assert "still stored" in Path(output_path).read_text(encoding="utf-8")
+
+
+def test_export_with_the_marked_channel_id_reads_the_channel(export_db, capsys):
+    """The marked `-100<bare>` id names the same stored channel as the bare one."""
+    _add_channel(export_db, channel_id=1900000107)
+    _add_message(export_db, channel_id=1900000107, message_id=1, text="named channel")
+    _add_channel(export_db, channel_id=2000000001)
+    _add_message(export_db, channel_id=2000000001, message_id=2, text="other channel")
+
+    _export("json", channel_id=marked_channel_id(1900000107))
+
+    data = json.loads(capsys.readouterr().out)
+    assert [m["text"] for m in data] == ["named channel"]
+
+
+@pytest.mark.parametrize("action", ["json", "csv", "rss"])
+def test_export_without_a_channel_leaves_a_filtered_channel_out(export_db, capsys, action):
+    """Only an export that names the channel reads it: the cross-channel one still skips it."""
+    pk = _add_channel(export_db, channel_id=1900000107)
+    _add_message(export_db, channel_id=1900000107, message_id=1, text="filtered channel")
+    _add_channel(export_db, channel_id=2000000001)
+    _add_message(export_db, channel_id=2000000001, message_id=2, text="kept channel")
+    _filter_channel(export_db, pk)
+
+    _export(action)
+
+    out = capsys.readouterr().out
+    assert "kept channel" in out
+    assert "filtered channel" not in out
 
 
 # ── a failed write keeps the previous export (#2026) ───────────────────────
