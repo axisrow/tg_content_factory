@@ -201,3 +201,46 @@ def test_run_with_an_unknown_channel_refuses_before_reading(capsys, tmp_path):
     assert "channel 999 not found" in capsys.readouterr().err
     db.search_messages.assert_not_called()
     assert not Path(outfile).exists()
+
+
+# ---------------------------------------------------------------------------
+# #2345 — a --limit above the maximum is clamped, and says so
+# ---------------------------------------------------------------------------
+
+
+def _run_with_page(limit: int, page: MessageSearchPage):
+    db = make_cli_db()
+    db.search_messages = AsyncMock(return_value=page)
+    with patch("tg_agent.cli.commands.export.runtime.init_db", AsyncMock(return_value=(MagicMock(), db))), \
+         patch("asyncio.run", fake_asyncio_run):
+        run(_args(limit=limit))
+    return db
+
+
+def test_run_limit_above_the_maximum_is_clamped_to_10000_and_said(capsys):
+    """The page is still asked for with the clamped limit; the clamp is no longer silent."""
+    db = _run_with_page(50000, _page([_make_msg()]))
+
+    db.search_messages.assert_called_once_with(channel_id=None, limit=10000, include_filtered=False)
+    assert capsys.readouterr().err.splitlines() == [
+        "Warning: --limit 50000 is above the export maximum; 10000 was used."
+    ]
+
+
+def test_run_a_cut_at_the_maximum_has_no_limit_left_to_raise(capsys):
+    """Both lines at once, and the second one does not send the operator to raise --limit."""
+    _run_with_page(
+        50000, MessageSearchPage(messages=[_make_msg()], total=10000, has_more=True)
+    )
+
+    assert capsys.readouterr().err.splitlines() == [
+        "Warning: --limit 50000 is above the export maximum; 10000 was used.",
+        "Warning: truncated at --limit 10000: 1 of 10000+ messages included "
+        "(10000 is the most one export carries).",
+    ]
+
+
+def test_run_limit_at_or_below_the_maximum_is_not_announced(capsys):
+    _run_with_page(10000, _page([_make_msg()]))
+
+    assert capsys.readouterr().err == ""

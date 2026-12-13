@@ -955,6 +955,46 @@ class TestCliRead:
         assert "Total:" not in out
         assert "Read: 3 messages" in out
 
+    @pytest.mark.parametrize("fmt", ["json", "csv"])
+    def test_read_full_page_in_a_machine_format_says_so_on_stderr(self, cli_db, capsys, fmt):
+        """#2345: json/csv have no `Read:`/`Total:` header — a full page is one stderr line."""
+        import datetime as dt
+
+        page = [
+            SimpleNamespace(
+                id=i + 1, sender_id=42, out=False, date=dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc),
+                text=f"m{i}", media=None, reply_to=None, forward=None, sender=None,
+            )
+            for i in range(3)
+        ]
+        pool, _ = self._client_with_history(page)
+        _run_cli("read", pool, cli_db, {
+            "phone": _PHONE, "chat_id": "@ch", "limit": 3, "offset_id": 0, "format": fmt,
+        })
+        captured = capsys.readouterr()
+        assert all(f"m{i}" in captured.out for i in range(3))
+        assert captured.err.splitlines() == [
+            "Warning: --limit 3 reached; the chat may have more messages "
+            "(older ones: --offset-id <the oldest id shown>, or raise --limit)."
+        ]
+
+    @pytest.mark.parametrize("fmt", ["json", "csv"])
+    def test_read_short_page_in_a_machine_format_says_nothing(self, cli_db, capsys, fmt):
+        """A page that came back short is the whole history: no line, as the text mode's `Total:`."""
+        import datetime as dt
+
+        msg = SimpleNamespace(
+            id=5, sender_id=42, out=False, date=dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc),
+            text="hello there", media=None, reply_to=None, forward=None, sender=None,
+        )
+        pool, _ = self._client_with_history([msg])
+        _run_cli("read", pool, cli_db, {
+            "phone": _PHONE, "chat_id": "@ch", "limit": 3, "offset_id": 0, "format": fmt,
+        })
+        captured = capsys.readouterr()
+        assert "hello there" in captured.out
+        assert captured.err == ""
+
     def test_read_json_format(self, cli_db, capsys):
         import datetime as dt
 

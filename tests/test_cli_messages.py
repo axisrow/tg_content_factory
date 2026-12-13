@@ -1144,3 +1144,73 @@ def test_run_wrapper_answers_the_empty_page_for_a_cursor_above_the_range(cli_db,
     assert json.loads(captured.out) == _EMPTY_ENVELOPE
     assert plain_terminal_text(captured.err) == ""
     fake_client.iter_messages.assert_not_called()
+# issue #2345: --format json/csv have no `Total: N+` header, so a page --limit
+# cut says so on stderr
+# ---------------------------------------------------------------------------
+
+#: A channel of the rule's id shape (#1453).
+CUT_CHANNEL = 1900000107
+
+#: The one stderr line of a page that `--limit` cut.
+CUT_LINE = "Warning: truncated at --limit 1: 1 of 1+ messages included (raise --limit for the rest)."
+
+
+def _seed_three_posts(db) -> None:
+    """A channel with three stored posts."""
+    _add_channel(db, channel_id=CUT_CHANNEL, title="CutCh")
+    for n in (1, 2, 3):
+        _add_message(db, channel_id=CUT_CHANNEL, message_id=n, text=f"post {n}")
+
+
+def _read_cut_channel(limit: int, output_format: str, capsys):
+    from tg_agent.cli.commands.messages import run
+
+    run(_ns(
+        messages_action="read",
+        identifier=str(CUT_CHANNEL),
+        limit=limit,
+        live=False,
+        phone=None,
+        query="",
+        date_from=None,
+        date_to=None,
+        topic_id=None,
+        offset_id=None,
+        output_format=output_format,
+    ))
+    return capsys.readouterr()
+
+
+@pytest.mark.parametrize("fmt", ["json", "csv"])
+def test_messages_read_json_and_csv_cut_by_limit_say_so_on_stderr(cli_env, capsys, fmt):
+    """#2345: the text mode prints `Total: 1+ messages (showing 1)`; a bare array and a
+    CSV grid cannot — the cut is one stderr line, and stdout keeps its schema."""
+    _seed_three_posts(cli_env)
+
+    captured = _read_cut_channel(1, fmt, capsys)
+
+    shown = json.loads(captured.out) if fmt == "json" else captured.out.splitlines()[1:]
+    assert len(shown) == 1
+    assert captured.err.splitlines() == [CUT_LINE]
+
+
+def test_messages_read_text_cut_keeps_its_total_plus_line_and_no_warning(cli_env, capsys):
+    """The text mode already says it on stdout; it gets no second line on stderr."""
+    _seed_three_posts(cli_env)
+
+    captured = _read_cut_channel(1, "text", capsys)
+
+    assert "Total: 1+ messages (showing 1)" in captured.out
+    assert captured.err == ""
+
+
+@pytest.mark.parametrize("fmt", ["json", "csv"])
+def test_messages_read_json_and_csv_within_the_limit_say_nothing(cli_env, capsys, fmt):
+    """A page that holds the channel's whole history is not announced as a cut."""
+    _seed_three_posts(cli_env)
+
+    captured = _read_cut_channel(50, fmt, capsys)
+
+    shown = json.loads(captured.out) if fmt == "json" else captured.out.splitlines()[1:]
+    assert len(shown) == 3
+    assert captured.err == ""
