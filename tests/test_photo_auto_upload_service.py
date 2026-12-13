@@ -123,6 +123,144 @@ async def test_update_job_invalid_folder(service):
         await service.update_job(1, folder_path="/nonexistent/path")
 
 
+# --- #2367: one job per account, dialog and folder ---
+# The sent-file ledger is kept per job (UNIQUE(job_id, file_path)), so two jobs
+# of one account on one folder and one dialog post every file of the folder
+# twice. The second job is refused where one is asked for: create_job, and the
+# folder of update_job.
+
+
+_ACCOUNT, _DIALOG = "+79000000001", -1002000000001
+
+
+def _job_on(folder: Path, **overrides: Any) -> PhotoAutoUploadJob:
+    """A job of ``_ACCOUNT`` uploading ``folder`` to ``_DIALOG``."""
+    fields: dict[str, Any] = dict(phone=_ACCOUNT, target_dialog_id=_DIALOG, folder_path=str(folder))
+    fields.update(overrides)
+    return _make_job(**fields)
+
+
+def _shots(tmp_path: Path) -> Path:
+    """``shots/`` under ``tmp_path``, with a sub-folder and a symlink to it."""
+    folder = tmp_path / "shots"
+    (folder / "sub").mkdir(parents=True)
+    try:
+        (tmp_path / "link").symlink_to(folder, target_is_directory=True)
+    except (OSError, NotImplementedError) as exc:  # a filesystem that makes no symlink
+        pytest.skip(f"the filesystem here makes no symlink: {exc}")
+    return folder
+
+
+def _spelled(folder: Path, spelling: str) -> Path:
+    """``folder`` under ``spelling``: each names the same directory."""
+    if spelling == "trailing-slash":
+        return Path(f"{folder}/")
+    if spelling == "dot-dot":
+        return folder / "sub" / ".."
+    if spelling == "symlink":
+        return folder.parent / "link"
+    assert spelling == "plain"
+    return folder
+
+
+async def test_create_job_refuses_a_second_job_for_the_same_folder(service, bundle, tmp_path):
+    """#2367: `auto-create` run again on the folder a job of the same account
+    and dialog already watches is refused and names that job. The ledger is
+    kept per job, so a second one posted every file of the folder twice —
+    whatever interval it was given."""
+    first = _job_on(tmp_path, id=1, interval_minutes=60)
+    bundle.list_auto_jobs.return_value = [first]
+
+    with pytest.raises(ValueError, match="Auto job #1 already watches folder"):
+        await service.create_job(_job_on(tmp_path, id=None, interval_minutes=5))
+
+    bundle.create_auto_job.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("stored", "requested"),
+    [("plain", "trailing-slash"), ("plain", "dot-dot"), ("plain", "symlink"), ("symlink", "plain")],
+)
+async def test_create_job_compares_folders_resolved(service, bundle, tmp_path, stored, requested):
+    """The folder is told by its resolved path: a trailing slash, a ``..``
+    segment or a symlink names the directory the first job already watches,
+    whichever of the two was spelled that way."""
+    folder = _shots(tmp_path)
+    bundle.list_auto_jobs.return_value = [_job_on(_spelled(folder, stored), id=1)]
+
+    with pytest.raises(ValueError, match="Auto job #1 already watches folder"):
+        await service.create_job(_job_on(_spelled(folder, requested), id=None))
+
+    bundle.create_auto_job.assert_not_awaited()
+
+
+async def test_create_job_knows_the_dialog_under_both_ids(service, bundle, tmp_path):
+    """The marked ``-100…`` id and the bare one name one channel, as the
+    resolver reads them: two jobs spelled either way post to the same chat."""
+    bundle.list_auto_jobs.return_value = [_job_on(tmp_path, id=1)]
+
+    with pytest.raises(ValueError, match="Auto job #1 already watches folder"):
+        await service.create_job(_job_on(tmp_path, id=None, target_dialog_id=2000000001))
+
+    bundle.create_auto_job.assert_not_awaited()
+
+
+@pytest.mark.parametrize("difference", ["folder", "dialog", "account"])
+async def test_create_job_accepts_a_job_that_is_another_one(service, bundle, tmp_path, difference):
+    """Another folder, another dialog or another account is another job: it
+    posts other files, or the same files somewhere else."""
+    shots, other = tmp_path / "shots", tmp_path / "other"
+    shots.mkdir()
+    other.mkdir()
+    bundle.list_auto_jobs.return_value = [_job_on(shots, id=1)]
+    request = _job_on(shots, id=None)
+    if difference == "folder":
+        request = _job_on(other, id=None)
+    elif difference == "dialog":
+        request = _job_on(shots, id=None, target_dialog_id=-1002000000002)
+    else:
+        request = _job_on(shots, id=None, phone="+79000000002")
+
+    assert await service.create_job(request) == 1
+
+    bundle.create_auto_job.assert_awaited_once_with(request)
+
+
+async def test_update_job_refuses_the_folder_another_job_watches(service, bundle, tmp_path):
+    """#2367 (a comment): `auto-update <id> --folder` carried the same absence
+    of a check — it could set two jobs of one account and dialog on one
+    directory."""
+    mine, theirs = tmp_path / "mine", tmp_path / "theirs"
+    mine.mkdir()
+    theirs.mkdir()
+    bundle.get_auto_job.return_value = _job_on(mine, id=2)
+    bundle.list_auto_jobs.return_value = [_job_on(theirs, id=1), _job_on(mine, id=2)]
+
+    with pytest.raises(ValueError, match="Auto job #1 already watches folder"):
+        await service.update_job(2, folder_path=str(theirs))
+
+    bundle.update_auto_job.assert_not_awaited()
+
+
+async def test_update_job_keeps_its_own_folder_and_takes_one_of_another_job(service, bundle, tmp_path):
+    """A job may keep the folder it already has, and take one that only a job
+    of another account or dialog uploads."""
+    mine, theirs = tmp_path / "mine", tmp_path / "theirs"
+    mine.mkdir()
+    theirs.mkdir()
+    bundle.get_auto_job.return_value = _job_on(mine, id=2)
+    bundle.list_auto_jobs.return_value = [
+        _job_on(theirs, id=3, phone="+79000000002"),
+        _job_on(theirs, id=4, target_dialog_id=-1002000000002),
+        _job_on(mine, id=2),
+    ]
+
+    await service.update_job(2, folder_path=str(mine))
+    await service.update_job(2, folder_path=str(theirs))
+
+    assert bundle.update_auto_job.await_count == 2
+
+
 # --- delete_job ---
 
 
@@ -831,3 +969,74 @@ async def test_a_pause_confirmed_during_the_jobs_own_upload_changes_nothing(tmp_
             "SELECT sent_at FROM photo_auto_upload_files WHERE job_id = ?", (stand.paused_id,)
         )
         assert len(rows) == 1 and rows[0]["sent_at"] is not None
+
+
+# ---------------------------------------------------------------------------
+# #2367: a folder belongs to one job of an account and a dialog
+# ---------------------------------------------------------------------------
+# The real service, bundle and repository on a temporary SQLite file, with a
+# publisher that records what went out: the setup command run twice on one
+# folder — the issue's steps — and then the run due.
+
+
+@asynccontextmanager
+async def _one_folder_stand(tmp_path: Path) -> AsyncIterator[tuple[PhotoAutoUploadService, _TrackingPublish, Path]]:
+    """The service over the real store; ``shots/`` holds one image."""
+    folder = tmp_path / "shots"
+    folder.mkdir()
+    (folder / "photo.png").write_bytes(b"\x89PNG")
+    db = Database(str(tmp_path / "auto_jobs.db"))
+    await db.initialize()
+    try:
+        publisher = _TrackingPublish()
+        worker = PhotoAutoUploadService(PhotoLoaderBundle.from_database(db), publisher)  # type: ignore[arg-type]
+        yield worker, publisher, folder
+    finally:
+        await db.close()
+
+
+def _saved_messages_job(folder: Path, **overrides: Any) -> PhotoAutoUploadJob:
+    """The issue's request: ``folder`` to the account's Saved Messages."""
+    fields: dict[str, Any] = dict(
+        phone="+79000000001",
+        target_dialog_id=1900000107,  # the account's own id: what `--target me` resolves to
+        target_title="Saved Messages",
+        target_type="saved",
+        folder_path=str(folder),
+        interval_minutes=5,
+    )
+    fields.update(overrides)
+    return PhotoAutoUploadJob(**fields)
+
+
+async def test_a_folder_registered_twice_posts_its_file_once(tmp_path):
+    """#2367: `auto-create` run a second time on the folder added a second job,
+    and the run due posted the folder's file once per job. The second job is
+    refused, so the file goes out once."""
+    async with _one_folder_stand(tmp_path) as (worker, publisher, folder):
+        request = _saved_messages_job(folder)
+        await worker.create_job(request)
+        refusal = None
+        try:
+            # The re-run of the setup command: another interval, the same folder.
+            await worker.create_job(request.model_copy(update={"interval_minutes": 60}))
+        except ValueError as exc:
+            refusal = str(exc)
+
+        runs = await worker.run_due()
+        assert publisher.sent_paths == [str(folder / "photo.png")]  # posted once, not once per job
+        assert runs == 1
+        assert refusal is not None and "already watches folder" in refusal
+
+
+async def test_a_paused_job_still_owns_its_folder(tmp_path):
+    """The twin is looked for among every job of the account and dialog, the
+    paused ones too: resumed, it posts what the other job sent meanwhile — its
+    own ledger knows none of it."""
+    async with _one_folder_stand(tmp_path) as (worker, _publisher, folder):
+        request = _saved_messages_job(folder)
+        await worker.create_job(request)
+        await worker.update_job(1, is_active=False)
+
+        with pytest.raises(ValueError, match="Auto job #1 already watches folder"):
+            await worker.create_job(request)

@@ -701,6 +701,120 @@ def test_auto_create_action(tmp_path, cli_init_patch, capsys):
     assert "Created auto job #4" in out
 
 
+def _exit_code(run, args: argparse.Namespace) -> int:
+    """``run(args)`` and the exit code it ends with: a refusal of
+    ``_run_with_services`` leaves through ``SystemExit``."""
+    try:
+        run(args)
+    except SystemExit as exc:
+        return int(exc.code)
+    return 0
+
+
+def test_auto_create_refuses_a_second_job_for_the_same_folder(tmp_path, cli_init_patch, capsys):
+    """#2367: the setup command run again on the folder of a job of the same
+    account and target added a second job — `Created auto job #2`, exit 0 —
+    `run-due --dry-run` listed the folder's file once per job, and the run
+    posted it once per job. The second job is refused: exit 1, the reason on
+    stderr, and the plan lists the file once. The real service and store."""
+    folder = tmp_path / "shots"
+    folder.mkdir()
+    (folder / "photo.png").write_bytes(b"\x89PNG")
+    db_path = str(tmp_path / "photo_auto_create_twice.db")
+    db = Database(db_path)
+    asyncio.run(db.initialize())
+
+    async def fake_init_pool(_config, _db):
+        # `--target me` is the account's own Saved Messages (the issue's setup).
+        session = MagicMock()
+        session.get_me = AsyncMock(return_value=MagicMock(id=1900000107))
+        pool = MagicMock()
+        pool.get_client_by_phone = AsyncMock(return_value=(session, "+79000000001"))
+        pool.release_client = AsyncMock()
+        pool.disconnect_all = AsyncMock()
+        return MagicMock(), pool
+
+    with (
+        cli_init_patch(db, _PHOTO_LOADER_INIT_DB_TARGET),
+        patch("tg_agent.cli.commands.photo_loader.runtime.init_pool", side_effect=fake_init_pool),
+    ):
+        from tg_agent.cli.commands.photo_loader import run
+
+        def create(folder_option: str, interval: int) -> int:
+            return _exit_code(
+                run,
+                _ns(
+                    photo_loader_action="auto-create",
+                    phone="+79000000001",
+                    target="me",
+                    folder=folder_option,
+                    mode="album",
+                    caption=None,
+                    interval=interval,
+                ),
+            )
+
+        assert create(str(folder), 5) == 0
+        # The re-run: another interval, and the folder spelled with a trailing slash.
+        second = create(f"{folder}/", 60)
+        run(_ns(photo_loader_action="run-due", item_id=None, dry_run=True))
+
+    captured = capsys.readouterr()
+    assert captured.out.count("    - ") == 1  # the plan lists each file of the folder once
+    assert captured.out.count("Created auto job") == 1
+    assert second == 1
+    assert "Error: Auto job #1 already watches folder" in captured.err
+    assert "Traceback" not in captured.err
+
+
+def test_auto_update_refuses_the_folder_of_another_job(tmp_path, cli_init_patch, capsys):
+    """#2367 (a comment): `auto-update <id> --folder <the folder of another
+    job>` answered `Updated auto job` and left two jobs of one account and
+    target on one directory. It is refused the same way and the job keeps its
+    folder. The real service and store."""
+    first, second = tmp_path / "first", tmp_path / "second"
+    for folder in (first, second):
+        folder.mkdir()
+    db_path = str(tmp_path / "photo_auto_update_folder.db")
+    db = Database(db_path)
+    asyncio.run(db.initialize())
+
+    async def fake_init_pool(_config, _db):
+        pool = MagicMock()
+        pool.disconnect_all = AsyncMock()
+        return MagicMock(), pool
+
+    with (
+        cli_init_patch(db, _PHOTO_LOADER_INIT_DB_TARGET),
+        patch("tg_agent.cli.commands.photo_loader.runtime.init_pool", side_effect=fake_init_pool),
+    ):
+        from tg_agent.cli.commands.photo_loader import run
+
+        for folder in (first, second):
+            run(
+                _ns(
+                    photo_loader_action="auto-create",
+                    phone="+79000000001",
+                    target="-1002000000001",
+                    folder=str(folder),
+                    mode="album",
+                    caption=None,
+                    interval=5,
+                )
+            )
+        code = _exit_code(run, _ns(photo_loader_action="auto-update", id=2, folder=str(first)))
+
+    asyncio.run(db.initialize())  # the handler closed its own connection
+    moved = asyncio.run(db.repos.photo_loader.get_auto_job(2))
+
+    assert moved is not None and moved.folder_path == str(second)
+    captured = capsys.readouterr()
+    assert code == 1
+    assert "Updated auto job" not in captured.out
+    assert "Error: Auto job #1 already watches folder" in captured.err
+    assert "Traceback" not in captured.err
+
+
 def test_auto_list_action(tmp_path, cli_init_patch, capsys):
     """Test auto-list action lists auto jobs."""
     db_path = str(tmp_path / "photo_auto_list.db")
