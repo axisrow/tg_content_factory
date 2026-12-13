@@ -6,7 +6,7 @@ import csv
 import io
 
 from tg_agent.cli import runtime
-from tg_agent.cli.commands.common import cli_error
+from tg_agent.cli.commands.common import cli_error, warn_truncated_page
 from tg_agent.parsers import bare_channel_id
 from tg_agent.search.engine import DATE_BOUNDED_SEARCH_MODES, TELEGRAM_SEARCH_MODES, SearchEngine
 from tg_agent.services.embedding_service import EmbeddingService
@@ -263,6 +263,10 @@ async def search_impl(
                 # envelope (error/flood_wait fields) and then fails.
                 cli_error(result.error)
             _print_search_result(result, output_format)
+            if output_format == "csv" and result.has_more:
+                # A CSV grid has no envelope for `has_more` (#2345): the cut is
+                # one stderr line, as the text mode's `N+` says it on stdout.
+                warn_truncated_page(limit=limit, shown=len(result.messages), bound=result.total)
             if result.error:
                 cli_error(result.error)
             return

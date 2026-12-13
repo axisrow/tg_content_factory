@@ -27,6 +27,7 @@ from tg_agent.cli.commands.common import (
     resolve_channel,
     resolve_date_bounds,
     run_async,
+    warn_truncated_page,
 )
 from tg_agent.models import Message
 from tg_agent.parsers import marked_channel_id
@@ -137,6 +138,16 @@ def _print_messages(messages: list[Message], fmt: str, total: int, has_more: boo
             print(f"[{date_str}] {' '.join(fields)}")
             print(f"  {preview}")
             print()
+
+
+def _warn_cut_page(page, fmt: str, limit: int) -> None:
+    """A DB read's JSON array and CSV grid carry no envelope for ``has_more`` (#2345).
+
+    The text mode prints ``Total: N+ messages (showing N)``; these two cannot,
+    so a page that ``--limit`` cut is one stderr line — stdout keeps its schema.
+    """
+    if fmt in ("json", "csv") and page.has_more:
+        warn_truncated_page(limit=limit, shown=len(page.messages), bound=page.total)
 
 
 def _print_live_messages(collected: list, reaction_users_by_message_id: dict[int, str] | None = None) -> None:
@@ -537,6 +548,7 @@ async def messages_read_impl(
                 return
             # Empty json/csv still honor the declared format ([] / header-only).
             _print_messages(messages, output_format, page.total, has_more=page.has_more)
+            _warn_cut_page(page, output_format, limit)
     finally:
         if pool:
             await pool.disconnect_all()

@@ -376,6 +376,12 @@ search-query list | get | add | edit | delete | toggle | run | stats
   (`@username` or name — the live envelope's shape); text prints
   `sender=Name @username` for group messages. A channel's own posts and
   anonymous-admin messages carry no label.
+- **A cut page says so (#2345):** a DB read that `--limit` cut prints with
+  `--format json|csv` one line on stderr — `Warning: truncated at --limit N: N
+  of N+ messages included (raise --limit for the rest).` — exit 0, stdout
+  unchanged: the array and the grid have no envelope for the `has_more` the
+  text mode's `Total: N+ messages (showing N)` carries. A page that holds the
+  whole selection prints no such line.
 - **Incremental live reads (#1872):** `messages read <chat> --live --after-id N
   --format json` returns only messages with id **> N, oldest first** — the
   forward cursor (mirror of the backwards `--offset-id`; the two flags are
@@ -557,7 +563,13 @@ search-query list | get | add | edit | delete | toggle | run | stats
   --channel-id` is a read of the channel it names: its stored posts are
   exported whatever its filter flag, as `messages read` answers it (#1917,
   #2375), and the id is taken bare or marked `-100…`; without `--channel-id`
-  the export leaves filtered channels out. A run that exits 0 replaces the
+  the export leaves filtered channels out. A page that `--limit` cut is
+  announced on stderr in every format — `Warning: truncated at --limit N: N of
+  N+ messages included (raise --limit for the rest).` — exit 0, stdout and the
+  file unchanged (#2345); `--limit` above 10000 is clamped to 10000 and says
+  so; the `--output` summary counts the records the format wrote — an RSS feed
+  carries text records alone, and the text-less ones it left out are named on
+  stderr. A run that exits 0 replaces the
   previous export in that file or directory — `result.json`,
   `export_manifest.json` and every `messages<N>.html` (#2019); media folders
   an earlier `--with-media` export downloaded there stay — and a failed write
@@ -892,7 +904,9 @@ search-query list | get | add | edit | delete | toggle | run | stats
   printer across all of Telegram" is best-effort: reliable for collected channels,
   indicative for the rest), and the Premium daily search quota still applies.
   `--format json|csv` renders the hits with `@username`/title attribution —
-  the AI digest workflow ([digest.md](digest.md)) is built on these.
+  the AI digest workflow ([digest.md](digest.md)) is built on these. The JSON
+  envelope carries `has_more`; a CSV page that `--limit` cut says so with one
+  stderr line instead (`Warning: truncated at --limit N: …`, #2345).
 - **`--channel-id` scopes every mode that accepts it (#2374):** on the DB modes
   (`local`/`semantic`/`hybrid`) it constrains the hits to that one stored channel —
   the answer never carries other channels' posts — and it is the channel of
@@ -1101,7 +1115,9 @@ is the sent-messages registry (`messages sent`) laid out for client reports, wit
 (#2122) — no Telegram requests. One line per send: when, the chat, message id, forum topic,
 account, feature, the t.me link and the first 100 characters of the text. `--format json` is
 a list of one stable shape: `message_id`, `chat_id`, `chat_type`, `username`, `title`,
-`topic_id`, `url`, `phone`, `source`, `ref`, `recipient`, `sent_at`, `deleted_at`, `text`.
+`topic_id`, `url`, `phone`, `source`, `ref`, `recipient`, `sent_at`, `deleted_at`, `text`
+(the first 100 characters, as the table shows them) and `text_truncated` — `true` when the
+preview cut the text, which is what the table's trailing `…` marks (#2345).
 `url` is `t.me/<username>/<message_id>` for a channel post, `t.me/<username>/<topic>/<message_id>`
 for a forum message and `t.me/<username>/<post>/<comment_id>` for a comment; it is `null`
 for a chat without a public username and for DM rows — their ids are the address (the
@@ -1117,7 +1133,10 @@ copy of the message — a fresh forum reply carries its topic once the chat's ne
 has stored it, until then its link names the chat and the message alone.
 `dialogs read` supports history reads with limits. A page that filled `--limit` is reported as
 `Read: N messages`; `Total:` appears only when the page came back short (the whole history), and
-`dialogs participants` labels a full page the same way (#1923). `dialogs list` prints the cached
+`dialogs participants` labels a full page the same way (#1923). With `--format json|csv` a full
+page is one stderr line instead — `Warning: --limit N reached; the chat may have more messages
+(older ones: --offset-id <the oldest id shown>, or raise --limit).` — and a short page prints
+none (#2345). `dialogs list` prints the cached
 dialog snapshot and its date; an account with no cached dialogs is an error (exit 1) that names
 `dialogs refresh --phone …` (#1923). `channel list-for-import` reads the same cache across every
 account and answers an unbuilt cache the same way — exit 1 with the reason on stderr, `[]` on
