@@ -19,6 +19,7 @@ from tg_agent.cli import runtime
 from tg_agent.cli.commands.common import (
     _NEG_ID_POSITIONAL,
     OutputFormat,
+    SentMessageSource,
     apply_startup,
     cli_error,
     raise_connect_deferral,
@@ -912,7 +913,7 @@ def messages_sent(
     chat: int | None = typer.Option(
         None, "--chat", help="Channel id, bare (e.g. 1900000107) or marked (-100…)"
     ),
-    source: str | None = typer.Option(
+    source: SentMessageSource | None = typer.Option(
         None,
         "--source",
         help="Sending feature: dialogs_send, dialogs_queue, dialogs_forward,"
@@ -934,7 +935,7 @@ def messages_sent(
             ctx.obj.config,
             phone=phone,
             chat=chat,
-            source=source,
+            source=source.value if source else None,
             date_from=date_from_bound,
             date_to=date_to_bound,
             limit=limit,

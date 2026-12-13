@@ -144,6 +144,58 @@ class TriBool(str, Enum):
     false = "false"
 
 
+class GenerationRunStatus(str, Enum):
+    """``pipeline runs --status`` choices — the lifecycle a run's ``status`` takes.
+
+    A run is created ``pending``, goes ``running`` while it generates and ends
+    ``completed`` or ``failed`` (``GenerationRunsRepository``). Declared so a
+    typo is a usage error, not «No generation runs found.» (#2347).
+    """
+
+    pending = "pending"
+    running = "running"
+    completed = "completed"
+    failed = "failed"
+
+
+class SentMessageSource(str, Enum):
+    """``messages sent`` / ``dialogs sent-list`` ``--source`` choices (#2347).
+
+    The feature that made a send, as the send layer writes it into the
+    sent-messages registry — one member per registry writer. A value nothing
+    writes answered an empty report with exit 0, which read as "nothing was
+    sent through that feature".
+    """
+
+    dialogs_send = "dialogs_send"
+    dialogs_queue = "dialogs_queue"
+    dialogs_forward = "dialogs_forward"
+    dialogs_queue_forward = "dialogs_queue_forward"
+    dm_draft = "dm_draft"
+    seeding = "seeding"
+    ping = "ping"
+    agent = "agent"
+    agent_forward = "agent_forward"
+    pipeline_publish = "pipeline_publish"
+    pipeline_forward = "pipeline_forward"
+    photo_publish = "photo_publish"
+
+
+class DmDraftStatus(str, Enum):
+    """``dm drafts list --status`` choices (#2347) — the reply-draft state machine.
+
+    ``draft`` → ``approved``/``rejected`` → ``sending`` → ``sent``/``unconfirmed``
+    (``DmReplyDraftsRepository``).
+    """
+
+    draft = "draft"
+    approved = "approved"
+    rejected = "rejected"
+    sending = "sending"
+    sent = "sent"
+    unconfirmed = "unconfirmed"
+
+
 def apply_startup(ctx: typer.Context) -> None:
     """Run CLI startup through ``typer_commands`` so existing patch paths still work."""
     from tg_agent.cli import typer_commands

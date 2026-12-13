@@ -75,9 +75,12 @@ def render_pipeline_templates(templates: Any) -> None:
 
 
 def render_pipeline_runs(args: requests.PipelineRunsCommand, runs: Any) -> None:
-    """Render the retrieved result without service or database operations."""
-    if args.status:
-        runs = [r for r in runs if r.status == args.status]
+    """Render the retrieved result without service or database operations.
+
+    ``runs`` are the rows the caller asked for: the repository already applied
+    ``--status`` ahead of ``LIMIT`` (#2347), so nothing is filtered here —
+    a filter after the limit hid a failed run outside the newest N.
+    """
     if not runs:
         print("No generation runs found.")
         return

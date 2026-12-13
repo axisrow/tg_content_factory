@@ -161,7 +161,7 @@ python -m tg_agent.main pipeline delete ID
 python -m tg_agent.main pipeline toggle ID
 python -m tg_agent.main pipeline run ID [--preview | --publish]
 python -m tg_agent.main pipeline generate ID [--model MODEL] [--preview]
-python -m tg_agent.main pipeline runs ID [--limit N] [--status STATUS]
+python -m tg_agent.main pipeline runs ID [--limit N] [--status pending|running|completed|failed]
 python -m tg_agent.main pipeline run-show RUN_ID
 python -m tg_agent.main pipeline queue ID [--limit N]
 python -m tg_agent.main pipeline moderation-list [--pipeline-id ID] [--limit N]

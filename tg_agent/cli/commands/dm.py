@@ -14,7 +14,7 @@ from typing import Literal
 import typer
 
 from tg_agent.cli import runtime
-from tg_agent.cli.commands.common import apply_startup, cli_error, run_async
+from tg_agent.cli.commands.common import DmDraftStatus, apply_startup, cli_error, run_async
 from tg_agent.services.telegram_command_service import TelegramCommandService
 from tg_agent.telegram.dm_catchup import (
     DmCatchupSettingsError,
@@ -294,12 +294,12 @@ def dm_status(ctx: typer.Context) -> None:
 @drafts_app.command("list")
 def drafts_list(
     ctx: typer.Context,
-    status: str | None = typer.Option(None, "--status", help="Filter by status"),
+    status: DmDraftStatus | None = typer.Option(None, "--status", help="Filter by status"),
     limit: int = typer.Option(100, "--limit", help="Max rows"),
 ) -> None:
     """List reply drafts (fresh first)."""
     apply_startup(ctx)
-    run_async(list_impl(ctx.obj.config, status=status, limit=limit))
+    run_async(list_impl(ctx.obj.config, status=status.value if status else None, limit=limit))
 
 
 @drafts_app.command("create")

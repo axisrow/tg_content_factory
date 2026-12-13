@@ -17,6 +17,7 @@ from tg_agent.cli import runtime
 from tg_agent.cli.commands.common import (
     _NEG_ID_POSITIONAL,
     OutputFormat,
+    SentMessageSource,
     apply_startup,
     caller_path,
     cli_error,
@@ -1959,7 +1960,7 @@ def dialogs_sent_list(
         "a DM send has no chat id",
     ),
     phone: str | None = typer.Option(None, "--phone", help="Filter by sending account"),
-    source: str | None = typer.Option(
+    source: SentMessageSource | None = typer.Option(
         None, "--source", help="Sending feature, e.g. dialogs_send, pipeline_publish, photo_publish"
     ),
     date_from: str | None = typer.Option(None, "--date-from", help="Start date YYYY-MM-DD"),
@@ -1976,7 +1977,7 @@ def dialogs_sent_list(
         "sent-list",
         chat=chat,
         phone=phone,
-        source=source,
+        source=source.value if source else None,
         date_from=date_from,
         date_to=date_to,
         limit=limit,
