@@ -22,6 +22,7 @@ host HOME (``Path.home()`` is monkeypatched), no host secret store
 
 from __future__ import annotations
 
+import logging
 import os
 import sqlite3
 from pathlib import Path
@@ -386,3 +387,16 @@ class TestResolveCliRoot:
         assert not (Path(os.environ["HOME"]) / ".tg-agent").exists()
         with pytest.raises(CliRootNotFoundError, match="no tg-agent root"):
             resolve_cli_root()
+
+
+def test_explicit_missing_config_warns_and_names_the_file(tmp_path, caplog):
+    """#2316: a --config naming a file that does not exist was tolerated
+    in silence, so a mistyped path ran on defaults and created the default
+    database with exit 0. The miss must name the file it did not find."""
+    proj, _ = _make_project(tmp_path, "proj")
+    missing = proj / "typo.yaml"
+    with caplog.at_level(logging.WARNING, logger="tg_agent.cli.typer_app"):
+        result = _invoke("--config", str(missing), "settings", "set", PROBE_KEY, "x")
+    assert result.exit_code == 0
+    assert "typo.yaml" in caplog.text
+    assert "not found" in caplog.text

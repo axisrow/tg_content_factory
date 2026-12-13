@@ -32,6 +32,7 @@ Four pieces make up the scaffold:
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 from collections.abc import Coroutine
 from dataclasses import dataclass
@@ -155,6 +156,14 @@ def apply_startup(ctx: typer.Context, *, rotate_log: bool = False) -> None:
         state.config = str(config_path)
     else:
         config_path = root / DEFAULT_CONFIG
+
+    if state.config_explicit and not config_path.is_file():
+        # A mistyped --config used to run on defaults against a fresh
+        # database with exit 0 and no hint (#2316). Tolerance stays for a
+        # project that never had a file; a path somebody typed is named.
+        logging.getLogger(__name__).warning(
+            "config file %s not found; running on defaults", config_path
+        )
 
     os.chdir(root)
     # Export both so spawned subprocesses inherit the same deterministic
