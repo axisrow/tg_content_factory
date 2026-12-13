@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import TypeVar
 
 import typer
+from pydantic import ValidationError
 
 from tg_agent.cli import runtime
 from tg_agent.cli.commands.common import (
@@ -332,12 +333,19 @@ async def _auto_job_or_missing(s: _Services, job_id: int):
 
 
 async def _auto_job_id_or_missing(s: _Services, job_id: int) -> int:
-    """``job_id`` once a job of that id exists, or a refusal that names it.
+    """``job_id`` once a job of that id is stored, or a refusal that names it.
 
-    For a command that needs the job's id and not the job (#1965's refusal kept):
-    a row the model does not accept exists and is deleted by its id — it is no
-    job to read (#2355), and reading it first would block its own removal."""
-    if not await s.auto.job_exists(job_id):
+    For a command that needs the job's id and not the job (#1965's refusal
+    kept). The answer is read off the one job read every caller makes, which
+    tells all three cases apart (#2355): ``None`` is a job that is not there —
+    refused by name; a ``ValidationError`` is a row the model does not accept,
+    stored all the same — it is no job to read, but it is changed and deleted
+    by its id, and reading it first would lock it out of its own fix."""
+    try:
+        job = await s.auto.get_job(job_id)
+    except ValidationError:
+        return job_id
+    if job is None:
         cli_error(f"Auto job #{job_id} not found.")
     return job_id
 

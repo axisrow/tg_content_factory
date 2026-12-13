@@ -1327,7 +1327,6 @@ def test_auto_delete_action(tmp_path, cli_init_patch, capsys):
     fake_task, fake_auto = _create_fake_services(
         auto_methods={
             "get_job": AsyncMock(return_value=MagicMock(id=1, is_active=True)),
-            "job_exists": AsyncMock(return_value=True),  # asked by id, not read (#2355)
             "delete_job": AsyncMock(return_value=None),
         }
     )
@@ -1401,7 +1400,6 @@ def test_auto_update_action(tmp_path, cli_init_patch, capsys):
     fake_task, fake_auto = _create_fake_services(
         auto_methods={
             "get_job": AsyncMock(return_value=MagicMock(id=1, is_active=True)),
-            "job_exists": AsyncMock(return_value=True),  # asked by id, not read (#2355)
             "update_job": AsyncMock(return_value=None),
         }
     )

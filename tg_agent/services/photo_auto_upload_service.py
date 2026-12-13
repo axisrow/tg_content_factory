@@ -99,14 +99,6 @@ class PhotoAutoUploadService:
     async def get_job(self, job_id: int) -> PhotoAutoUploadJob | None:
         return await self._bundle.get_auto_job(job_id)
 
-    async def job_exists(self, job_id: int) -> bool:
-        """Whether a job of that id is stored — asked without reading it.
-
-        A row the model does not accept exists and cannot be read: the commands
-        that need its id alone — the repair and the removal — ask this, so a
-        row no command reads is not locked out of its own fix (#2355)."""
-        return await self._bundle.photo_loader.has_auto_job(job_id)
-
     async def update_job(
         self,
         job_id: int,

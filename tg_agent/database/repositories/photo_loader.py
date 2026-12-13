@@ -737,14 +737,6 @@ class PhotoLoaderRepository(TaskJournalMixin):
         row = await cur.fetchone()
         return self._to_auto_job(row) if row else None
 
-    async def has_auto_job(self, job_id: int) -> bool:
-        """Есть ли задание с этим id — без построения модели.
-
-        Строку, которую модель не принимает, всё равно можно удалить по id
-        (#2355): существование спрашивается там, где чтение не нужно."""
-        cur = await self._db.execute("SELECT 1 FROM photo_auto_upload_jobs WHERE id = ?", (job_id,))
-        return bool(await cur.fetchone())
-
     async def _read_auto_jobs(
         self, active_only: bool
     ) -> tuple[list[PhotoAutoUploadJob], list[tuple[int, str]]]:
