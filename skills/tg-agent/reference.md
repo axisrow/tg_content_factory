@@ -656,22 +656,24 @@ search-query list | get | add | edit | delete | toggle | run | stats
   line; the `photo.run_due` command answers `settled_items=N`, the
   `run_photo_due` tool appends `подтверждено в чате=N`, and the `PHOTO_DUE`
   task row carries a note. `run-due --item-id N` reads the chat for that item
-  alone when nothing of it is due to send. The read takes as the item's post
-  only the account's own photo posts dated at the schedule time, as many as
-  the row holds scheduled ids, with the item's caption — a post that does not
-  match exactly is never taken. An item whose post is not found is read again
-  on each run for a day; then it is `cancelled` only when the chat holds no
-  photo post near the time — none of the account's in the window, none of
-  anyone else's at the very second (the schedule was removed on Telegram's
-  side — the reason on the row says so), and otherwise stays `scheduled` with a
-  note naming what the chat holds: check the chat before scheduling those
-  files again, and expect no further read. A read the flood refused is a
+  alone when nothing of it is due to send, and runs no auto job. The read
+  takes as the item's post only the account's own photo posts dated at the
+  schedule time, as many as the row holds scheduled ids, with the item's
+  caption — a post that does not match exactly is never taken. An item whose
+  post is not found is read again on each run for a day; then it is
+  `cancelled` only when the chat holds no photo post near the time — none of
+  the account's in the window, none of anyone else's at the very second (the
+  schedule was removed on Telegram's side — the reason on the row says so),
+  and otherwise stays `scheduled` with a note naming what the chat holds:
+  check the chat before scheduling those files again, and expect no further
+  read — nor a line in `run-due --dry-run`. A read the flood refused is a
   warning in the log, retried on the next run for that day — a confirmation
   never waits out a flood, so due items are not held up — and a read that
   keeps failing ends the same way. `run-due --dry-run` names both
   kinds — `Would process N due photo item(s)` and `Would read the chat for N
   scheduled photo item(s) past their time: #id (since <utc>)` — and reads
-  nothing.
+  nothing; with `--item-id N` it previews that item alone and no auto job, as
+  the targeted run does.
   The destructive `filter` commands check the whole request first: a pk or a
   channel id the store does not hold, or a `--pks` token that is not a number,
   exits 1 before any prompt or deletion, and a channel that failed on the

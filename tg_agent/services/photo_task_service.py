@@ -12,6 +12,7 @@ import yaml
 from telethon_floodgate import HandledFloodWaitError, TelegramRateLimitedError
 
 from tg_agent.database.bundles import PhotoLoaderBundle
+from tg_agent.database.repositories.photo_loader import SETTLE_ENDED_NOTE_PREFIX
 from tg_agent.database.repositories.task_journal import Delivery, Journal, TaskNotActiveError
 from tg_agent.models import (
     PhotoBatch,
@@ -57,9 +58,6 @@ _NOTHING_SENT_REASON = (
     "the schedule was removed on Telegram's side"
 )
 
-#: The first words of the note that ends the reads for an item the chat could
-#: not confirm (#2330); the row keeps them as the sign that the reads are over.
-_UNCONFIRMED_PREFIX = "The schedule time passed and the chat does not confirm this item's post"
 
 #: Why a scheduled item is not cancelled: its schedule time passed before the
 #: cancel reached Telegram, and the post went out.
@@ -107,12 +105,6 @@ def _without_retry_hint(error: str | None) -> tuple[list[str], bool]:
     if lines and lines[-1].endswith(_RETRY_HINT):
         return lines[:-1], True
     return lines, False
-
-
-def _reads_ended(error: str | None) -> bool:
-    """Whether the reads of the chat for this scheduled item are over: the row
-    carries the note the last one left (#2330)."""
-    return error is not None and any(line.startswith(_UNCONFIRMED_PREFIX) for line in error.splitlines())
 
 
 def _expected_posts(item: PhotoBatchItem) -> int:
@@ -611,15 +603,16 @@ class PhotoTaskService:
                 on_progress(processed, max(total, processed))
         return processed
 
-    async def preview_due(self, now: datetime | None = None) -> DuePreview:
+    async def preview_due(self, now: datetime | None = None, *, item_id: int | None = None) -> DuePreview:
         """What a ``run_due`` would do now, without doing it — the dry run
         (#2330): the due items it would send, and the scheduled items past
-        their time it would read the chat for. Reads the store alone."""
+        their time it would read the chat for. With ``item_id`` that item
+        alone, as the targeted run would. Reads the store alone."""
         now = now or datetime.now(timezone.utc)
         return DuePreview(
-            due_items=await self._bundle.count_due_items(now),
+            due_items=await self._bundle.count_due_items(now, item_id=item_id),
             scheduled_past=await self._bundle.photo_loader.list_scheduled_past(
-                now - timedelta(seconds=SETTLE_GRACE_SEC)
+                now - timedelta(seconds=SETTLE_GRACE_SEC), item_id=item_id
             ),
         )
 
@@ -647,8 +640,9 @@ class PhotoTaskService:
             now - timedelta(seconds=SETTLE_GRACE_SEC), item_id=item_id
         )
         settled = 0
+        # Rows whose reads ended are not in the list (``list_scheduled_past``).
         for item in due:
-            if item.id is None or item.schedule_at is None or _reads_ended(item.error):
+            if item.id is None or item.schedule_at is None:
                 continue
             settled += await self._settle_one(item, now)
         return settled
@@ -747,7 +741,7 @@ class PhotoTaskService:
         ``what`` says what the last one saw or met. The item stays
         ``scheduled`` — never ``cancelled`` over a post that may be out."""
         return (
-            f"{_UNCONFIRMED_PREFIX}: {what}. The item stays scheduled — check the chat before "
+            f"{SETTLE_ENDED_NOTE_PREFIX}: {what}. The item stays scheduled — check the chat before "
             "scheduling these files again; nothing was sent again"
         )
 
