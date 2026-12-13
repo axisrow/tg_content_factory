@@ -103,13 +103,16 @@ class TestMainEntryPoint:
         assert code == 0
         mock_serve.assert_called_once_with("config.yaml", web_pass=None, no_worker=False)
 
-    def test_global_config_option_threads_to_body(self):
+    def test_global_config_option_threads_to_body(self, tmp_path, monkeypatch):
         """The global ``--config`` reaches the command body (argparse parity).
 
         A deliberate relative path threads its resolved absolute form (#1959):
         the startup chdirs into the project root, so the raw value would
-        re-resolve against the root and silently load defaults.
+        re-resolve against the root and silently load defaults. The named file
+        must exist (#2316), so the test writes it.
         """
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "prod.yaml").touch()
         with (
             patch("tg_agent.cli.typer_commands.serve_cmd.serve_web") as mock_serve,
             patch("tg_agent.cli.typer_commands.serve_cmd._load_web_surface"),

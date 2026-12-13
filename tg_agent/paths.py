@@ -32,15 +32,19 @@ def resolve_cli_root(config: str | None = None, root: str | None = None) -> Path
 
     1. A deliberate ``--config <path>``: its parent directory is the root
        (the ``.env`` already loads from there; relative ``database.path`` /
-       ``session_cache_dir`` now resolve there too).
-    2. ``--root`` / ``TG_AGENT_ROOT``: the named directory is the root.
+       ``session_cache_dir`` now resolve there too). The named file must
+       exist: a path somebody typed is an override, and an absent one is a
+       mistyped path, not a project without a config file (#2316).
+    2. ``--root`` / ``TG_AGENT_ROOT``: the named directory is the root. It may
+       hold no ``config.yaml`` — a project that never had one runs on the
+       defaults.
     3. The well-known user root ``~/.tg-agent`` — but only when it actually
        holds ``config.yaml`` (an established project); a bare account-store
        directory must not silently become an empty database.
     4. Otherwise: :class:`CliRootNotFoundError` — fail fast, write nothing.
 
     The returned path is absolute and exists (steps 1–2 verify the
-    directory; step 3 verifies the config file).
+    directory; step 1 also the config file; step 3 verifies the config file).
     """
     if config:
         path = Path(config).expanduser()
@@ -50,6 +54,15 @@ def resolve_cli_root(config: str | None = None, root: str | None = None) -> Path
         if not parent.is_dir():
             raise CliRootNotFoundError(
                 f"tg-agent root not found: --config {config} points into a missing directory {parent}"
+            )
+        # The tolerance of a project that never had a config file belongs to
+        # --root / TG_AGENT_ROOT alone: a path somebody typed names a file.
+        if not path.is_file():
+            raise CliRootNotFoundError(
+                f"tg-agent root not found: --config {config} "
+                f"{'is not a file' if path.exists() else 'does not exist'} — a deliberate --config "
+                f"names the config file to load; a project without {DEFAULT_CONFIG_NAME} is named "
+                f"with --root/{ROOT_ENV}"
             )
         return parent.resolve()
     named = (root or "").strip() or os.environ.get(ROOT_ENV, "").strip()
