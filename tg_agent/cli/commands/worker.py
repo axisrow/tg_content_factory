@@ -4,6 +4,7 @@ import argparse
 import logging
 import sys
 
+from tg_agent.cli.commands.common import refuse_unusable_database_path
 from tg_agent.cli.process_control import (
     ensure_no_sibling_daemon,
     pid_file_path,
@@ -23,8 +24,12 @@ def serve_worker(config_path: str) -> None:
     managed PID file, so ``stop``/``restart`` and CLI processes (which run on
     its relay, #1868) see it; ``run_worker`` owns its own event loop, so this
     stays a plain ``def``. The automation contract has no human-facing surface.
+
+    A ``database.path`` no database can be opened at refuses the start (#2352)
+    before the PID file is written: the reason on stderr, exit 1.
     """
     config = load_config(config_path)
+    refuse_unusable_database_path(config.database.path)
     pid_path = pid_file_path(config)
     try:
         # Refuse a double-spawn next to a daemon still registered on a
