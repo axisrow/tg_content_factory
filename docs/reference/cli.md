@@ -390,6 +390,19 @@ python -m tg_agent.main settings semantic [--provider PROVIDER] [--model MODEL] 
 developer mode on (`settings set agent_dev_mode_enabled 1`); the old spelling
 `claude-agent-sdk` is accepted as `claude`.
 
+`settings set` stores a key the runtime reads as `== "1"` in that spelling alone:
+`collection_queue_paused`, `scheduler_autostart`, `scheduler_job_disabled:<job>`,
+`auto_delete_filtered`, `auto_delete_on_collect`, `translation_auto_on_collect` and
+`agent_dev_mode_enabled` take true/false, yes/no, 1/0 and on/off and become `1`/`0`; any
+other spelling exits 1 with the reason on stderr and nothing is stored (#2050, #2353). The
+interval keys `collect_interval_minutes` and `warm_dialogs_interval_minutes` take a whole
+number of minutes within 1–1440 the same way (#2051).
+
+A key or section of `config.yaml` that nothing reads is ignored with one WARNING on stderr
+naming the key and the file; a value the configuration refuses —
+`scheduler.collect_interval_minutes` below 1 — exits 1 from every command, `worker` and
+`serve` included, with `Error: <file>: invalid configuration — <key> = <value>: …` (#2353).
+
 ## debug
 
 ```bash
