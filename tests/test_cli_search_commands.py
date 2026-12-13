@@ -311,6 +311,24 @@ def test_channel_search(capsys):
     assert "Found 0" in capsys.readouterr().out
 
 
+def test_channel_search_normalises_marked_channel_id(capsys):
+    # The marked ``-100<bare>`` spelling names the same channel as the bare id
+    # the store and the PeerChannel lookup use (#2374): the engine gets it bare.
+    db = make_cli_db()
+    config = make_cli_config()
+    pool = _make_pool()
+    result = MagicMock(total=0, query="test", messages=[], has_more=False, error=None)
+    mock_engine = MagicMock()
+    mock_engine.search_in_channel = AsyncMock(return_value=result)
+    with patch("tg_agent.cli.commands.search.runtime.init_db", AsyncMock(return_value=(config, db))), \
+         patch("tg_agent.cli.commands.search.runtime.init_pool", AsyncMock(return_value=(MagicMock(), pool))), \
+         patch("tg_agent.cli.commands.search.SearchEngine", return_value=mock_engine), \
+         patch("asyncio.run", fake_asyncio_run):
+        run(_args(mode="channel", channel_id=-1001001900182))
+    assert mock_engine.search_in_channel.await_args.args[0] == 1001900182
+    assert "Found 0 results" in capsys.readouterr().out
+
+
 # ---------------------------------------------------------------------------
 # #1927 — a failed live search is not "Found 0 results"
 # ---------------------------------------------------------------------------
