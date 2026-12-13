@@ -516,6 +516,26 @@ class PhotoLoaderRepository(TaskJournalMixin):
             ),
         )
 
+    async def list_scheduled_past(
+        self, before: datetime, *, limit: int = 20, item_id: int | None = None
+    ) -> list[PhotoBatchItem]:
+        """``SCHEDULED`` items whose schedule time is at or before ``before`` (#2330).
+
+        A scheduled row is no due work — the claim takes ``pending`` only — so
+        these are the ones a due run reads the chat for: their post may be out.
+        Earliest time first, so a bounded run settles the oldest first. With
+        ``item_id`` only that item, and only if its time is past."""
+        where = "status = ? AND schedule_at IS NOT NULL AND schedule_at <= ?"
+        params: list[object] = [PhotoBatchStatus.SCHEDULED.value, before.astimezone(timezone.utc).isoformat()]
+        if item_id is not None:
+            where += " AND id = ?"
+            params.append(int(item_id))
+        cur = await self._db.execute(
+            f"SELECT * FROM photo_batch_items WHERE {where} ORDER BY schedule_at, id LIMIT ?",
+            (*params, limit),
+        )
+        return [self._to_item(row) for row in await cur.fetchall()]
+
     async def claim_next_due_item(
         self, now: datetime, *, item_id: int | None = None
     ) -> PhotoBatchItem | None:

@@ -257,9 +257,11 @@ def _create_fake_services(task_methods=None, auto_methods=None):
     """Create fake service classes with proper __init__."""
 
     class FakePhotoTaskService:
-        # What a run with every item sent leaves behind (#1969).
+        # What a run with every item sent leaves behind (#1969) — and with no
+        # scheduled post found in the chat (#2330).
         last_run_failed = 0
         last_run_deferred = 0
+        last_run_settled = 0
         last_run_errors: list[str] = []
 
         def __init__(self, *args, **kwargs):
@@ -1053,8 +1055,10 @@ def test_run_due_action_with_item_id_skips_auto_jobs(tmp_path, cli_init_patch, c
 
 def test_run_due_dry_run_previews_without_running_items(tmp_path, cli_init_patch, capsys):
     """run-due --dry-run prints the auto-job plan, asks auto.run_due(dry_run=True),
-    and never touches the photo-item path (which has no dry-run)."""
+    and never touches the photo-item path (which has no dry-run): the items are
+    previewed from the store alone (#2330)."""
     from tg_agent.services.photo_auto_upload_service import PhotoAutoPreview
+    from tg_agent.services.photo_task_service import DuePreview
 
     db_path = str(tmp_path / "photo_run_due_dry.db")
     db = Database(db_path)
@@ -1077,7 +1081,10 @@ def test_run_due_dry_run_previews_without_running_items(tmp_path, cli_init_patch
     task_run_due = AsyncMock(return_value=9)
     auto_run_due = AsyncMock(return_value=[preview])
     fake_task, fake_auto = _create_fake_services(
-        task_methods={"run_due": task_run_due},
+        task_methods={
+            "run_due": task_run_due,
+            "preview_due": AsyncMock(return_value=DuePreview(0, [])),
+        },
         auto_methods={"run_due": auto_run_due},
     )
 

@@ -2307,6 +2307,7 @@ async def test_photo_run_due():
     mock_task_svc.run_due = AsyncMock(return_value=3)
     mock_task_svc.last_run_failed = 0
     mock_task_svc.last_run_deferred = 0
+    mock_task_svc.last_run_settled = 0
     mock_auto_svc = MagicMock()
     mock_auto_svc.run_due = AsyncMock(return_value=1)
     with patch.object(type(d), "_photo_task_service", return_value=mock_task_svc), \
@@ -2328,12 +2329,19 @@ async def test_photo_run_due_reports_items_that_were_not_sent():
     mock_task_svc.run_due = AsyncMock(return_value=3)
     mock_task_svc.last_run_failed = 2
     mock_task_svc.last_run_deferred = 1
+    mock_task_svc.last_run_settled = 0
     mock_auto_svc = MagicMock()
     mock_auto_svc.run_due = AsyncMock(return_value=1)
     with patch.object(type(d), "_photo_task_service", return_value=mock_task_svc), \
          patch.object(type(d), "_photo_auto_upload_service", return_value=mock_auto_svc):
         r = await d._handle_photo_run_due({})
-    assert r == {"processed_items": 3, "failed_items": 2, "deferred_items": 1, "processed_jobs": 1}
+    assert r == {
+        "processed_items": 3,
+        "failed_items": 2,
+        "deferred_items": 1,
+        "settled_items": 0,
+        "processed_jobs": 1,
+    }
 
 
 async def test_photo_run_due_names_the_scheduled_posts_confirmed_in_the_chat():

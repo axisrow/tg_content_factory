@@ -6,9 +6,10 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import NamedTuple
 
 import yaml
-from telethon_floodgate import TelegramRateLimitedError
+from telethon_floodgate import HandledFloodWaitError, TelegramRateLimitedError
 
 from tg_agent.database.bundles import PhotoLoaderBundle
 from tg_agent.database.repositories.task_journal import Delivery, Journal, TaskNotActiveError
@@ -19,7 +20,7 @@ from tg_agent.models import (
     PhotoSendMode,
     photo_batch_status_for,
 )
-from tg_agent.services.photo_publish_service import PhotoPublishService
+from tg_agent.services.photo_publish_service import PhotoPublishService, ScheduledPostRead
 from tg_agent.services.step_journal import StepJournal
 from tg_agent.telegram.backends import (
     CANCEL_CONFIRM_LEAD_SEC,
@@ -37,6 +38,28 @@ IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
 #: On an item's row: files that left for Telegram and got no answer. They may
 #: be out, so nothing sends them again and nothing calls them "not sent".
 UNKNOWN_DELIVERY = "delivery unknown"
+
+#: How long after a schedule's time a due run waits before it reads the chat
+#: for the post (#2330): the clock slack of a cancel (#2076) — the post can be
+#: out while less is left on the local clock, and a cancel that long ahead is
+#: still a cancel.
+SETTLE_GRACE_SEC = CANCEL_CONFIRM_LEAD_SEC
+
+#: How long the run keeps reading the chat for a post it does not find (#2330).
+#: Past it the last read ends the item, so an item the chat cannot confirm is
+#: not read for ever.
+SETTLE_GIVE_UP_SEC = 86400
+
+#: Why a scheduled item is cancelled a day after its time (#2330): the read
+#: reached back past the time and the chat holds no post of the account near it.
+_NOTHING_SENT_REASON = (
+    "The schedule time passed and the chat holds no post at it — nothing was sent; "
+    "the schedule was removed on Telegram's side"
+)
+
+#: The first words of the note that ends the reads for an item the chat could
+#: not confirm (#2330); the row keeps them as the sign that the reads are over.
+_UNCONFIRMED_PREFIX = "The schedule time passed and the chat does not confirm this item's post"
 
 #: Why a scheduled item is not cancelled: its schedule time passed before the
 #: cancel reached Telegram, and the post went out.
@@ -63,6 +86,15 @@ _UNCERTAIN_REASON = (
 _RETRY_HINT = " The item keeps its scheduled state and cancel handle; the cancel can be retried."
 
 
+class DuePreview(NamedTuple):
+    """What a ``run_due`` would do now, without doing it (#2330): how many
+    ``pending`` items are due, and the ``scheduled`` items past their time the
+    run would read the chat for."""
+
+    due_items: int
+    scheduled_past: list[PhotoBatchItem]
+
+
 def _without_retry_hint(error: str | None) -> tuple[list[str], bool]:
     """``(lines, had_retry_hint)``: the lines of a stored reason with a
     trailing retry hint taken off, and whether there was one.
@@ -75,6 +107,19 @@ def _without_retry_hint(error: str | None) -> tuple[list[str], bool]:
     if lines and lines[-1].endswith(_RETRY_HINT):
         return lines[:-1], True
     return lines, False
+
+
+def _reads_ended(error: str | None) -> bool:
+    """Whether the reads of the chat for this scheduled item are over: the row
+    carries the note the last one left (#2330)."""
+    return error is not None and any(line.startswith(_UNCONFIRMED_PREFIX) for line in error.splitlines())
+
+
+def _expected_posts(item: PhotoBatchItem) -> int:
+    """How many live posts the item's schedule makes (#2330): one per scheduled
+    id the row holds — a partial schedule queued fewer than it has files, and
+    the rest are not the schedule's to publish."""
+    return len(item.telegram_message_ids) or len(item.file_paths)
 
 
 def _unknown_reason(journal: StepJournal | Journal, files: list[str], cause: str | None = None) -> str:
@@ -128,6 +173,9 @@ class PhotoTaskService:
         # Claimed items nothing was sent for — their account is flooded — that
         # are pending again, due after the window (#2054).
         self.last_run_deferred = 0
+        # Scheduled items past their time whose post the last run_due() found
+        # in the chat and completed (#2330): no due work, and no send of this run.
+        self.last_run_settled = 0
 
     def validate_files(self, file_paths: list[str]) -> list[str]:
         # Absolute: a relative path reads from the cwd of the process that
@@ -523,16 +571,24 @@ class PhotoTaskService:
         too; ``last_run_failed`` and ``last_run_errors`` say which ones, so no
         caller reports a send that did not happen as work done (#1969). A claimed
         item nothing was sent for — its account is flooded — is pending again,
-        due after the window; ``last_run_deferred`` counts those (#2054).
+        due after the window; ``last_run_deferred`` counts those (#2054). A
+        ``scheduled`` item past its time is no due work: the chat is read for
+        its post instead (:meth:`settle_published`), and ``last_run_settled``
+        counts the ones that were completed (#2330) — they are not among the
+        returned due items.
         """
         self.last_run_failed = 0
         self.last_run_errors = []
         self.last_run_deferred = 0
         now = datetime.now(timezone.utc)
+        self.last_run_settled = 0 if item_id is not None else await self.settle_published(now)
         due_total = await self._bundle.count_due_items(now, item_id=item_id)
         if item_id is not None:
             item = await self._bundle.claim_next_due_item(now, item_id=item_id)
             if item is None:
+                # Nothing of it is due to send: a scheduled item past its time
+                # is read for instead (#2330).
+                self.last_run_settled = await self.settle_published(now, item_id=item_id)
                 return 0
             await self._run_claimed_item(item)
             if on_progress is not None:
@@ -554,6 +610,146 @@ class PhotoTaskService:
                 # the pre-loop snapshot — never show progress over the total.
                 on_progress(processed, max(total, processed))
         return processed
+
+    async def preview_due(self, now: datetime | None = None) -> DuePreview:
+        """What a ``run_due`` would do now, without doing it — the dry run
+        (#2330): the due items it would send, and the scheduled items past
+        their time it would read the chat for. Reads the store alone."""
+        now = now or datetime.now(timezone.utc)
+        return DuePreview(
+            due_items=await self._bundle.count_due_items(now),
+            scheduled_past=await self._bundle.photo_loader.list_scheduled_past(
+                now - timedelta(seconds=SETTLE_GRACE_SEC)
+            ),
+        )
+
+    async def settle_published(self, now: datetime | None = None, *, item_id: int | None = None) -> int:
+        """Complete every ``scheduled`` item past its time whose post the chat
+        holds (#2330); return how many were.
+
+        A ``scheduled`` row is no due work (#2076): Telegram publishes the post
+        itself, and nothing else looked at the item after its time. The run
+        reads the chat for each one ``SETTLE_GRACE_SEC`` past its time. The post
+        found, the registry holds it and the item is ``completed`` with its live
+        ids — what a photo Telegram published at once gets (#2077) — and the
+        batch follows. Not found, the item is untouched and read again on the
+        next run, up to ``SETTLE_GIVE_UP_SEC`` past its time: there the last
+        read ends it. The chat holding no photo post near the time means the
+        schedule was removed on Telegram's side, and the item is ``cancelled``;
+        holding something that is not the item's post, it stays ``scheduled``
+        with a note saying so — never ``cancelled`` over a post that may be out.
+        A read that did not answer is one warning and no traceback, and waits
+        for no flood: the item is read again next time, and after the day the
+        same note ends it. Nothing is sent and nothing is unscheduled.
+        """
+        now = now or datetime.now(timezone.utc)
+        due = await self._bundle.photo_loader.list_scheduled_past(
+            now - timedelta(seconds=SETTLE_GRACE_SEC), item_id=item_id
+        )
+        settled = 0
+        for item in due:
+            if item.id is None or item.schedule_at is None or _reads_ended(item.error):
+                continue
+            settled += await self._settle_one(item, now)
+        return settled
+
+    async def _settle_one(self, item: PhotoBatchItem, now: datetime) -> bool:
+        """Read the chat for one scheduled item past its time; ``True`` when the
+        post was found and the item completed (#2330). Not found or not
+        answered, the item is left for the next run — until
+        ``SETTLE_GIVE_UP_SEC`` past its time, when this read is the last
+        whatever it says."""
+        assert item.id is not None and item.schedule_at is not None
+        expired = now >= item.schedule_at + timedelta(seconds=SETTLE_GIVE_UP_SEC)
+        try:
+            read = await self._publish.confirm_scheduled_post(
+                phone=item.phone,
+                target_dialog_id=item.target_dialog_id,
+                target_type=item.target_type,
+                schedule_at=item.schedule_at,
+                expected=_expected_posts(item),
+                send_mode=item.send_mode,
+                caption=item.caption,
+                ref=f"photo_item:{item.id}",
+            )
+        except Exception as exc:
+            # A read that did not answer is no verdict: one line in the log, no
+            # traceback, and the item keeps its turn on the next run.
+            reason = (
+                describe_rpc_failure(exc)
+                if isinstance(exc, (HandledFloodWaitError, TelegramRateLimitedError))
+                else error_text(exc)
+            )
+            logger.warning(
+                "settle_published: the chat read for scheduled photo item #%s (chat %s) did not "
+                "answer — it stays scheduled and is read again next time: %s",
+                item.id,
+                item.target_dialog_id,
+                reason,
+            )
+            if expired:
+                # A read that kept failing for a day is not retried for ever either.
+                failed = f"the chat read kept failing, the last time with: {reason}"
+                await self._keep_scheduled(item, self._unconfirmed_reason(failed), uncertain=True)
+            return False
+        if read.ids:
+            await self._complete_published(item, read.ids)
+            return True
+        if expired:
+            await self._end_reads(item, read)
+        return False
+
+    async def _complete_published(self, item: PhotoBatchItem, ids: list[int]) -> None:
+        """The chat holds the item's post: ``completed`` with its live ids, the
+        reason the row carried untouched — it can name photos that are out
+        (#2077). The registry row is written before this, by the read that
+        found the post; the clock is read here, after it (#2291)."""
+        now = datetime.now(timezone.utc)
+        await self._bundle.update_item(
+            item.id or 0,
+            status=PhotoBatchStatus.COMPLETED,
+            telegram_message_ids=ids,
+            completed_at=now,
+        )
+        if item.batch_id:
+            await self._sync_batch_status(item.batch_id, last_run_at=now)
+
+    async def _end_reads(self, item: PhotoBatchItem, read: ScheduledPostRead) -> None:
+        """A day past its time the item is read no more; the last read ends it
+        (#2330). Cancelled only when the read covered the time and the chat
+        holds no post at all near it — nothing was sent, and a caller may
+        schedule the files again. Anything the chat holds there may be the
+        item's own post come late, or the account's in a chat that does not
+        mark it, so the row keeps ``scheduled`` and says what was seen."""
+        assert item.id is not None
+        if not read.spans or read.nearby:
+            if read.nearby:
+                seen = (
+                    f"it holds {read.nearby} photo post(s) near the time and none is this item's "
+                    f"post — the row expects {_expected_posts(item)} of its own"
+                )
+            else:
+                seen = "the chat read did not reach back past the schedule time"
+            await self._keep_scheduled(item, self._unconfirmed_reason(seen), uncertain=True)
+            return
+        if not await self._bundle.cancel_item(item.id):
+            return  # finished by another hand while the chat was being read
+        # What the row said before stays above the reason: it can name photos
+        # that are already out (#2077).
+        kept, _had_retry_hint = _without_retry_hint(item.error)
+        await self._bundle.update_item(item.id, error="\n".join([*kept, _NOTHING_SENT_REASON]))
+        if item.batch_id:
+            await self._sync_batch_status(item.batch_id, last_run_at=datetime.now(timezone.utc))
+
+    @staticmethod
+    def _unconfirmed_reason(what: str) -> str:
+        """The note that ends an item's reads without a verdict (#2330):
+        ``what`` says what the last one saw or met. The item stays
+        ``scheduled`` — never ``cancelled`` over a post that may be out."""
+        return (
+            f"{_UNCONFIRMED_PREFIX}: {what}. The item stays scheduled — check the chat before "
+            "scheduling these files again; nothing was sent again"
+        )
 
     async def _item_journal(self, item_id: int) -> StepJournal:
         """The item's step journal: a confirmed group reaches the row together
@@ -703,6 +899,10 @@ class PhotoTaskService:
                     target_dialog_id=item.target_dialog_id,
                     target_type=item.target_type,
                     message_ids=scheduled_ids,
+                    # A post the answer names went out: the registry holds it,
+                    # as it holds every delivered photo (#2330).
+                    text=item.caption,
+                    ref=f"photo_item:{item_id}",
                 )
             except Exception as exc:
                 logger.warning(

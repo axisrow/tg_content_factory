@@ -50,10 +50,12 @@ def _due_item(item_id: int) -> SimpleNamespace:
 
 def _mock_bundle() -> MagicMock:
     """A bundle double for the due path: the item's step journal is empty —
-    nothing of it has left (#2141)."""
+    nothing of it has left (#2141) — and no scheduled item waits for a read of
+    the chat (#2330)."""
     bundle = MagicMock()
     bundle.photo_loader.task_journal = AsyncMock(return_value=None)
     bundle.photo_loader.confirm_item_steps = AsyncMock()
+    bundle.photo_loader.list_scheduled_past = AsyncMock(return_value=[])
     return bundle
 
 
@@ -186,6 +188,7 @@ async def test_cancel_scheduled_item_unschedules_on_telegram():
         phone="+7",
         target_dialog_id=-100,
         target_type="channel",
+        caption=None,
         batch_id=9,
         error=None,
     )
@@ -246,6 +249,7 @@ async def test_cancel_scheduled_item_not_marked_when_unschedule_fails():
         phone="+7",
         target_dialog_id=-100,
         target_type="channel",
+        caption=None,
         batch_id=9,
         error=None,
     )
@@ -277,6 +281,7 @@ async def test_cancel_of_a_row_that_says_no_schedule_time_is_not_confirmed():
         phone="+7",
         target_dialog_id=-100,
         target_type="channel",
+        caption=None,
         batch_id=None,
         error=None,
     )

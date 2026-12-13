@@ -69,6 +69,7 @@ def _make_photo_services():
     # What a run with every item sent leaves behind (#1969).
     photo_task_svc.last_run_failed = 0
     photo_task_svc.last_run_deferred = 0
+    photo_task_svc.last_run_settled = 0
 
     auto_upload_svc = MagicMock()
     auto_upload_svc.list_jobs = AsyncMock(return_value=[])

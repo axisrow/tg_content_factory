@@ -210,6 +210,7 @@ async def test_photo_due_success():
     pts.run_due = AsyncMock(return_value=5)
     pts.last_run_failed = 0
     pts.last_run_deferred = 0
+    pts.last_run_settled = 0
     d = _dispatcher(photo_task_service=pts)
     await d._handle_photo_due(_task(CollectionTaskType.PHOTO_DUE))
     call = d._tasks.update_collection_task.call_args
@@ -225,6 +226,7 @@ async def test_photo_due_failed_sends_fail_the_task():
     pts.run_due = AsyncMock(return_value=5)
     pts.last_run_failed = 2
     pts.last_run_deferred = 0
+    pts.last_run_settled = 0
     pts.last_run_errors = ["item #7: send failed", "item #8: flood"]
     d = _dispatcher(photo_task_service=pts)
     await d._handle_photo_due(_task(CollectionTaskType.PHOTO_DUE))
@@ -244,6 +246,7 @@ async def test_photo_due_deferred_items_are_neither_sent_nor_failed():
     pts.run_due = AsyncMock(return_value=3)
     pts.last_run_failed = 0
     pts.last_run_deferred = 2
+    pts.last_run_settled = 0
     pts.last_run_errors = [
         "item #7: deferred until 2026-12-04T12:10:00+00:00: refused by the local flood guard; retry in 599s",
         "item #8: deferred until 2026-12-04T12:10:00+00:00: refused by the local flood guard; retry in 599s",
@@ -285,6 +288,7 @@ async def test_photo_due_counts_only_what_was_sent_when_items_failed_and_deferre
     pts.run_due = AsyncMock(return_value=5)
     pts.last_run_failed = 1
     pts.last_run_deferred = 2
+    pts.last_run_settled = 0
     pts.last_run_errors = ["item #7: send failed"]
     d = _dispatcher(photo_task_service=pts)
 
