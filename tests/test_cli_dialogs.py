@@ -843,6 +843,26 @@ def test_cli_dialogs_export_history_topic_rides_parsed(tmp_path):
     assert dispatch.call_args.args[0].topic_id is None
 
 
+def test_cli_dialogs_export_history_no_resume_rides_parsed(tmp_path):
+    """#2346: `--no-resume` reaches the action as ``resume=False`` and the
+    default as ``True`` — for a file written before this fix it is the way to
+    read a chat the file holds again."""
+    from typer.testing import CliRunner
+
+    from tg_agent.cli.typer_app import app
+
+    output = str(tmp_path / "h.json")
+    with (
+        patch("tg_agent.cli.commands.dialogs._dispatch", new=MagicMock()) as dispatch,
+        patch("tg_agent.cli.commands.dialogs.run_async", new=MagicMock()),
+    ):
+        CliRunner().invoke(app, ["dialogs", "export-history", "100111", "--output", output, "--no-resume"])
+        CliRunner().invoke(app, ["dialogs", "export-history", "100111", "--output", output])
+
+    assert dispatch.call_args_list[0].args[0].resume is False
+    assert dispatch.call_args.args[0].resume is True
+
+
 _ARCHIVE_RERUN_ADVICE = (
     "ПРОГОН НЕ ЗАВЕРШЁН: архив неполный, причины — в stderr. "
     "Запусти команду ещё раз — бэкфилл продолжится с курсоров архива."
