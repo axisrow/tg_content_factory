@@ -308,7 +308,7 @@ messages wait --message-id N [--phone PHONE] [--chat CHAT_ID] [--timeout S]
 messages wait --chat ID|@USER|PHONE|any [--settle-ms MS] [--timeout S] [--json] [--phone P]
 messages sent [--phone PHONE] [--chat CHAT_ID] [--source SRC] [--date-from DATE]
               [--date-to DATE] [--limit N] [--format text|json|csv]
-search "query" ["query2" ...] [--limit N] [--mode MODE] [--date-from DATE]
+search "query" ["query2" ...] [--limit N] [--mode MODE] [--channel-id ID] [--date-from DATE]
        [--date-to DATE] [--format text|json|csv]
 search-query list | get | add | edit | delete | toggle | run | stats
 ```
@@ -744,6 +744,11 @@ search-query list | get | add | edit | delete | toggle | run | stats
   indicative for the rest), and the Premium daily search quota still applies.
   `--format json|csv` renders the hits with `@username`/title attribution —
   the AI digest workflow ([digest.md](digest.md)) is built on these.
+- **`--channel-id` scopes every mode that accepts it (#2374):** on the DB modes
+  (`local`/`semantic`/`hybrid`) it constrains the hits to that one stored channel —
+  the answer never carries other channels' posts — and it is the channel of
+  `--mode channel`. The id may be bare (`1234567890`) or marked (`-1001234567890`):
+  both name the same channel. (`--mode telegram` and `my_chats` take no channel.)
 - **Batch mode (#1668):** 2+ positional queries — `search "нейросети" "LLM" "OpenAI" …`
   — run every keyword against the same shared filters in ONE call and print a
   single JSON object `{"queries": [<envelope>, ...]}`; each envelope carries the

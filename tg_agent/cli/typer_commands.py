@@ -228,7 +228,12 @@ def search(
         "--mode",
         help="Search mode: local, semantic, hybrid, telegram (alias: tg), my_chats, channel",
     ),
-    channel_id: int | None = typer.Option(None, "--channel-id", help="Channel ID for --mode=channel"),
+    channel_id: int | None = typer.Option(
+        None,
+        "--channel-id",
+        help="Channel ID (bare or -100… marked): scopes local/semantic/hybrid to one stored channel; "
+        "required for --mode=channel",
+    ),
     min_length: int | None = typer.Option(None, "--min-length", help="Min message length"),
     max_length: int | None = typer.Option(None, "--max-length", help="Max message length"),
     fts: bool = typer.Option(False, "--fts", help="Use FTS5 boolean syntax"),

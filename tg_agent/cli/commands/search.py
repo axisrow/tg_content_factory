@@ -7,6 +7,7 @@ import io
 
 from tg_agent.cli import runtime
 from tg_agent.cli.commands.common import cli_error
+from tg_agent.parsers import bare_channel_id
 from tg_agent.search.engine import DATE_BOUNDED_SEARCH_MODES, TELEGRAM_SEARCH_MODES, SearchEngine
 from tg_agent.services.embedding_service import EmbeddingService
 from tg_agent.utils.json import safe_json_dumps
@@ -115,6 +116,7 @@ async def _run_search_query(
     if mode == "semantic":
         return await engine.search_semantic(
             query,
+            channel_id=channel_id,
             limit=limit,
             date_from=date_from,
             date_to=date_to,
@@ -125,6 +127,7 @@ async def _run_search_query(
     if mode == "hybrid":
         return await engine.search_hybrid(
             query,
+            channel_id=channel_id,
             limit=limit,
             date_from=date_from,
             date_to=date_to,
@@ -135,6 +138,7 @@ async def _run_search_query(
         )
     return await engine.search_local(
         query,
+        channel_id=channel_id,
         limit=limit,
         date_from=date_from,
         date_to=date_to,
@@ -181,6 +185,12 @@ async def search_impl(
     """
     if mode == "tg":  # SearchMode.tg alias (#1753) — normalize before any dispatch
         mode = "telegram"
+    if channel_id is not None:
+        # The store keeps ``channels.channel_id`` bare-positive; the marked
+        # ``-100<bare>`` spelling names the same channel (#2374). One place for
+        # every mode: the repository's ``m.channel_id = ?`` and the live
+        # ``PeerChannel`` lookup both take the bare id.
+        channel_id = bare_channel_id(channel_id)
     config, db = await runtime.init_db(config_path)
 
     if purge_cache:
