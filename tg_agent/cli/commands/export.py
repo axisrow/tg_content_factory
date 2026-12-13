@@ -22,6 +22,7 @@ from tg_agent.cli.commands.common import (
     resolve_date_bounds,
     run_async,
 )
+from tg_agent.parsers import bare_channel_id
 from tg_agent.utils.errors import error_text
 from tg_agent.utils.files import DirectoryHeldError, replace_files
 from tg_agent.utils.text_safety import csv_safe_cell, escape_xml_text
@@ -49,19 +50,29 @@ async def export_impl(
     _, db = await runtime.init_db(config_path)
     try:
         capped_limit = max(1, min(limit, 10000))
+        include_filtered = False
+        if channel_id is not None:
+            # An export that names a channel is a read of that channel: the filter
+            # flag hides it from the cross-channel export, not from its own history
+            # (#2375, the #1917 rule of `messages read`). Either id form names it,
+            # and one that names no stored channel is refused as `export telegram`
+            # refuses it (#2018) — before anything is read or written.
+            stored_id = bare_channel_id(channel_id)
+            if await db.get_channel_by_channel_id(stored_id) is None:
+                cli_error(f"Error: channel {channel_id} not found.")
+            channel_id = stored_id
+            include_filtered = True
 
         page = await db.search_messages(
             channel_id=channel_id,
             limit=capped_limit,
+            include_filtered=include_filtered,
         )
         messages = page.messages
         if not messages:
-            # #2018: an unknown channel is an error. A known empty selection keeps
-            # its "No messages found." notice on stderr when it prints to stdout, and
-            # with --output it becomes an empty export, so the file always mirrors
-            # the run that reported success.
-            if channel_id is not None and await db.get_channel_by_channel_id(channel_id) is None:
-                cli_error(f"Error: channel {channel_id} not found.")
+            # #2018: a known empty selection keeps its "No messages found." notice
+            # on stderr when it prints to stdout, and with --output it becomes an
+            # empty export, so the file always mirrors the run that reported success.
             if not output:
                 print("No messages found.", file=sys.stderr)
                 return
