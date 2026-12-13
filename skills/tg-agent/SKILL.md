@@ -109,11 +109,18 @@ Sending a wrong message or kicking a wrong member is not reversible by you.
 - **Destructive / hard to undo** (`delete`, `kick`, `leave`, `edit-admin`, `edit-permissions`,
   `create-channel`, `create-group`, `channel delete`, `filter purge*`/`hard-delete`): always ask
   an explicit yes/no confirmation naming the exact target before running, even if the user
-  described the intent. `dialogs delete` is permanent (DeleteChannel/DeleteChat): on an owned
-  channel it deletes the channel itself for all members, not just a local entry. `dialogs leave`
-  never leaves a channel/supergroup this account created (#2341): refused whole before the prompt
-  when the dialog cache knows it (exit 1, nothing sent), otherwise that channel is `failed` with
-  no leave request — transfer ownership first, or `dialogs delete` when the channel should go.
+  described the intent. `dialogs delete` is permanent (DeleteChannel/DeleteChat/DeleteHistory): on
+  an owned channel it deletes the channel itself for all members, not just a local entry; on a
+  private dialog (`dm`, `bot`) it clears the conversation history for this account, not just the
+  list entry; on Saved Messages (`saved`) it clears the whole Saved Messages history. `dialogs
+  leave` never leaves a channel/supergroup this account created (#2341): refused whole before the
+  prompt when the dialog cache knows it (exit 1, nothing sent), otherwise that channel is
+  `failed` with no leave request — transfer ownership first, or `dialogs delete` when the channel
+  should go. On a private dialog or Saved Messages `dialogs leave` sends that same DeleteHistory
+  (#2372): the chat is not merely "left" — its history goes for this account, all of Saved
+  Messages for `saved`. The type decides, not the verb: read it in the preview before answering,
+  or in `dialogs list` before `--yes` (it skips the preview). A chat the user only wants out of
+  the way takes `dialogs archive`, which touches no history.
   `dialogs edit-admin` without `--rights` grants **all** admin rights; for a grant that is
   less than that — a bot that should only publish in a channel — pass the rights:
   `dialogs edit-admin CHAT @bot --rights post_messages --yes` switches every other right off

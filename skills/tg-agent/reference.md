@@ -831,6 +831,18 @@ stale cache, an id in another form) the pool reads `creator` off the live
 entity: the channel is `failed` in the table and no leave request is sent.
 Transfer ownership first, or `dialogs delete` when the channel should go; DMs,
 bots and groups the account merely joined are left.
+`dialogs delete` is permanent, and what it destroys follows the type the dialog
+cache holds for each id (`dialogs list` prints it; the preview before the prompt repeats it),
+not the wording of the request: a channel or supergroup this account created is deleted itself
+for all members (`channels.DeleteChannel` — only its creator can), a legacy small group is
+deleted (`messages.DeleteChat`), a private dialog (`dm`, `bot`) loses its conversation history
+for this account (`messages.DeleteHistory`; the other side keeps its copy), and `saved` —
+Saved Messages — loses its whole history (#2372). `dialogs leave` sends that same
+`messages.DeleteHistory` for `dm`, `bot` and `saved`: a private chat is not left, its history
+is cleared for this account, and for `saved` that is all of Saved Messages. The preview names
+each id with its type — a line that reads `(saved)`, `(dm)` or `(bot)` is a history wipe under
+either verb — and `--yes` skips the preview, so read the types in `dialogs list` first. A chat
+the user only wants out of the way takes `dialogs archive`, which touches no history.
 `dialogs topics --channel-id <id>` reads forum topics live; rows served from
 the local store (live read empty or failed) are labeled `(stored)` in the
 output header, and a failed live read exits 1 with the reason on stderr even
