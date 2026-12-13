@@ -108,7 +108,10 @@ filter analyze | apply | reset | precheck | suspects | toggle | flag | purge | p
   statement. A confirmed absence
   is written (dropped @username → NULL); unavailable/partial answers NEVER erase stored
   values (SKIP/partial, row untouched). Operator settings (active/filtered/approval) are
-  preserved. Per-channel result + Updated/Skipped/Failed counters.
+  preserved. Per-channel result + Updated/Skipped/Failed counters. A row the pass
+  left untouched — SKIP or FAILED, for one channel or under `--all` — fails the
+  command (#2370): the report and the counters stay on stdout, the count of
+  untouched rows goes to stderr, exit 1. A partial card counts as updated.
   When the stored numeric id is unknown to every account's entity cache (no granted account
   is a member), the refresh falls back to the channel's stored @username — resolving by name
   needs no membership — and writes only after the resolved id matches the stored channel; a
@@ -137,7 +140,9 @@ filter analyze | apply | reset | precheck | suspects | toggle | flag | purge | p
   A filtered channel is collected as well — an explicit collect is the operator's
   decision; `collect --channel-id` refuses a filtered channel instead.
   A pending-approval identifier is reported as such with the approve/reject commands
-  instead of the misleading "not found" (#1701). Without a daemon, a terminal verdict
+  instead of the misleading "not found" (#1701) — on stderr, with exit 1: nothing
+  was collected or queued, with or without a daemon, and `collect --channel-id`
+  answers the same (#2370). Without a daemon, a terminal verdict
   (vacant or reoccupied username, unknown id) — here and in `collect --channel-id` —
   is one stderr line with exit 1, and the row gets the queue's terminal stamp (#1783).
   A read the stream idle timeout cuts short is not a completed collect (#2015) —
@@ -554,7 +559,17 @@ search-query list | get | add | edit | delete | toggle | run | stats
   `refresh-meta` / `refresh-card` without a target, an import or add-bulk that
   left requested ids undone (the table stays on stdout) and `collect --wait` on
   a task that failed, was cancelled or did not finish in time exit 1 the same
-  way (#1965). A destructive `dialogs
+  way (#1965). So does a refresh that did not happen (#2370): `channel
+  refresh-meta <id>` whose metadata was not fetched, and `refresh-meta --all`
+  with any channel left unrefreshed (the lines and `Refreshed: N, Failed: M`
+  stay on stdout); `channel refresh-card` — one channel or `--all` — that left
+  a row untouched (SKIP or FAILED; the report stays on stdout, a partial card
+  counts as updated); `channel collect` and `collect --channel-id` on a
+  pending-approval row, with or without a daemon; `dialogs create-channel
+  --username` when Telegram did not apply the name; `pipeline filter
+  set|show|clear` on a pipeline without a graph; `pipeline generate-stream`
+  on a pipeline without LLM nodes; and `photo-loader run-due --item-id`
+  naming an item that is not a due pending one. A destructive `dialogs
   leave|delete|forward|delete-message` request with one id that does not parse is
   refused whole before anything runs; per-dialog failures and the refusals of
   `dm drafts` and `stop`/`restart` put their reason on stderr (#1965). A refused
@@ -577,7 +592,11 @@ search-query list | get | add | edit | delete | toggle | run | stats
   sent for it, so it goes back to `pending`, due after the flood window, with
   the deadline and the reason on its row. `photo-loader run-due` prints
   `deferred=N` on the same line and the reason on stderr, and exits 0; the
-  `run_photo_due` tool appends `отложено=N`. Only an item nothing went out for
+  `run_photo_due` tool appends `отложено=N`. A named item the run did not take
+  is a failure too (#2370): `run-due --item-id N` on no such item, on one that
+  is completed, failed or cancelled already, or on one that is not due yet
+  prints nothing on stdout and exits 1, the stderr line saying which it was.
+  Only an item nothing went out for
   is deferred — one that already published part of an album stays `failed`,
   since a rerun would publish that part twice. Its row keeps the ids of what
   went out — written as each group of ten goes out, before the next is tried
@@ -656,7 +675,8 @@ search-query list | get | add | edit | delete | toggle | run | stats
   generation;
   `pipeline generate-stream` reports an unresolved source scope, such a model or
   a failed run with its `error` JSON line, then exits 1; a missing LLM provider
-  is refused with a plain stderr line and exit 1 as well (#1952, #2292).
+  is refused with a plain stderr line and exit 1 as well (#1952, #2292) — and so
+  is a pipeline without LLM nodes: there is nothing to stream (#2370).
   A translation that did not happen is a failure too: `translate message` and
   `translate run` exit 1 with the reason on stderr — no LLM provider, a failed
   provider call, an empty answer or one without the numbered lines; the
@@ -808,6 +828,11 @@ dialogs archive-history
 ```
 
 All of these touch the user's live Telegram account — see Safety in SKILL.md.
+`dialogs create-channel --username NAME` exits 1 when Telegram did not apply the
+name (#2370): the channel exists without it — `Created channel id=<id> …` stays
+on stdout and the reason on stderr names the same id — so do not rerun the
+command for that name as is: a rerun creates another channel. Check the id it
+printed first.
 `dialogs edit-admin CHAT USER` promotes with **every** admin right (`--is-admin`, the
 default) or demotes (`--no-admin`). For a narrower grant name the rights themselves:
 `--rights post_messages` (comma-separated; `change_info`, `post_messages`, `edit_messages`,

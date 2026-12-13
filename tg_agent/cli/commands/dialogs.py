@@ -1256,8 +1256,15 @@ async def _dialogs_create_channel(args, db, pool) -> None:
     if username:
         if result.channel_username == username:
             print(f"Username set: @{result.channel_username}")
-        elif result.username_error:
-            print(f"Could not set username: {result.username_error}")
+        else:
+            # The channel exists without the name it was asked for: a partial success
+            # is not a full one (#2370). What was created stays on stdout — a retry
+            # would create a second one — and the reason names its id as well.
+            cli_error(
+                f"Could not set username @{username} for the {noun} id={result.channel_id}: "
+                f"{result.username_error or 'Telegram did not confirm the name'} — "
+                f"the {noun} was created without it."
+            )
     if result.channel_username:
         print(f"Channel link: {result.invite_link}")
 
