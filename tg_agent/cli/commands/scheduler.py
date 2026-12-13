@@ -27,7 +27,7 @@ from tg_agent.cli.commands.common import (
     run_async,
 )
 from tg_agent.database import Database
-from tg_agent.models import CollectionTaskType
+from tg_agent.models import CollectionTaskType, SeedingMessageStatus
 from tg_agent.services.runtime_diagnostics import evaluate_worker_heartbeat
 from tg_agent.services.telegram_command_service import TelegramCommandService
 from tg_agent.utils.datetime import parse_datetime
@@ -264,18 +264,25 @@ async def task_cancel_impl(config_path: str, *, task_id: int) -> None:
     transaction: the state ``seeding schedule`` accepts again. What an
     ``active`` thread still has ``scheduled`` stays so — the next worker start
     re-arms it — and the command says that too.
+
+    Nothing is released while a replica is ``sending``: the run of the task
+    just cancelled as RUNNING is in flight, and its own tail re-arms the rest
+    — the release would turn the rest ``approved`` under a thread that send
+    is about to make ``active``, where no verb lifts it.
     """
     _, db = await runtime.init_db(config_path)
     try:
         task = await db.repos.tasks.get_collection_task(task_id)
         if task is None:
             cli_error(f"Task {task_id} not found or already completed.")
-        released = kept = 0
+        released = kept = in_flight = 0
         async with db.transaction() as conn:
             ok = await db.repos.tasks.cancel_collection_task(task_id, conn=conn)
             if ok and task.task_type is CollectionTaskType.SEED_DUE:
-                released = await db.repos.seeding.release_scheduled_without_task(conn=conn)
-                kept = await db.repos.seeding.count_scheduled(conn=conn)
+                repo = db.repos.seeding
+                released = await repo.release_scheduled_without_task(conn=conn)
+                kept = await repo.count_by_status(SeedingMessageStatus.SCHEDULED, conn=conn)
+                in_flight = await repo.count_by_status(SeedingMessageStatus.SENDING, conn=conn)
         if not ok:
             cli_error(f"Task {task_id} not found or already completed.")
         command_id = await TelegramCommandService(db).enqueue(
@@ -291,7 +298,13 @@ async def task_cancel_impl(config_path: str, *, task_id: int) -> None:
                 f"{released} seeding replicas returned to approved — "
                 "seeding schedule <thread> arms them again."
             )
-        if kept:
+        if in_flight and kept:
+            print(
+                f"a seeding send is in flight: {kept} scheduled replica(s) stay scheduled — "
+                "the chain re-arms them (the next run, or the next worker start); "
+                "seeding cancel <thread> stops a thread."
+            )
+        elif kept:
             print(
                 f"{kept} scheduled replica(s) of active threads stay — the next worker start "
                 "re-arms them (seeding cancel <thread> stops a thread)."

@@ -544,7 +544,9 @@ async def test_cancelling_the_last_seed_due_leaves_an_active_threads_rest_schedu
     async with db.transaction() as conn:
         assert await db.repos.tasks.cancel_collection_task(task["id"], conn=conn)
         assert await db.repos.seeding.release_scheduled_without_task(conn=conn) == 0
-        assert await db.repos.seeding.count_scheduled(conn=conn) == 1
+        assert (
+            await db.repos.seeding.count_by_status(SeedingMessageStatus.SCHEDULED, conn=conn) == 1
+        )
 
     assert [m.status for m in await db.repos.seeding.list_messages_for_thread(thread_id)] == [
         SeedingMessageStatus.SENT,

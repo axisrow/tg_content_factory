@@ -199,7 +199,10 @@ tg-agent seeding cancel <thread-id>
   `planned_at` is still within the past rail. What a thread that already sent
   (`active`) still has `scheduled` stays so (`M scheduled replica(s) of active
   threads stay — the next worker start re-arms them`) — `seeding cancel
-  <thread>` is what stops it. `cancel` stops a thread (unsent messages
+  <thread>` is what stops it. Nothing is released while a replica is `sending`
+  — the cancelled task's run is in flight and its own tail re-arms the rest
+  (`a seeding send is in flight: M scheduled replica(s) stay scheduled — the
+  chain re-arms them`). `cancel` stops a thread (unsent messages
   cancelled; in-flight or already-sent are untouched) and cancels a SEED_DUE
   task no scheduled replica waits for any more.
 - `status` shows message status counts, how many are due now, the next

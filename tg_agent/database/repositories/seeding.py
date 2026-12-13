@@ -340,7 +340,11 @@ class SeedingRepository:
         (уже отправлял) остаётся ``scheduled`` — его перевзведёт reconcile
         старта воркера, а остановить его может лишь ``seeding cancel``. Активная
         (pending/running) задача другого треда заберёт due-реплики и перевзведёт
-        хвост — реплики остаются. ``conn`` — запись внутри транзакции
+        хвост — реплики остаются. Ни одна реплика не должна быть в отправке:
+        ``sending`` значит, что ран SEED_DUE в полёте, и его задача только что
+        отменена как ``running`` — её хвост перевзведёт остаток; возвращённый в
+        ``approved`` остаток хвост не нашёл бы, и тред, став ``active`` с
+        ``approved``, не поднялся бы ничем. ``conn`` — запись внутри транзакции
         вызывающего (отмена задачи и возврат реплик одним блоком); без него —
         автокоммитный ``execute_write``.
         """
@@ -352,7 +356,7 @@ class SeedingRepository:
             "WHERE status = ? AND thread_id IN (SELECT id FROM seeding_threads WHERE status = ?) "
             "AND NOT EXISTS ("
             "    SELECT 1 FROM collection_tasks WHERE task_type = ? AND status IN (?, ?)"
-            ")"
+            ") AND NOT EXISTS (SELECT 1 FROM seeding_messages WHERE status = ?)"
         )
         params = (
             SeedingMessageStatus.APPROVED.value,
@@ -362,6 +366,7 @@ class SeedingRepository:
             CollectionTaskType.SEED_DUE.value,
             CollectionTaskStatus.PENDING.value,
             CollectionTaskStatus.RUNNING.value,
+            SeedingMessageStatus.SENDING.value,
         )
         if conn is not None:
             cur = await conn.execute(sql, params)
@@ -369,10 +374,12 @@ class SeedingRepository:
             cur = await self._database.execute_write(sql, params)
         return cur.rowcount or 0
 
-    async def count_scheduled(self, *, conn: aiosqlite.Connection | None = None) -> int:
-        """Число ``scheduled``-реплик (всех тредов); ``conn`` — чтение внутри транзакции вызывающего."""
+    async def count_by_status(
+        self, status: SeedingMessageStatus, *, conn: aiosqlite.Connection | None = None
+    ) -> int:
+        """Число реплик в статусе (всех тредов); ``conn`` — чтение внутри транзакции вызывающего."""
         sql = "SELECT COUNT(*) AS n FROM seeding_messages WHERE status = ?"
-        params = (SeedingMessageStatus.SCHEDULED.value,)
+        params = (status.value,)
         if conn is not None:
             cur = await conn.execute(sql, params)
         else:

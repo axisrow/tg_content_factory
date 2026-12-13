@@ -1201,7 +1201,10 @@ that have not sent yet to `approved` — the state `seeding schedule <thread>`
 accepts again — and prints `N seeding replicas returned to approved — seeding
 schedule <thread> arms them again`; what a thread that already sent (`active`)
 still has `scheduled` stays so and is named (`M scheduled replica(s) of active
-threads stay — the next worker start re-arms them`) (#2357); `clear-pending`
+threads stay — the next worker start re-arms them`); while a replica is
+`sending` — the cancelled task's run is in flight — nothing is released and the
+command says so (`a seeding send is in flight: M scheduled replica(s) stay
+scheduled — the chain re-arms them`) (#2357); `clear-pending`
 also drains the worker's in-memory queue and flood-wait timers). Without a daemon
 the DB effect is immediate; the command executes on the next worker start.
 
