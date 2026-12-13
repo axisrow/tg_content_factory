@@ -6,7 +6,7 @@ from unittest.mock import MagicMock
 import pytest
 import typer
 
-from tg_agent.cli.commands.common import resolve_channel, resolve_date_bounds
+from tg_agent.cli.commands.common import positive_id, requested_ids, resolve_channel, resolve_date_bounds
 
 
 def test_resolve_channel_by_pk():
@@ -172,6 +172,30 @@ def test_resolve_date_bounds_comparisons_never_reach_a_garbage_pair():
         resolve_date_bounds("2026-12-12", "2026-13-45")
     assert "--date-to" in str(raised.value)
     assert "2026-12-12" not in str(raised.value)
+
+
+# requested_ids (#1965, #2354)
+
+
+def test_requested_ids_collapses_a_repeated_id_keeping_order():
+    """#2354: an id named twice is one thing asked for — it keeps its first
+    place, across the comma-separated and the space-separated spellings alike."""
+    assert requested_ids(["7,3,7,3,5"], cast=positive_id, what="message ID") == [7, 3, 5]
+    assert requested_ids(["-100111", "-100222", "-100111"], cast=int, what="dialog ID") == [
+        -100111,
+        -100222,
+    ]
+    # Another spelling of the same id is the same id.
+    assert requested_ids(["007", "7"], cast=positive_id, what="message ID") == [7]
+
+
+def test_requested_ids_still_refuses_the_whole_list_on_a_typo(capsys):
+    """#1965 stands: a token that does not parse refuses everything, wherever
+    it stands — the collapse must not hide it behind an id that came before."""
+    with pytest.raises(typer.Exit) as excinfo:
+        requested_ids(["7,7,abc"], cast=positive_id, what="message ID")
+    assert excinfo.value.exit_code == 1
+    assert "Invalid message ID: 'abc': nothing was done." in capsys.readouterr().err
 
 
 # sync_prompt — Ctrl-C-safe stdin reads for confirmation gates (#1590)
