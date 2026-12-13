@@ -256,14 +256,20 @@ def _tick(stand, now: datetime) -> list[dict] | None:
     return asyncio.run(_go())
 
 
+#: The drain's clock step: longer than any catch-up gap (pacing caps one at ten minutes, #2357).
+_DRAIN_STEP = timedelta(minutes=11)
+
+
 def _drain(stand, now: datetime) -> list[dict]:
-    """Every iteration due at ``now`` — a worker that came back late catches up in one go."""
+    """Every iteration the plan still holds from ``now`` on: one replica per run, the clock stepping
+    to the next one — a worker that came back late catches up without a burst (#2357)."""
     calls: list[dict] = []
-    for _ in range(8):
+    for _ in range(64):
         batch = _tick(stand, now)
         if batch is None:
             return calls
         calls.extend(batch)
+        now += _DRAIN_STEP
     raise AssertionError("SEED_DUE tasks never ran out")
 
 
@@ -453,10 +459,25 @@ def test_the_dialogue_goes_out_when_due_in_order_with_its_reply_chain(stand):
         {"phone": PHONES["Мота"], "text": TEXTS[1], "reply_to": 5001},
     ]
 
-    # A worker that comes back late sends what is due by then, in the dialogue's order, reply chain intact.
-    assert [(c["text"], c["reply_to"]) for c in _drain(stand, planned[7] + timedelta(minutes=1))] == [
-        (TEXTS[2], None), (TEXTS[3], None), (TEXTS[4], 5004), (TEXTS[5], 5005), (TEXTS[6], None), (TEXTS[7], 5007),
+    # A worker that comes back late sends what is due by then one replica per run, each planned gap
+    # re-applied (at least 20 s, at most 10 min) — never back-to-back (#2357); the dialogue's
+    # order and the reply chain hold.
+    late = planned[7] + timedelta(minutes=1)
+    assert [(c["text"], c["reply_to"]) for c in _tick(stand, late)] == [(TEXTS[2], None)]
+    assert [t["run_after"] for t in _seed_due_tasks(stand) if t["status"] == "pending"] == [
+        (late + (planned[3] - planned[2])).isoformat()
     ]
+    clock = late
+    for index, text, reply_to in (
+        (3, TEXTS[3], None),
+        (4, TEXTS[4], 5004),
+        (5, TEXTS[5], 5005),
+        (6, TEXTS[6], None),
+        (7, TEXTS[7], 5007),
+    ):
+        clock += planned[index] - planned[index - 1]
+        assert _tick(stand, clock - timedelta(seconds=1)) is None  # the planned gap holds
+        assert [(c["text"], c["reply_to"]) for c in _tick(stand, clock)] == [(text, reply_to)]
     assert [(r.status.value, r.tg_message_id) for r in _rows(stand, thread_id)] == [
         ("sent", 5000 + i) for i in range(1, 9)
     ]
@@ -477,6 +498,8 @@ def test_cancel_stops_what_is_not_sent(stand):
     cancelled = _ok(_cli(stand, "seeding", "cancel", str(thread_id)))
 
     assert cancelled.startswith(f"Тред #{thread_id} отменён; реплик отменено: 7.")
+    assert "SEED_DUE-задач отменено: 1 (scheduled-реплик не осталось)." in cancelled
+    assert [task["status"] for task in _seed_due_tasks(stand)] == ["completed", "cancelled"]  # nothing runs the plan
     assert _drain(stand, planned[7] + timedelta(minutes=1)) == []  # the plan is off: nothing else leaves
     assert [(r.position, r.status.value) for r in _rows(stand, thread_id)] == [
         (1, "sent"), *((position, "cancelled") for position in range(2, 9)),
@@ -599,3 +622,67 @@ def test_startup_reconcile_does_not_duplicate_an_already_armed_schedule(stand):
     asyncio.run(SeedingPublisherService(stand.db, stand.transport).reconcile_on_startup())
 
     assert _seed_due_tasks(stand) == before
+
+
+# --------------------------------------------------------------------------- #
+# A task cancelled, or left dead by a killed worker (#2357): the thread is settled, not
+# stranded, and the catch-up keeps the planned gaps
+# --------------------------------------------------------------------------- #
+
+
+def test_task_cancel_settles_the_thread_and_the_retry_schedules(stand):
+    """The issue's steps (#2357): the worker is down and its SEED_DUE task is cancelled. The thread
+    used to stay `scheduled` with nothing to run it, and the rails refused the retry."""
+    start = _next_utc(10)
+    planned = _planned(start)
+    thread_id = _approved(stand, start)
+    _ok(_schedule(stand, thread_id))
+    (task,) = _seed_due_tasks(stand)
+
+    cancelled = _ok(_cli(stand, "scheduler", "task-cancel", str(task["id"])))
+
+    assert cancelled.startswith(f"Task {task['id']} cancelled (command #")
+    assert "8 seeding replicas returned to approved — seeding schedule <thread> arms them again." in cancelled
+    assert [r.status.value for r in _rows(stand, thread_id)] == ["approved"] * 8
+    status = _ok(_cli(stand, "seeding", "status", str(thread_id)))
+    assert "status=scheduled" in status and "SEED_DUE-задача: нет\n" in status
+
+    # The retry schedules the thread like any other, and the dialogue goes out on time.
+    retried = _ok(_schedule(stand, thread_id))
+
+    assert retried.startswith(f"Запланировано 8 реплик; первая отправка ~ {planned[0]:%Y-%m-%d %H:%M} UTC.\n")
+    assert [task["status"] for task in _seed_due_tasks(stand)] == ["cancelled", "pending"]
+    assert [r.status.value for r in _rows(stand, thread_id)] == ["scheduled"] * 8
+    assert _tick(stand, planned[0] - timedelta(seconds=1)) is None
+    assert [c["text"] for c in _tick(stand, planned[0] + timedelta(seconds=1))] == [TEXTS[0]]
+
+
+def test_startup_reconcile_rearms_a_schedule_its_dead_worker_left_running(stand):
+    """The comment's variant (#2357): a SEED_DUE task left `running` by a killed worker hid the
+    re-arm — the coverage check counted it — and the dispatcher failed the row right after, so the
+    thread stayed `scheduled` without a task until the next start, which sent the overdue replicas
+    back-to-back."""
+    start = _next_utc(10)
+    planned = _planned(start)
+    thread_id = _approved(stand, start)
+    _ok(_schedule(stand, thread_id))
+    (dead,) = _seed_due_tasks(stand)
+    late = planned[7] + timedelta(minutes=1)
+    # The killed worker claimed the task when the first replica was due and never completed it.
+    claimed = asyncio.run(stand.db.repos.tasks.claim_next_due_generic_task(planned[0], ["seed_due"]))
+    assert claimed is not None and claimed.id == dead["id"]
+
+    stuck = asyncio.run(SeedingPublisherService(stand.db, stand.transport).reconcile_on_startup())
+
+    assert stuck == 0
+    assert [(t["status"], t["run_after"]) for t in _seed_due_tasks(stand)] == [
+        ("running", planned[0].isoformat()), ("pending", planned[0].isoformat()),
+    ]
+    # What the dispatcher's start does next: the dead row fails, the re-armed one runs.
+    failed = asyncio.run(
+        stand.db.repos.tasks.fail_running_generic_tasks_on_startup(late, ["seed_due"], error="interrupted")
+    )
+    assert failed == 1
+    assert [(c["text"], c["reply_to"]) for c in _tick(stand, late)] == [(TEXTS[0], None)]
+    assert _tick(stand, late + timedelta(seconds=95)) is None  # the planned 96 s gap, not a burst
+    assert [c["text"] for c in _tick(stand, late + timedelta(seconds=96))] == [TEXTS[1]]
