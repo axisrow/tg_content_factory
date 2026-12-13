@@ -81,6 +81,15 @@ _RESTART_ERROR_TEXT = (
     "сверь чат вручную и перепланируй осознанно"
 )
 
+#: Исходы реплики, после которых она уже не отправится сама. Тред, все реплики
+#: которого здесь, закрывается (#2356): ``done`` при одной отправленной, иначе
+#: ``failed``.
+_TERMINAL_MESSAGE_STATUSES = frozenset({
+    SeedingMessageStatus.SENT,
+    SeedingMessageStatus.FAILED,
+    SeedingMessageStatus.CANCELLED,
+})
+
 
 async def validate_schedule_rails(
     db: "Database",
@@ -312,21 +321,23 @@ class SeedingPublisherService:
 
     async def _sync_thread_status(self, thread_id: int) -> None:
         """Переходы треда по факту рана: scheduled→active (есть отправленные),
-        →done (все реплики терминальны). Guarded-запись молча пропускает
-        нелегальные переходы (например, all-failed из scheduled остаётся)."""
+        →done (все реплики терминальны и хоть одна отправлена), →failed (все
+        терминальны, ни одна не отправлена). Тред, которому нечего больше
+        отправлять, закрывается сам (#2356): all-failed из scheduled в done
+        перейти не мог и оставался scheduled навсегда. Guarded-запись молча
+        пропускает лишь гонку — тред уже отменён или переведён другой рукой."""
         messages = await self._db.repos.seeding.list_messages_for_thread(thread_id)
         if not messages:
             return
-        if any(m.status is SeedingMessageStatus.SENT for m in messages):
+        sent = any(m.status is SeedingMessageStatus.SENT for m in messages)
+        if sent:
             await self._db.repos.seeding.set_thread_status(
                 thread_id, SeedingThreadStatus.ACTIVE
             )
-        if all(
-            m.status
-            in (SeedingMessageStatus.SENT, SeedingMessageStatus.FAILED, SeedingMessageStatus.CANCELLED)
-            for m in messages
-        ):
-            await self._db.repos.seeding.set_thread_status(thread_id, SeedingThreadStatus.DONE)
+        if all(m.status in _TERMINAL_MESSAGE_STATUSES for m in messages):
+            await self._db.repos.seeding.set_thread_status(
+                thread_id, SeedingThreadStatus.DONE if sent else SeedingThreadStatus.FAILED
+            )
 
     async def _enqueue_next_run(
         self,
@@ -419,9 +430,16 @@ class SeedingPublisherService:
         """reconcile старта воркера (#1757): зависшие ``sending`` → ``failed``
         (повтор мог бы задублировать — исход RPC неизвестен) + перевзвод
         цепочечного SEED_DUE на оставшееся расписание — и на долг, который воркер
-        проспал: догон идёт с плановыми зазорами (#2357). Вернуть число упавших."""
+        проспал: догон идёт с плановыми зазорами (#2357). Вернуть число упавших.
+
+        Провалив зависшие реплики, старт закрывает и их треды (#2356): такая
+        реплика могла быть последней живой — как реплика упавшего прогона, —
+        и ни один прогон этот тред больше не тронет."""
+        stuck_threads = await self._db.repos.seeding.list_sending_thread_ids()
         stuck = await self._db.repos.seeding.fail_stuck_sending(_RESTART_ERROR_TEXT)
         if stuck:
             logger.warning("Seeding reconcile: %d stuck 'sending' replicas failed on startup", stuck)
+        for thread_id in stuck_threads:
+            await self._sync_thread_status(thread_id)
         await self._enqueue_next_run(dedup_active=True)
         return stuck

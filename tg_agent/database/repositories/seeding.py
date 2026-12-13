@@ -38,14 +38,18 @@ def _iso(dt: datetime | None) -> str | None:
 
 
 # Легальные переходы: цель -> множество статусов, из которых она достижима.
-# Терминальные статусы (done/cancelled, sent/cancelled) не фигурируют как
-# ИСТОЧНИКИ: переход из них не матчит WHERE-гард и даёт 0 строк (False с
+# Терминальные статусы (done/failed/cancelled, sent/cancelled) не фигурируют
+# как ИСТОЧНИКИ: переход из них не матчит WHERE-гард и даёт 0 строк (False с
 # обращением к БД). Цель вне карты (например, обратно в draft) отсекается
 # раньше, без обращения к БД.
 _THREAD_SOURCES: dict[SeedingThreadStatus, frozenset[SeedingThreadStatus]] = {
     SeedingThreadStatus.SCHEDULED: frozenset({SeedingThreadStatus.DRAFT}),
     SeedingThreadStatus.ACTIVE: frozenset({SeedingThreadStatus.SCHEDULED}),
     SeedingThreadStatus.DONE: frozenset({SeedingThreadStatus.ACTIVE}),
+    # Все реплики упали, ни одной не отправлено (#2356): тред, который не
+    # отправлял, в done (источник — только active) перейти не мог и оставался
+    # scheduled навсегда.
+    SeedingThreadStatus.FAILED: frozenset({SeedingThreadStatus.SCHEDULED}),
     SeedingThreadStatus.CANCELLED: frozenset({
         SeedingThreadStatus.DRAFT,
         SeedingThreadStatus.SCHEDULED,
@@ -244,12 +248,30 @@ class SeedingRepository:
         Один транзакционный блок: либо оба перехода, либо ни одного —
         «наполовину апрувнутый» тред недопустим. ``None`` — тред не найден
         или не в draft; иначе число переведённых реплик.
+
+        Тред без draft-реплик не апрувится (#2356): ``0`` и ни одной записи.
+        Переход треда писался первым, и отказ команды оставлял после себя тред
+        ``scheduled`` с нулём реплик — нечего ни добавить (сценарий пишется
+        только в draft), ни запланировать; завершал его лишь ``seeding
+        cancel``. Оба решения читаются внутри того же ``BEGIN IMMEDIATE``,
+        что и записи, — между чтением и записью никто не вставит реплику.
         """
         assert self._database is not None, (
             "SeedingRepository.approve_thread requires a Database reference"
         )
         now_iso = datetime.now(timezone.utc).isoformat()
         async with self._database.transaction() as conn:
+            cur = await conn.execute("SELECT status FROM seeding_threads WHERE id = ?", (thread_id,))
+            thread = await cur.fetchone()
+            if thread is None or thread["status"] != SeedingThreadStatus.DRAFT.value:
+                return None
+            cur = await conn.execute(
+                "SELECT COUNT(*) AS n FROM seeding_messages WHERE thread_id = ? AND status = ?",
+                (thread_id, SeedingMessageStatus.DRAFT.value),
+            )
+            drafts = await cur.fetchone()
+            if drafts is None or int(drafts["n"]) == 0:
+                return 0
             cur = await conn.execute(
                 "UPDATE seeding_threads SET status = ?, updated_at = ? WHERE id = ? AND status = ?",
                 (
@@ -281,7 +303,7 @@ class SeedingRepository:
 
         Реплики в ``sending``/``sent`` не трогаются: отправка в полёте или уже
         случилась — отменить факт нельзя. ``False`` — тред не найден или уже
-        терминален (done/cancelled).
+        терминален (done/failed/cancelled).
 
         ``conn`` — запись внутри открытой транзакции вызывающего (``seeding
         cancel`` отменяет тред и осиротевшую SEED_DUE-задачу одним блоком,
@@ -611,6 +633,16 @@ class SeedingRepository:
         sql += " GROUP BY day"
         cur = await self._db.execute(sql, tuple(params))
         return {row["day"]: int(row["n"]) for row in await cur.fetchall()}
+
+    async def list_sending_thread_ids(self) -> list[int]:
+        """id тредов с репликами в ``sending``. Читается до ``fail_stuck_sending``:
+        старт закрывает и тред, чьи реплики после этого все терминальны, — тем
+        же правилом, что и прогон (#2356)."""
+        cur = await self._db.execute(
+            "SELECT DISTINCT thread_id FROM seeding_messages WHERE status = ?",
+            (SeedingMessageStatus.SENDING.value,),
+        )
+        return [int(row["thread_id"]) for row in await cur.fetchall()]
 
     async def fail_stuck_sending(self, error_text: str) -> int:
         """reconcile старта воркера (#1757): все ``sending`` → ``failed``.
