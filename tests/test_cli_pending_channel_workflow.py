@@ -20,6 +20,7 @@ import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import typer
 from typer.testing import CliRunner
 
 from tests.helpers import cli_add_channel, cli_ns
@@ -157,17 +158,22 @@ class TestChannelCollectPending:
         cli_add_channel(cli_env, channel_id=777, title="PendMe", approval_state="pending")
         pool = _fake_pool({})
 
+        # The explanation is the refusal itself: stderr, exit 1 — the collection did not start (#2370).
         with (
             patch("tg_agent.cli.commands.channel.worker_handoff.serve_is_running", return_value=False),
             patch("tg_agent.cli.commands.channel.runtime.init_pool", side_effect=_auth_pool_pair(pool)),
             patch("tg_agent.cli.commands.channel.Collector") as collector_cls,
+            pytest.raises(typer.Exit) as excinfo,
         ):
             collector_cls.return_value.collect_single_channel = AsyncMock(return_value=0)
             run(cli_ns(channel_action="collect", identifier="777", full=False, direct=False, wait=False))
 
-        out = capsys.readouterr().out
-        assert "pending approval" in out, f"collect misreported a pending channel: {out}"
-        assert "channel toggle" in out, "must tell the operator how to approve"
+        assert excinfo.value.exit_code == 1
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert "pending approval" in captured.err, f"collect misreported a pending channel: {captured.err}"
+        assert "channel toggle" in captured.err, "must tell the operator how to approve"
+        collector_cls.assert_not_called()
 
         _ensure_db_open(cli_env)
         assert asyncio.run(cli_env.get_collection_tasks(limit=10)) == [], (
@@ -177,14 +183,22 @@ class TestChannelCollectPending:
     def test_handoff_collect_on_pending_says_pending(self, cli_env, capsys):
         cli_add_channel(cli_env, channel_id=778, title="PendMe", approval_state="pending")
 
-        with patch(
-            "tg_agent.cli.commands.channel.worker_handoff.serve_is_running", return_value=True
+        # Under the daemon the same refusal answers: nothing is queued for the worker (#2370).
+        with (
+            patch(
+                "tg_agent.cli.commands.channel.worker_handoff.serve_is_running", return_value=True
+            ),
+            pytest.raises(typer.Exit) as excinfo,
         ):
             run(cli_ns(channel_action="collect", identifier="778", full=False, direct=False, wait=False))
 
-        out = capsys.readouterr().out
-        assert "pending approval" in out, f"handoff misreported a pending channel: {out}"
-        assert "channel toggle" in out
+        assert excinfo.value.exit_code == 1
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert "pending approval" in captured.err, f"handoff misreported a pending channel: {captured.err}"
+        assert "channel toggle" in captured.err
+        _ensure_db_open(cli_env)
+        assert asyncio.run(cli_env.get_collection_tasks(limit=10)) == []
 
 
 # ---------------------------------------------------------------------------

@@ -261,6 +261,7 @@ def _create_fake_services(task_methods=None, auto_methods=None):
         last_run_failed = 0
         last_run_deferred = 0
         last_run_errors: list[str] = []
+        last_run_unclaimed = None
 
         def __init__(self, *args, **kwargs):
             pass

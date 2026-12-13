@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import re
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from types import SimpleNamespace
@@ -29,6 +30,7 @@ from telethon_floodgate import (
     TelegramRpcDeferredError,
 )
 
+from tests.helpers import cli_add_channel
 from tg_agent.cli.commands import (
     account,
     agent,
@@ -52,6 +54,19 @@ from tg_agent.services.photo_task_service import CancelItemResult
 from tg_agent.services.pipeline_service import PipelineScopeError, PipelineService
 from tg_agent.services.search_query_service import SearchQueryService
 from tg_agent.services.telegram_actions import TelegramActionClientUnavailableError
+
+try:
+    # The helper lands in tests/helpers.py with PR #2387; the copy below serves until then.
+    from tests.helpers import plain_terminal_text
+except ImportError:
+    _CSI_ESCAPES = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+    _BOX_CHARACTERS = re.compile(r"[─-▟]")
+
+    def plain_terminal_text(text: str) -> str:
+        """*text* as one line with its terminal rendering taken out (#2347)."""
+        unframed = _BOX_CHARACTERS.sub("", _CSI_ESCAPES.sub("", text))
+        return " ".join(unframed.split())
+
 
 pytestmark = pytest.mark.aiosqlite_serial
 
@@ -1962,3 +1977,262 @@ class TestFailedGenerationExitCodes:
         lines = capsys.readouterr().out.splitlines()
         assert json.loads(lines[-1]) == {"event": "error", "error": reason}
         assert asyncio.run(cli_env.repos.generation_runs.list_by_pipeline(pid)) == []
+
+
+# ---------------------------------------------------------------------------
+# fifth wave (#2370): a refusal or a not-done that printed its reason and
+# exited 0
+# ---------------------------------------------------------------------------
+
+
+def _init_pool_patch(pool):
+    """Route ``runtime.init_pool`` to *pool* for one command."""
+    return patch("tg_agent.cli.runtime.init_pool", new=AsyncMock(return_value=(AppConfig(), pool)))
+
+
+def _meta_pool(meta_by_id: dict[int, dict | None]) -> MagicMock:
+    """A pool double with one connected client and a scripted ``fetch_channel_meta``."""
+    pool = MagicMock()
+    pool.clients = {PHONE: object()}
+    pool.disconnect_all = AsyncMock()
+    pool.fetch_channel_meta = AsyncMock(side_effect=lambda cid, *_a, **_k: meta_by_id.get(cid))
+    return pool
+
+
+async def _seed_legacy_pipeline(db) -> int:
+    """A pipeline with no graph at all — the pre-DAG "legacy pipeline"."""
+    svc = PipelineService(PipelineBundle.from_database(db))
+    return await svc.import_json(
+        {"name": "Legacy", "prompt_template": "x", "source_ids": [], "target_refs": []}
+    )
+
+
+# A pipeline holding ``source_0`` and ``fetch_0`` in a row: no node asks an LLM
+# (a graph-less pipeline is the chain backend, which always does).
+ACTION_DAG_GRAPH = {
+    "nodes": [
+        {"id": "source_0", "type": "source", "name": "source", "config": {}},
+        {"id": "fetch_0", "type": "fetch_messages", "name": "fetch", "config": {}},
+    ],
+    "edges": [{"from": "source_0", "to": "fetch_0"}],
+}
+
+
+class TestExitCodesWave5:
+    """#2370: a refusal or a not-done answered on stdout with exit 0.
+
+    Each driver runs the real ``*_impl`` body over ``cli_env`` and asserts the
+    exit code and the stderr line a script would match on; the success path of
+    a command keeps its line and exit 0 (asserted beside, or by its own test).
+    """
+
+    # -- channel refresh-meta: a row that was not refreshed is not a success ----
+
+    def test_refresh_meta_single_names_the_channel_it_could_not_refresh(self, cli_env, capsys):
+        cli_add_channel(cli_env, channel_id=1900000107, title="Unreachable")
+        write = AsyncMock()
+        with (
+            _init_pool_patch(_meta_pool({})),
+            patch("tg_agent.database.facade.Database.update_channel_full_meta", new=write, create=True),
+            pytest.raises(typer.Exit) as excinfo,
+        ):
+            asyncio.run(channel.refresh_meta_impl("c", all_channels=False, identifier="1900000107"))
+        assert excinfo.value.exit_code == 1
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert "Failed to fetch metadata for Unreachable (1900000107)" in plain_terminal_text(captured.err)
+        write.assert_not_awaited()
+
+    def test_refresh_meta_all_fails_on_the_channels_it_could_not_refresh(self, cli_env, capsys):
+        """The per-channel lines and the summary stay on stdout; the count fails the command."""
+        cli_add_channel(cli_env, channel_id=1900000107, title="Reachable")
+        cli_add_channel(cli_env, channel_id=1900000108, title="Unreachable")
+        meta = {"about": "a", "linked_chat_id": None, "has_comments": False}
+        write = AsyncMock()
+        with (
+            _init_pool_patch(_meta_pool({1900000107: meta})),
+            patch("tg_agent.database.facade.Database.update_channel_full_meta", new=write, create=True),
+            pytest.raises(typer.Exit) as excinfo,
+        ):
+            asyncio.run(channel.refresh_meta_impl("c", all_channels=True, identifier=None))
+        assert excinfo.value.exit_code == 1
+        captured = capsys.readouterr()
+        assert "OK: Reachable" in captured.out
+        assert "SKIP: Unreachable" in captured.out
+        assert "Refreshed: 1, Failed: 1" in captured.out
+        assert "1 of 2 channel(s) were not refreshed" in plain_terminal_text(captured.err)
+        assert write.await_count == 1
+
+    def test_refresh_meta_all_with_every_channel_refreshed_exits_0(self, cli_env, capsys):
+        cli_add_channel(cli_env, channel_id=1900000107, title="Reachable")
+        meta = {"about": "a", "linked_chat_id": None, "has_comments": False}
+        with (
+            _init_pool_patch(_meta_pool({1900000107: meta})),
+            patch("tg_agent.database.facade.Database.update_channel_full_meta", create=True, new=AsyncMock()),
+        ):
+            asyncio.run(channel.refresh_meta_impl("c", all_channels=True, identifier=None))
+        captured = capsys.readouterr()
+        assert "Refreshed: 1, Failed: 0" in captured.out
+        assert captured.err == ""
+
+    # -- channel collect / collect --channel-id: a pending row is a refusal ----
+
+    @staticmethod
+    def _assert_pending_refusal(excinfo, capsys, identifier: str) -> None:
+        assert excinfo.value.exit_code == 1
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        err = plain_terminal_text(captured.err)
+        assert f"Channel '{identifier}' is pending approval ('PendMe')" in err
+        assert f"`channel toggle {identifier}`" in err
+        assert f"`channel reject {identifier}`" in err
+
+    @pytest.mark.parametrize("running", [False, True], ids=["without-daemon", "with-daemon"])
+    def test_channel_collect_on_a_pending_row_exits_1(self, cli_env, capsys, running):
+        """The #1701 wording stays — on stderr, with exit 1: nothing is collected or queued."""
+        cli_add_channel(cli_env, channel_id=1900000109, title="PendMe", approval_state="pending")
+        pool = MagicMock()
+        pool.clients = {PHONE: object()}
+        pool.disconnect_all = AsyncMock()
+        with (
+            patch("tg_agent.cli.commands.channel.worker_handoff.serve_is_running", return_value=running),
+            _init_pool_patch(pool),
+            pytest.raises(typer.Exit) as excinfo,
+        ):
+            asyncio.run(channel.collect_impl("c", identifier="1900000109", full=False))
+        self._assert_pending_refusal(excinfo, capsys, "1900000109")
+        if cli_env._connection.db is None:  # the command closed its db
+            asyncio.run(cli_env.initialize())
+        assert asyncio.run(cli_env.get_collection_tasks(limit=10)) == []
+
+    @pytest.mark.parametrize("running", [False, True], ids=["without-daemon", "with-daemon"])
+    def test_collect_channel_id_on_a_pending_row_exits_1(self, cli_env, capsys, running):
+        """`collect --channel-id` asks the same helper (#1701): the same refusal, the same exit."""
+        cli_add_channel(cli_env, channel_id=1900000110, title="PendMe", approval_state="pending")
+        pool = MagicMock()
+        pool.clients = {PHONE: object()}
+        pool.disconnect_all = AsyncMock()
+        with (
+            patch("tg_agent.cli.commands.collect.worker_handoff.serve_is_running", return_value=running),
+            _init_pool_patch(pool),
+            patch("tg_agent.cli.commands.collect.Collector"),
+            pytest.raises(typer.Exit) as excinfo,
+        ):
+            asyncio.run(collect.collect_impl("c", channel_id=1900000110))
+        self._assert_pending_refusal(excinfo, capsys, "1900000110")
+
+    # -- dialogs create-channel: the channel exists, without the name asked ----
+
+    def test_create_channel_without_the_username_it_was_asked_for_exits_1(self, capsys):
+        """What was created stays on stdout — a retry must not create a second one — and
+        the reason on stderr names its id too."""
+        from tg_agent.cli.commands import dialogs
+
+        svc = MagicMock()
+        svc.create_channel = AsyncMock(
+            return_value=SimpleNamespace(
+                channel_id=1900000123,
+                channel_username="",
+                invite_link="",
+                username_error="USERNAME_INVALID (caused by UpdateUsernameRequest)",
+            )
+        )
+        args = _dlg_args(dialogs_action="create-channel", title="T", about=None, username="qa_name_taken")
+        with pytest.raises(typer.Exit) as excinfo, patch.object(
+            dialogs, "TelegramActionService", return_value=svc
+        ):
+            asyncio.run(dialogs._dialogs_create_channel(args, MagicMock(), _dlg_pool()))
+        assert excinfo.value.exit_code == 1
+        captured = capsys.readouterr()
+        assert "Created channel id=1900000123 title='T'" in captured.out
+        err = plain_terminal_text(captured.err)
+        assert "Could not set username @qa_name_taken" in err
+        assert "USERNAME_INVALID (caused by UpdateUsernameRequest)" in err
+        assert "1900000123" in err
+
+    def test_create_channel_with_the_username_it_was_asked_for_exits_0(self, capsys):
+        from tg_agent.cli.commands import dialogs
+
+        svc = MagicMock()
+        svc.create_channel = AsyncMock(
+            return_value=SimpleNamespace(
+                channel_id=1900000124,
+                channel_username="qa_name_1900000124",
+                invite_link="https://t.me/qa_name_1900000124",
+                username_error=None,
+            )
+        )
+        args = _dlg_args(
+            dialogs_action="create-channel", title="T", about=None, username="qa_name_1900000124"
+        )
+        with patch.object(dialogs, "TelegramActionService", return_value=svc):
+            asyncio.run(dialogs._dialogs_create_channel(args, MagicMock(), _dlg_pool()))
+        captured = capsys.readouterr()
+        assert "Username set: @qa_name_1900000124" in captured.out
+        assert captured.err == ""
+
+    # -- pipeline filter: a legacy pipeline has no filter to write, show, clear --
+
+    @pytest.mark.parametrize(
+        "command_type",
+        [
+            pipeline_requests.PipelineFilterSetCommand,
+            pipeline_requests.PipelineFilterShowCommand,
+            pipeline_requests.PipelineFilterClearCommand,
+        ],
+        ids=["set", "show", "clear"],
+    )
+    def test_pipeline_filter_on_a_legacy_pipeline_exits_1(self, cli_env, capsys, command_type):
+        requested = {"keywords": ["x"]} if command_type is pipeline_requests.PipelineFilterSetCommand else {}
+        legacy_id = asyncio.run(_seed_legacy_pipeline(cli_env))
+        driver = _pipeline_driver(graph._pipeline_filter, command_type(id=legacy_id, **requested))
+        with pytest.raises(typer.Exit) as excinfo:
+            asyncio.run(driver(cli_env))
+        _assert_exit_clean(excinfo, capsys, f"Pipeline id={legacy_id} has no graph (legacy pipeline)")
+
+    # -- pipeline generate-stream: nothing to stream is not an empty stream ----
+
+    def test_generate_stream_of_a_pipeline_without_llm_nodes_exits_1(self, cli_env, capsys):
+        """A prose sentence was the whole answer of a JSON-Lines stream, with exit 0:
+        the refusal is a plain stderr line — stdout carries neither a record nor prose."""
+        with_provider = AsyncMock(return_value=SimpleNamespace(has_providers=lambda: True))
+        pid = asyncio.run(_seed_pipeline(cli_env, ACTION_DAG_GRAPH))
+
+        async def body(db):
+            svc = PipelineService(PipelineBundle.from_database(db))
+            with patch("tg_agent.services.provider_service.build_provider_service", new=with_provider):
+                await generation._pipeline_generate_stream(
+                    pipeline_requests.PipelineGenerateStreamCommand(id=pid),
+                    db,
+                    AppConfig(),
+                    svc,
+                    services=SimpleNamespace(search_engine=lambda _db: object()),
+                )
+
+        with pytest.raises(typer.Exit) as excinfo:
+            asyncio.run(body(cli_env))
+        _assert_exit_clean(excinfo, capsys, "Pipeline has no LLM nodes; nothing to stream.")
+
+    # -- photo-loader run-due --item-id: the named item was not run ------------
+
+    def test_run_due_names_the_item_it_was_asked_for_and_did_not_run(self, capsys):
+        """`--item-id` answered "not due", "already done" and "no such item" with one
+        `items=0` line and exit 0; the service's reason is the command's, on stderr."""
+        from tg_agent.cli.commands import photo_loader
+
+        tasks = SimpleNamespace(
+            run_due=AsyncMock(return_value=0),
+            last_run_failed=0,
+            last_run_errors=[],
+            last_run_deferred=0,
+            last_run_unclaimed="Photo item #77 was not run: it is completed already.",
+        )
+
+        async def fake_run(config_path, body):
+            await body(SimpleNamespace(tasks=tasks))
+
+        with pytest.raises(typer.Exit) as excinfo, patch.object(
+            photo_loader, "_run_with_services", new=fake_run
+        ):
+            asyncio.run(photo_loader.run_due_impl("config.yaml", item_id=77))
+        _assert_exit_clean(excinfo, capsys, "Photo item #77 was not run: it is completed already.")
