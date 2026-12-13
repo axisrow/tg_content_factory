@@ -1,7 +1,10 @@
 import asyncio
+import os
 from contextlib import contextmanager
 
 import pytest
+
+from tg_agent.utils.process_identity import process_start_identity
 
 
 @contextmanager
@@ -567,6 +570,12 @@ async def test_publish_claim_allows_only_one_caller(db):
     assert run is not None
     assert run.moderation_status == "publishing"
     assert run.metadata["publish_recovery_guard"] == 1
+    # The claim names its holder (#2344): the recovery tells a live publisher
+    # from a dead one by this pair, never by age alone.
+    assert run.metadata["publish_claim"] == {
+        "pid": os.getpid(),
+        "start_identity": process_start_identity(os.getpid()),
+    }
     await repo.release_publish_claim(run_id, "approved")
 
 
@@ -586,19 +595,276 @@ async def test_reset_running_on_startup_recovers_expired_publish_claim(db):
     assert run.moderation_status == "approved"
 
 
+async def _age_publishing_row(db, run_id: int, minutes: int) -> None:
+    """Put a ``publishing`` row's ``updated_at`` into the past (#2344 tests)."""
+    await db.execute_write(
+        "UPDATE generation_runs SET updated_at = datetime('now', ? || ' minutes') WHERE id = ?",
+        (f"-{minutes}", run_id),
+    )
+
+
 @pytest.mark.anyio
-async def test_reset_running_on_startup_does_not_recover_guarded_publish_claim(db):
-    """A claimed publish is fail-closed across restart recovery (#1383)."""
+async def test_reset_running_on_startup_releases_a_guarded_claim_whose_publisher_is_gone(db):
+    """#2344: every claim sets the guard, so a dead publisher's row is the guarded one.
+
+    The row is prepared as a killed publisher leaves it — the state
+    ``claim_for_publish`` writes, with a holder no live process answers for
+    and an ``updated_at`` past the lease.
+    """
     repo = db.repos.generation_runs
     run_id = await repo.create_run(42, "prompt-template")
     await repo.set_moderation_status(run_id, "approved")
     assert await repo.claim_for_publish(run_id, "approved") is True
-    await db.execute_write(
-        "UPDATE generation_runs SET updated_at = datetime('now', '-11 minutes') WHERE id = ?",
-        (run_id,),
+    await repo.set_metadata(
+        run_id, {"publish_claim": {"pid": os.getpid(), "start_identity": "0"}}
     )
+    await _age_publishing_row(db, run_id, 11)
+
+    assert await repo.reset_running_on_startup() == 1
+    run = await repo.get(run_id)
+    assert run is not None
+    assert run.moderation_status == "approved"
+    assert "publish_recovery_guard" not in run.metadata
+    assert "publish_claim" not in run.metadata
+
+
+@pytest.mark.anyio
+async def test_reset_running_on_startup_keeps_a_claim_held_by_a_live_publisher(db):
+    """A claim held by a live process is protected, whatever its age (#2344)."""
+    repo = db.repos.generation_runs
+    run_id = await repo.create_run(42, "prompt-template")
+    await repo.set_moderation_status(run_id, "approved")
+    assert await repo.claim_for_publish(run_id, "approved") is True
+    await _age_publishing_row(db, run_id, 11)
 
     assert await repo.reset_running_on_startup() == 0
     run = await repo.get(run_id)
     assert run is not None
     assert run.moderation_status == "publishing"
+    assert run.metadata["publish_recovery_guard"] == 1
+
+
+@pytest.mark.anyio
+async def test_reset_running_on_startup_releases_a_legacy_guarded_claim_by_age(db):
+    """A guarded row written before the holder existed goes by age alone (#2344)."""
+    repo = db.repos.generation_runs
+    run_id = await repo.create_run(42, "prompt-template")
+    await repo.set_moderation_status(run_id, "approved")
+    assert await repo.claim_for_publish(run_id, "approved") is True
+    # The row a publisher of the previous version left: the guard, no holder.
+    await db.execute_write(
+        "UPDATE generation_runs SET metadata = json_remove(metadata, '$.publish_claim') WHERE id = ?",
+        (run_id,),
+    )
+    await _age_publishing_row(db, run_id, 11)
+
+    assert await repo.reset_running_on_startup() == 1
+    run = await repo.get(run_id)
+    assert run is not None
+    assert run.moderation_status == "approved"
+    assert "publish_claim" not in run.metadata
+    assert "publish_recovery_guard" not in run.metadata
+
+
+@pytest.mark.anyio
+async def test_release_publish_claim_clears_the_guard_and_the_holder(db):
+    """A released claim leaves neither key behind (#2344)."""
+    repo = db.repos.generation_runs
+    run_id = await repo.create_run(42, "prompt-template")
+    await repo.set_moderation_status(run_id, "approved")
+    assert await repo.claim_for_publish(run_id, "approved") is True
+
+    await repo.release_publish_claim(run_id, "approved")
+
+    run = await repo.get(run_id)
+    assert run is not None
+    assert run.moderation_status == "approved"
+    assert "publish_recovery_guard" not in run.metadata
+    assert "publish_claim" not in run.metadata
+
+
+#: A synthetic target as the claim spells it (#1453).
+_IN_FLIGHT_TARGET = "+79000000001:-1001900182"
+
+
+@pytest.mark.anyio
+async def test_mark_publish_in_flight_marks_a_claimed_run_alone(db):
+    """The mark is the claim's: a run nobody holds is not marked (#2344)."""
+    repo = db.repos.generation_runs
+    claimed_id = await repo.create_run(42, "claimed")
+    await repo.set_moderation_status(claimed_id, "approved")
+    assert await repo.claim_for_publish(claimed_id, "approved") is True
+    loose_id = await repo.create_run(42, "not-claimed")
+    await repo.set_moderation_status(loose_id, "approved")
+
+    await repo.mark_publish_in_flight(claimed_id, _IN_FLIGHT_TARGET)
+    await repo.mark_publish_in_flight(loose_id, _IN_FLIGHT_TARGET)
+
+    assert (await repo.get(claimed_id)).metadata["publish_in_flight"] == _IN_FLIGHT_TARGET
+    assert (await repo.get(loose_id)).metadata is None  # nothing was written to the run nobody holds
+
+
+@pytest.mark.anyio
+async def test_release_publish_claim_takes_the_send_mark_back(db):
+    """A released claim carries no mark: nothing of it is in flight any more (#2344)."""
+    repo = db.repos.generation_runs
+    run_id = await repo.create_run(42, "prompt-template")
+    await repo.set_moderation_status(run_id, "approved")
+    assert await repo.claim_for_publish(run_id, "approved") is True
+    await repo.mark_publish_in_flight(run_id, _IN_FLIGHT_TARGET)
+
+    await repo.release_publish_claim(run_id, "approved")
+
+    assert "publish_in_flight" not in (await repo.get(run_id)).metadata
+
+
+async def _dead_publishers_expired_claim(db, prompt: str, *, send: dict | None = None) -> int:
+    """The row a dead publisher leaves past the lease: claimed, holder gone, 11 minutes old.
+
+    With ``send`` the row carries the mark of a send in flight and, in the
+    mapping, whatever records its outcome — written before the row is aged.
+    """
+    repo = db.repos.generation_runs
+    run_id = await repo.create_run(42, prompt)
+    await repo.set_moderation_status(run_id, "approved")
+    assert await repo.claim_for_publish(run_id, "approved") is True
+    await repo.set_metadata(run_id, {"publish_claim": {"pid": os.getpid(), "start_identity": "0"}})
+    if send is not None:
+        await repo.mark_publish_in_flight(run_id, _IN_FLIGHT_TARGET)
+        if send:
+            await repo.set_metadata(run_id, send)
+    await _age_publishing_row(db, run_id, 11)
+    return run_id
+
+
+@pytest.mark.anyio
+async def test_release_expired_publish_claims_keeps_a_claim_whose_send_has_no_outcome(db):
+    """#1383 through #2344: the publisher died mid-send and the post may be out — age releases nothing."""
+    repo = db.repos.generation_runs
+    run_id = await _dead_publishers_expired_claim(db, "died-mid-send", send={})
+
+    assert await repo.release_expired_publish_claims() == 0
+    assert await repo.reset_running_on_startup() == 0
+    run = await repo.get(run_id)
+    assert run is not None
+    assert run.moderation_status == "publishing"
+    assert run.metadata["publish_in_flight"] == _IN_FLIGHT_TARGET
+
+
+@pytest.mark.parametrize("recorded_as", ["unconfirmed_targets", "published_targets"])
+@pytest.mark.anyio
+async def test_release_expired_publish_claims_releases_once_the_send_is_recorded(db, recorded_as):
+    """A send whose outcome is on the row — delivered or unconfirmed — holds the claim no longer."""
+    repo = db.repos.generation_runs
+    recorded = {recorded_as: [_IN_FLIGHT_TARGET]}
+    run_id = await _dead_publishers_expired_claim(db, f"recorded-{recorded_as}", send=recorded)
+
+    assert await repo.release_expired_publish_claims() == 1
+    run = await repo.get(run_id)
+    assert run is not None
+    assert run.moderation_status == "approved"
+    assert run.metadata[recorded_as] == [_IN_FLIGHT_TARGET]
+    assert "publish_in_flight" not in run.metadata
+
+
+@pytest.mark.anyio
+async def test_release_expired_publish_claims_refuses_a_fresh_claim(db):
+    """Inside its lease a claim is never released, holder or not (#2344)."""
+    repo = db.repos.generation_runs
+    run_id = await repo.create_run(42, "prompt-template")
+    await repo.set_moderation_status(run_id, "approved")
+    assert await repo.claim_for_publish(run_id, "approved") is True
+    await repo.set_metadata(
+        run_id, {"publish_claim": {"pid": os.getpid(), "start_identity": "0"}}
+    )
+
+    assert await repo.release_expired_publish_claims() == 0
+    run = await repo.get(run_id)
+    assert run is not None
+    assert run.moderation_status == "publishing"
+
+
+@pytest.mark.anyio
+async def test_release_expired_publish_claims_keeps_a_live_holders_expired_claim(db):
+    """Past the lease a live publisher keeps its claim: a slow send is not a dead one (#2344)."""
+    repo = db.repos.generation_runs
+    run_id = await repo.create_run(42, "prompt-template")
+    await repo.set_moderation_status(run_id, "approved")
+    assert await repo.claim_for_publish(run_id, "approved") is True
+    await _age_publishing_row(db, run_id, 11)
+
+    assert await repo.release_expired_publish_claims() == 0
+    run = await repo.get(run_id)
+    assert run is not None
+    assert run.moderation_status == "publishing"
+    assert run.metadata["publish_claim"]["pid"] == os.getpid()
+
+
+@pytest.mark.anyio
+async def test_release_expired_publish_claims_releases_a_dead_holders_claim(db):
+    """The periodic release: an expired claim of a gone publisher, the rest untouched (#2344)."""
+    repo = db.repos.generation_runs
+    dead_id = await repo.create_run(42, "dead-publisher")
+    await repo.set_moderation_status(dead_id, "approved")
+    assert await repo.claim_for_publish(dead_id, "approved") is True
+    await repo.set_metadata(
+        dead_id, {"publish_claim": {"pid": os.getpid(), "start_identity": "0"}}
+    )
+    await _age_publishing_row(db, dead_id, 11)
+    fresh_id = await repo.create_run(42, "fresh-publisher")
+    await repo.set_moderation_status(fresh_id, "approved")
+    assert await repo.claim_for_publish(fresh_id, "approved") is True
+    # A published run carries the guard key too and is no claim.
+    published_id = await repo.create_run(42, "already-published")
+    await repo.set_moderation_status(published_id, "approved")
+    assert await repo.claim_for_publish(published_id, "approved") is True
+    await repo.set_published_at(published_id)
+    await _age_publishing_row(db, published_id, 11)
+
+    assert await repo.release_expired_publish_claims() == 1
+
+    dead = await repo.get(dead_id)
+    assert dead is not None and dead.moderation_status == "approved"
+    assert "publish_recovery_guard" not in dead.metadata
+    assert "publish_claim" not in dead.metadata
+    fresh = await repo.get(fresh_id)
+    assert fresh is not None and fresh.moderation_status == "publishing"
+    published = await repo.get(published_id)
+    assert published is not None and published.moderation_status == "published"
+
+
+@pytest.mark.anyio
+async def test_list_publishing_lists_only_publishing_runs(db):
+    """The queue of claims: ``publishing`` rows alone, oldest claim first (#2344)."""
+    repo = db.repos.generation_runs
+    pending_id = await repo.create_run(42, "pending-draft")
+    publishing_id = await repo.create_run(42, "publishing-now")
+    await repo.set_moderation_status(publishing_id, "approved")
+    assert await repo.claim_for_publish(publishing_id, "approved") is True
+    published_id = await repo.create_run(42, "already-out")
+    await repo.set_moderation_status(published_id, "approved")
+    assert await repo.claim_for_publish(published_id, "approved") is True
+    await repo.set_published_at(published_id)
+    assert pending_id and published_id
+
+    publishing = await repo.list_publishing()
+
+    assert [run.id for run in publishing] == [publishing_id]
+    assert publishing[0].moderation_status == "publishing"
+    assert publishing[0].metadata["publish_claim"]["pid"] == os.getpid()
+
+
+@pytest.mark.anyio
+async def test_list_publishing_honours_the_limit(db):
+    """``limit`` bounds the page; the oldest claim comes first (#2344)."""
+    repo = db.repos.generation_runs
+    ids = []
+    for prompt in ("first-claim", "second-claim", "third-claim"):
+        run_id = await repo.create_run(42, prompt)
+        await repo.set_moderation_status(run_id, "approved")
+        assert await repo.claim_for_publish(run_id, "approved") is True
+        ids.append(run_id)
+
+    publishing = await repo.list_publishing(limit=2)
+
+    assert [run.id for run in publishing] == ids[:2]

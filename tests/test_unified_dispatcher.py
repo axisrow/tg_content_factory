@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -22,6 +23,7 @@ from tg_agent.models import (
     StatsAllTaskPayload,
 )
 from tg_agent.services.unified_dispatcher import HANDLED_TYPES, UnifiedDispatcher
+from tg_agent.utils.process_identity import process_start_identity
 
 
 @pytest.fixture
@@ -1752,3 +1754,94 @@ async def test_build_image_service_disabled_blocks_env(
     )
     svc = await dispatcher._build_image_service()
     assert "together" not in svc.adapter_names
+
+
+# === publish claim sweep (#2344) ===
+
+
+def _sweeping_dispatcher(mock_collector, mock_channel_bundle, mock_tasks_repo, db) -> UnifiedDispatcher:
+    """The worker's dispatcher: a database behind it, a fast tick (#2344 tests)."""
+    return UnifiedDispatcher(
+        mock_collector, mock_channel_bundle, mock_tasks_repo, db=db, poll_interval_sec=0.01,
+    )
+
+
+async def _claim_run(db, prompt: str, *, holder: dict) -> int:
+    """A claimed run carrying the given holder pair; its claim is past the lease."""
+    repo = db.repos.generation_runs
+    run_id = await repo.create_run(42, prompt)
+    await repo.set_moderation_status(run_id, "approved")
+    assert await repo.claim_for_publish(run_id, "approved") is True
+    await repo.set_metadata(run_id, {"publish_claim": holder})
+    await db.execute_write(
+        "UPDATE generation_runs SET updated_at = datetime('now', '-11 minutes') WHERE id = ?",
+        (run_id,),
+    )
+    return run_id
+
+
+@pytest.mark.anyio
+async def test_publish_claim_sweep_runs_at_most_once_a_minute(
+    mock_collector, mock_channel_bundle, mock_tasks_repo, db,
+):
+    """Five ticks ask the store once; a minute past that, the next tick asks again (#2344)."""
+    from tg_agent.services.unified_dispatcher import PUBLISH_CLAIM_SWEEP_INTERVAL_SEC
+
+    dispatcher = _sweeping_dispatcher(mock_collector, mock_channel_bundle, mock_tasks_repo, db)
+    released = AsyncMock(return_value=0)
+    with patch.object(db.repos.generation_runs, "release_expired_publish_claims", released):
+        for _ in range(5):
+            await dispatcher._sweep_publish_claims()
+        assert released.await_count == 1
+
+        dispatcher._publish_claims_swept_at -= PUBLISH_CLAIM_SWEEP_INTERVAL_SEC + 1
+        await dispatcher._sweep_publish_claims()
+        assert released.await_count == 2
+
+
+@pytest.mark.anyio
+async def test_publish_claim_sweep_on_the_tick_releases_a_dead_publishers_claim(
+    mock_collector, mock_channel_bundle, mock_tasks_repo, db,
+):
+    """The tick settles a claim its publisher never will; a live publisher's claim stays (#2344)."""
+    repo = db.repos.generation_runs
+    dead_id = await _claim_run(
+        db, "dead-publisher", holder={"pid": os.getpid(), "start_identity": "0"}
+    )
+    live_id = await _claim_run(
+        db, "live-publisher", holder={"pid": os.getpid(), "start_identity": process_start_identity(os.getpid())}
+    )
+    dispatcher = _sweeping_dispatcher(mock_collector, mock_channel_bundle, mock_tasks_repo, db)
+
+    await dispatcher.start()
+    try:
+        async with asyncio.timeout(5):
+            while (await repo.get(dead_id)).moderation_status == "publishing":
+                await asyncio.sleep(0.01)
+    finally:
+        await dispatcher.stop()
+
+    assert (await repo.get(dead_id)).moderation_status == "approved"
+    assert (await repo.get(live_id)).moderation_status == "publishing"
+
+
+@pytest.mark.anyio
+async def test_publish_claim_sweep_a_busy_database_does_not_stop_the_tick(
+    mock_collector, mock_channel_bundle, mock_tasks_repo, db,
+):
+    """A store that refuses the read is a warning: the next tick asks again (#2344)."""
+    from tg_agent.database import DatabaseBusyError
+
+    dispatcher = _sweeping_dispatcher(mock_collector, mock_channel_bundle, mock_tasks_repo, db)
+    released = AsyncMock(side_effect=DatabaseBusyError("Database is busy. Retry the request in a few seconds."))
+    with patch.object(db.repos.generation_runs, "release_expired_publish_claims", released):
+        await dispatcher._sweep_publish_claims()  # refused, not raised
+        assert released.await_count == 1
+
+
+@pytest.mark.anyio
+async def test_publish_claim_sweep_without_a_database_is_nothing(dispatcher):
+    """A dispatcher built without a database is not the worker's: nothing is swept (#2344)."""
+    await dispatcher._sweep_publish_claims()
+
+    assert dispatcher._publish_claims_swept_at is None

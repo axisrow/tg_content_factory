@@ -53,12 +53,17 @@ class FakeGenerationRunsRepo:
         self._fail_after = fail_set_metadata_after
         self.set_metadata_calls = 0
         self.release_calls = []
+        self.in_flight_calls = []
 
     async def set_published_at(self, run_id):
         self.published_ids.append(run_id)
 
     async def claim_for_publish(self, run_id, expected_status):
         return True
+
+    async def mark_publish_in_flight(self, run_id, target_key):
+        self.in_flight_calls.append((run_id, target_key))
+        self.metadata_by_id.setdefault(run_id, {})["publish_in_flight"] = target_key
 
     async def release_publish_claim(self, run_id, previous_status):
         self.release_calls.append((run_id, previous_status))
@@ -236,6 +241,98 @@ async def test_publish_keeps_claim_when_lost_reply_cannot_be_recorded(monkeypatc
         await PublishService(db, FakeClientPool()).publish_run(run, make_pipeline())
 
     assert db.repos.generation_runs.release_calls == []
+
+
+# The phone and the dialog of a synthetic target, as the claim spells it (#1453).
+_MARK_TARGET = "+79000000001:-1001900182"
+
+
+def _marked_target_run():
+    db = FakeDB()
+    db.repos.content_pipelines.set_targets(
+        [PipelineTarget(id=1, pipeline_id=1, phone="+79000000001", dialog_id=-1001900182)]
+    )
+    run = GenerationRun(id=1, pipeline_id=1, generated_text="marked", moderation_status="approved",
+                        status="completed")
+    return db, run
+
+
+@pytest.mark.anyio
+async def test_publish_marks_the_send_in_flight_until_its_outcome_is_recorded(monkeypatch):
+    """#2344: the claim names the target while the request is out; the delivered write takes it back."""
+    db, run = _marked_target_run()
+    seen_in_flight = []
+    real_send = FakeClient.send_message
+
+    async def send_message(self, entity, text, **kwargs):
+        # What the row says while the request is out; nothing written yet reads as no mark.
+        saved = db.repos.generation_runs.metadata_by_id.get(1, {})
+        seen_in_flight.append(saved.get("publish_in_flight"))
+        return await real_send(self, entity, text, **kwargs)
+
+    monkeypatch.setattr(FakeClient, "send_message", send_message)
+
+    results = await PublishService(db, FakeClientPool()).publish_run(run, make_pipeline())
+
+    assert [result.success for result in results] == [True]
+    assert seen_in_flight == [_MARK_TARGET]
+    saved = db.repos.generation_runs.metadata_by_id[1]
+    assert saved["published_targets"] == [_MARK_TARGET]
+    assert saved["publish_in_flight"] is None
+
+
+@pytest.mark.anyio
+async def test_publish_unconfirmed_outcome_takes_the_send_mark_back(monkeypatch):
+    """An uncertain send is recorded as unconfirmed, and the same write takes the mark back (#2344)."""
+    from tg_agent.database.repositories.generation_runs import publish_send_unaccounted
+
+    async def lost_reply(*args, **kwargs):
+        raise RelayDeliveryUnconfirmedError("offline relay disconnected")
+
+    monkeypatch.setattr(FakeClient, "send_message", lost_reply)
+    db, run = _marked_target_run()
+
+    results = await PublishService(db, FakeClientPool()).publish_run(run, make_pipeline())
+
+    assert [result.uncertain for result in results] == [True]
+    saved = db.repos.generation_runs.metadata_by_id[1]
+    assert saved["unconfirmed_targets"] == [_MARK_TARGET]
+    assert saved["publish_in_flight"] is None
+    assert publish_send_unaccounted(saved) is None
+
+
+@pytest.mark.anyio
+async def test_publish_leaves_the_send_marked_when_its_uncertainty_cannot_be_recorded(monkeypatch):
+    """#2344, the #1383 case: the claim that stays held keeps the mark of the send that may
+    be out, so no recovery releases it by age."""
+    from tg_agent.database.repositories.generation_runs import publish_send_unaccounted
+    from tg_agent.services.publish_service import _PublishUncertaintyPersistenceError
+
+    async def lost_reply(*args, **kwargs):
+        raise RelayDeliveryUnconfirmedError("offline relay disconnected")
+
+    monkeypatch.setattr(FakeClient, "send_message", lost_reply)
+    db, run = _marked_target_run()
+    db.repos.generation_runs._fail_after = 0  # the recording write is refused
+
+    with pytest.raises(_PublishUncertaintyPersistenceError):
+        await PublishService(db, FakeClientPool()).publish_run(run, make_pipeline())
+
+    assert db.repos.generation_runs.release_calls == []
+    assert db.repos.generation_runs.in_flight_calls == [(1, _MARK_TARGET)]
+    assert publish_send_unaccounted(db.repos.generation_runs.metadata_by_id[1]) == _MARK_TARGET
+
+
+@pytest.mark.anyio
+async def test_publish_leaves_no_mark_when_nothing_was_sent():
+    """A publisher that dies before its request leaves — a missing client, a flood wait —
+    leaves no mark: nothing of its run can be out (#2344)."""
+    db, run = _marked_target_run()
+
+    results = await PublishService(db, FakeClientPool(should_succeed=False)).publish_run(run, make_pipeline())
+
+    assert [result.success for result in results] == [False]
+    assert db.repos.generation_runs.in_flight_calls == []
 
 
 @pytest.mark.anyio

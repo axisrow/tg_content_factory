@@ -876,6 +876,117 @@ class TestPipelineModerationOfAPublishedRun:
         assert _read_run_moderation(db_path, run_id) == "approved"
 
 
+def _claim_run_for_publish(db_path: str, run_id: int, *, in_flight: str | None = None) -> None:
+    """Put a run into the state ``claim_for_publish`` writes (``publishing``).
+
+    ``in_flight`` adds the mark of a send that left and was never recorded.
+    """
+    db = _open_db(db_path)
+    try:
+        repo = db.repos.generation_runs
+        assert asyncio.run(repo.set_moderation_status(run_id, "approved")) == 1
+        assert asyncio.run(repo.claim_for_publish(run_id, "approved")) is True
+        if in_flight is not None:
+            asyncio.run(repo.mark_publish_in_flight(run_id, in_flight))
+    finally:
+        _close_db(db)
+
+
+class TestPipelineModerationListPublishing:
+    """#2344: a claimed run is in no moderation queue; `--publishing` is where it is listed."""
+
+    def test_names_the_claimed_run_and_only_it(self, tmp_path, cli_init_patch, capsys):
+        db_path = _empty_db_path(tmp_path, "pipeline_publishing_list.db")
+        pid = _seed_minimal_pipeline(db_path)
+        run_id = _seed_generation_run(db_path, pid)
+        queued_id = _seed_generation_run(db_path, pid)
+        _claim_run_for_publish(db_path, run_id)
+
+        _pipeline_cli_run(
+            db_path,
+            cli_init_patch,
+            _pipeline_ns("moderation-list", pipeline_id=None, limit=20, publishing=True),
+        )
+
+        out = capsys.readouterr().out
+        assert f"run id={run_id} pipeline={pid} publishing since" in out
+        assert f"run id={queued_id}" not in out
+        assert "has no recorded outcome" not in out
+
+    def test_names_a_kept_claim_and_says_why(self, tmp_path, cli_init_patch, capsys):
+        """#1383 through #2344: a claim kept because a send may be out is listed with its reason."""
+        target = "+79000000001:-1001900182"
+        db_path = _empty_db_path(tmp_path, "pipeline_publishing_kept.db")
+        pid = _seed_minimal_pipeline(db_path)
+        run_id = _seed_generation_run(db_path, pid)
+        _claim_run_for_publish(db_path, run_id, in_flight=target)
+
+        _pipeline_cli_run(
+            db_path, cli_init_patch, _pipeline_ns("moderation-list", pipeline_id=None, limit=20, publishing=True)
+        )
+
+        out = capsys.readouterr().out
+        assert f"run id={run_id} pipeline={pid} publishing since" in out
+        assert f"a send to {target} has no recorded outcome — the claim is kept" in out
+
+    def test_names_only_the_pipeline_asked_for(self, tmp_path, cli_init_patch, capsys):
+        db_path = _empty_db_path(tmp_path, "pipeline_publishing_pipeline.db")
+        pid = _seed_minimal_pipeline(db_path)
+        other_pid = _seed_minimal_pipeline(db_path, name="P2")
+        run_id = _seed_generation_run(db_path, pid)
+        other_run_id = _seed_generation_run(db_path, other_pid)
+        _claim_run_for_publish(db_path, run_id)
+        _claim_run_for_publish(db_path, other_run_id)
+
+        _pipeline_cli_run(
+            db_path, cli_init_patch, _pipeline_ns("moderation-list", pipeline_id=pid, limit=20, publishing=True)
+        )
+
+        out = capsys.readouterr().out
+        assert f"run id={run_id} pipeline={pid} publishing since" in out
+        assert f"run id={other_run_id}" not in out
+
+    def test_no_run_is_publishing(self, tmp_path, cli_init_patch, capsys):
+        db_path = _empty_db_path(tmp_path, "pipeline_publishing_none.db")
+        _seed_minimal_pipeline(db_path)
+
+        _pipeline_cli_run(
+            db_path, cli_init_patch, _pipeline_ns("moderation-list", pipeline_id=None, limit=20, publishing=True)
+        )
+
+        assert "No runs are publishing." in capsys.readouterr().out
+
+    def test_without_the_flag_the_moderation_queue_is_unchanged(self, tmp_path, cli_init_patch, capsys):
+        """The default selection stays the moderation queue: a claimed run is not in it."""
+        db_path = _empty_db_path(tmp_path, "pipeline_publishing_default.db")
+        pid = _seed_minimal_pipeline(db_path)
+        run_id = _seed_generation_run(db_path, pid)
+        _claim_run_for_publish(db_path, run_id)
+
+        _pipeline_cli_run(db_path, cli_init_patch, _pipeline_ns("moderation-list", pipeline_id=None, limit=20))
+
+        assert "No pending moderation runs." in capsys.readouterr().out
+
+    def test_the_flag_reaches_the_request(self):
+        """Typer carries `--publishing` into the typed request."""
+        from typer.testing import CliRunner
+
+        from tg_agent.cli.typer_app import app
+
+        dispatch = MagicMock()
+        with (
+            patch("tg_agent.cli.typer_commands.pipeline_cmd._dispatch", dispatch),
+            patch("tg_agent.cli.typer_commands.run_async", side_effect=lambda coro: coro.close()),
+        ):
+            result = CliRunner().invoke(app, ["pipeline", "moderation-list", "--publishing", "--limit", "5"])
+
+        assert result.exit_code == 0, result.output
+        request = dispatch.call_args.args[0]
+        assert request.pipeline_action == "moderation-list"
+        assert request.publishing is True
+        assert request.limit == 5
+
+
 class TestPipelineRefinementStepsRW:
     def test_set_steps_persists_json(self, tmp_path, cli_init_patch, capsys):
         db_path = _empty_db_path(tmp_path, "pipeline_refine.db")
