@@ -1766,18 +1766,27 @@ def _sweeping_dispatcher(mock_collector, mock_channel_bundle, mock_tasks_repo, d
     )
 
 
-async def _claim_run(db, prompt: str, *, holder: dict) -> int:
-    """A claimed run carrying the given holder pair; its claim is past the lease."""
+async def _claim_run(db, prompt: str, *, holder: dict, in_flight: str | None = None) -> int:
+    """A claimed run carrying the given holder pair; its claim is past the lease.
+
+    ``in_flight`` marks a send whose outcome the publisher never recorded.
+    """
     repo = db.repos.generation_runs
     run_id = await repo.create_run(42, prompt)
     await repo.set_moderation_status(run_id, "approved")
     assert await repo.claim_for_publish(run_id, "approved") is True
-    await repo.set_metadata(run_id, {"publish_claim": holder})
+    await repo.set_metadata(run_id, {"publish_claim": {**holder, "previous_status": "approved"}})
+    if in_flight is not None:
+        await repo.mark_publish_in_flight(run_id, in_flight)
     await db.execute_write(
         "UPDATE generation_runs SET updated_at = datetime('now', '-11 minutes') WHERE id = ?",
         (run_id,),
     )
     return run_id
+
+
+#: A target as the claim spells it, of a send that left with no recorded outcome (#1453).
+_UNACCOUNTED_TARGET = "+79000000001:-1001900182"
 
 
 @pytest.mark.anyio
@@ -1803,10 +1812,13 @@ async def test_publish_claim_sweep_runs_at_most_once_a_minute(
 async def test_publish_claim_sweep_on_the_tick_releases_a_dead_publishers_claim(
     mock_collector, mock_channel_bundle, mock_tasks_repo, db,
 ):
-    """The tick settles a claim its publisher never will; a live publisher's claim stays (#2344)."""
+    """The tick settles the claims its publishers never will; a live publisher's claim stays (#2344)."""
     repo = db.repos.generation_runs
     dead_id = await _claim_run(
         db, "dead-publisher", holder={"pid": os.getpid(), "start_identity": "0"}
+    )
+    mid_send_id = await _claim_run(
+        db, "died-mid-send", holder={"pid": os.getpid(), "start_identity": "0"}, in_flight=_UNACCOUNTED_TARGET
     )
     live_id = await _claim_run(
         db, "live-publisher", holder={"pid": os.getpid(), "start_identity": process_start_identity(os.getpid())}
@@ -1822,6 +1834,10 @@ async def test_publish_claim_sweep_on_the_tick_releases_a_dead_publishers_claim(
         await dispatcher.stop()
 
     assert (await repo.get(dead_id)).moderation_status == "approved"
+    mid_send = await repo.get(mid_send_id)
+    assert mid_send is not None
+    assert mid_send.moderation_status == "approved"  # not stranded: released with the send recorded
+    assert mid_send.metadata["unconfirmed_targets"] == [_UNACCOUNTED_TARGET]
     assert (await repo.get(live_id)).moderation_status == "publishing"
 
 
@@ -1829,14 +1845,22 @@ async def test_publish_claim_sweep_on_the_tick_releases_a_dead_publishers_claim(
 async def test_publish_claim_sweep_a_busy_database_does_not_stop_the_tick(
     mock_collector, mock_channel_bundle, mock_tasks_repo, db,
 ):
-    """A store that refuses the read is a warning: the next tick asks again (#2344)."""
+    """A store that refuses the read is a warning, not a dead tick (#2344).
+
+    Nothing was swept, so the minute has not begun: the stamp stays unset and
+    the next tick asks again.
+    """
     from tg_agent.database import DatabaseBusyError
 
     dispatcher = _sweeping_dispatcher(mock_collector, mock_channel_bundle, mock_tasks_repo, db)
     released = AsyncMock(side_effect=DatabaseBusyError("Database is busy. Retry the request in a few seconds."))
     with patch.object(db.repos.generation_runs, "release_expired_publish_claims", released):
         await dispatcher._sweep_publish_claims()  # refused, not raised
-        assert released.await_count == 1
+        assert dispatcher._publish_claims_swept_at is None
+
+        await dispatcher._sweep_publish_claims()  # the next tick asks again
+        assert released.await_count == 2
+        assert dispatcher._publish_claims_swept_at is None
 
 
 @pytest.mark.anyio

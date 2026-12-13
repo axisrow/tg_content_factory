@@ -1,4 +1,5 @@
 import asyncio
+import os
 from datetime import datetime, timezone
 
 import pytest
@@ -333,6 +334,62 @@ async def test_publish_leaves_no_mark_when_nothing_was_sent():
 
     assert [result.success for result in results] == [False]
     assert db.repos.generation_runs.in_flight_calls == []
+
+
+@pytest.mark.aiosqlite_serial
+async def test_an_unaccounted_send_is_not_sent_again_once_its_claim_is_released(db):
+    """#2344, #1383: the release of a dead publisher's claim records the send as unconfirmed.
+
+    The retry after the release delivers the target that was never attempted and
+    reports the send that may be out for a manual check — it is not sent a
+    second time — and `pipeline resolve-unconfirmed` is what settles it (#1261).
+    """
+    unaccounted = PipelineTarget(pipeline_id=0, phone="+79000000001", dialog_id=-1001900182)
+    never_attempted = PipelineTarget(pipeline_id=0, phone="+79000000002", dialog_id=-1001900183)
+    pool = FakeClientPool()
+    service = PublishService(db, pool)
+    pipeline = make_pipeline()
+    pipeline.id = await db.repos.content_pipelines.add(pipeline, [], [unaccounted, never_attempted])
+    runs = db.repos.generation_runs
+    run_id = await runs.create_run(pipeline.id, "a post that may be out")
+    await db.execute_write(
+        "UPDATE generation_runs SET status='completed', moderation_status='approved', generated_text=? "
+        "WHERE id=?",
+        ("marked publication", run_id),
+    )
+    # The publisher died while the send to the first target was out: claimed by
+    # a process that is gone, the send marked, its outcome recorded nowhere.
+    assert await runs.claim_for_publish(run_id, "approved") is True
+    await runs.set_metadata(
+        run_id, {"publish_claim": {"pid": os.getpid(), "start_identity": "0", "previous_status": "approved"}}
+    )
+    await runs.mark_publish_in_flight(run_id, "+79000000001:-1001900182")
+    await db.execute_write(
+        "UPDATE generation_runs SET updated_at = datetime('now', '-11 minutes') WHERE id = ?", (run_id,)
+    )
+
+    assert await runs.release_expired_publish_claims() == 1
+    run = await runs.get(run_id)
+    assert run is not None and run.moderation_status == "approved"
+    results = await service.publish_run(run, pipeline)
+
+    assert [(result.success, result.uncertain) for result in results] == [(False, True), (True, False)]
+    assert results[0].error == "Unconfirmed delivery — manual check required"
+    # Nothing went to the target that may already hold the post; the other got it once.
+    assert "+79000000001" not in pool._clients
+    assert [sent["text"] for sent in pool._clients["+79000000002"].sent_messages] == ["marked publication"]
+
+    # The operator checked the target and found nothing there: the target is
+    # sent once, and the delivered one is not sent again.
+    assert await runs.resolve_unconfirmed_target(run_id, "+79000000001:-1001900182", delivered=False)
+    run = await runs.get(run_id)
+    assert run is not None
+    results = await service.publish_run(run, pipeline)
+
+    assert [result.success for result in results] == [True, True]
+    assert [sent["text"] for sent in pool._clients["+79000000001"].sent_messages] == ["marked publication"]
+    assert len(pool._clients["+79000000002"].sent_messages) == 1
+    assert (await runs.get(run_id)).moderation_status == "published"
 
 
 @pytest.mark.anyio

@@ -913,10 +913,10 @@ class TestPipelineModerationListPublishing:
         assert f"run id={queued_id}" not in out
         assert "has no recorded outcome" not in out
 
-    def test_names_a_kept_claim_and_says_why(self, tmp_path, cli_init_patch, capsys):
-        """#1383 through #2344: a claim kept because a send may be out is listed with its reason."""
+    def test_names_a_send_with_no_recorded_outcome(self, tmp_path, cli_init_patch, capsys):
+        """#1383 through #2344: a claim whose send may be out names the target, for the operator to check."""
         target = "+79000000001:-1001900182"
-        db_path = _empty_db_path(tmp_path, "pipeline_publishing_kept.db")
+        db_path = _empty_db_path(tmp_path, "pipeline_publishing_unaccounted.db")
         pid = _seed_minimal_pipeline(db_path)
         run_id = _seed_generation_run(db_path, pid)
         _claim_run_for_publish(db_path, run_id, in_flight=target)
@@ -927,7 +927,8 @@ class TestPipelineModerationListPublishing:
 
         out = capsys.readouterr().out
         assert f"run id={run_id} pipeline={pid} publishing since" in out
-        assert f"a send to {target} has no recorded outcome — the claim is kept" in out
+        assert f"a send to {target} has no recorded outcome" in out
+        assert "is kept" not in out
 
     def test_names_only_the_pipeline_asked_for(self, tmp_path, cli_init_patch, capsys):
         db_path = _empty_db_path(tmp_path, "pipeline_publishing_pipeline.db")
