@@ -862,8 +862,55 @@ class CollectionTasksRepository:
         row = await cur.fetchone()
         return int(row[0]) if row is not None else 0
 
+    async def list_pending_ids(
+        self, task_type: str = CollectionTaskType.CHANNEL_COLLECT.value
+    ) -> list[int]:
+        """Id ожидающих задач `task_type` по возрастанию (#2349).
+
+        `scheduler clear-pending` удаляет эти строки сам и называет их id в
+        команде `collection.clear_pending` — воркер забывает из памяти ровно их,
+        что бы ни ожидало к моменту, когда он дошёл до команды.
+        """
+        cur = await self._db.execute(
+            "SELECT id FROM collection_tasks WHERE task_type = ? AND status = ? ORDER BY id",
+            (task_type, CollectionTaskStatus.PENDING.value),
+        )
+        return [int(row["id"]) for row in await cur.fetchall()]
+
+    async def count_active_by_type(self) -> dict[str, tuple[int, int]]:
+        """Активные (pending, running) задачи по каждому `task_type` (#2349).
+
+        `scheduler queue-status` описывает очередь `channel_collect`; задачи
+        остальных видов (stats_all, seed_due, photo_due…) он перечисляет этой
+        строкой — `clear-pending` их не трогает. Тип без активной строки в ответ
+        не входит; порядок — по имени типа.
+        """
+        cur = await self._db.execute(
+            "SELECT task_type,"
+            " SUM(CASE WHEN status = ? THEN 1 ELSE 0 END) AS pending,"
+            " SUM(CASE WHEN status = ? THEN 1 ELSE 0 END) AS running"
+            " FROM collection_tasks WHERE status IN (?, ?)"
+            " GROUP BY task_type ORDER BY task_type",
+            (
+                CollectionTaskStatus.PENDING.value,
+                CollectionTaskStatus.RUNNING.value,
+                CollectionTaskStatus.PENDING.value,
+                CollectionTaskStatus.RUNNING.value,
+            ),
+        )
+        return {
+            row["task_type"]: (row["pending"] or 0, row["running"] or 0)
+            for row in await cur.fetchall()
+        }
+
     async def delete_pending_channel_tasks(self) -> int:
-        """Удалить все ожидающие задачи сбора (очистить очередь); вернуть число удалённых."""
+        """Удалить все ожидающие задачи сбора (очистить очередь); вернуть число удалённых.
+
+        Какие строки ушли, знает вызвавший: он передаёт их id команде
+        `collection.clear_pending` (`list_pending_ids`), и по ним воркер ничего
+        из БД не удаляет — `collection_tasks.id` — обычный rowid, который SQLite
+        отдаёт следующей вставке (#2349).
+        """
         assert self._database is not None, (
             "CollectionTasksRepository.delete_pending_channel_tasks requires a Database reference"
         )

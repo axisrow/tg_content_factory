@@ -7,7 +7,7 @@ import random
 import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
-from typing import Any, NamedTuple, cast
+from typing import Any, NamedTuple, Sequence, cast
 
 from telethon.errors import (
     ChannelPrivateError,
@@ -137,6 +137,15 @@ def _reread(exc: BaseException) -> int:
     retry rereads nothing of it.
     """
     return 0 if cut_pass_place(exc) is not None else getattr(exc, "read_again", 0)
+
+
+def _requeue_name(task_id: int) -> str:
+    """The name of a task's delayed-requeue timer (#2349).
+
+    A clear that names its rows finds the timers of those rows by it and
+    cancels no other.
+    """
+    return f"requeue:{task_id}"
 
 
 class CollectionFailureOutcome(NamedTuple):
@@ -311,7 +320,33 @@ class CollectionQueue:
         self._retry_pass.pop(task_id, None)
         return await self._channels.cancel_collection_task(task_id, note=note)
 
-    async def clear_pending_tasks(self) -> int:
+    async def clear_pending_tasks(self, task_ids: Sequence[int] | None = None) -> int:
+        """Delete the PENDING channel-collect rows and forget them in memory.
+
+        Returns the number of rows deleted.
+
+        Without ``task_ids`` — a caller that clears in-process, or a
+        ``collection.clear_pending`` command an older CLI enqueued — every
+        PENDING row goes and the memory is drained whole (#1568). With
+        ``task_ids`` — the rows the ``scheduler clear-pending`` command saw and
+        deleted itself (#2349) — no row is deleted and only those ids leave the
+        memory, so a task enqueued after the command keeps its row and its
+        turn. The scope is for the memory alone: ``collection_tasks.id`` is a
+        plain rowid that SQLite hands to the next insert once its row is gone,
+        so a row deleted here by id may be that later task. An id the scope
+        drops while its row is still PENDING (one reused in time) is ingested
+        again by the DB pull.
+        """
+        if task_ids is not None:
+            forgotten = self._forget_in_memory(set(task_ids))
+            logger.info(
+                "Forgot the cleared collection tasks in memory: %d task id(s) named, "
+                "%d queued item(s) and %d delayed requeue(s) dropped; no row deleted",
+                len(task_ids),
+                forgotten[0],
+                forgotten[1],
+            )
+            return 0
         deleted = await self._channels.delete_pending_channel_tasks()
         removed_from_memory = 0
         while True:
@@ -334,6 +369,37 @@ class CollectionQueue:
         )
         return deleted
 
+    def _forget_in_memory(self, task_ids: set[int]) -> tuple[int, int]:
+        """Drop the queued items, delayed-requeue timers and retry memory of ``task_ids``.
+
+        Returns how many queued items and requeue timers went. An item of
+        another task stays and keeps its turn: the queue is drained and
+        refilled with no await in between.
+        """
+        kept: list[tuple[int, Channel, bool, bool]] = []
+        dropped_items = 0
+        while True:
+            try:
+                item = self._queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            self._queue.task_done()
+            if item[0] in task_ids:
+                dropped_items += 1
+            else:
+                kept.append(item)
+        for item in kept:
+            self._queue.put_nowait(item)
+        requeue_names = {_requeue_name(task_id) for task_id in task_ids}
+        dropped_requeues = 0
+        for task in list(self._delayed_requeues):
+            if task.get_name() in requeue_names and task.cancel():
+                dropped_requeues += 1
+        for task_id in task_ids:
+            self._retry_pass.pop(task_id, None)
+            self._known_task_ids.discard(task_id)
+        return dropped_items, dropped_requeues
+
     @property
     def is_paused(self) -> bool:
         return not self._resume_gate.is_set()
@@ -342,7 +408,8 @@ class CollectionQueue:
         if self._resume_gate.is_set():
             self._resume_gate.clear()
             logger.info(
-                "Collection queue paused (active tasks %s allowed to finish)",
+                "Collection queue (channel_collect) paused; active tasks %s allowed to finish — "
+                "the other task types keep running",
                 list(self._active_task_ids.keys()),
             )
 
@@ -427,7 +494,7 @@ class CollectionQueue:
             self._ensure_worker()
 
         self._known_task_ids.add(task_id)
-        task = asyncio.create_task(_requeue_later())
+        task = asyncio.create_task(_requeue_later(), name=_requeue_name(task_id))
         self._delayed_requeues.add(task)
         task.add_done_callback(self._delayed_requeues.discard)
 

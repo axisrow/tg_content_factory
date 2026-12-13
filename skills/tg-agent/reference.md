@@ -1221,7 +1221,7 @@ queued for that pipeline is said on stdout and is not an error (#2034).
 scheduler start | trigger | status | stop | job-toggle | set-interval | task-cancel
 scheduler start    # writes scheduler_autostart=1 + reconciles the running worker; exits
 scheduler clear-pending | queue-pause | queue-resume
-scheduler queue-status [--format json]    # live collection queue: remaining, throughput, ETA
+scheduler queue-status [--format json]    # live collection queue: remaining, throughput, ETA; other types' pending tasks
 # scheduler status: shows live worker state from runtime_snapshots (heartbeat age, is_running,
 # next-run per job, queue paused/running) when a worker publishes; config-only otherwise.
 worker    # long-lived process: collection queue, scheduler, dispatchers — run in background
@@ -1246,6 +1246,18 @@ command says so (`a seeding send is in flight: M scheduled replica(s) stay
 scheduled — the chain re-arms them`) (#2357); `clear-pending`
 also drains the worker's in-memory queue and flood-wait timers). Without a daemon
 the DB effect is immediate; the command executes on the next worker start.
+
+`clear-pending` is about the `channel_collect` queue alone (#2349): it deletes the
+pending channel-collect rows at once, and its command carries their ids, so the
+worker forgets exactly those — a task enqueued after the command keeps its row and
+its turn, with the worker stopped as well. The other task types of the table
+(`stats_all`, `seed_due`, `photo_due`, pipeline runs, …) are not touched, and
+`queue-status` lists their pending and running tasks on the line
+`Other pending tasks (not cleared by clear-pending): …` (JSON: `other_pending`,
+`{task_type: {pending, running}}`) — its `empty` line is about `channel_collect`
+alone. `queue-pause` gates the collection queue alone: queued `channel_collect`
+tasks stay pending while the other task types keep running; `scheduler status`
+reports it as `channel_collect queue paused`.
 
 `job-toggle` (and `settings set scheduler_job_disabled:<id>`) journals the decision;
 the scheduler's startup migration of the legacy pre-#835/2 disabled state never

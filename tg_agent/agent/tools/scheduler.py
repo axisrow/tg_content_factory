@@ -273,8 +273,8 @@ def register(db, client_pool, embedding_service, **kwargs):
 
     @tool(
         "clear_pending_tasks",
-        "Clear all pending collection tasks from the queue and drain the live "
-        "worker's in-memory queue. Requires confirmation.",
+        "Clear the pending channel_collect tasks (the collection queue alone; the other "
+        "task types stay) and have the live worker forget them. Requires confirmation.",
         {"confirm": Annotated[bool, "Установите true для подтверждения действия"]},
     )
     async def clear_pending_tasks(args):
@@ -282,8 +282,13 @@ def register(db, client_pool, embedding_service, **kwargs):
         if gate:
             return gate
         try:
+            # The command names the rows deleted here (#2349): the worker forgets
+            # exactly those, and a task enqueued after the call keeps its turn.
+            task_ids = await db.repos.tasks.list_pending_ids()
             deleted = await db.repos.tasks.delete_pending_channel_tasks()
-            note = await _enqueue("collection.clear_pending", {}, "agent:clear_pending_tasks")
+            note = await _enqueue(
+                "collection.clear_pending", {"task_ids": task_ids}, "agent:clear_pending_tasks"
+            )
             return _text_response(f"Удалено ожидающих задач: {deleted} ({note}).")
         except Exception as e:
             return _text_response(f"Ошибка очистки очереди: {e}")
