@@ -11,21 +11,30 @@ Two blind spots fixed:
    now also enqueues the corresponding telegram command (collection.pause/
    resume, scheduler.reconcile) — the same channel the web routes use.
 
+The ``settings set`` half of the #2353 report lives here too: the DB settings
+the runtime reads as ``== "1"`` are stored in that spelling alone.
+
 Tests are fake-first: snapshots are seeded directly into the DB, no worker.
 """
 
 from __future__ import annotations
 
+import logging
 import re
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 import typer
+from typer.testing import CliRunner
 
+import tg_agent.cli.typer_commands  # noqa: F401  (attaches commands to ``app``)
 from tg_agent.cli.commands.scheduler import status_impl
 from tg_agent.cli.commands.settings import set_impl
+from tg_agent.cli.main import main
+from tg_agent.cli.typer_app import app
 from tg_agent.config import AppConfig
 from tg_agent.database import Database
 from tg_agent.models import (
@@ -34,6 +43,8 @@ from tg_agent.models import (
 )
 
 pytestmark = pytest.mark.aiosqlite_serial
+
+runner = CliRunner()
 
 _SECRET = "test-session-encryption-key"
 
@@ -238,6 +249,12 @@ BOOLEAN_RUNTIME_KEYS = [
     "collection_queue_paused",
     "scheduler_autostart",
     "scheduler_job_disabled:collect_all",
+    # The switches beyond the pause gate and the scheduler (#2353): the worker
+    # reads each as ``== "1"``.
+    "auto_delete_filtered",
+    "auto_delete_on_collect",
+    "translation_auto_on_collect",
+    "agent_dev_mode_enabled",
 ]
 
 # Outside the recognized true/false spellings. Read as ``false``, ``ture`` lifted
@@ -295,3 +312,108 @@ async def test_settings_set_interval_key_refuses_value_outside_range(tmp_path, c
     await _seed_setting(db_path, key, "10")
 
     await _assert_set_refused(db_path, capsys, key, value, "10")
+
+
+# ---------------------------------------------------------------------------
+# settings set of a switch the worker reads off the DB at its next pass
+# ---------------------------------------------------------------------------
+
+# ``settings set auto_delete_filtered true`` stored the spelling it was given, exit
+# 0; ``settings get`` showed ``true`` and the reader compared with ``"1"`` — the
+# setting never took effect (#2353). These are read off the DB by the next pass or
+# run, so no reconcile is enqueued for them.
+PLAIN_BOOLEAN_KEYS = [
+    ("auto_delete_filtered", "true", "1"),
+    ("auto_delete_filtered", "YES", "1"),
+    ("auto_delete_filtered", "on", "1"),
+    ("auto_delete_filtered", "false", "0"),
+    ("auto_delete_on_collect", "yes", "1"),
+    ("auto_delete_on_collect", "no", "0"),
+    ("auto_delete_on_collect", "OFF", "0"),
+    ("translation_auto_on_collect", "on", "1"),
+    ("translation_auto_on_collect", "0", "0"),
+    ("agent_dev_mode_enabled", "TRUE", "1"),
+    ("agent_dev_mode_enabled", "off", "0"),
+]
+
+
+@pytest.mark.parametrize(("key", "value", "canonical"), PLAIN_BOOLEAN_KEYS)
+async def test_settings_set_plain_boolean_key_stores_the_runtime_spelling(
+    tmp_path, capsys, key, value, canonical
+):
+    db_path = str(tmp_path / "impl.db")
+    with _patched_init_db(db_path):
+        await set_impl("config.yaml", key=key, value=value)
+
+    assert capsys.readouterr().out.strip() == f"Set {key} = {canonical}"
+
+    verify = await _open(db_path)
+    try:
+        assert await verify.get_setting(key) == canonical
+        commands = await verify.repos.telegram_commands.list_commands(limit=100)
+        assert commands == [], "a DB-read switch enqueues nothing for the worker"
+    finally:
+        await verify.close()
+
+
+# ---------------------------------------------------------------------------
+# config.yaml the loader does not know, and one it refuses (#2353)
+# ---------------------------------------------------------------------------
+
+
+def _config_project(tmp_path: Path, body: str) -> Path:
+    """A project root whose ``config.yaml`` is *body*."""
+    project = tmp_path / "config-project"
+    project.mkdir()
+    (project / "config.yaml").write_text(body, encoding="utf-8")
+    return project
+
+
+def _config_warnings(caplog) -> list[str]:
+    """The WARNING records the config loader logged, formatted."""
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "tg_agent.config" and record.levelno == logging.WARNING
+    ]
+
+
+def test_status_keeps_loading_and_names_a_mistyped_config_key(tmp_path, caplog, monkeypatch):
+    """The #2353 steps, root A: the typo'd key is still not applied — and no longer
+    dropped without a word. The command keeps its exit 0."""
+    # An empty DB at the configured path: the status read needs no fixture seeds.
+    monkeypatch.setenv("TGCF_DISABLE_TEST_DB_FALLBACK", "1")
+    project = _config_project(tmp_path, "scheduler:\n  colect_interval_minutes: 5\n")
+    caplog.set_level("WARNING")
+
+    result = runner.invoke(app, ["--root", str(project), "scheduler", "status"])
+
+    assert result.exit_code == 0, result.output
+    assert "Interval: 60 min" in result.output
+    warnings = _config_warnings(caplog)
+    assert len(warnings) == 1, warnings
+    assert str((project / "config.yaml").resolve()) in warnings[0]
+    assert "scheduler.colect_interval_minutes" in warnings[0]
+
+
+@pytest.mark.parametrize("interval", ["-5", "0"])
+def test_status_refuses_a_config_interval_below_one_minute(tmp_path, capsys, interval):
+    """The #2353 steps, root B: ``Interval: -5 min`` with exit 0, then a pass every
+    minute. The configuration error is one ``Error:`` line, exit 1, no traceback."""
+    project = _config_project(
+        tmp_path, f"scheduler:\n  collect_interval_minutes: {interval}\n"
+    )
+
+    with patch("sys.argv", ["tg-agent", "--root", str(project), "scheduler", "status"]):
+        with pytest.raises(SystemExit) as excinfo:
+            main()
+
+    assert excinfo.value.code == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "Error: " in captured.err
+    assert str((project / "config.yaml").resolve()) in captured.err
+    assert f"scheduler.collect_interval_minutes = {interval}" in captured.err
+    assert "Traceback" not in captured.err
+    # Refused at the load: no database was opened under the root.
+    assert not (project / "data" / "tg_search.db").exists()
