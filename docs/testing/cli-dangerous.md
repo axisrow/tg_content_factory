@@ -19,7 +19,7 @@ RUN_CLI_REAL_TG_LIVE=1 RUN_REAL_TELEGRAM_MANUAL=1 pytest tests/cli_real_tg_integ
 
 | Test file | Operation | Cleanup |
 |---|---|---|
-| `test_dialogs_create_channel_cleanup.py` | Create private broadcast channel | Leave (delete) via `dialogs leave` |
+| `test_dialogs_create_channel_cleanup.py` | Create private broadcast channel | `dialogs delete <id> --yes` on the channel the account created — `dialogs leave` refuses the creator (#2341) |
 | `test_dialogs_delete_message_scratch.py` | Send scratch message then delete it | Self-contained — delete is the test |
 
 ### Test account requirements
