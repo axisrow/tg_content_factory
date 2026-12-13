@@ -1155,3 +1155,33 @@ class TestUpdateAutoUpload:
 
         assert "Folder not given" in _text(result)
         bundle.update_auto_job.assert_not_awaited()
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("interval", [0, -1], ids=["zero", "negative"])
+    async def test_an_interval_below_one_reaches_no_job(self, mock_db, interval):
+        """#2355: the tool's own gate took a sub-1 interval; the service is the
+        one rule for every caller of ``update_job``. The real service: refused
+        with the reason, nothing written."""
+        bundle = MagicMock()
+        bundle.get_auto_job = AsyncMock(
+            return_value=PhotoAutoUploadJob(
+                id=3,
+                phone="+79001234567",
+                target_dialog_id=-1002000000001,
+                folder_path="/shots",
+                interval_minutes=60,
+            )
+        )
+        bundle.list_auto_jobs = AsyncMock(return_value=[])
+        bundle.update_auto_job = AsyncMock()
+        real = PhotoAutoUploadService(bundle, MagicMock())  # type: ignore[arg-type]
+        mock_pool, _ = _make_mock_pool()
+
+        with _photo_ctx(MagicMock(), real):
+            handlers = _get_tool_handlers(mock_db, client_pool=mock_pool)
+            result = await handlers["update_auto_upload"](
+                {"job_id": 3, "interval_minutes": interval, "confirm": True}
+            )
+
+        assert "обновлена" not in _text(result)
+        bundle.update_auto_job.assert_not_awaited()

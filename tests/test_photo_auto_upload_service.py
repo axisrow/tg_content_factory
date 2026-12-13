@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -1117,3 +1118,125 @@ async def test_a_job_armed_on_the_empty_folder_uploads_nothing(tmp_path, monkeyp
             assert "Folder not given" in (row.error or "")
             assert row.last_run_at is not None
         assert publisher.sent_paths == []
+
+
+# ---------------------------------------------------------------------------
+# #2355: a row nobody can parse
+# ---------------------------------------------------------------------------
+# `update_job` wrote `interval_minutes` with raw SQL, past the model, so
+# `auto-update <id> --interval 0` stored what `PhotoAutoUploadJob` forbids
+# (`Field(ge=1)`). Every later read rebuilt the model off that row and raised:
+# `auto-list`, `run-due`, the repair (`auto-update`) and the removal
+# (`auto-delete`) alike — the broken row blocked its own repair, and the
+# auto-upload half of the due work stopped for every job while it existed.
+
+
+@pytest.mark.parametrize("interval", [0, -1], ids=["zero", "negative"])
+async def test_update_job_refuses_an_interval_the_model_forbids(service, bundle, tmp_path, interval):
+    """#2355: `auto-update <id> --interval 0` was written as it came and left a
+    row no command could read. It is refused before the write — as `auto-create`
+    refuses it — and the job keeps its interval."""
+    bundle.get_auto_job.return_value = _job_on(tmp_path, id=1, interval_minutes=60)
+
+    with pytest.raises(ValueError, match="interval_minutes"):
+        await service.update_job(1, interval_minutes=interval)
+
+    bundle.update_auto_job.assert_not_awaited()
+
+
+async def test_update_job_validates_the_job_it_would_write(service, bundle, tmp_path):
+    """The new value is judged on the row as it would be, not on its own: an
+    update that names another field writes what the model accepts."""
+    bundle.get_auto_job.return_value = _job_on(tmp_path, id=1, interval_minutes=60)
+
+    await service.update_job(1, interval_minutes=1, caption="shots")
+
+    written = bundle.update_auto_job.await_args.kwargs
+    assert (written["caption"], written["interval_minutes"]) == ("shots", 1)
+
+
+async def _store_interval_zero(db: Database, job_id: int) -> None:
+    """Store job ``job_id`` with the interval the model forbids. The row as
+    ``auto-update --interval 0`` wrote it before #2355: a raw write past the
+    model — the model refuses to build it, which is the whole point."""
+    await db.execute_write("UPDATE photo_auto_upload_jobs SET interval_minutes = ? WHERE id = ?", (0, job_id))
+
+
+@asynccontextmanager
+async def _two_jobs_one_poisoned(
+    tmp_path: Path,
+) -> AsyncIterator[tuple[PhotoAutoUploadService, _TrackingPublish]]:
+    """The real store with a healthy job and one stored with the forbidden
+    interval — the issue's database, before any repair — and the publisher
+    that records what went out."""
+    folder, other = tmp_path / "shots", tmp_path / "other"
+    for path in (folder, other):
+        path.mkdir()
+    db = Database(str(tmp_path / "auto_jobs.db"))
+    await db.initialize()
+    try:
+        publisher = _TrackingPublish()
+        worker = PhotoAutoUploadService(PhotoLoaderBundle.from_database(db), publisher)  # type: ignore[arg-type]
+        await worker.create_job(_saved_messages_job(folder))
+        await _store_interval_zero(db, 1)
+        await worker.create_job(_saved_messages_job(other))
+        yield worker, publisher
+    finally:
+        await db.close()
+
+
+async def test_a_row_nobody_can_parse_is_listed_with_its_error(tmp_path, caplog):
+    """#2355: `auto-list` answered the validation error and listed nothing. The
+    healthy job is listed; the row that cannot be read is reported with the
+    reason, and nothing is invented for it."""
+    async with _two_jobs_one_poisoned(tmp_path) as (worker, _publisher):
+        with caplog.at_level(logging.WARNING, logger="tg_agent.database.repositories.photo_loader"):
+            jobs = await worker.list_jobs()
+
+    assert [job.id for job in jobs] == [2]
+    assert "job #1" in caplog.text and "interval_minutes" in caplog.text
+
+
+async def test_a_row_nobody_can_parse_does_not_stop_the_other_jobs(tmp_path):
+    """#2355: `run-due` ended with the validation error at its list read, so the
+    auto-upload half of the due work stopped for every job. The healthy job
+    runs; the run ends in a failure that names the row that could not be read."""
+    async with _two_jobs_one_poisoned(tmp_path) as (worker, publisher):
+        (tmp_path / "other" / "photo.png").write_bytes(b"\x89PNG")
+
+        failure = None
+        try:
+            await worker.run_due()
+        except ValueError as exc:
+            failure = str(exc)
+
+    assert publisher.sent_paths == [str(tmp_path / "other" / "photo.png")]  # the healthy job ran
+    assert failure is not None and "job #1" in failure and "interval_minutes" in failure
+
+
+async def test_a_row_nobody_can_parse_can_be_repaired_and_deleted(tmp_path):
+    """#2355: the broken row blocked its own repair and its removal — both began
+    with the read that raised. `update_job` puts a valid interval on it, and the
+    row reads as any other afterwards; `delete_job` removes it."""
+    async with _two_jobs_one_poisoned(tmp_path) as (worker, _publisher):
+        with pytest.raises(ValueError, match="interval_minutes"):
+            await worker.get_job(1)  # a read of that row alone still says what is wrong with it
+
+        await worker.update_job(1, interval_minutes=60)  # the repair, as the issue runs it
+        repaired = await worker.get_job(1)
+
+        await worker.delete_job(1)
+        assert [job.id for job in await worker.list_jobs()] == [2]
+
+    assert repaired is not None and repaired.interval_minutes == 60
+
+
+async def test_delete_job_removes_a_row_nobody_can_parse(tmp_path):
+    """The removal does not need the parsed job: a row that cannot be read is
+    deleted by its id, and a job that is not there is still not there."""
+    async with _two_jobs_one_poisoned(tmp_path) as (worker, _publisher):
+        await worker.delete_job(1)
+        assert [job.id for job in await worker.list_jobs()] == [2]
+
+        await worker.delete_job(1)  # nothing left: not an error
+        assert [job.id for job in await worker.list_jobs()] == [2]

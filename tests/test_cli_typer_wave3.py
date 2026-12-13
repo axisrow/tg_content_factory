@@ -1191,6 +1191,26 @@ def test_photo_loader_refuses_an_empty_folder(argv, impl_name):
     mock_impl.assert_not_called()
 
 
+@pytest.mark.parametrize("interval", ["0", "-5"], ids=["zero", "negative"])
+def test_photo_loader_auto_update_refuses_an_interval_below_one(interval):
+    """#2355: `auto-update <id> --interval 0` was stored as it came and left a
+    row no command could read. A positive integer option refuses the rest at the
+    surface: a usage error (exit 2) before ``apply_startup``, the body unrun."""
+    mock_impl = MagicMock()
+    with (
+        patch("tg_agent.cli.typer_commands.photo_loader_cmd.auto_update_impl", mock_impl),
+        patch("tg_agent.cli.typer_commands.apply_startup") as mock_startup,
+        patch("tg_agent.cli.typer_commands.run_async") as mock_run,
+    ):
+        result = runner.invoke(app, ["photo-loader", "auto-update", "5", "--interval", interval])
+
+    assert result.exit_code == 2
+    assert "Invalid value for --interval:" in _usage_line(result)
+    mock_startup.assert_not_called()
+    mock_run.assert_not_called()
+    mock_impl.assert_not_called()
+
+
 def test_settings_bare_runs_get_on_direct_typer_surface():
     """Bare ``settings`` (no sub-command) runs ``get`` on the DIRECT Typer surface,
     not just the argparse bridge — argparse defaulted settings_action to get (#1123
