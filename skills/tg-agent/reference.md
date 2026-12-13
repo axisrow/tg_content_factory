@@ -621,9 +621,20 @@ search-query list | get | add | edit | delete | toggle | run | stats
   files of a job are taken ends its turn (#2181): the job is not run — nothing
   is sent, `last_run_at` is not stamped, and it is not counted in `auto_jobs=`
   (`Progress` can read 1/2 on an exit-0 run); an upload whose files are already
-  taken is not cancelled. A relative file path in a `batch-create` manifest is
-  read from the manifest's own directory and stored absolute (#2090, anchored
-  since #1959) — the item is sent from the worker's directory.
+  taken is not cancelled. One folder belongs to one job per account and
+  dialog (#2367): the sent-file ledger is kept per job, so a second job on
+  the same folder posted every file twice. `photo-loader auto-create` refuses
+  it — exit 1, `Error: Auto job #N already watches folder …` on stderr,
+  nothing on stdout — whatever the interval, however the folder is spelled (a
+  trailing slash, `..`, a symlink) and whether job #N is paused; change,
+  resume or delete job #N instead. `auto-update <id> --folder` is refused the
+  same way for a folder another job of the same account and target watches,
+  and the `create_auto_upload` / `update_auto_upload` tools answer with the
+  same reason. Two jobs registered on one folder before this rule keep
+  posting twice until one is deleted (`auto-delete`). A relative file path in
+  a `batch-create` manifest is read from the manifest's own directory and
+  stored absolute (#2090, anchored since #1959) — the item is sent from the
+  worker's directory.
   A photo schedule needs lead (#2077): Telegram publishes a time less than ten
   seconds ahead at once, so `photo-loader schedule-send` and the
   `schedule_photos` tool refuse a time closer than 15 seconds — also when the

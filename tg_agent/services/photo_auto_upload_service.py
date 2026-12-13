@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from tg_agent.database.bundles import PhotoLoaderBundle
 from tg_agent.models import PhotoAutoUploadJob, PhotoSendMode
+from tg_agent.parsers import bare_channel_id
 from tg_agent.services.photo_publish_service import PhotoPublishService
 from tg_agent.services.photo_task_service import IMAGE_EXTENSIONS
 from tg_agent.utils.errors import error_text
@@ -22,6 +23,37 @@ def _image_candidates(folder: Path) -> list[str]:
         for path in sorted(folder.iterdir())
         if path.is_file() and path.suffix.lower() in IMAGE_EXTENSIONS
     ]
+
+
+def _folder_key(folder_path: str) -> str:
+    """The identity of a folder: its resolved path, so that a trailing slash,
+    a ``..`` segment or a symlink names the directory a job already watches."""
+    return str(Path(folder_path).resolve())
+
+
+def _watching_job(
+    jobs: Iterable[PhotoAutoUploadJob],
+    phone: str,
+    target_dialog_id: int,
+    folder_path: str,
+    *,
+    except_job_id: int | None = None,
+) -> PhotoAutoUploadJob | None:
+    """The job among ``jobs`` that already uploads ``folder_path`` to
+    ``target_dialog_id`` from ``phone``; ``None`` when there is none.
+
+    The dialog is read with :func:`bare_channel_id` — the marked and the bare
+    id of one channel are one chat, as the resolver sees them — and the folder
+    by :func:`_folder_key`. A paused job counts: resumed, it posts what the
+    other job sent meanwhile, its own ledger knowing none of it."""
+    dialog = bare_channel_id(target_dialog_id)
+    folder = _folder_key(folder_path)
+    for job in jobs:
+        if job.id == except_job_id or job.phone != phone:
+            continue
+        if bare_channel_id(job.target_dialog_id) == dialog and _folder_key(job.folder_path) == folder:
+            return job
+    return None
 
 
 @dataclass(frozen=True)
@@ -49,6 +81,7 @@ class PhotoAutoUploadService:
 
     async def create_job(self, job: PhotoAutoUploadJob) -> int:
         self._validate_folder(job.folder_path)
+        await self._refuse_watched_folder(job.phone, job.target_dialog_id, job.folder_path)
         return await self._bundle.create_auto_job(job)
 
     async def list_jobs(self, active_only: bool = False) -> list[PhotoAutoUploadJob]:
@@ -69,6 +102,13 @@ class PhotoAutoUploadService:
     ) -> None:
         if folder_path is not None:
             self._validate_folder(folder_path)
+            job = await self._bundle.get_auto_job(job_id)
+            if job is not None:
+                # The account and the dialog are the job's own: the folder is
+                # refused against the jobs that share them, itself left out.
+                await self._refuse_watched_folder(
+                    job.phone, job.target_dialog_id, folder_path, except_job_id=job_id
+                )
         await self._bundle.update_auto_job(
             job_id,
             folder_path=folder_path,
@@ -76,6 +116,37 @@ class PhotoAutoUploadService:
             caption=caption,
             interval_minutes=interval_minutes,
             is_active=is_active,
+        )
+
+    async def _refuse_watched_folder(
+        self,
+        phone: str,
+        target_dialog_id: int,
+        folder_path: str,
+        *,
+        except_job_id: int | None = None,
+    ) -> None:
+        """Refuse ``folder_path`` while another job of ``phone`` uploads it to
+        ``target_dialog_id`` (#2367).
+
+        The sent-file ledger is kept per job (``UNIQUE(job_id, file_path)``),
+        so two jobs of one account on one folder and one dialog post every
+        file of the folder twice — a re-run of ``auto-create``, or a job
+        registered twice, doubled every upload from then on. A job for another
+        folder, another dialog or another account is another job and passes."""
+        twin = _watching_job(
+            await self._bundle.list_auto_jobs(),
+            phone,
+            target_dialog_id,
+            folder_path,
+            except_job_id=except_job_id,
+        )
+        if twin is None:
+            return
+        raise ValueError(
+            f"Auto job #{twin.id} already watches folder {twin.folder_path} for {twin.phone} -> dialog "
+            f"{twin.target_dialog_id}: a second job on the folder would post every file twice. "
+            f"Use job #{twin.id} for it."
         )
 
     async def delete_job(self, job_id: int) -> None:
