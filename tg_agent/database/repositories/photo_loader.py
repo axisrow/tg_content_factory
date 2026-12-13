@@ -37,7 +37,7 @@ from tg_agent.models import (
 from tg_agent.utils.datetime import parse_datetime
 from tg_agent.utils.errors import error_text
 from tg_agent.utils.json import safe_json_dumps, safe_json_loads_list
-from tg_agent.utils.process_identity import process_start_identity, same_start_identity
+from tg_agent.utils.process_identity import holder_alive, process_start_identity
 
 logger = logging.getLogger(__name__)
 
@@ -65,7 +65,7 @@ def _start_identity(pid: int) -> str | None:
 
 def _holder_alive(pid: int | None, start_identity: str | None) -> bool:
     """Жив ли процесс, взявший захват: ``pid`` занят процессом с тем же временем старта."""
-    return pid is not None and same_start_identity(start_identity, _start_identity(pid))
+    return holder_alive(pid, start_identity, current=_start_identity)
 
 
 if TYPE_CHECKING:

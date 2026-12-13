@@ -377,9 +377,15 @@ def pipeline_moderation_list(
     ctx: typer.Context,
     pipeline_id: int | None = typer.Option(None, "--pipeline-id"),
     limit: int = typer.Option(20, "--limit"),
+    publishing: bool = typer.Option(
+        False, "--publishing", help="List the runs claimed for publishing instead of the moderation queue"
+    ),
 ) -> None:
     """List pending moderation runs."""
-    _run_pipeline(ctx, requests.PipelineModerationListCommand(pipeline_id=pipeline_id, limit=limit))
+    _run_pipeline(
+        ctx,
+        requests.PipelineModerationListCommand(pipeline_id=pipeline_id, limit=limit, publishing=publishing),
+    )
 
 
 @pipeline_app.command("moderation-view")

@@ -6,6 +6,7 @@ from typing import Any
 
 from tg_agent.cli.commands.common import cli_error
 from tg_agent.cli.pipeline import requests
+from tg_agent.database.repositories.generation_runs import publish_send_unaccounted
 from tg_agent.services.pipeline_filters import normalize_filter_config
 from tg_agent.services.pipeline_result import result_kind_label
 
@@ -133,6 +134,22 @@ def render_pipeline_moderation_list(runs: Any) -> None:
             f"{run.id or 0:<8} {run.pipeline_id or 0:<8} {run.moderation_status:<12} "
             f"{created_at:<19} {_preview_text(run.generated_text)}"
         )
+
+
+def render_pipeline_publishing(runs: Any) -> None:
+    """Render the retrieved result without service or database operations."""
+    if not runs:
+        print("No runs are publishing.")
+        return
+    for run in runs:
+        # updated_at is the claim's last renewal (before each target), in UTC.
+        since = run.updated_at.strftime("%Y-%m-%d %H:%M:%S") if run.updated_at else "—"
+        line = f"run id={run.id} pipeline={run.pipeline_id} publishing since {since}"
+        unaccounted = publish_send_unaccounted(run.metadata)
+        if unaccounted is not None:
+            # Such a claim is never released by age: the post may already be out.
+            line += f"; a send to {unaccounted} has no recorded outcome — the claim is kept"
+        print(line)
 
 
 def render_pipeline_queue(args: requests.PipelineQueueCommand, runs: Any) -> None:

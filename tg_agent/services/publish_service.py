@@ -276,10 +276,11 @@ class PublishService:
                     unconfirmed.add(key)
                     # Pass only this target: set_metadata unions target-progress
                     # lists with the current DB value, avoiding resurrection of
-                    # targets resolved concurrently by an operator.
+                    # targets resolved concurrently by an operator. The same write
+                    # takes back the mark of the send in flight (#2344).
                     try:
                         await self._db.repos.generation_runs.set_metadata(
-                            run.id, {"unconfirmed_targets": [key]}
+                            run.id, {"unconfirmed_targets": [key], "publish_in_flight": None}
                         )
                     except (asyncio.CancelledError, Exception) as exc:
                         raise _PublishUncertaintyPersistenceError(
@@ -297,10 +298,11 @@ class PublishService:
                 # target delivered in this attempt and duplicate them all. The write is
                 # deliberately NOT wrapped in try/except: a failed write means we can no
                 # longer remember what we delivered, so the raised exception must stop
-                # the loop rather than keep sending to targets we cannot track.
+                # the loop rather than keep sending to targets we cannot track. It also
+                # takes back the mark of the send in flight (#2344).
                 delivered.add(key)
                 await self._db.repos.generation_runs.set_metadata(
-                    run.id, {"published_targets": sorted(delivered)}
+                    run.id, {"published_targets": sorted(delivered), "publish_in_flight": None}
                 )
 
             if all(r.success for r in results):
@@ -314,6 +316,8 @@ class PublishService:
             # Releasing the claim after losing the uncertainty marker would make
             # the next publish retry a possibly delivered message. Leave the
             # claim held so the run fails closed until an operator repairs it.
+            # The mark of the send in flight stays on the row, so the claim is
+            # kept after this process is gone as well (#2344).
             claim_active = False
             raise
         finally:
@@ -433,6 +437,11 @@ class PublishService:
             # a slow but successful request be recorded as delivered. If it still
             # does not finish, the target is unconfirmed and cannot be retried
             # blindly.
+            # The send is leaving: the claim says so until the write that records
+            # its outcome (#2344). A publisher that dies in between leaves the
+            # mark on the row, and a claim with a send unaccounted for is never
+            # released by age — the post may already be out.
+            await self._db.repos.generation_runs.mark_publish_in_flight(run.id, _target_key(target))
             send_task = asyncio.create_task(_send())
             try:
                 msg = await asyncio.wait_for(
