@@ -16,6 +16,7 @@ import asyncio
 import json
 import math
 from datetime import datetime, timezone
+from enum import Enum
 
 import typer
 
@@ -526,11 +527,24 @@ def scheduler_queue_resume(ctx: typer.Context) -> None:
     run_async(queue_resume_impl(ctx.obj.config))
 
 
+class QueueStatusFormat(str, Enum):
+    """``scheduler queue-status --format`` choices — text or json (#2348).
+
+    A ``str`` subclass, so the command body hands a plain string on. Without
+    the declared set any value printed the text report with exit 0.
+    """
+
+    text = "text"
+    json = "json"
+
+
 @scheduler_app.command("queue-status")
 def scheduler_queue_status(
     ctx: typer.Context,
-    format: str = typer.Option("text", "--format", help="Output format: text or json"),
+    format: QueueStatusFormat = typer.Option(
+        QueueStatusFormat.text, "--format", help="Output format: text or json"
+    ),
 ) -> None:
     """Show collection queue progress and an ETA from measured throughput."""
     apply_startup(ctx)
-    run_async(queue_status_impl(ctx.obj.config, output_format=format))
+    run_async(queue_status_impl(ctx.obj.config, output_format=format.value))
