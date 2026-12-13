@@ -856,11 +856,35 @@ the creator cannot come back without an admin's invite. The dialog cache's
 `is_own` refuses the whole list before the prompt: exit 1, the reason on stderr,
 nothing on stdout, nothing sent. Where the cache does not know the channel (a
 stale cache, an id in another form) the pool reads `creator` off the live
-entity: the channel is `failed` in the table and no leave request is sent.
+entity: the channel's line is `not left: the account created this channel —
+transfer ownership or use dialogs delete` and no leave request is sent.
 Transfer ownership first, or `dialogs delete` when the channel should go; DMs,
 bots and groups the account merely joined are left. Both `dialogs leave` and
 `dialogs delete` accept either a bare positive id or Telegram's marked `-100…`
 channel/supergroup form (as `dialogs join-status` prints) (#2336).
+`dialogs leave` and `dialogs delete` report each dialog by what became of it
+(#2337) — read the table and the exit code, never the word `failed` alone:
+
+| line in the table                                    | exit | meaning |
+|------------------------------------------------------|------|---------|
+| `left` / `deleted`                                   | 0    | the request went out |
+| `deferred by gate: <family>, retry in N s`           | 1    | a local rate guard held the request back; nothing was sent — wait out the deadline and run the command again |
+| `deferred by Telegram flood wait, retry in N s`      | 1    | the request went out and Telegram answered a flood wait too long to wait out in place — run the command again after the deadline |
+| `not left: the account created this channel — …`    | 1    | #2341's creator refusal, met by the live entity; no leave request |
+| `already not a member`                               | 0    | the account is not in the chat (already left, or no access) |
+| `not found`                                          | 0    | the id names nothing the account can see |
+| `refused: <Telegram's reason>`                       | 1    | Telegram itself refused |
+| `failed: <reason>`                                   | 1    | an error none of the above names |
+
+The summary stays `Done: N left, M failed.` and counts the failures alone (the
+last two rows); whenever the exit is 1, stderr carries one line naming every
+dialog the command did not finish with its own reason. The remaining dialogs of
+a list are still tried after a deferral. The queued `dialogs.leave` /
+`dialogs.delete` keep the same words per dialog in the command's
+`result_payload.outcomes` (`{"<id>": "<status>: <reason>"}`, e.g.
+`deferred_by_gate: deferred by gate: channel_lifecycle, retry in 91 s`) beside
+`left`/`deleted` and `failed`, and the `leave_dialogs` / `delete_dialogs` tools
+list them under the count.
 `dialogs topics --channel-id <id>` reads forum topics live; rows served from
 the local store (live read empty or failed) are labeled `(stored)` in the
 output header, and a failed live read exits 1 with the reason on stderr even

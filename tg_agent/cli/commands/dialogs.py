@@ -45,6 +45,7 @@ from tg_agent.services.telegram_actions import (
 )
 from tg_agent.services.telegram_command_service import TelegramCommandService
 from tg_agent.telegram.backends import CHANNEL_ADMIN_RIGHTS, UnsupportedBackendOperationError
+from tg_agent.telegram.dialog_removal import outcomes_of
 from tg_agent.telegram.dm_archive import NotPersonalDialogError, backfill_account
 from tg_agent.telegram.pool_dialogs import ForumTopicsError
 from tg_agent.telegram.reactions import (
@@ -90,18 +91,39 @@ def _parse_message_ids(args) -> list[int]:
     return requested_ids(args.message_ids, cast=positive_id, what="message ID")
 
 
+def _dialog_outcomes(result) -> dict:
+    """Each dialog's typed outcome of a leave/delete result (#2337).
+
+    The service's result carries them; a result without them (an older caller,
+    a double) is read off its booleans — ``True`` went out, ``False`` failed.
+    """
+    outcomes = getattr(result, "outcomes", None)
+    return outcomes if isinstance(outcomes, dict) else outcomes_of(result.results)
+
+
 def _print_dialog_results(result, *, verb: str) -> None:
-    """The per-dialog table on stdout; the dialogs that failed fail the command."""
-    failed = [channel_id for channel_id, ok in result.results.items() if not ok]
-    for channel_id, ok in result.results.items():
-        print(f"  {channel_id}: {verb if ok else 'failed'}")
+    """The per-dialog table on stdout; the dialogs the command did not finish fail it.
+
+    A dialog that was left / deleted is the verb alone. Every other outcome is
+    its own word with its reason — a deferral by the local gate names its
+    deadline, a chat the account is not in is a miss (#2337) — never the bare
+    ``failed`` of an answer that says more. The summary counts the failures
+    alone; the command exits 1 whenever a dialog is still there to do something
+    about (a deferral, an own channel, a refusal, a failure) and 0 for the two
+    misses: the account is not in the chat, which is the goal.
+    """
+    outcomes = _dialog_outcomes(result)
+    for channel_id in result.results:
+        print(f"  {channel_id}: {outcomes[channel_id].line(verb)}")
     print(f"\nDone: {result.success_count} {verb}, {result.failed_count} failed.")
-    if failed:
+    undone = [(channel_id, removal) for channel_id, removal in outcomes.items() if removal.unfinished]
+    if undone:
         # The rule pipeline bulk-approve follows (#1953): the table stays on
-        # stdout, the undone ids go to stderr, the command exits 1 (#1965).
+        # stdout, the undone ids and their reasons go to stderr, the command
+        # exits 1 (#1965).
         cli_error(
-            f"{len(failed)} of {len(result.results)} dialog(s) failed: "
-            + ", ".join(str(channel_id) for channel_id in failed)
+            f"{len(undone)} of {len(outcomes)} dialog(s) not {verb}: "
+            + ", ".join(f"{channel_id} ({removal.line(verb)})" for channel_id, removal in undone)
         )
 
 

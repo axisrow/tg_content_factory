@@ -112,8 +112,14 @@ Sending a wrong message or kicking a wrong member is not reversible by you.
   described the intent. `dialogs delete` is permanent (DeleteChannel/DeleteChat): on an owned
   channel it deletes the channel itself for all members, not just a local entry. `dialogs leave`
   never leaves a channel/supergroup this account created (#2341): refused whole before the prompt
-  when the dialog cache knows it (exit 1, nothing sent), otherwise that channel is `failed` with
-  no leave request — transfer ownership first, or `dialogs delete` when the channel should go.
+  when the dialog cache knows it (exit 1, nothing sent), otherwise that channel's line is
+  `not left: the account created this channel — …` with no leave request — transfer ownership
+  first, or `dialogs delete` when the channel should go. Read the table per dialog and by the
+  exit code, not by the word `failed` (#2337): `deferred by gate: channel_lifecycle, retry in 91 s`
+  is a request the local rate guard held back — nothing was sent, wait out the deadline and run
+  the command again; `already not a member` and `not found` are misses and exit 0 (the account is
+  not in the chat); `refused: …` / `failed: …` exit 1 with the reason. Every outcome but the verb
+  itself is listed on stderr with its reason when the command exits 1.
   `dialogs edit-admin` without `--rights` grants **all** admin rights; for a grant that is
   less than that — a bot that should only publish in a channel — pass the rights:
   `dialogs edit-admin CHAT @bot --rights post_messages --yes` switches every other right off

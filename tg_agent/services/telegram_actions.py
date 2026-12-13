@@ -38,6 +38,7 @@ from tg_agent.parsers import bare_channel_id
 from tg_agent.services.sent_registry import record_deletion, record_send
 from tg_agent.telegram.backends import explicit_admin_rights, require_explicit_admin_grant_support
 from tg_agent.telegram.client_pool import ClientPool
+from tg_agent.telegram.dialog_removal import DialogRemoval, outcomes_of
 from tg_agent.telegram.dm_history import read_dialog_history
 from tg_agent.telegram.outgoing_text import parse_outgoing_text, unparse_outgoing_html
 from tg_agent.telegram.transcription import (
@@ -470,31 +471,44 @@ def _serialize_drafts(updates: Any) -> list[dict[str, Any]]:
 
 
 @dataclass(frozen=True)
-class LeaveDialogsResult:
+class _DialogsRemoved:
+    """What a leave/delete list came to, per dialog (#2337).
+
+    ``results`` keeps the booleans every caller that only counts has read:
+    ``True`` for a dialog that was left / deleted. ``outcomes`` is the typed
+    outcome of each dialog — a deferral with its deadline, a chat the account is
+    not in, a refusal — and is derived from the booleans when a pool answers
+    without them (a plain ``True`` went out, a plain ``False`` failed).
+    """
+
     phone: str
     results: dict[Any, bool]
+    outcomes: dict[Any, DialogRemoval]
 
     @property
     def success_count(self) -> int:
+        """The dialogs that were left / deleted."""
         return sum(1 for value in self.results.values() if value)
 
     @property
     def failed_count(self) -> int:
-        return len(self.results) - self.success_count
+        """The dialogs that failed — a refusal Telegram gave, an error. A
+        deferral and an own channel are not failures: nothing was sent for them
+        (they are read off ``outcomes``)."""
+        return sum(1 for removal in self.outcomes.values() if removal.failed)
 
 
-@dataclass(frozen=True)
-class DeleteDialogsResult:
-    phone: str
-    results: dict[Any, bool]
+class LeaveDialogsResult(_DialogsRemoved):
+    """What ``dialogs leave`` came to: ``True`` in ``results`` is a dialog left."""
 
-    @property
-    def success_count(self) -> int:
-        return sum(1 for value in self.results.values() if value)
 
-    @property
-    def failed_count(self) -> int:
-        return len(self.results) - self.success_count
+class DeleteDialogsResult(_DialogsRemoved):
+    """What ``dialogs delete`` came to: ``True`` in ``results`` is a dialog deleted."""
+
+
+def _dialogs_removed(result_type: type[_DialogsRemoved], phone: str, results: Mapping[Any, bool]) -> _DialogsRemoved:
+    """Build a leave/delete result from the pool's answer, typed outcomes included."""
+    return result_type(phone=phone, results=dict(results), outcomes=outcomes_of(results))
 
 
 class TelegramActionService:
@@ -1619,7 +1633,7 @@ class TelegramActionService:
         results = leave_channels(phone, dialogs)
         if inspect.isawaitable(results):
             results = await results
-        return LeaveDialogsResult(phone=phone, results=dict(results))
+        return _dialogs_removed(LeaveDialogsResult, phone, results)
 
     async def delete_dialogs(
         self,
@@ -1635,7 +1649,7 @@ class TelegramActionService:
         results = delete_dialogs(phone, dialogs)
         if inspect.isawaitable(results):
             results = await results
-        return DeleteDialogsResult(phone=phone, results=dict(results))
+        return _dialogs_removed(DeleteDialogsResult, phone, results)
 
     async def create_channel(
         self,
