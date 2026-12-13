@@ -120,6 +120,26 @@ class TestMainEntryPoint:
             os.path.abspath("prod.yaml"), web_pass=None, no_worker=False
         )
 
+    def test_config_naming_an_absent_file_is_a_refusal_on_stderr(self, tmp_path, monkeypatch, capsys):
+        """#2316: a deliberate ``--config`` naming no existing file is rendered
+        like the missing-directory refusal — ``Error: …`` on stderr, exit 1,
+        nothing on stdout — and no directory or database is created for it.
+        """
+        monkeypatch.setenv("TGCF_DISABLE_TEST_DB_FALLBACK", "1")  # a refusal must not reach the DB
+        qa_root = tmp_path / "qa-root"
+        qa_root.mkdir()
+        named = qa_root / "config.json"
+
+        code = _run_main(["--config", str(named), "channel", "list"])
+
+        assert code == 1
+        out = capsys.readouterr()
+        assert out.out == ""
+        assert out.err.startswith("Error: ")
+        assert str(named) in out.err
+        assert "Traceback" not in out.err
+        assert list(qa_root.iterdir()) == []
+
     @pytest.mark.parametrize(
         ("refusal", "line"),
         (
