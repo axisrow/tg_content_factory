@@ -5,6 +5,7 @@ import signal
 import sys
 from collections.abc import Coroutine, Iterator
 from contextlib import contextmanager
+from datetime import date, datetime, timedelta, timezone
 from enum import Enum
 from typing import Any, NoReturn, TypeVar
 
@@ -13,7 +14,7 @@ import typer
 from tg_agent.cli.typer_app import apply_startup as _apply_startup
 from tg_agent.cli.typer_app import run_async as _run_async
 from tg_agent.services.telegram_command_service import TelegramCommandService
-from tg_agent.utils.datetime import parse_date_bound, parse_datetime_bound
+from tg_agent.utils.datetime import normalize_utc, parse_date_bound, parse_datetime_bound
 from tg_agent.utils.errors import error_text
 
 _T = TypeVar("_T")
@@ -402,25 +403,57 @@ def resolve_date_bounds(
     keep exact precision; anything else raises ``typer.BadParameter`` (usage
     error, exit 2) instead of letting the raw string reach a lexicographic SQL
     comparison and silently mis-window the query (#1593).
+
+    The two bounds are then compared (#2321): a window that ends before it
+    starts is an invalid request, not an empty project, and is refused the same
+    way — it used to reach every consumer as two contradictory SQL bounds and
+    come back "nothing found" with exit 0.
     """
 
-    def bound(value: str | None) -> str | None:
+    def bound(value: str | None) -> tuple[str | None, date | datetime | None]:
         if not value:
-            return None
+            return None, None
         try:
-            return parse_date_bound(value).isoformat()
+            parsed = parse_date_bound(value)
         except ValueError:
-            return parse_datetime_bound(value).isoformat()
+            parsed = parse_datetime_bound(value)
+        return parsed.isoformat(), parsed
 
     try:
-        first = bound(date_from)
+        first, lower = bound(date_from)
     except ValueError as exc:
         raise typer.BadParameter(f"--date-from: {error_text(exc)}") from exc
     try:
-        second = bound(date_to)
+        second, upper = bound(date_to)
     except ValueError as exc:
         raise typer.BadParameter(f"--date-to: {error_text(exc)}") from exc
+    if lower is not None and upper is not None and _window_is_empty(lower, upper):
+        raise typer.BadParameter(
+            f"--date-from {first} is after --date-to {second}: the window ends before it starts."
+        )
     return first, second
+
+
+def _window_is_empty(lower: date | datetime, upper: date | datetime) -> bool:
+    """Whether the two parsed bounds leave no message date between them.
+
+    Both are read on the timescale every consumer gives them: a date-only bound
+    is the start of its day, a date-only upper bound covers its whole day — each
+    store turns it into an exclusive next-day bound — and a datetime is that
+    exact instant, inclusive on the upper side. So the comparison is the one the
+    SQL would make: nothing lies in ``>= lower AND < next day`` once lower
+    reaches that next day, and nothing lies in ``>= lower AND <= upper`` once
+    lower is past the instant.
+    """
+
+    def instant(value: date | datetime) -> datetime:
+        if isinstance(value, datetime):
+            return normalize_utc(value)
+        return datetime(value.year, value.month, value.day, tzinfo=timezone.utc)
+
+    if isinstance(upper, date) and not isinstance(upper, datetime):
+        return instant(lower) >= instant(upper) + timedelta(days=1)
+    return instant(lower) > instant(upper)
 
 
 def resolve_channel(channels: list, identifier: str):

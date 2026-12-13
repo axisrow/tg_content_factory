@@ -392,8 +392,9 @@ def test_a_reversed_date_window_is_a_usage_error_not_an_empty_registry(cli_env):
     assert reversed_window.stdout == "", ascii(reversed_window.stdout)
     shown = " ".join(reversed_window.output.split())
     assert "No sent messages." not in shown
-    assert "--date-from 2026-12-4" in shown, ascii(shown)
-    assert "--date-to 2026-12-3" in shown, ascii(shown)
+    # Both bounds as the command would have read them: the canonical spelling.
+    assert "--date-from 2026-12-04" in shown, ascii(shown)
+    assert "--date-to 2026-12-03" in shown, ascii(shown)
 
 
 def test_a_deleted_send_still_carries_its_link_and_the_deletion(cli_env):

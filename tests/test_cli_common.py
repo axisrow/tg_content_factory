@@ -128,7 +128,7 @@ def test_resolve_date_bounds_equivalent_tz_offsets_match_utc():
         ("2026-12-12", "2026-12-11"),  # adjacent days: no message date lies in both
         ("2026-12-11", "2026-12-10T23:59:59"),  # the last instant of the earlier day
         ("2026-12-10T12:00:00", "2026-12-10T11:00:00"),  # datetimes on the same day
-        ("2026-12-10T13:00:00+03:00", "2026-12-10T10:00:00+00:00"),  # equal instants, reversed
+        ("2026-12-10T13:00:00+03:00", "2026-12-10T09:59:00+00:00"),  # reversed across offsets
         ("2026-10-5", "2026-10-4"),  # relaxed spelling before canonicalization
     ],
 )
