@@ -660,6 +660,30 @@ def test_cli_create_drafts_a_new_message_after_the_journal_rotated(cli_db, capsy
     assert asyncio.run(_drafts_and_unprocessed(cli_db)) == ([(1, 1, "approved"), (2, new_id, "draft")], 0)
 
 
+def test_cli_create_refuses_a_phone_that_is_no_account(cli_db, capsys):
+    """#2364: `--phone` is checked where it is given. A draft for a number that is
+    no account was created at exit 0, approved and queued, and only the worker's
+    `dm.send_reply` failed it (`client unavailable`) — putting the draft back to
+    `approved` like any queued reply."""
+    stranger = "+79000000009"
+
+    with pytest.raises(typer.Exit) as excinfo:
+        _run_dm_impl(
+            lambda: dm_cli.create_impl(
+                "cfg", incoming_dm_id=1, text="ответ", phone=stranger, chat_id=900000001
+            ),
+            cli_db,
+            capsys,
+        )
+
+    assert excinfo.value.exit_code == 1
+    captured = capsys.readouterr()
+    assert f"Account {stranger} is not an account of this project." in captured.err
+    assert captured.out == ""
+    _reopen(cli_db)
+    assert asyncio.run(cli_db.repos.dm_reply_drafts.list_drafts()) == []
+
+
 def _publish_listener_snapshot(db, *, payload=None):
     from tg_agent.models import RuntimeSnapshot
 

@@ -1,14 +1,17 @@
 """Tests for src/cli/commands/notification.py — CLI notification subcommands."""
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import typer
+from typer.testing import CliRunner
 
 from tests.helpers import cli_ns, fake_asyncio_run, make_cli_db
 from tg_agent.cli.commands.notification import run
+from tg_agent.cli.typer_app import app
 
 
 def _args(**overrides):
@@ -276,6 +279,95 @@ def test_set_account(capsys):
          patch("asyncio.run", fake_asyncio_run):
         run(_args(notification_action="set-account", phone="+1234567890"))
     assert "+1234567890" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------------------
+# set-account: the phone is an account of the project (#2364)
+# ---------------------------------------------------------------------------
+
+ACCOUNT = "+79000000002"  # the project's one account
+STRANGER = "+79000000009"  # a number that is not an account of the project
+
+
+def _account_db(*phones):
+    """A CLI db whose account store holds exactly ``phones``."""
+    db = make_cli_db()
+    db.get_account_summaries = AsyncMock(return_value=[SimpleNamespace(phone=phone) for phone in phones])
+    return db
+
+
+def _target():
+    """The target service `set-account` writes the setting through."""
+    target = MagicMock()
+    target.set_configured_phone = AsyncMock()
+    return target
+
+
+def _init_pool():
+    """What opening a pool answers, for a command that would: none is expected here."""
+    return AsyncMock(return_value=(MagicMock(), _make_pool()))
+
+
+def _set_account(db, init_pool, target, phone):
+    """`notification set-account` over *db* and *target*; ``init_pool`` stands in for a pool."""
+    where = "tg_agent.cli.commands.notification."
+    with (
+        patch(where + "runtime.init_db", AsyncMock(return_value=(make_notification_config(), db))),
+        patch(where + "runtime.init_pool", init_pool),
+        patch(where + "NotificationService", return_value=MagicMock()),
+        patch(where + "NotificationTargetService", return_value=target),
+        patch("asyncio.run", fake_asyncio_run),
+    ):
+        run(_args(notification_action="set-account", phone=phone))
+
+
+def test_set_account_refuses_a_phone_that_is_no_account(capsys):
+    """#2364: the setting was switched to a number that is no account, at exit 0 —
+    and only `notification status` said the chosen account was gone. The number is
+    refused where it is given, from the account store: nothing is written."""
+    init_pool = _init_pool()
+    target = _target()
+
+    with pytest.raises(typer.Exit) as exc_info:
+        _set_account(_account_db(ACCOUNT), init_pool, target, STRANGER)
+
+    assert exc_info.value.exit_code == 1
+    captured = capsys.readouterr()
+    assert captured.err == f"Account {STRANGER} is not an account of this project. See `account list`.\n"
+    assert captured.out == ""
+    target.set_configured_phone.assert_not_awaited()
+    init_pool.assert_not_awaited()
+
+
+def test_set_account_is_written_from_the_store_without_a_connection(capsys):
+    """The setting is the account store's answer alone: no pool is opened, so the
+    target can be chosen while the daemon or the gateway is down or the account is
+    flooded — `notification status` is what reports a disconnected account."""
+    init_pool = _init_pool()
+    target = _target()
+
+    _set_account(_account_db(ACCOUNT), init_pool, target, ACCOUNT)
+
+    assert capsys.readouterr().out == f"Notification bot account set to: {ACCOUNT}\n"
+    target.set_configured_phone.assert_awaited_once_with(ACCOUNT)
+    init_pool.assert_not_awaited()
+
+
+def test_set_account_leaves_the_setting_alone_for_a_number_that_is_no_account(cli_env):
+    """The issue's own steps, end to end over the real service and store: the
+    refusal, no pool opened, and the setting `notification status` reads stays as it was."""
+    init_pool = _init_pool()
+    with (
+        patch.object(cli_env, "close", new=AsyncMock()),
+        patch("tg_agent.cli.runtime.init_pool", init_pool),
+    ):
+        result = CliRunner().invoke(app, ["notification", "set-account", "--phone", STRANGER])
+
+    assert result.exit_code == 1
+    assert f"Account {STRANGER} is not an account of this project." in result.stderr
+    assert result.stdout == ""
+    init_pool.assert_not_awaited()
+    assert asyncio.run(cli_env.repos.settings.get_setting("notification_account_phone")) is None
 
 
 # ---------------------------------------------------------------------------

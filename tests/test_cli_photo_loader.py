@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import typer
+from telethon_floodgate import TelegramRateLimitedError
 
 from tg_agent.database import Database
 from tg_agent.models import Account, PhotoSendMode
@@ -699,6 +700,131 @@ def test_auto_create_action(tmp_path, cli_init_patch, capsys):
 
     out = capsys.readouterr().out
     assert "Created auto job #4" in out
+
+
+# --------------------------------------------------------------------------- #
+# #2364: --phone is an account of the project, and connected in this pool
+# --------------------------------------------------------------------------- #
+
+ACCOUNT = "+79000000003"  # the project's one account
+STRANGER = "+79000000009"  # a number that is not an account of the project
+
+#: The commands that act for `--phone` alone (a numeric target never asks the
+#: pool), with the rest of a minimal valid invocation.
+_PINNED_ACTIONS = {
+    "refresh": {},
+    "send": {"target": "-1001900182", "files": ["/tmp/test.jpg"], "mode": "album", "caption": None},
+    "schedule-send": {
+        "target": "-1001900182",
+        "files": ["/tmp/test.jpg"],
+        "at": "2030-12-31T12:00:00",
+        "mode": "album",
+        "caption": None,
+    },
+    "batch-create": {"target": "-1001900182", "manifest": "/tmp/manifest.json", "caption": None},
+    "auto-create": {
+        "target": "-1001900182",
+        "folder": "/tmp/photos",
+        "interval": 60,
+        "mode": "album",
+        "caption": None,
+    },
+}
+
+
+def _photo_cli(tmp_path, *, accounts=(), clients=()):
+    """A photo-loader CLI over a real store holding ``accounts`` and a pool whose
+    connected accounts are ``clients``; the services are fakes that record every write."""
+    db = Database(str(tmp_path / "photo_phone.db"))
+    asyncio.run(db.initialize())
+    for phone in accounts:
+        asyncio.run(db.add_account(Account(phone=phone, session_string="sess")))
+    sent = MagicMock(id=1, status="sent", error=None, file_paths=["/tmp/test.jpg"])
+    scheduled = MagicMock(id=2, status="scheduled", error=None, file_paths=["/tmp/test.jpg"])
+    fake_task, fake_auto = _create_fake_services(
+        task_methods={
+            "send_now": AsyncMock(return_value=sent),
+            "schedule_send": AsyncMock(return_value=scheduled),
+            "load_manifest": lambda self, path: [{"files": ["/tmp/test.jpg"], "at": "2026-12-31T12:00:00"}],
+            "create_batch": AsyncMock(return_value=3),
+        },
+        auto_methods={"create_job": AsyncMock(return_value=4)},
+    )
+    pool = MagicMock()
+    pool.clients = dict.fromkeys(clients, object())
+    pool.disconnect_all = AsyncMock()
+    return db, fake_task, fake_auto, pool, AsyncMock(return_value=(MagicMock(), pool))
+
+
+def _run_photo_cli(action, phone, db, cli_init_patch, fake_task, fake_auto, init_pool):
+    from tg_agent.cli.commands.photo_loader import run
+
+    with (
+        cli_init_patch(db, _PHOTO_LOADER_INIT_DB_TARGET),
+        patch("tg_agent.cli.commands.photo_loader.runtime.init_pool", init_pool),
+        patch("tg_agent.cli.commands.photo_loader.PhotoTaskService", fake_task),
+        patch("tg_agent.cli.commands.photo_loader.PhotoAutoUploadService", fake_auto),
+        patch("tg_agent.cli.commands.photo_loader.ChannelService") as channel_service,
+    ):
+        channel_service.return_value.get_my_dialogs = AsyncMock(
+            return_value=[{"channel_id": 1900182, "channel_type": "channel", "title": "News"}]
+        )
+        run(_ns(photo_loader_action=action, phone=phone, **_PINNED_ACTIONS[action]))
+
+
+def _nothing_written(fake_task, fake_auto):
+    for name in ("send_now", "schedule_send", "create_batch"):
+        getattr(fake_task, name).assert_not_awaited()
+    fake_auto.create_job.assert_not_awaited()
+
+
+@pytest.mark.parametrize("action", sorted(_PINNED_ACTIONS))
+def test_a_phone_that_is_no_account_creates_nothing(tmp_path, cli_init_patch, capsys, action):
+    """#2364, the comment's repro: a batch for a dead phone was `Created` with exit 0
+    and its item failed only at the due tick, taking the PHOTO_DUE task down with
+    it. The number is refused before any account connects and before a row is written."""
+    db, fake_task, fake_auto, _pool, init_pool = _photo_cli(tmp_path)  # no account at all
+
+    with pytest.raises(typer.Exit) as excinfo:
+        _run_photo_cli(action, STRANGER, db, cli_init_patch, fake_task, fake_auto, init_pool)
+
+    assert excinfo.value.exit_code == 1
+    captured = capsys.readouterr()
+    assert captured.err == f"Account {STRANGER} is not an account of this project. See `account list`.\n"
+    assert captured.out == ""
+    init_pool.assert_not_awaited()
+    _nothing_written(fake_task, fake_auto)
+
+
+@pytest.mark.parametrize("action", sorted(_PINNED_ACTIONS))
+def test_an_account_that_is_not_connected_creates_nothing(tmp_path, cli_init_patch, capsys, action):
+    """With a live pool `is an account` is also connected (#2237): an account this
+    process has no client for gets no row the worker would fail with `no_client`."""
+    db, fake_task, fake_auto, pool, init_pool = _photo_cli(tmp_path, accounts=(ACCOUNT,), clients=())
+
+    with pytest.raises(typer.Exit) as excinfo:
+        _run_photo_cli(action, ACCOUNT, db, cli_init_patch, fake_task, fake_auto, init_pool)
+
+    assert excinfo.value.exit_code == 1
+    captured = capsys.readouterr()
+    assert captured.err == f"Account {ACCOUNT} not connected.\n"
+    assert captured.out == ""
+    _nothing_written(fake_task, fake_auto)
+    pool.disconnect_all.assert_awaited_once()
+
+
+def test_a_deferred_connect_is_the_wait_not_a_dead_account(tmp_path, cli_init_patch):
+    """#2238: a connect the flood guard deferred leaves as itself for main()'s
+    `Refused:` line with the deadline — never as `not connected`."""
+    db, fake_task, fake_auto, pool, init_pool = _photo_cli(tmp_path, accounts=(ACCOUNT,), clients=())
+    deferral = TelegramRateLimitedError(ACCOUNT, "default", 497.0)
+    pool._connect_deferrals = {ACCOUNT: deferral}
+
+    with pytest.raises(TelegramRateLimitedError) as excinfo:
+        _run_photo_cli("batch-create", ACCOUNT, db, cli_init_patch, fake_task, fake_auto, init_pool)
+
+    assert excinfo.value is deferral
+    _nothing_written(fake_task, fake_auto)
 
 
 def test_auto_list_action(tmp_path, cli_init_patch, capsys):
