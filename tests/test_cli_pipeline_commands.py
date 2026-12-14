@@ -624,6 +624,35 @@ class TestPipelineDryRunCount:
         out = capsys.readouterr().out
         assert "Messages found:" in out
 
+    def test_dry_run_count_source_accepts_the_marked_id(self, cli_env, capsys):
+        """#2358: ``--source -100<bare>`` counts the channel stored under the bare
+        id; it used to answer "Messages found: 0" with exit 0."""
+        from datetime import datetime, timezone
+
+        from tg_agent.models import Channel, Message
+
+        asyncio.run(cli_env.add_channel(Channel(channel_id=1001900190, title="MarkedSource")))
+        asyncio.run(
+            cli_env.insert_message(
+                Message(
+                    channel_id=1001900190,
+                    message_id=1,
+                    text="source post",
+                    date=datetime.now(timezone.utc).replace(tzinfo=None),
+                )
+            )
+        )
+
+        run(_ns(
+            pipeline_action="dry-run-count",
+            source=[-1001001900190],
+            since_value=720,
+            since_unit="h",
+        ))
+        out = capsys.readouterr().out
+        assert "Messages found: 1" in out
+        assert "sources=[-1001001900190]" in out
+
 
 # ---------------------------------------------------------------------------
 # Pipeline graph

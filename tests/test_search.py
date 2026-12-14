@@ -18,7 +18,7 @@ from tg_agent.cli.commands.search import search_impl
 from tg_agent.cli.main import main
 from tg_agent.config import AppConfig
 from tg_agent.database import Database
-from tg_agent.models import Account, Message
+from tg_agent.models import Account, Channel, Message
 from tg_agent.search import telegram_search as telegram_search_module
 from tg_agent.search.engine import SearchEngine
 from tg_agent.services.embedding_service import EmbeddingService
@@ -1199,6 +1199,43 @@ def test_cli_channel_search_with_no_matches_is_an_empty_answer(tmp_path, teletho
     assert envelope["messages"] == []
     assert envelope["error"] is None
     assert client.iter_messages.call_count == 1  # asked, and answered with nothing
+
+
+def _seed_cli_channel(db_path: str, channel: Channel) -> int:
+    """A stored channel row in the disposable CLI store; the row's pk."""
+    db = Database(db_path, session_encryption_secret=_CLI_SECRET)
+
+    async def _seed() -> int:
+        await db.initialize()
+        try:
+            return await db.add_channel(channel)
+        finally:
+            await db.close()
+
+    return asyncio.run(_seed())
+
+
+def test_cli_channel_search_with_a_channel_pk_reads_that_channel(tmp_path, telethon_cli_spy, capsys):
+    """#2359: ``--channel-id`` given the local pk of a stored channel row is that
+    channel — the search reads the row's peer, the one ``messages read <pk> --live``
+    addresses (#2249) — never a bare user id built from the pk. The old answer was
+    «Не удалось найти канал <pk> (нет username для fallback)» with exit 1."""
+    from telethon.tl.types import PeerChannel
+
+    db_path = str(tmp_path / "cli.db")
+    client = _authorized_store(db_path, telethon_cli_spy)
+    pk = _seed_cli_channel(db_path, Channel(channel_id=1900000107, title="PkCh"))
+
+    code, out, err = _run_search_cli(
+        db_path, _cli_config(tmp_path), capsys, query="no matches", mode="channel", channel_id=pk
+    )
+
+    assert code == 0 and err == ""
+    envelope = json.loads(out)
+    assert envelope["error"] is None
+    assert envelope["total"] == 0
+    assert client.get_entity.call_args.args[0] == PeerChannel(1900000107)
+    assert client.iter_messages.call_count == 1
 
 
 def test_cli_search_refuses_a_date_window_before_any_account_is_asked(tmp_path, telethon_cli_spy, capsys):

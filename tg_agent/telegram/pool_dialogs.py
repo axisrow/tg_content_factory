@@ -61,6 +61,7 @@ from tg_agent.telegram.backends import (
 from tg_agent.telegram.collector_types import AllCollectionClientsFloodedError
 from tg_agent.telegram.dialog_snapshots import DialogSnapshotWriter
 from tg_agent.telegram.flood_scope import LOOKUP_FAMILIES
+from tg_agent.telegram.rpc_guard import describe_rpc_failure
 from tg_agent.telegram.utils import marked_peer_id, normalize_utc
 from tg_agent.utils.errors import error_text
 
@@ -82,6 +83,42 @@ _POST_LINK_RE = re.compile(r"(t\.me/[^/\s]+)/\d+$")
 def normalize_post_link(identifier: str) -> str:
     """Strip a trailing post id: ``https://t.me/channel/123`` → ``https://t.me/channel``."""
     return _POST_LINK_RE.sub(r"\1", identifier)
+
+
+def probe_peer_refusal(entity: object) -> str | None:
+    """Why a resolved entity cannot be probed as a channel — or ``None`` when it can (#2326).
+
+    ``channel probe`` reads a card through ``channels.getFullChannel`` and the
+    entity's history, which take a channel or supergroup alone: a user — the
+    account's own id, a bot — has no ``title`` and fails the request's cast
+    with ``TypeError: Cannot cast InputPeerUser to any kind of InputChannel``
+    after the resolve already succeeded. That is a refusal the caller names
+    before any request leaves. A ``ChannelForbidden`` is a private channel
+    this account cannot read (the answer ``resolve_entity_with_warm`` gives
+    for one).
+    """
+    if isinstance(entity, ChannelForbidden):
+        return "private channel the account cannot read"
+    if not hasattr(entity, "title"):
+        return "not a channel: a user or a bot has no card to probe"
+    return None
+
+
+def probe_card_refusal(exc: BaseException) -> str:
+    """The reason a ``channel probe`` card read failed, worded once (#2326).
+
+    A flood refusal — Telegram's or the local guard's — goes through
+    :func:`describe_rpc_failure`: the RPC, the delivery verdict and the retry
+    deadline, never the exception text. ``ChannelPrivateError`` /
+    ``ChatAdminRequiredError`` are a private channel or one the account was
+    banned from — the request left, the answer is Telegram's own. Anything
+    else is its ``error_text``.
+    """
+    if isinstance(exc, (HandledFloodWaitError, TelegramRateLimitedError)):
+        return describe_rpc_failure(exc)
+    if isinstance(exc, (ChannelPrivateError, ChatAdminRequiredError)):
+        return f"private channel the account cannot read ({error_text(exc)})"
+    return error_text(exc)
 
 
 async def resolve_live_read_peer(pool: ClientPool, client: object, phone: str, target: object, local: Channel | None):

@@ -49,6 +49,54 @@ def test_resolve_channel_by_username_without_at():
     assert result.username == "channel2"
 
 
+@pytest.mark.parametrize(
+    ("stored", "given"),
+    [
+        (1001900183, "-1001001900183"),  # bare row, Telegram's marked spelling (#2358)
+        (-1001001900183, "1001900183"),  # a row kept under the marked form, bare spelling
+        (-850, "-850"),  # a small negative id is found by its own spelling, as before
+        (-850, "850"),  # … and by its bare form: both sides go through bare_channel_id
+        (1001900183, "1001900183"),  # the plain exact match
+    ],
+)
+def test_resolve_channel_compares_the_id_on_both_sides(stored, given):
+    """One rule for a channel id (#2358): the row's id and the given number are
+    both taken through ``bare_channel_id`` — never a prefix stripped by string —
+    so a row stored under a small negative id is still found the way it was."""
+    channels = [MagicMock(id=7, channel_id=stored, username=None)]
+    assert resolve_channel(channels, given) is channels[0]
+
+
+def test_resolve_channel_keeps_the_pk_precedence():
+    """A numeric identifier that names a pk is that row, marked or not."""
+    channels = [
+        MagicMock(id=900, channel_id=1001900183, username=None),
+        MagicMock(id=8, channel_id=900, username=None),
+    ]
+    assert resolve_channel(channels, "900") is channels[0]
+
+
+@pytest.mark.parametrize(
+    ("channel_id", "keys"),
+    [
+        (-1001001900183, [-1001001900183, 1001900183, -1001900183]),
+        (1001900183, [1001900183, -1001900183, -1001001900183]),
+        (-850, [-850, 850, -1000000000850]),
+        (850, [850, -850, -1000000000850]),
+    ],
+)
+def test_channel_id_keys_list_every_spelling_of_one_channel(channel_id, keys):
+    """The store-lookup keys are the spellings ``same_channel_id`` equates with the
+    given id, the given one first; each key's own bare form is the given id's."""
+    from tg_agent.cli.commands.common import channel_id_keys, same_channel_id
+    from tg_agent.parsers import bare_channel_id
+
+    found = channel_id_keys(channel_id)
+    assert found == keys
+    assert all(bare_channel_id(key) == bare_channel_id(channel_id) for key in found)
+    assert all(same_channel_id(key, channel_id) for key in found)
+
+
 def test_resolve_channel_not_found():
     """Test resolve channel not found."""
     channels = [

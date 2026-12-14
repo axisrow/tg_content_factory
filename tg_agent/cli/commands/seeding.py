@@ -37,7 +37,9 @@ from tg_agent.cli.commands.common import (
     caller_path,
     cli_error,
     raise_connect_deferral,
+    resolve_channel,
     run_async,
+    same_channel_id,
 )
 from tg_agent.models import (
     CollectionTaskType,
@@ -67,6 +69,7 @@ from tg_agent.services.seeding_composer import (
 )
 from tg_agent.services.seeding_publisher import validate_schedule_rails
 from tg_agent.telegram.collector_message_parse import build_message_from_telethon
+from tg_agent.telegram.collector_resolve import _channel_peer
 from tg_agent.utils.errors import error_text
 
 
@@ -157,8 +160,15 @@ def _print_live_note(count: int) -> None:
 
 async def _fetch_live_chat_messages(
     config_path: str, *, chat: int, phone: str | None, limit: int
-) -> list[Message]:
-    """Последние ``limit`` сообщений чата из Telegram (read-only, как ``messages read --live``).
+) -> tuple[list[Message], int]:
+    """Последние ``limit`` сообщений чата из Telegram (read-only, как ``messages read --live``)
+    и id канала, как которого чат прочитан.
+
+    Число, называющее строку сохранённого канала — её pk или канал id в любой
+    форме, — это тот канал (#2359): чтение адресуется peer'ом строки её
+    сохранённого типа (как ``messages read --live``, #2249), сообщения несут
+    id канала строки, и он же возвращается — статистика называет id канала,
+    а не локальный pk.
 
     Шлюз ``read_messages`` (строки шлюза — готовые ``Message``-дампы) либо
     нативный клиент ``iter_messages`` + ``build_message_from_telethon``.
@@ -166,6 +176,12 @@ async def _fetch_live_chat_messages(
     config, db = await runtime.init_db(config_path)
     pool = None
     try:
+        given = chat
+        stored = resolve_channel(await db.get_channels(), str(chat))
+        target: object = chat
+        if stored is not None:
+            target = _channel_peer(stored, stored.channel_id)
+            chat = stored.channel_id
         _, pool = await runtime.init_pool(config, db)
         if not pool.clients:
             cli_error("No connected accounts.")
@@ -183,11 +199,11 @@ async def _fetch_live_chat_messages(
         try:
             try:
                 entity = await pool.resolve_entity_with_warm(
-                    client, phone, chat, operation="seeding_live_read"
+                    client, phone, target, operation="seeding_live_read"
                 )
             except Exception as exc:
                 cli_error(
-                    f"Cannot resolve chat {chat} via account {phone}: {error_text(exc)}. "
+                    f"Cannot resolve chat {given} via account {phone}: {error_text(exc)}. "
                     "The dialog may live on another account — retry with --phone."
                 )
             collected: list = []
@@ -202,7 +218,7 @@ async def _fetch_live_chat_messages(
                 )
             except HandledFloodWaitError as exc:
                 cli_error(f"Flood wait: {exc.info.detail}")
-            return [build_message_from_telethon(msg, bare_channel_id(chat)) for msg in collected]
+            return [build_message_from_telethon(msg, bare_channel_id(chat)) for msg in collected], chat
         except typer.Exit:
             # cli_error() from the inner paths must not be re-reported as
             # "Error reading chat" by the broad handler below (#1486,
@@ -211,7 +227,7 @@ async def _fetch_live_chat_messages(
         except Exception as exc:
             # telethon errors (TypeNotFoundError on never-collected channels,
             # #1800 review) surface as a clean CLI error, not a traceback.
-            cli_error(f"Error reading chat {chat} live: {error_text(exc)}")
+            cli_error(f"Error reading chat {given} live: {error_text(exc)}")
     finally:
         if pool:
             await pool.disconnect_all()
@@ -234,7 +250,7 @@ async def stats_impl(
     limit: int = DEFAULT_LIVE_LIMIT,
 ) -> ChatStatistics:
     if live:
-        messages = await _fetch_live_chat_messages(config_path, chat=chat, phone=phone, limit=limit)
+        messages, chat = await _fetch_live_chat_messages(config_path, chat=chat, phone=phone, limit=limit)
         stats = compute_chat_statistics(messages, chat_channel_id=chat, window_days=days)
         print(stats.model_dump_json(indent=2))
         _print_live_note(len(messages))
@@ -326,7 +342,7 @@ async def samples_impl(
     из Telegram, ничего не записывается.
     """
     if live:
-        messages = await _fetch_live_chat_messages(config_path, chat=chat, phone=phone, limit=limit)
+        messages, chat = await _fetch_live_chat_messages(config_path, chat=chat, phone=phone, limit=limit)
         _print_live_note(len(messages))
     else:
         messages, registered = await _load_chat_profile(config_path, chat=chat, days=days)
@@ -386,7 +402,9 @@ async def validate_impl(
     transcript: bool = False,
 ) -> list[str]:
     scenario = _load_scenario(scenario_path)
-    if scenario.chat_channel_id != chat:
+    # Either spelling names the same chat (#2358): the scenario may carry the bare
+    # id and ``--chat`` Telegram's marked form, or the other way round.
+    if not same_channel_id(scenario.chat_channel_id, chat):
         cli_error(
             f"Сценарий для чата {scenario.chat_channel_id} не совпадает с --chat {chat} — "
             "валидация по чужому профилю даст неверный вердикт таймингов."
@@ -465,7 +483,7 @@ async def add_impl(
                 f"Тред #{thread_id} в статусе '{thread.status.value}' — сценарий "
                 "пишется только в draft (апрув/планирование — у публикатора)."
             )
-        if thread.chat_channel_id != scenario.chat_channel_id:
+        if not same_channel_id(thread.chat_channel_id, scenario.chat_channel_id):
             cli_error(
                 f"Сценарий для чата {scenario.chat_channel_id} не совпадает с тредом "
                 f"#{thread_id} (чат {thread.chat_channel_id})."
@@ -753,7 +771,10 @@ async def status_impl(config_path: str, *, thread_id: int) -> None:
 def stats_command(
     ctx: typer.Context,
     chat: int = typer.Argument(
-        ..., metavar="chat-id", help="Chat id: bare (1234567890) or Telegram-marked (-1001234567890)"
+        ...,
+        metavar="chat-id",
+        help="Chat id: bare (1234567890) or Telegram-marked (-1001234567890); "
+        "with --live a stored channel's pk names that channel (#2359)",
     ),
     days: int = typer.Option(14, "--days", min=1, help="Window over collected messages"),
     live: bool = typer.Option(
@@ -773,7 +794,10 @@ def stats_command(
 def samples_command(
     ctx: typer.Context,
     chat: int = typer.Option(
-        ..., "--chat", help="Chat id: bare (1234567890) or Telegram-marked (-1001234567890)"
+        ...,
+        "--chat",
+        help="Chat id: bare (1234567890) or Telegram-marked (-1001234567890); "
+        "with --live a stored channel's pk names that channel (#2359)",
     ),
     days: int = typer.Option(14, "--days", min=1, help="Window over collected messages"),
     windows: int = typer.Option(4, "--windows", min=0, help="How many most recent conversation windows"),
@@ -822,7 +846,11 @@ def samples_command(
 def validate_command(
     ctx: typer.Context,
     scenario_path: str = typer.Argument(..., metavar="scenario.json"),
-    chat: int = typer.Option(..., "--chat", help="Chat id whose learned stats validate the timing"),
+    chat: int = typer.Option(
+        ...,
+        "--chat",
+        help="Chat id, bare (1234567890) or Telegram-marked (-1001234567890): its stats validate the timing",
+    ),
     days: int = typer.Option(14, "--days", min=1, help="Window over collected messages"),
     start_at: str | None = typer.Option(
         None, "--start-at", help="ISO datetime (naive = UTC) — enables the quiet-hour checks"
