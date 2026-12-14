@@ -8,7 +8,9 @@
 Ключ или секция, которых ни одна модель не читает, не исчезают молча: одна
 запись WARNING называет ключ и файл (#2353), файл продолжает загружаться.
 Значение, которое модель отвергает, — ошибка конфигурации
-([`ConfigError`][tg_agent.config.ConfigError]): файл не загружается.
+([`ConfigError`][tg_agent.config.ConfigError]): файл не загружается. Файл,
+который нельзя прочитать или разобрать, который не является отображением
+секций, и `TG_PROXY`, которого рантайм не понимает, — тот же отказ (#2351).
 """
 
 from __future__ import annotations
@@ -28,13 +30,16 @@ from pydantic import BaseModel, Field, ValidationError
 
 from tg_agent.security.masking import CREDENTIALS_MASK
 from tg_agent.security.secret_store import backend_name, read_stored_key
-from tg_agent.utils.errors import error_text
+from tg_agent.utils.errors import error_text, yaml_error_text
 
 logger = logging.getLogger(__name__)
 
 
 class ConfigError(click.ClickException):
-    """`config.yaml` носит значение, которое конфигурация отвергает (#2353).
+    """`config.yaml` носит значение, которое конфигурация отвергает (#2353),
+    или его нельзя загрузить (#2351): файл не читается или не разбирается как
+    YAML, не является отображением секций, либо переменная окружения называет
+    прокси, которого рантайм не понимает.
 
     `ClickException`: каждая точка входа, читающая конфиг — команда, `worker`,
     `serve`, — уходит через `main()` одной строкой `Error: …` на stderr с exit 1,
@@ -561,18 +566,53 @@ def _validated_config(path: Path, data: object) -> AppConfig:
     return config
 
 
+def _read_config_source(path: Path) -> dict:
+    """The mapping of sections `path` holds, or `ConfigError` naming the file (#2351).
+
+    A file that cannot be read or parsed, or that is no mapping of sections,
+    used to leave every command of the root in a raw `OSError` / `yaml.YAMLError`
+    / pydantic `ValidationError` traceback. It is a refusal the way a missing
+    root is: one line, with the file and what is wrong with it.
+    """
+    # Named absolute in what is said about the file: the CLI passes the bare
+    # default name once it has chdir'ed into the project root (#1959).
+    source = path.resolve()
+    try:
+        with open(path) as f:
+            raw = yaml.safe_load(f) or {}
+    except OSError as exc:
+        reason = exc.strerror or error_text(exc)
+        raise ConfigError(f"Cannot read config file {source}: {reason}. The file was not loaded.") from exc
+    except UnicodeDecodeError as exc:
+        raise ConfigError(
+            f"Cannot read config file {source}: {error_text(exc)}. The file was not loaded."
+        ) from exc
+    except yaml.YAMLError as exc:
+        raise ConfigError(
+            f"Invalid YAML in config file {source}: {yaml_error_text(exc)}. The file was not loaded."
+        ) from exc
+    if not isinstance(raw, dict):
+        raise ConfigError(
+            f"{source}: invalid configuration — the file holds one {type(raw).__name__} value, "
+            "expected a mapping of sections (scheduler:, database:, web:, …). "
+            "The file was not loaded."
+        )
+    return raw
+
+
 def load_config(path: str | Path = "config.yaml", *, apply_marker: bool = True) -> AppConfig:
     """Load application config from YAML, substituting env variables.
 
     An unknown key or section is named in one WARNING and the file keeps
-    loading; a value the configuration refuses raises `ConfigError` (#2353).
+    loading; a value the configuration refuses raises `ConfigError` (#2353). A
+    file that cannot be read, parsed or taken for a mapping of sections, and a
+    `TG_PROXY` the runtime cannot use, raise it too (#2351).
     """
     path = Path(path)
     if not path.exists():
         config = AppConfig()
     else:
-        with open(path) as f:
-            raw = yaml.safe_load(f) or {}
+        raw = _read_config_source(path)
 
         # Named absolute in what is said about the file: the CLI passes the bare
         # default name once it has chdir'ed into the project root (#1959).
@@ -603,7 +643,13 @@ def load_config(path: str | Path = "config.yaml", *, apply_marker: bool = True) 
         config.telegram_runtime.session_cache_dir = env_session_cache_dir
     env_proxy = os.environ.get("TG_PROXY", "").strip()
     if env_proxy:
-        config.telegram_runtime.proxy = parse_proxy_url(env_proxy)
+        try:
+            config.telegram_runtime.proxy = parse_proxy_url(env_proxy)
+        except ValueError as exc:
+            # A proxy the runtime cannot use is no configuration to run on: one
+            # line, not a ValueError traceback in every command of the root
+            # (#2351).
+            raise ConfigError(error_text(exc)) from exc
     env_catch_up_interval = os.environ.get("TG_CATCH_UP_INTERVAL", "").strip()
     if env_catch_up_interval:
         config.telegram_runtime.catch_up_interval_sec = parse_catch_up_interval(
@@ -626,6 +672,25 @@ def load_config(path: str | Path = "config.yaml", *, apply_marker: bool = True) 
     return config
 
 
+def _control_sections(path: Path) -> dict:
+    """The sections a refused file still names; ``{}`` when it names none (#2351).
+
+    The control commands need the project's paths alone. A value the
+    configuration refuses leaves the rest of the file readable — its
+    ``database`` section says where the PID file sits. A file that cannot be
+    read or parsed, or that is no mapping of sections, names nothing: the
+    default store stands.
+    """
+    if not path.exists():
+        return {}
+    try:
+        raw = _read_config_source(path)
+    except ConfigError:
+        return {}
+    sections = _walk_and_substitute(raw)
+    return sections if isinstance(sections, dict) else {}
+
+
 def load_control_config(
     path: str | Path = "config.yaml", *, apply_marker: bool = True
 ) -> AppConfig:
@@ -637,30 +702,36 @@ def load_control_config(
     уже работающего на прежнем файле: отказ произносится одним предупреждением,
     а ответом служат дефолты с секцией `database` из файла — её путь остаётся
     и тогда, когда секция целиком отвергнута, — и с маркером хранилища как
-    обычно.
+    обычно. Файл, который нельзя прочитать или разобрать, путей не называет
+    вовсе — отвечают одни дефолты (#2351).
     """
     path = Path(path)
     try:
         return load_config(path, apply_marker=apply_marker)
     except ConfigError as exc:
+        refusal = error_text(exc)
+    sections = _control_sections(path)
+    if sections:
         logger.warning(
             "%s Stop, restart and daemon status go on with the paths the file still names.",
-            error_text(exc),
+            refusal,
+        )
+    else:
+        # A file that cannot be read or parsed names no path at all (#2351).
+        logger.warning(
+            "%s Stop, restart and daemon status go on with the default paths.",
+            refusal,
         )
     config = AppConfig()
-    if path.exists():
-        with open(path) as f:
-            raw = yaml.safe_load(f) or {}
-        sections = _walk_and_substitute(raw)
-        database = sections.get("database") if isinstance(sections, dict) else None
-        if isinstance(database, dict):
-            try:
-                config.database = DatabaseConfig.model_validate(database)
-            except ValidationError:
-                # The section is refused as a whole; its path still says where
-                # the PID file sits.
-                if isinstance(database.get("path"), str) and database["path"]:
-                    config.database.path = database["path"]
+    database = sections.get("database")
+    if isinstance(database, dict):
+        try:
+            config.database = DatabaseConfig.model_validate(database)
+        except ValidationError:
+            # The section is refused as a whole; its path still says where
+            # the PID file sits.
+            if isinstance(database.get("path"), str) and database["path"]:
+                config.database.path = database["path"]
     if apply_marker:
         apply_global_store(config)
     return config

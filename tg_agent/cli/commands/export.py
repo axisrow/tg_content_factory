@@ -77,7 +77,18 @@ async def export_impl(
 
         if output:
             target = Path(output)
-            replace_files(target.parent, [(target.name, content)])
+            # A missing directory is named as such (#2351): the write itself
+            # would answer with the name of the temporary file it stages. The
+            # database is closed on the way out, as after every refusal here.
+            if not target.parent.is_dir():
+                cli_error(f"Error: cannot write {output}: directory {target.parent} does not exist.")
+            try:
+                replace_files(target.parent, [(target.name, content)])
+            except OSError as exc:
+                # An unwritable directory, a directory where the file must
+                # land, another export still writing here: one line, not a
+                # traceback (#2351).
+                cli_error(f"Error: cannot write {output}: {exc.strerror or error_text(exc)}")
             print(f"Exported {len(messages)} messages to {output}", file=sys.stderr)
         else:
             print(content, end="")

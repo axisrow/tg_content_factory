@@ -28,7 +28,7 @@ from tg_agent.telegram.backends import (
 )
 from tg_agent.telegram.rpc_guard import describe_rpc_failure
 from tg_agent.utils.datetime import parse_required_schedule_datetime
-from tg_agent.utils.errors import error_text
+from tg_agent.utils.errors import error_text, yaml_error_text
 
 logger = logging.getLogger(__name__)
 
@@ -858,16 +858,52 @@ class PhotoTaskService:
         )
 
     def load_manifest(self, manifest_path: str) -> list[dict]:
+        """The entries of the manifest at ``manifest_path``: a list of mappings.
+
+        Each entry is a mapping (``files`` — a list of file paths; ``at``; …).
+        A file that cannot be read or parsed is refused naming the manifest,
+        not left as a traceback; so are a list of anything but mappings and a
+        ``files`` that is no list — a string used to be walked character by
+        character and refused as ``File not found: …/a`` (#2351).
+        """
         path = Path(manifest_path)
         if not path.exists():
             raise ValueError(f"Manifest not found: {path}")
-        if path.suffix.lower() == ".json":
-            data = json.loads(path.read_text())
-        else:
-            data = yaml.safe_load(path.read_text())
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError as exc:
+            reason = exc.strerror or error_text(exc)
+            raise ValueError(f"Manifest {path} cannot be read: {reason}") from exc
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"Manifest {path} cannot be read: {error_text(exc)}") from exc
+        data = self._parse_manifest(path, text)
         if not isinstance(data, list):
             raise ValueError("Manifest must be a list")
+        for number, entry in enumerate(data, 1):
+            if not isinstance(entry, dict):
+                raise ValueError(
+                    f"Manifest {path}: entry #{number} must be a mapping with a 'files' list, "
+                    f"not {type(entry).__name__}"
+                )
+            files = entry.get("files")
+            if files is not None and not isinstance(files, list):
+                raise ValueError(
+                    f"Manifest {path}: 'files' of entry #{number} must be a list of file paths, "
+                    f"not {type(files).__name__}"
+                )
         return data
+
+    @staticmethod
+    def _parse_manifest(path: Path, text: str) -> object:
+        """The parsed manifest: JSON by the file's suffix, YAML otherwise."""
+        try:
+            if path.suffix.lower() == ".json":
+                return json.loads(text)
+            return yaml.safe_load(text)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Manifest {path} is not valid JSON: {error_text(exc)}") from exc
+        except yaml.YAMLError as exc:
+            raise ValueError(f"Manifest {path} is not valid YAML: {yaml_error_text(exc)}") from exc
 
     @staticmethod
     def _parse_schedule_at(value: object) -> datetime:

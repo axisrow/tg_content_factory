@@ -368,6 +368,14 @@ naming the key and the file; a value the configuration refuses —
 on such a file they log the refusal as a warning and keep working, looking the daemon up beside
 the `database.path` the file still names.
 
+A `config.yaml` that cannot be read or parsed, that holds no mapping of sections, and a
+`TG_PROXY` of an unsupported scheme are refused the same way — `Error: Cannot read config
+file <file>: …`, `Error: Invalid YAML in config file <file>: … (line, column)`, `Error:
+<file>: invalid configuration — the file holds one list value, …`, `Error: TG_PROXY:
+unsupported scheme …` — exit 1 (#2351). `stop`, `restart` (its stop half) and `daemon status`
+keep working on such a file too: when it names no database path the daemon is looked up at
+the default store.
+
 ## debug
 
 ```bash
