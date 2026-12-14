@@ -458,6 +458,38 @@ class TestNoSecondPermissiveLoad:
             runtime.reload_validated_config(config)
         assert excinfo.value.identifier == "CONFIG_EMPTY"
 
+    def test_an_optional_surface_install_hint_precedes_the_preflight(self, monkeypatch, tmp_path):
+        """The interactive `agent chat` without `tg_tui` answers its install hint
+        before the configuration preflight — the `serve` contract of #1959 (the
+        hint "no matter where it runs and whether a project root exists"): a
+        core-only install on a root without a config.yaml gets the hint, not
+        `CONFIG_NOT_FOUND`."""
+        import tg_agent.cli.typer_commands  # noqa: F401  (attaches commands to ``app``)
+        from tg_agent.cli.commands import agent as agent_cmd
+
+        root = tmp_path / "no-config-root"
+        root.mkdir()
+        hint_requested: list[str] = []
+
+        def _require_tui():
+            hint_requested.append("tg_tui")
+            raise ModuleNotFoundError("No module named 'tg_tui'", name="tg_tui")
+
+        monkeypatch.setattr(agent_cmd, "require_interactive_tui", _require_tui, raising=False)
+        with (
+            patch.object(typer_app, "setup_logging") as mock_log,
+            patch.object(typer_app, "ensure_data_dirs") as mock_dirs,
+        ):
+            result = runner.invoke(app, ["--root", str(root), "agent", "chat"])
+
+        assert result.exit_code == 1
+        assert hint_requested == ["tg_tui"]
+        assert "pip install tg-tui" in result.output
+        assert not isinstance(result.exception, ConfigError)
+        mock_log.assert_not_called()
+        mock_dirs.assert_not_called()
+        assert list(root.iterdir()) == []
+
 
 # --------------------------------------------------------------------------- #
 # Async bridge: run_async
