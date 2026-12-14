@@ -1718,9 +1718,21 @@ async def _store_one_embedding(db_path: str) -> None:
     await db.initialize()
     try:
         await db.insert_messages_batch(
-            [Message(channel_id=1001900182, message_id=1, text="indexed post", date=datetime.now(timezone.utc))]
+            [Message(channel_id=1001900182, message_id=1, text="collected post", date=datetime.now(timezone.utc))]
         )
-        await db.repos.messages.upsert_message_embedding_json([(1, [0.1, 0.2])])
+        cur = await db.execute("SELECT id FROM messages")
+        return int((await cur.fetchone())["id"])
+    finally:
+        await db.close()
+
+
+async def _store_one_embedding(db_path: str) -> None:
+    """One collected post with its indexed embedding — what a configured project has."""
+    message_id = await _store_one_message(db_path)
+    db = Database(db_path, session_encryption_secret=_CLI_SECRET)
+    await db.initialize()
+    try:
+        await db.repos.messages.upsert_message_embedding_json([(message_id, [0.1, 0.2])])
     finally:
         await db.close()
 
@@ -1748,7 +1760,7 @@ def test_cli_semantic_without_an_embeddings_provider_is_a_refusal(argv, tmp_path
     assert captured.out == ""
     assert "Traceback" not in captured.err
     assert len(captured.err.strip().splitlines()) == 1
-    assert "semantic search is not configured" in captured.err
+    assert "Semantic search is not configured" in captured.err
     assert "settings semantic" in captured.err
     assert asyncio.run(_embeddings_stored(db_path)) == 0
 
@@ -1765,8 +1777,39 @@ def test_cli_index_now_with_reset_keeps_the_index_without_a_provider(tmp_path, m
     captured = capsys.readouterr()
     assert code == 1
     assert captured.out == ""
-    assert "semantic search is not configured" in captured.err
+    assert "Semantic search is not configured" in captured.err
     assert asyncio.run(_embeddings_stored(db_path)) == 1
+
+
+class _RefusingEmbeddings:
+    """A built client whose every request is refused — a key the provider rejects."""
+
+    async def aembed_query(self, query: str) -> list[float]:
+        raise RuntimeError("401 invalid api key")
+
+    async def aembed_documents(self, texts: list[str]) -> list[list[float]]:
+        raise RuntimeError("401 invalid api key")
+
+
+@pytest.mark.parametrize("argv", list(_NO_PROVIDER_ARGV.values()), ids=list(_NO_PROVIDER_ARGV))
+def test_cli_semantic_with_a_failing_provider_is_a_refusal(argv, tmp_path, monkeypatch, capsys):
+    """The same path with a provider that is configured and fails the request: the provider's
+    reason on stderr, exit 1, empty stdout — not the SDK's traceback."""
+    db_path = str(tmp_path / "cli.db")
+    asyncio.run(_seed_cli_db(db_path))
+    asyncio.run(_store_one_message(db_path))  # --index-now embeds only what is pending
+    monkeypatch.setattr(EmbeddingService, "_get_embeddings", AsyncMock(return_value=_RefusingEmbeddings()))
+
+    code = _run_search_command(db_path, _cli_config(tmp_path), *argv)
+
+    captured = capsys.readouterr()
+    assert code == 1
+    assert captured.out == ""
+    assert "Traceback" not in captured.err
+    assert len(captured.err.strip().splitlines()) == 1
+    assert "invalid api key" in captured.err
+    assert "not configured" not in captured.err
+    assert asyncio.run(_embeddings_stored(db_path)) == 0
 
 
 def test_cli_local_search_needs_no_embeddings_provider(tmp_path, monkeypatch, capsys):
