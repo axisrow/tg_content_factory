@@ -1526,6 +1526,36 @@ async def _seed_search_store(
         await db.close()
 
 
+# ---------------------------------------------------------------------------
+# A semantic search with no embeddings provider is a refusal (#2322)
+#
+# "No embeddings provider" is the state of every fresh project: the embedding
+# client cannot be built, and that failure is local — no request leaves. The
+# command says so and exits 1; it does not print a traceback (#2240's shape).
+# ---------------------------------------------------------------------------
+
+#: No key anywhere: the store has none, the config carries none, the provider
+#: package reads none from the environment.
+_PROVIDER_KEYS = ("OPENAI_API_KEY", "OPENAI_ADMIN_KEY", "LLM_API_KEY")
+
+
+def _no_embeddings_provider(monkeypatch) -> None:
+    for name in _PROVIDER_KEYS:
+        monkeypatch.delenv(name, raising=False)
+
+
+async def _embeddings_stored(db_path: str) -> int:
+    """How many embeddings the disposable store holds."""
+    db = Database(db_path, session_encryption_secret=_CLI_SECRET)
+    await db.initialize()
+    try:
+        cur = await db.execute("SELECT COUNT(*) AS cnt FROM message_embeddings_json")
+        row = await cur.fetchone()
+        return int(row["cnt"]) if row else 0
+    finally:
+        await db.close()
+
+
 async def _stored_marks(db_path: str) -> dict[int, str | None]:
     """``{message_id: search mark}`` of every stored row of the channel."""
     db = Database(db_path, session_encryption_secret=_CLI_SECRET)
@@ -1680,6 +1710,77 @@ def test_cli_live_search_keeps_the_mark_an_earlier_search_left(tmp_path, teletho
     assert code == 0
     assert "Purged 1 cached message(s)" in out
     assert asyncio.run(_stored_marks(db_path)) == {}
+
+
+async def _store_one_embedding(db_path: str) -> None:
+    """One collected post with its indexed embedding — what a configured project has."""
+    db = Database(db_path, session_encryption_secret=_CLI_SECRET)
+    await db.initialize()
+    try:
+        await db.insert_messages_batch(
+            [Message(channel_id=1001900182, message_id=1, text="indexed post", date=datetime.now(timezone.utc))]
+        )
+        await db.repos.messages.upsert_message_embedding_json([(1, [0.1, 0.2])])
+    finally:
+        await db.close()
+
+
+#: The three ways the issue asks for an embedding with no provider to make one.
+_NO_PROVIDER_ARGV = {
+    "semantic": ("word", "--mode", "semantic", "--format", "json"),
+    "hybrid": ("word", "--mode", "hybrid", "--format", "json"),
+    "index-now": ("--index-now",),
+}
+
+
+@pytest.mark.parametrize("argv", list(_NO_PROVIDER_ARGV.values()), ids=list(_NO_PROVIDER_ARGV))
+def test_cli_semantic_without_an_embeddings_provider_is_a_refusal(argv, tmp_path, monkeypatch, capsys):
+    """semantic, hybrid and --index-now on a project with no provider: one line on stderr, exit 1,
+    empty stdout, no traceback — and nothing indexed."""
+    _no_embeddings_provider(monkeypatch)
+    db_path = str(tmp_path / "cli.db")
+    asyncio.run(_seed_cli_db(db_path))
+
+    code = _run_search_command(db_path, _cli_config(tmp_path), *argv)
+
+    captured = capsys.readouterr()
+    assert code == 1
+    assert captured.out == ""
+    assert "Traceback" not in captured.err
+    assert len(captured.err.strip().splitlines()) == 1
+    assert "semantic search is not configured" in captured.err
+    assert "settings semantic" in captured.err
+    assert asyncio.run(_embeddings_stored(db_path)) == 0
+
+
+def test_cli_index_now_with_reset_keeps_the_index_without_a_provider(tmp_path, monkeypatch, capsys):
+    """The refusal comes before --reset-index drops what the project already has."""
+    _no_embeddings_provider(monkeypatch)
+    db_path = str(tmp_path / "cli.db")
+    asyncio.run(_seed_cli_db(db_path))
+    asyncio.run(_store_one_embedding(db_path))
+
+    code = _run_search_command(db_path, _cli_config(tmp_path), "--index-now", "--reset-index")
+
+    captured = capsys.readouterr()
+    assert code == 1
+    assert captured.out == ""
+    assert "semantic search is not configured" in captured.err
+    assert asyncio.run(_embeddings_stored(db_path)) == 1
+
+
+def test_cli_local_search_needs_no_embeddings_provider(tmp_path, monkeypatch, capsys):
+    """The control: the keyword mode is untouched by the missing provider — exit 0 and its envelope."""
+    _no_embeddings_provider(monkeypatch)
+    db_path = str(tmp_path / "cli.db")
+    asyncio.run(_seed_cli_db(db_path))
+
+    code = _run_search_command(db_path, _cli_config(tmp_path), "word", "--mode", "local", "--format", "json")
+
+    captured = capsys.readouterr()
+    assert code == 0
+    assert captured.err == ""
+    assert json.loads(captured.out)["error"] is None
 
 
 @pytest.mark.anyio
