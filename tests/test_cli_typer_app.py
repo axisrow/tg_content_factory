@@ -465,30 +465,54 @@ class TestNoSecondPermissiveLoad:
         core-only install on a root without a config.yaml gets the hint, not
         `CONFIG_NOT_FOUND`."""
         import tg_agent.cli.typer_commands  # noqa: F401  (attaches commands to ``app``)
-        from tg_agent.cli.commands import agent as agent_cmd
+        from tests.helpers import hide_packages
 
         root = tmp_path / "no-config-root"
         root.mkdir()
-        hint_requested: list[str] = []
-
-        def _require_tui():
-            hint_requested.append("tg_tui")
-            raise ModuleNotFoundError("No module named 'tg_tui'", name="tg_tui")
-
-        monkeypatch.setattr(agent_cmd, "require_interactive_tui", _require_tui, raising=False)
         with (
+            hide_packages("tg_tui"),
             patch.object(typer_app, "setup_logging") as mock_log,
             patch.object(typer_app, "ensure_data_dirs") as mock_dirs,
+            patch.object(typer_app, "load_cli_config") as mock_load,
         ):
             result = runner.invoke(app, ["--root", str(root), "agent", "chat"])
 
         assert result.exit_code == 1
-        assert hint_requested == ["tg_tui"]
         assert "pip install tg-tui" in result.output
         assert not isinstance(result.exception, ConfigError)
+        # The preflight never ran: no strict load, no log, no data directories.
+        mock_load.assert_not_called()
         mock_log.assert_not_called()
         mock_dirs.assert_not_called()
         assert list(root.iterdir()) == []
+
+    def test_the_tui_check_leaves_a_broken_import_its_own_error(self, tmp_path):
+        """Only a missing tg_tui gets the hint: a failing import inside an
+        installed package keeps its real error (the serve contract again)."""
+        import sys as _sys
+        from types import ModuleType
+
+        import tg_agent.cli.typer_commands  # noqa: F401  (attaches commands to ``app``)
+
+        (tmp_path / "config.yaml").write_text("{}\n", encoding="utf-8")
+        with (
+            patch.dict(_sys.modules, {"tg_tui": ModuleType("tg_tui"), "tg_tui.app": None}),
+            patch.object(typer_app, "setup_logging"),
+            patch.object(typer_app, "ensure_data_dirs"),
+        ):
+            result = runner.invoke(app, ["agent", "chat"])
+        assert isinstance(result.exception, ModuleNotFoundError)
+        assert result.exception.name == "tg_tui.app"
+
+    def test_the_install_hint_is_the_same_for_a_direct_caller_of_the_body(self, capsys):
+        """`chat_impl` asks for the TUI through the same helper: one wording."""
+        from tests.helpers import hide_packages
+        from tg_agent.cli.commands import agent as agent_cmd
+
+        with hide_packages("tg_tui"), pytest.raises(SystemExit) as excinfo:
+            agent_cmd.require_interactive_tui()
+        assert excinfo.value.code == 1
+        assert agent_cmd.TUI_INSTALL_HINT in capsys.readouterr().err
 
 
 # --------------------------------------------------------------------------- #
