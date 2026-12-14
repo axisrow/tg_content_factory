@@ -45,6 +45,7 @@ DAYS = "3650"
 SECRET = "test-session-encryption-key"
 
 SCENARIO = json.loads((FIXTURES / "synthetic_scenario.json").read_text(encoding="utf-8"))
+PERSONAS = [m["persona"] for m in SCENARIO["messages"]]
 TEXTS = [m["text"] for m in SCENARIO["messages"]]
 DELAYS = [m["delay_seconds"] for m in SCENARIO["messages"]]
 PHONES = {p["name"]: p["account_phone"] for p in SCENARIO["personas"]}
@@ -160,6 +161,11 @@ def _samples(stand, *extra: str) -> str:
 
 def _validate(stand, name: str, start: str):
     return _cli(stand, "seeding", "validate", name, "--chat", CHAT, "--days", DAYS, "--start-at", start)
+
+
+def _iso(start: datetime) -> str:
+    """``--start-at`` as the composer passes it: naive ISO minutes, read as UTC."""
+    return f"{start:%Y-%m-%dT%H:%M}"
 
 
 def _next_utc(hour: int) -> datetime:
@@ -311,14 +317,15 @@ def test_samples_and_stats_preview_the_synthetic_speech(stand):
 
 
 def test_validate_renders_the_dialogue_and_the_foreign_word_hint(stand):
-    clean = _ok(_validate(stand, "scenario.json", "2030-01-02T10:00"))
+    start = _iso(_next_utc(10))  # inside the --start-at window (#2368), an active hour
+    clean = _ok(_validate(stand, "scenario.json", start))
 
     assert clean.startswith("Scenario OK.\n")
     assert "  #6: перебрался\n" in clean  # a word the chat never wrote: a hint, exit code stays 0
 
     transcript = _cli(
         stand, "seeding", "validate", "scenario.json", "--chat", CHAT, "--days", DAYS,
-        "--start-at", "2030-01-02T10:00", "--transcript",
+        "--start-at", start, "--transcript",
     )
 
     assert transcript.stderr == ""
@@ -328,11 +335,12 @@ def test_validate_renders_the_dialogue_and_the_foreign_word_hint(stand):
 
 
 def test_validate_refuses_a_broken_scenario(stand):
+    active, quiet = _iso(_next_utc(10)), _iso(_next_utc(9))  # 09 UTC is quiet in the fixture
     cases = [
-        (_with_link, "2030-01-02T10:00", "ссылки в посевах запрещены"),
-        (_with_machine_delay, "2030-01-02T10:00", "машинно"),
-        (_with_fixed_cadence, "2030-01-02T10:00", "почти равны"),
-        (None, "2030-01-02T09:00", "тихие часы"),  # 09 UTC is quiet in the fixture
+        (_with_link, active, "ссылки в посевах запрещены"),
+        (_with_machine_delay, active, "машинно"),
+        (_with_fixed_cadence, active, "почти равны"),
+        (None, quiet, "тихие часы"),
     ]
     refusals = [
         _validate(stand, _scenario_file(stand, f"broken-{index}.json", break_it), start)
@@ -341,6 +349,35 @@ def test_validate_refuses_a_broken_scenario(stand):
 
     for result, (_, _, reason) in zip(refusals, cases, strict=True):
         assert "Scenario INVALID" in _refused(result) and reason in result.stderr
+
+
+def test_validate_and_add_refuse_a_start_at_outside_the_window(stand):
+    """The issue's steps (#2368), at the fixture's active hour: a start in 2020 and in 2099 answered
+    `Scenario OK.` with exit 0, and `add` recorded the draft — a draft the publisher's past rail
+    refuses at `schedule`. Both commands refuse the start itself now: exit 1, nothing on stdout,
+    the reason naming the start and both bounds of the window (5 minutes back, 30 days ahead);
+    nothing is written."""
+    thread_id = _create(stand)
+
+    for start, side in (("2020-01-01T10:30:00+00:00", "в прошлом"), ("2099-01-01T10:30:00+00:00", "в будущем")):
+        refused = _refused(_validate(stand, "scenario.json", start))
+
+        shown = f"--start-at {start[:16].replace('T', ' ')} UTC вне окна посева ({side})"
+        assert refused.startswith(shown)
+        assert "5 мин" in refused and "30 дней" in refused
+
+        refused = _refused(_add(stand, thread_id, datetime.fromisoformat(start)))
+
+        assert "вне окна посева" in refused and "Scenario" not in refused
+        assert _rows(stand, thread_id) == []
+        assert _thread_status(stand, thread_id) == "draft"
+
+    # Inside the window nothing changes: the same thread takes the scenario at a start ahead.
+    start = _next_utc(10)
+    added = _ok(_add(stand, thread_id, start))
+
+    assert added.startswith(f"Записано 8 реплик в тред #{thread_id} (status=draft, planned_at по задержкам).")
+    assert [r.planned_at for r in _rows(stand, thread_id)] == _planned(start)
 
 
 # --------------------------------------------------------------------------- #
@@ -450,8 +487,18 @@ def _approved_rows_past_the_composer(stand, replicas: list[tuple], **kwargs) -> 
 
 
 def test_schedule_rails_refuse_the_whole_scheduling(stand):
-    # Through the composer: a thread recorded 40 minutes ago is overdue as a whole.
-    overdue = _approved(stand, _last_utc(11))
+    # The composer refuses an overdue start itself (#2368): 40 minutes back lies outside the
+    # --start-at window, so the overdue thread is recorded past the composer — the rail below
+    # shares its tolerance with that window.
+    overdue_start = _last_utc(11)
+    thread_id = _create(stand)
+
+    assert "вне окна посева" in _refused(_add(stand, thread_id, overdue_start))
+    assert _rows(stand, thread_id) == []
+
+    overdue = _approved_rows_past_the_composer(
+        stand, list(zip(PERSONAS, TEXTS, _planned(overdue_start), strict=True))
+    )
 
     assert "записи уйдут залпом" in _refused(_schedule(stand, overdue))
     assert [r.status.value for r in _rows(stand, overdue)] == ["approved"] * 8

@@ -34,9 +34,10 @@ from tg_agent.services.seeding_publisher import SeedingPublisherService
 CHAT_ID = -100999
 
 
-def _start_at(base: datetime) -> datetime:
-    """Aware-UTC старт в том же часе, где сидят первые сообщения сида."""
-    return base.replace(tzinfo=timezone.utc) + timedelta(minutes=10)
+def _future_start(minutes: int = 5) -> datetime:
+    """Будущий старт посева внутри окна ``--start-at`` (#2368): старт в прошлом ``validate``/``add``
+    отвергают, а past-рельс публикатора отклоняет просроченные планы."""
+    return datetime.now(timezone.utc) + timedelta(minutes=minutes)
 
 
 def _reopen(db):
@@ -155,6 +156,35 @@ def _scenario_dict(chat_id: int = CHAT_ID, delays: list[int] | None = None) -> d
 
 def _scenario_file(tmp_path: Path, **kwargs) -> str:
     return _write_json(tmp_path, "scenario.json", _scenario_dict(**kwargs))
+
+
+def _seed_round_clock_chat(db) -> datetime:
+    """Чат с активностью в каждом UTC-часе (по 3 сообщения с паузами 5/6 мин):
+    quiet_hours=[] и p10 пауз ~300s — тихий рельс не мешает schedule-тестам,
+    а валидация композера на add пропускает задержки сценария 400/600s. Профиль всех
+    записей черновиков (#2368): старт посева теперь будущий, а у ``_seed_chat`` активны
+    только часы в прошлом."""
+    _reopen(db)
+    base = datetime.now(timezone.utc).replace(tzinfo=None, minute=0, second=0, microsecond=0) - timedelta(hours=48)
+    asyncio.run(
+        db.repos.channels.add_channel(
+            Channel(channel_id=CHAT_ID, title="Круглосуточный чат", channel_type="supergroup")
+        )
+    )
+    message_id = 1
+    for i in range(24):
+        for minute in (0, 5, 11):
+            msg = Message(
+                channel_id=CHAT_ID,
+                message_id=message_id,
+                date=base + timedelta(hours=i, minutes=minute),
+                text=f"сообщение номер {message_id} в час {i}",
+                sender_id=(message_id % 2) + 1,
+                sender_name="Аня" if message_id % 2 else "Борис",
+            )
+            asyncio.run(db.repos.messages.insert_message(msg))
+            message_id += 1
+    return base
 
 
 # --------------------------------------------------------------------------- #
@@ -458,7 +488,8 @@ def test_thread_create_personas_duplicate_phone(cli_db, capsys, tmp_path):
     assert "нескольким персонам" in capsys.readouterr().err
 
 
-def _add(cli_db, tmp_path, thread_id, capsys, base, start=None, **kwargs):
+def _add(cli_db, tmp_path, thread_id, capsys, start=None, **kwargs):
+    """Записать сценарий через ``add_impl``; старт по умолчанию — будущий, внутри окна (#2368)."""
     path = _scenario_file(tmp_path, **kwargs)
     return _run_impl(
         lambda: seeding_cli.add_impl(
@@ -466,7 +497,7 @@ def _add(cli_db, tmp_path, thread_id, capsys, base, start=None, **kwargs):
             scenario_path=path,
             thread_id=thread_id,
             days=14,
-            start_at=start if start is not None else _start_at(base),
+            start_at=start if start is not None else _future_start(),
         ),
         cli_db,
         capsys,
@@ -474,10 +505,11 @@ def _add(cli_db, tmp_path, thread_id, capsys, base, start=None, **kwargs):
 
 
 def test_add_impl_writes_draft_rows(cli_db, capsys, tmp_path):
-    base = _seed_chat(cli_db)
+    _seed_round_clock_chat(cli_db)
     thread_id = _make_thread(cli_db)
+    start = _future_start()
 
-    ids, out = _add(cli_db, tmp_path, thread_id, capsys, base)
+    ids, out = _add(cli_db, tmp_path, thread_id, capsys, start)
 
     assert len(ids) == 2
     assert "status=draft" in out
@@ -486,18 +518,17 @@ def test_add_impl_writes_draft_rows(cli_db, capsys, tmp_path):
     assert [r.position for r in rows] == [1, 2]
     assert all(r.status is not None and r.status.value == "draft" for r in rows)
     assert [r.account_phone for r in rows] == ["+79990000001", "+79990000002"]
-    start = _start_at(base)
     assert rows[0].planned_at == start + timedelta(seconds=400)
     assert rows[1].planned_at == start + timedelta(seconds=1000)
     assert rows[1].reply_to_position == 1
 
 
 def test_add_impl_rejects_invalid_scenario_before_write(cli_db, capsys, tmp_path):
-    base = _seed_chat(cli_db)
+    _seed_round_clock_chat(cli_db)
     thread_id = _make_thread(cli_db)
 
     with pytest.raises(typer.Exit):
-        _add(cli_db, tmp_path, thread_id, capsys, base, delays=[2, 300])
+        _add(cli_db, tmp_path, thread_id, capsys, delays=[2, 300])
 
     out = capsys.readouterr().err
     assert "Scenario INVALID" in out
@@ -506,51 +537,160 @@ def test_add_impl_rejects_invalid_scenario_before_write(cli_db, capsys, tmp_path
 
 
 def test_add_impl_unknown_thread(cli_db, capsys, tmp_path):
-    base = _seed_chat(cli_db)
+    _seed_round_clock_chat(cli_db)
 
     with pytest.raises(typer.Exit):
-        _add(cli_db, tmp_path, 999, capsys, base)
+        _add(cli_db, tmp_path, 999, capsys)
     assert "не найден" in capsys.readouterr().err
 
 
 def test_add_impl_chat_mismatch(cli_db, capsys, tmp_path):
-    base = _seed_chat(cli_db)
+    _seed_round_clock_chat(cli_db)
     thread_id = _make_thread(cli_db, chat_id=-100888)
 
     with pytest.raises(typer.Exit):
-        _add(cli_db, tmp_path, thread_id, capsys, base)
+        _add(cli_db, tmp_path, thread_id, capsys)
     assert "не совпадает" in capsys.readouterr().err
 
 
 def test_add_impl_personas_mismatch(cli_db, capsys, tmp_path):
-    base = _seed_chat(cli_db)
+    _seed_round_clock_chat(cli_db)
     thread_id = _make_thread(cli_db, personas={"Аня": "+79990000001"})
 
     with pytest.raises(typer.Exit):
-        _add(cli_db, tmp_path, thread_id, capsys, base)
+        _add(cli_db, tmp_path, thread_id, capsys)
     assert "не совпадают с тредом" in capsys.readouterr().err
 
 
 def test_add_impl_refuses_non_draft_thread(cli_db, capsys, tmp_path):
-    base = _seed_chat(cli_db)
+    _seed_round_clock_chat(cli_db)
     thread_id = _make_thread(cli_db)
     _reopen(cli_db)
     assert asyncio.run(cli_db.repos.seeding.set_thread_status(thread_id, SeedingThreadStatus.SCHEDULED))
 
     with pytest.raises(typer.Exit):
-        _add(cli_db, tmp_path, thread_id, capsys, base)
+        _add(cli_db, tmp_path, thread_id, capsys)
     assert "только в draft" in capsys.readouterr().err
 
 
 def test_add_impl_duplicate_positions_rejected(cli_db, capsys, tmp_path):
-    base = _seed_chat(cli_db)
+    _seed_round_clock_chat(cli_db)
     thread_id = _make_thread(cli_db)
-    _add(cli_db, tmp_path, thread_id, capsys, base)
+    _add(cli_db, tmp_path, thread_id, capsys)
     capsys.readouterr()
 
     with pytest.raises(typer.Exit):
-        _add(cli_db, tmp_path, thread_id, capsys, base)
+        _add(cli_db, tmp_path, thread_id, capsys)
     assert "позициях" in capsys.readouterr().err
+
+
+# --------------------------------------------------------------------------- #
+# Окно --start-at (#2368): validate и add отвергают старт вне окна — до чтения профиля и до записи
+# --------------------------------------------------------------------------- #
+
+#: Старты шагов вопроса: оба отвечали «Scenario OK.» с exit 0.
+_ISSUE_STARTS = ("2020-01-01T01:30:00+00:00", "2099-01-01T01:30:00+00:00")
+
+
+def _refused(coro_factory, cli_db, capsys) -> str:
+    """Команда отказала: exit 1, на stdout пусто; вернуть stderr."""
+    with pytest.raises(typer.Exit) as excinfo:
+        _run_impl(coro_factory, cli_db, capsys)
+    assert excinfo.value.exit_code == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    return captured.err
+
+
+def _assert_window_refusal(err: str, start: datetime) -> None:
+    """Отказ окна называет старт и оба края: 5 мин назад, 30 дней вперёд."""
+    assert f"--start-at {start:%Y-%m-%d %H:%M} UTC" in err
+    assert "5 мин" in err and "30 дней" in err
+    assert "Scenario" not in err  # не вердикт сценария — отказ самой опции
+
+
+def _validate_at(path: str, start: datetime):
+    return lambda: seeding_cli.validate_impl(
+        "cfg", scenario_path=path, chat=CHAT_ID, days=14, start_at=start
+    )
+
+
+def _add_at(path: str, thread_id: int, start: datetime):
+    return lambda: seeding_cli.add_impl(
+        "cfg", scenario_path=path, thread_id=thread_id, days=14, start_at=start
+    )
+
+
+@pytest.mark.parametrize("value", _ISSUE_STARTS)
+def test_validate_refuses_a_start_at_outside_the_window(cli_db, capsys, tmp_path, value):
+    """Шаги вопроса (#2368): ``validate --start-at`` в 2020 и в 2099 отвечал «Scenario OK.» с
+    exit 0 — теперь отказ: exit 1, на stdout ничего, причина называет оба края окна."""
+    _seed_round_clock_chat(cli_db)
+    path = _scenario_file(tmp_path)
+    start = seeding_cli._parse_start_at(value)
+
+    err = _refused(_validate_at(path, start), cli_db, capsys)
+
+    _assert_window_refusal(err, start)
+
+
+@pytest.mark.parametrize("value", _ISSUE_STARTS)
+def test_add_refuses_a_start_at_outside_the_window_before_the_write(cli_db, capsys, tmp_path, value):
+    """Та же причина на записи (#2368): такой черновик не прошёл бы past-рельс schedule — отказ
+    до записи, реплик в треде нет."""
+    _seed_round_clock_chat(cli_db)
+    thread_id = _make_thread(cli_db)
+    path = _scenario_file(tmp_path)
+    start = seeding_cli._parse_start_at(value)
+
+    err = _refused(_add_at(path, thread_id, start), cli_db, capsys)
+
+    _assert_window_refusal(err, start)
+    _reopen(cli_db)
+    assert asyncio.run(cli_db.repos.seeding.list_messages_for_thread(thread_id)) == []
+
+
+def _edge_starts() -> list[tuple[datetime, bool]]:
+    """Четыре края окна (5 мин назад … 30 дней вперёд) с запасом в минуту и в час от хода теста;
+    ровные границы пинят тесты сервиса."""
+    now = datetime.now(timezone.utc)
+    earliest, latest = now - timedelta(seconds=300), now + timedelta(days=30)
+    return [
+        (earliest + timedelta(minutes=1), True),
+        (earliest - timedelta(minutes=1), False),
+        (latest - timedelta(hours=1), True),
+        (latest + timedelta(hours=1), False),
+    ]
+
+
+def test_start_at_window_edges_hold_for_validate_and_add(cli_db, capsys, tmp_path):
+    """Внутри окна — как раньше (validate: «Scenario OK.», add: черновик записан); на минуту за
+    past-допуском и на час за горизонтом — отказ обеих команд (#2368)."""
+    _seed_round_clock_chat(cli_db)
+    path = _scenario_file(tmp_path)
+
+    for start, inside in _edge_starts():
+        thread_id = _make_thread(cli_db)
+        if not inside:
+            _assert_window_refusal(_refused(_validate_at(path, start), cli_db, capsys), start)
+            _assert_window_refusal(_refused(_add_at(path, thread_id, start), cli_db, capsys), start)
+            _reopen(cli_db)
+            assert asyncio.run(cli_db.repos.seeding.list_messages_for_thread(thread_id)) == []
+            continue
+        violations, out = _run_impl(_validate_at(path, start), cli_db, capsys)
+        assert violations == [] and "Scenario OK." in out
+        ids, out = _run_impl(_add_at(path, thread_id, start), cli_db, capsys)
+        assert len(ids) == 2 and "status=draft" in out
+
+
+def test_start_at_help_text_states_the_window():
+    """Справка --start-at обеих команд называет окно (#2368) — по параметрам Click, не по
+    Rich-раскладке справки."""
+    seeding = typer.main.get_command(seeding_cli.seeding_app)
+
+    for name in ("validate", "add"):
+        option = next(p for p in seeding.commands[name].params if p.name == "start_at")
+        assert "5 min" in option.help and "30 days" in option.help, name
 
 
 # --------------------------------------------------------------------------- #
@@ -559,9 +699,9 @@ def test_add_impl_duplicate_positions_rejected(cli_db, capsys, tmp_path):
 
 
 def test_list_impl_prints_progress(cli_db, capsys, tmp_path):
-    base = _seed_chat(cli_db)
+    _seed_round_clock_chat(cli_db)
     thread_id = _make_thread(cli_db)
-    _add(cli_db, tmp_path, thread_id, capsys, base)
+    _add(cli_db, tmp_path, thread_id, capsys)
     capsys.readouterr()
 
     _, out = _run_impl(lambda: seeding_cli.list_impl("cfg", status=None, limit=50), cli_db, capsys)
@@ -610,9 +750,9 @@ def test_list_impl_empty(cli_db, capsys):
 
 
 def test_show_impl_prints_thread_and_messages(cli_db, capsys, tmp_path):
-    base = _seed_chat(cli_db)
+    _seed_round_clock_chat(cli_db)
     thread_id = _make_thread(cli_db)
-    _add(cli_db, tmp_path, thread_id, capsys, base)
+    _add(cli_db, tmp_path, thread_id, capsys)
     capsys.readouterr()
 
     _, out = _run_impl(lambda: seeding_cli.show_impl("cfg", thread_id=thread_id), cli_db, capsys)
@@ -656,11 +796,11 @@ def test_show_impl_transcript_prints_full_text(cli_db, capsys, tmp_path):
     payload = _scenario_dict(delays=[400, 600])
     payload["messages"][1]["text"] = long_text
     path = _write_json(tmp_path, "scenario.json", payload)
-    base = _seed_chat(cli_db)
+    _seed_round_clock_chat(cli_db)
     thread_id = _make_thread(cli_db)
     _run_impl(
         lambda: seeding_cli.add_impl(
-            "cfg", scenario_path=path, thread_id=thread_id, days=14, start_at=_start_at(base)
+            "cfg", scenario_path=path, thread_id=thread_id, days=14, start_at=_future_start()
         ),
         cli_db,
         capsys,
@@ -683,42 +823,10 @@ def test_show_impl_transcript_prints_full_text(cli_db, capsys, tmp_path):
 # --------------------------------------------------------------------------- #
 
 
-def _seed_round_clock_chat(db) -> datetime:
-    """Чат с активностью в каждом UTC-часе (по 3 сообщения с паузами 5/6 мин):
-    quiet_hours=[] и p10 пауз ~300s — тихий рельс не мешает schedule-тестам,
-    а валидация композера на add пропускает задержки сценария 400/600s."""
-    _reopen(db)
-    base = datetime.now(timezone.utc).replace(tzinfo=None, minute=0, second=0, microsecond=0) - timedelta(hours=48)
-    asyncio.run(
-        db.repos.channels.add_channel(
-            Channel(channel_id=CHAT_ID, title="Круглосуточный чат", channel_type="supergroup")
-        )
-    )
-    message_id = 1
-    for i in range(24):
-        for minute in (0, 5, 11):
-            msg = Message(
-                channel_id=CHAT_ID,
-                message_id=message_id,
-                date=base + timedelta(hours=i, minutes=minute),
-                text=f"сообщение номер {message_id} в час {i}",
-                sender_id=(message_id % 2) + 1,
-                sender_name="Аня" if message_id % 2 else "Борис",
-            )
-            asyncio.run(db.repos.messages.insert_message(msg))
-            message_id += 1
-    return base
-
-
-def _future_start(minutes: int = 5) -> datetime:
-    """Будущий старт посева: past-рельс публикатора отклоняет просроченные планы."""
-    return datetime.now(timezone.utc) + timedelta(minutes=minutes)
-
-
 def test_approve_impl_flows_draft_to_scheduled(cli_db, capsys, tmp_path):
-    base = _seed_chat(cli_db)
+    _seed_round_clock_chat(cli_db)
     thread_id = _make_thread(cli_db)
-    _add(cli_db, tmp_path, thread_id, capsys, base)
+    _add(cli_db, tmp_path, thread_id, capsys)
     capsys.readouterr()
 
     approved, out = _run_impl(
@@ -735,9 +843,9 @@ def test_approve_impl_flows_draft_to_scheduled(cli_db, capsys, tmp_path):
 
 
 def test_approve_impl_refuses_non_draft(cli_db, capsys, tmp_path):
-    base = _seed_chat(cli_db)
+    _seed_round_clock_chat(cli_db)
     thread_id = _make_thread(cli_db)
-    _add(cli_db, tmp_path, thread_id, capsys, base)
+    _add(cli_db, tmp_path, thread_id, capsys)
     capsys.readouterr()
     _run_impl(lambda: seeding_cli.approve_impl("cfg", thread_id=thread_id), cli_db, capsys)
     capsys.readouterr()
@@ -768,7 +876,7 @@ def test_approve_impl_empty_thread_stays_draft_and_takes_the_scenario(cli_db, ca
     """Вариант комментария (#2356): отказ апрува треда без реплик пишется ДО перехода. Тред
     оказывался ``scheduled`` с нулём реплик, и совет отказа («seeding add») отвергался в свою
     очередь — завершить тред мог лишь ``seeding cancel``."""
-    base = _seed_chat(cli_db)
+    _seed_round_clock_chat(cli_db)
     thread_id = _make_thread(cli_db)
 
     with pytest.raises(typer.Exit):
@@ -778,14 +886,15 @@ def test_approve_impl_empty_thread_stays_draft_and_takes_the_scenario(cli_db, ca
     assert asyncio.run(cli_db.repos.seeding.get_thread(thread_id)).status.value == "draft"
 
     # The refusal's advice holds: the scenario goes in, and the approve passes.
-    ids, _ = _add(cli_db, tmp_path, thread_id, capsys, base)
+    ids, _ = _add(cli_db, tmp_path, thread_id, capsys)
     assert len(ids) == 2
     approved, _ = _run_impl(lambda: seeding_cli.approve_impl("cfg", thread_id=thread_id), cli_db, capsys)
     assert approved == 2
 
 
-def _approve(cli_db, tmp_path, thread_id, capsys, base, start=None):
-    _add(cli_db, tmp_path, thread_id, capsys, base, start=start)
+def _approve(cli_db, tmp_path, thread_id, capsys, start=None):
+    """Approve + record the thread; the start is a future one by default (#2368 window)."""
+    _add(cli_db, tmp_path, thread_id, capsys, start=start)
     capsys.readouterr()
     _run_impl(lambda: seeding_cli.approve_impl("cfg", thread_id=thread_id), cli_db, capsys)
     capsys.readouterr()
@@ -793,9 +902,9 @@ def _approve(cli_db, tmp_path, thread_id, capsys, base, start=None):
 
 def test_schedule_impl_schedules_and_enqueues_seed_due(cli_db, capsys, tmp_path):
     # Круглосуточный профиль + будущий старт: рельсы тишины и past-рельс не мешают.
-    base = _seed_round_clock_chat(cli_db)
+    _seed_round_clock_chat(cli_db)
     thread_id = _make_thread(cli_db)
-    _approve(cli_db, tmp_path, thread_id, capsys, base, start=_future_start())
+    _approve(cli_db, tmp_path, thread_id, capsys, start=_future_start())
 
     scheduled, out = _run_impl(
         lambda: seeding_cli.schedule_impl("cfg", thread_id=thread_id, days=14), cli_db, capsys
@@ -850,9 +959,9 @@ def test_schedule_impl_rejects_link_text(cli_db, capsys, tmp_path):
 
 
 def test_schedule_impl_rejects_draft_thread(cli_db, capsys, tmp_path):
-    base = _seed_chat(cli_db)
+    _seed_round_clock_chat(cli_db)
     thread_id = _make_thread(cli_db)
-    _add(cli_db, tmp_path, thread_id, capsys, base)
+    _add(cli_db, tmp_path, thread_id, capsys)
     capsys.readouterr()
 
     with pytest.raises(typer.Exit):
@@ -894,9 +1003,9 @@ def test_schedule_impl_rejects_cross_account_gap(cli_db, capsys, tmp_path):
 
 
 def test_cancel_impl_cancels_unsent(cli_db, capsys, tmp_path):
-    base = _seed_chat(cli_db)
+    _seed_round_clock_chat(cli_db)
     thread_id = _make_thread(cli_db)
-    _approve(cli_db, tmp_path, thread_id, capsys, base)
+    _approve(cli_db, tmp_path, thread_id, capsys)
 
     cancelled, out = _run_impl(
         lambda: seeding_cli.cancel_impl("cfg", thread_id=thread_id), cli_db, capsys
@@ -912,9 +1021,9 @@ def test_cancel_impl_cancels_unsent(cli_db, capsys, tmp_path):
 
 
 def test_cancel_impl_refuses_terminal(cli_db, capsys, tmp_path):
-    base = _seed_chat(cli_db)
+    _seed_round_clock_chat(cli_db)
     thread_id = _make_thread(cli_db)
-    _approve(cli_db, tmp_path, thread_id, capsys, base)
+    _approve(cli_db, tmp_path, thread_id, capsys)
     _run_impl(lambda: seeding_cli.cancel_impl("cfg", thread_id=thread_id), cli_db, capsys)
     capsys.readouterr()
 
@@ -932,9 +1041,9 @@ def test_cancel_impl_unknown_thread(cli_db, capsys):
 
 
 def test_status_impl_prints_summary(cli_db, capsys, tmp_path):
-    base = _seed_round_clock_chat(cli_db)
+    _seed_round_clock_chat(cli_db)
     thread_id = _make_thread(cli_db)
-    _approve(cli_db, tmp_path, thread_id, capsys, base, start=_future_start())
+    _approve(cli_db, tmp_path, thread_id, capsys, start=_future_start())
     _run_impl(
         lambda: seeding_cli.schedule_impl("cfg", thread_id=thread_id, days=14), cli_db, capsys
     )
@@ -950,9 +1059,9 @@ def test_status_impl_prints_summary(cli_db, capsys, tmp_path):
     assert "0/2 sent" in out
 
 
-def _schedule_and_read_task_id(cli_db, tmp_path, thread_id, capsys, base, start) -> int:
+def _schedule_and_read_task_id(cli_db, tmp_path, thread_id, capsys, start) -> int:
     """Approve + schedule the thread; return the id of the SEED_DUE task its schedule armed."""
-    _approve(cli_db, tmp_path, thread_id, capsys, base, start=start)
+    _approve(cli_db, tmp_path, thread_id, capsys, start=start)
     _, out = _run_impl(
         lambda: seeding_cli.schedule_impl("cfg", thread_id=thread_id, days=14), cli_db, capsys
     )
@@ -962,10 +1071,10 @@ def _schedule_and_read_task_id(cli_db, tmp_path, thread_id, capsys, base, start)
 def test_status_impl_names_this_threads_task(cli_db, capsys, tmp_path):
     """The SEED_DUE line names this thread's task — the active one firing at or before its first
     planned send — with its id, status and run_after (#2357)."""
-    base = _seed_round_clock_chat(cli_db)
+    _seed_round_clock_chat(cli_db)
     thread_id = _make_thread(cli_db)
     first = _future_start()
-    task_id = _schedule_and_read_task_id(cli_db, tmp_path, thread_id, capsys, base, first)
+    task_id = _schedule_and_read_task_id(cli_db, tmp_path, thread_id, capsys, first)
     _reopen(cli_db)
     task = asyncio.run(cli_db.repos.tasks.get_collection_task(task_id))
 
@@ -981,12 +1090,12 @@ def test_status_impl_names_this_threads_task(cli_db, capsys, tmp_path):
 def test_status_impl_does_not_pass_another_threads_task_off_as_this_threads(cli_db, capsys, tmp_path):
     """Only another thread's task is active, armed for a later time: it runs nothing of this
     thread (#2357) — the line says so instead of `активна`, and names the worker-start way out."""
-    base = _seed_round_clock_chat(cli_db)
+    _seed_round_clock_chat(cli_db)
     first = _future_start()
     later = _make_thread(cli_db)
-    _schedule_and_read_task_id(cli_db, tmp_path, later, capsys, base, first + timedelta(hours=1))
+    _schedule_and_read_task_id(cli_db, tmp_path, later, capsys, first + timedelta(hours=1))
     own = _make_thread(cli_db)
-    own_task = _schedule_and_read_task_id(cli_db, tmp_path, own, capsys, base, first)
+    own_task = _schedule_and_read_task_id(cli_db, tmp_path, own, capsys, first)
     _reopen(cli_db)
     # The persisted gap of #2244 by hand: this thread's task is gone, its replicas stay scheduled.
     assert asyncio.run(cli_db.repos.tasks.cancel_collection_task(own_task))
@@ -1014,10 +1123,10 @@ def test_status_impl_reports_a_thread_whose_every_replica_failed(cli_db, capsys,
     """Шаги вопроса (#2356): каждая реплика упала на отправке. ``status`` говорит ``failed``, а
     не ``scheduled`` без задачи; список идущих к отправке тредов его не называет, и отменять
     уже нечего."""
-    base = _seed_round_clock_chat(cli_db)
+    _seed_round_clock_chat(cli_db)
     thread_id = _make_thread(cli_db)
     first = _future_start()
-    _schedule_and_read_task_id(cli_db, tmp_path, thread_id, capsys, base, first)
+    _schedule_and_read_task_id(cli_db, tmp_path, thread_id, capsys, first)
     transport = _RefusingTransport()
     publisher = SeedingPublisherService(cli_db, transport)
     clock = first + timedelta(minutes=20)  # the whole dialogue is overdue
@@ -1166,7 +1275,7 @@ def test_add_refuses_before_the_write_a_scenario_whose_persona_is_no_account_of_
 ):
     """Тред записан до проверки (его персона — не аккаунт проекта): сценарий с той же персоной не
     пишется, и отказ советует то, что осуществимо — новый тред с аккаунтами проекта."""
-    base = _seed_chat(cli_db)
+    _seed_chat(cli_db)
     _add_accounts(cli_db, SEEDING_ACCOUNT)
     thread_id = _make_thread(cli_db, personas={"Аня": SEEDING_ACCOUNT, "Мота": FOREIGN_PHONE})
     payload = _scenario_dict()
@@ -1180,7 +1289,7 @@ def test_add_refuses_before_the_write_a_scenario_whose_persona_is_no_account_of_
     with pytest.raises(typer.Exit):
         _run_impl(
             lambda: seeding_cli.add_impl(
-                "cfg", scenario_path=path, thread_id=thread_id, days=14, start_at=_start_at(base)
+                "cfg", scenario_path=path, thread_id=thread_id, days=14, start_at=_future_start()
             ),
             cli_db,
             capsys,
@@ -1357,13 +1466,12 @@ def test_validate_unregistered_chat_names_real_cause(cli_db, capsys, tmp_path):
 
 def test_add_unregistered_chat_names_real_cause(cli_db, capsys, tmp_path):
     thread_id = _make_thread(cli_db, chat_id=777000)
-    base = datetime.now(timezone.utc).replace(tzinfo=None, second=0, microsecond=0)
     path = _scenario_file(tmp_path, chat_id=777000)
 
     with pytest.raises(typer.Exit):
         _run_impl(
             lambda: seeding_cli.add_impl(
-                "cfg", scenario_path=path, thread_id=thread_id, days=14, start_at=_start_at(base)
+                "cfg", scenario_path=path, thread_id=thread_id, days=14, start_at=_future_start()
             ),
             cli_db,
             capsys,

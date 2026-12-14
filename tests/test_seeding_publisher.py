@@ -25,6 +25,7 @@ from tg_agent.models import (
     SeedingThread,
     SeedingThreadStatus,
 )
+from tg_agent.services import seeding_publisher
 from tg_agent.services.seeding_composer import CROSS_PERSONA_MIN_GAP_SECONDS
 from tg_agent.services.seeding_publisher import (
     PER_ACCOUNT_DAILY_LIMIT,
@@ -919,3 +920,71 @@ async def test_rails_profile_accepts_marked_chat_id(db):
     stats = await _learn_chat_stats(db, -1_000_000_000_000 - bare, days=1)
 
     assert stats.message_count == 3
+
+
+# --------------------------------------------------------------------------- #
+# Окно --start-at композера (#2368): validate и add применяют past-допуск рельс
+# --------------------------------------------------------------------------- #
+
+#: Ровная точка отсчёта окна: границы проверяются до секунды, без хода часов.
+_WINDOW_NOW = datetime(2026, 12, 14, 10, 10, tzinfo=timezone.utc)
+
+#: Старты шагов вопроса: на оба ``validate`` отвечал «Scenario OK.» с exit 0.
+_PAST_START = datetime(2020, 1, 1, 1, 30, tzinfo=timezone.utc)
+_FAR_START = datetime(2099, 1, 1, 1, 30, tzinfo=timezone.utc)
+
+
+def _window_bounds() -> tuple[datetime, datetime]:
+    """Края окна от ``_WINDOW_NOW``: past-допуск рельс назад, горизонт вперёд."""
+    earliest = _WINDOW_NOW - timedelta(seconds=seeding_publisher.PAST_SCHEDULE_TOLERANCE_SECONDS)
+    latest = _WINDOW_NOW + timedelta(days=seeding_publisher.START_AT_MAX_AHEAD_DAYS)
+    return earliest, latest
+
+
+def test_start_at_window_keeps_the_four_edges_and_refuses_a_second_past_them():
+    """Края окна (#2368): ровно на past-допуске и ровно на горизонте — внутри, на секунду дальше —
+    отказ. Past-допуск — тот же, что у рельс schedule, горизонт — 30 дней (публичное имя)."""
+    assert seeding_publisher.START_AT_MAX_AHEAD_DAYS == 30
+    assert seeding_publisher.PAST_SCHEDULE_TOLERANCE_SECONDS == 300
+    earliest, latest = _window_bounds()
+    edges = [
+        (earliest, True),
+        (earliest - timedelta(seconds=1), False),
+        (latest, True),
+        (latest + timedelta(seconds=1), False),
+    ]
+    for start, inside in edges:
+        violation = seeding_publisher.start_at_window_violation(start, now=_WINDOW_NOW)
+        assert (violation is None) is inside, (start, violation)
+
+
+def test_start_at_window_refusal_names_both_bounds_and_the_side():
+    """Отказ называет старт, оба края окна (5 мин назад, 30 дней вперёд) и то, с какой стороны он
+    выпал — старт в 2099 не проходит молча («at least named»)."""
+    earliest, latest = _window_bounds()
+    past = seeding_publisher.start_at_window_violation(_PAST_START, now=_WINDOW_NOW)
+    ahead = seeding_publisher.start_at_window_violation(_FAR_START, now=_WINDOW_NOW)
+
+    assert past is not None and "в прошлом" in past
+    assert ahead is not None and "в будущем" in ahead
+    for violation, start in ((past, _PAST_START), (ahead, _FAR_START)):
+        assert f"--start-at {start:%Y-%m-%d %H:%M} UTC" in violation
+        assert f"{seeding_publisher.PAST_SCHEDULE_TOLERANCE_SECONDS // 60} мин" in violation
+        assert f"{seeding_publisher.START_AT_MAX_AHEAD_DAYS} дней" in violation
+        assert f"{earliest:%Y-%m-%d %H:%M}" in violation and f"{latest:%Y-%m-%d %H:%M}" in violation
+
+
+def test_start_at_window_takes_a_naive_start_as_utc():
+    """Наивный старт — UTC, как его читает CLI: вердикт тот же, что у aware-старта."""
+    inside = _WINDOW_NOW + timedelta(hours=1)
+    outside = _WINDOW_NOW - timedelta(days=2)
+
+    for start in (inside, outside):
+        naive = seeding_publisher.start_at_window_violation(start.replace(tzinfo=None), now=_WINDOW_NOW)
+        assert naive == seeding_publisher.start_at_window_violation(start, now=_WINDOW_NOW)
+
+
+def test_start_at_window_defaults_to_the_clock():
+    """Без ``now`` окно считают от текущего времени: сейчас — внутри, 2020 — нет."""
+    assert seeding_publisher.start_at_window_violation(datetime.now(timezone.utc)) is None
+    assert seeding_publisher.start_at_window_violation(_PAST_START) is not None
