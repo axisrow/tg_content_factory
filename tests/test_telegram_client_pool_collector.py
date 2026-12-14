@@ -1375,7 +1375,9 @@ async def test_resolve_channel_gone_by_both_confirmed_via_owner_account(pool):
         result = await pool.resolve_channel(
             "@oldname", signal_gone=True, numeric_fallback="123"
         )
-    assert result == {"gone": True}
+    # Gone by both: the name's own verdict rides along (#2363) — a caller that
+    # keeps the row active stamps it with the code.
+    assert result == {"gone": True, "code": "UsernameNotOccupiedError"}
 
 
 @pytest.mark.anyio
@@ -1402,7 +1404,9 @@ async def test_resolve_channel_numeric_miss_without_owner_is_review(pool):
         result = await pool.resolve_channel(
             "@oldname", signal_gone=True, numeric_fallback="123"
         )
-    assert result == {"review": True, "reason": "numeric_unresolved"}  # NOT {"gone": True}
+    # NOT {"gone": True}; the dead name's code rides along (#2363).
+    assert result == {"review": True, "reason": "numeric_unresolved",
+                      "code": "UsernameNotOccupiedError"}
 
 
 @pytest.mark.anyio
@@ -1428,7 +1432,9 @@ async def test_resolve_channel_review_when_owner_unavailable(pool):
         result = await pool.resolve_channel(
             "@oldname", signal_gone=True, numeric_fallback="123"
         )
-    assert result == {"review": True, "reason": "numeric_unresolved"}  # owner unavailable → review
+    # owner unavailable → review; the dead name's code rides along (#2363).
+    assert result == {"review": True, "reason": "numeric_unresolved",
+                      "code": "UsernameNotOccupiedError"}
 
 
 @pytest.mark.anyio

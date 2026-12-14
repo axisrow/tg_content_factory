@@ -10,13 +10,14 @@ gateway's relay (#1868).
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 import typer
 from telethon.tl.types import PeerChannel, PeerChat
+from telethon_floodgate import FloodWaitInfo, HandledFloodWaitError
 
 from tests.helpers import FakeCliTelethonClient
 from tg_agent.cli.commands.channel import refresh_card_impl
@@ -634,6 +635,85 @@ def test_refresh_card_stamps_invalid_username(cli_env, capsys):
     assert ch.terminal_at is not None
 
 
+@pytest.mark.parametrize("code", ["UsernameNotOccupiedError", "UsernameInvalidError"])
+@pytest.mark.parametrize(
+    "numeric_answer",
+    [{"review": True, "reason": "numeric_unresolved"}, {"gone": True}],
+    ids=["owner-unavailable", "gone-on-the-owner"],
+)
+def test_refresh_card_dead_username_is_stamped_terminal(cli_env, capsys, code, numeric_answer):
+    """#2363: a numeric miss whose stored username nobody owns (or that can never
+    resolve again) is terminal — the row carries the stamp whichever way the id
+    failed, the SKIP line names it, and the row is still reported as before
+    (#1791): an unavailable owner is no reason to resolve the dead name daily."""
+    db = cli_env
+    _add_stale_channel(db, channel_id=916, title="Vacant", username="vacant916")
+
+    pool = FakeDirectPool(
+        resolve_by_id={916: numeric_answer},
+        meta_by_id={},
+        resolve_by_username={"vacant916": {"gone": True, "code": code}},
+    )
+    _run_refresh_card(db, pool, identifier="916")
+
+    out = capsys.readouterr().out
+    assert "SKIP" in out
+    assert f"stamped terminal ({code})" in out
+    ch = _get_channel(db, 916)
+    assert ch.title == "Vacant"  # the card itself is untouched
+    assert ch.terminal_code == code
+    assert ch.terminal_at is not None
+    if numeric_answer.get("review"):
+        assert "Owner unavailable: 1" in out
+        assert ch.review_reason == "numeric_unresolved"
+
+
+@pytest.mark.parametrize(
+    "numeric_answer",
+    [{"gone": True}, {"review": True, "reason": "numeric_unresolved"}],
+    ids=["gone-on-the-owner", "owner-unavailable"],
+)
+def test_refresh_card_numeric_miss_without_a_username_is_not_stamped(cli_env, capsys, numeric_answer):
+    """A username-less row's numeric miss is one account's answer (#1245): only
+    the queue's cross-account evidence stamps HistoryNumericUnresolved, and a
+    card refresh writes no stamp of its own there."""
+    db = cli_env
+    _add_stale_channel(db, channel_id=917, title="Nameless", username=None)
+
+    pool = FakeDirectPool(resolve_by_id={917: numeric_answer}, meta_by_id={})
+    _run_refresh_card(db, pool, identifier="917")
+
+    out = capsys.readouterr().out
+    assert "SKIP" in out
+    assert "stamped terminal" not in out
+    assert _get_channel(db, 917).terminal_code is None
+
+
+def test_refresh_card_flood_wait_on_the_username_fallback_stamps_nothing(cli_env, capsys):
+    """A refused lookup is no verdict (#2150): the Telegram wait ends the run
+    (STOP, exit 1) and the row keeps no stamp — a flooded account proves nothing."""
+    db = cli_env
+    _add_stale_channel(db, channel_id=918, title="Flooded", username="flooded918")
+    wait = HandledFloodWaitError(FloodWaitInfo(
+        operation="resolve_channel", phone="+79000000001", wait_seconds=300,
+        next_available_at_utc=datetime.now(timezone.utc) + timedelta(seconds=300),
+        detail="flood 300s",
+    ))
+
+    pool = FakeDirectPool(
+        resolve_by_id={918: {"review": True, "reason": "numeric_unresolved"}},
+        meta_by_id={},
+        resolve_by_username={"flooded918": wait},
+    )
+    with pytest.raises(typer.Exit) as excinfo:
+        _run_refresh_card(db, pool, identifier="918")
+
+    assert excinfo.value.exit_code == 1
+    out = capsys.readouterr().out
+    assert "STOP" in out
+    assert _get_channel(db, 918).terminal_code is None
+
+
 def test_refresh_card_bulk_skips_terminal_stamped_channels(cli_env, capsys):
     """#1787: the --all pass defers channels carrying an active terminal stamp
     (same window as the bulk enqueue) — no pool calls for them, count reported."""
@@ -733,7 +813,11 @@ def test_refresh_card_username_mismatch_leaves_row_untouched(cli_env, capsys, ca
     assert ch.terminal_code == "UsernameChannelIdMismatch"
     assert ch.needs_review is True
     assert "UsernameChannelIdMismatch" in (ch.review_reason or "")
-    assert "SKIP" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "SKIP" in out
+    # #2363: a stamped skip names the stamp — the card is untouched, the row is not.
+    assert "stamped terminal (UsernameChannelIdMismatch)" in out
+    assert "row untouched" not in out
     assert any(
         record.message.startswith("refresh-card:") and "resolves to channel" in record.message
         for record in caplog.records
