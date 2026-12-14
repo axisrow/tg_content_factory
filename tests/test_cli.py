@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import subprocess
+import sys
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -13,6 +14,7 @@ import typer
 
 from tests.helpers import cli_add_channel as _add_channel
 from tests.helpers import cli_ns as _ns
+from tests.helpers import fake_tg_tui_modules
 from tg_agent.config import AppConfig
 from tg_agent.database import Database
 from tg_agent.models import Account, CollectionTaskStatus, Message
@@ -1754,9 +1756,12 @@ class TestCLIAgent:
             (["agent", "chat", "-p", "hi"], "hi", None),
             (["agent", "chat"], None, None),
         ]:
+            # The optional TUI is asked for ahead of `apply_startup` (#1959,
+            # #2420): the wiring test stands the package in for the no-prompt case.
             with (
                 patch("tg_agent.cli.typer_commands.agent_cmd.chat_impl", new_callable=MagicMock) as mock_chat,
                 patch("tg_agent.cli.typer_commands.run_async", side_effect=lambda coro: coro.close()),
+                patch.dict(sys.modules, fake_tg_tui_modules(MagicMock())),
             ):
                 result = runner.invoke(app, argv)
             assert result.exit_code == 0, result.output
