@@ -2171,6 +2171,32 @@ class TestExitCodesWave5:
         assert "Username set: @qa_name_1900000124" in captured.out
         assert captured.err == ""
 
+    def test_create_channel_with_a_padded_username_is_a_success(self, capsys):
+        """#2370 review: the service strips the username it assigns and answers the
+        stripped value — the comparison against the untrimmed option exited 1 and
+        said the channel was created without the name Telegram did set, calling the
+        operator to retry a completed creation. Normalized once, before dispatch."""
+        from tg_agent.cli.commands import dialogs
+
+        svc = MagicMock()
+        svc.create_channel = AsyncMock(
+            return_value=SimpleNamespace(
+                channel_id=1900000125,
+                channel_username="qa_name_1900000125",
+                invite_link="https://t.me/qa_name_1900000125",
+                username_error=None,
+            )
+        )
+        args = _dlg_args(
+            dialogs_action="create-channel", title="T", about=None, username="  qa_name_1900000125 "
+        )
+        with patch.object(dialogs, "TelegramActionService", return_value=svc):
+            asyncio.run(dialogs._dialogs_create_channel(args, MagicMock(), _dlg_pool()))
+        captured = capsys.readouterr()
+        assert svc.create_channel.await_args.kwargs["username"] == "qa_name_1900000125"
+        assert "Username set: @qa_name_1900000125" in captured.out
+        assert captured.err == ""
+
     # -- pipeline filter: a legacy pipeline has no filter to write, show, clear --
 
     @pytest.mark.parametrize(

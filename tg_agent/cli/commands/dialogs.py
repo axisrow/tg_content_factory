@@ -1236,7 +1236,11 @@ async def _dialogs_create_channel(args, db, pool) -> None:
         return
     is_group = args.dialogs_action == "create-group"
     noun = "group" if is_group else "channel"
-    username = "" if is_group else args.username or ""
+    # Normalized once (#2370 review): the service strips the name it assigns and
+    # answers the stripped value — the comparison below against the untrimmed
+    # option would exit 1 over a name Telegram did set, and a caller would retry
+    # an already completed creation.
+    username = "" if is_group else (args.username or "").strip()
     try:
         result = await TelegramActionService(pool).create_channel(
             phone=phone,
