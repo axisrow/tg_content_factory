@@ -383,6 +383,13 @@ search-query list | get | add | edit | delete | toggle | run | stats
   `--query`, `--date-from` and `--date-to` filter the DB read alone: with
   `--live` they are refused by name — the option on stderr, exit 1, no Telegram
   request (#2252); a live read is a window of history, unfiltered.
+- **`id` is the Telegram message id in every mode (#2320):** the store JSON
+  (a bare list) and CSV of `messages read` put the Telegram message id in `id`
+  — the same value the live envelope and the text `#N` carry, and the one
+  `dialogs edit-message` / `dialogs delete-message` / `--reply-to` /
+  `--after-id` take — with `message_id` beside it; the store row's primary key
+  is `row_id` (CSV: its own column, right before the sender block). The text
+  output is unchanged.
 - **Store rows name the author (#1914):** JSON and CSV carry `sender_id`,
   `sender_name`, `sender_username`, `sender_kind`; JSON also has `sender`
   (`@username` or name — the live envelope's shape); text prints
