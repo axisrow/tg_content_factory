@@ -34,6 +34,7 @@ from tg_agent.cli.commands.common import (
 from tg_agent.models import Message
 from tg_agent.parsers import marked_channel_id
 from tg_agent.services.account_service import resolve_default_phone
+from tg_agent.telegram.collector_message_parse import get_media_type_for
 from tg_agent.telegram.collector_resolve import _channel_peer
 from tg_agent.telegram.incoming_wait import DEFAULT_SETTLE_MS, DEFAULT_WAIT_TIMEOUT_SEC
 from tg_agent.telegram.pool_dialogs import resolve_live_read_peer
@@ -50,6 +51,7 @@ from tg_agent.telegram.utils import (
     chat_id_and_type,
     describe_dialog,
     marked_peer_id,
+    message_grouped_id,
     message_id_out_of_range,
 )
 from tg_agent.utils.errors import error_text
@@ -260,6 +262,15 @@ def _print_live_json(
     envelope names the chat it read (#2360): ``dialog_id`` is its marked id,
     ``dialog_type`` and ``dialog_title`` what is at hand — a channel, Saved
     Messages and a bot chat no longer answer one shape.
+
+    Each record says what the text mode says about a message's media (#2343):
+    ``media_type`` — the store's vocabulary (``photo``, ``video``, ``voice``,
+    ``document``, ``web_page`` …), the one the store output of this command
+    (#2361), ``search`` and ``export`` carry, so the key means the same thing
+    in both modes; ``None`` for a text post — and ``grouped_id``, the album a
+    message belongs to, the same on every message of an album; ``None`` for a
+    single post. Both come last, after the #1872 fields in their order. A
+    photo without a caption used to be a record with ``"text": null`` alone.
     """
     items = []
     for msg in sorted(collected, key=lambda m: m.id):
@@ -281,6 +292,8 @@ def _print_live_json(
             "sender": _live_sender_name(msg),
             "reply_to": _live_reply_to(msg),
             "text": msg.text if msg.text else None,
+            "media_type": get_media_type_for(msg),
+            "grouped_id": message_grouped_id(msg),
         })
     print(json.dumps({
         "messages": items,

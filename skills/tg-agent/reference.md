@@ -429,7 +429,8 @@ search-query list | get | add | edit | delete | toggle | run | stats
   marks it on the preview line as `[media: photo]` — after a caption, alone
   for a photo without one, the live text mode's marker. A photo post and a
   text post no longer render alike. The store keeps no album id (`grouped_id`)
-  and no `reply_to` for a collected message, so neither is a field here.
+  and no `reply_to` for a collected message, so neither is a field here (the
+  live envelope below carries both, #2343).
 - **Store rows name the author (#1914):** JSON and CSV carry `sender_id`,
   `sender_name`, `sender_username`, `sender_kind`; JSON also has `sender`
   (`@username` or name — the live envelope's shape); text prints
@@ -462,8 +463,18 @@ search-query list | get | add | edit | delete | toggle | run | stats
   always in private chats unless own; in groups a @mention of the account or a
   reply to its message), `date` (ISO-8601), `sender` (`@username`/name/chat
   title or null), `reply_to` (the id of the message this one answers, or null
-  for a top-level message — #1938), `text`. Empty result = a clean empty
-  envelope, not an error. An id at or above the message-id range (`2**31 - 1`:
+  for a top-level message — #1938), `text`, then — last — `media_type` and
+  `grouped_id` (#2343): the live JSON says what the live text says about a
+  message's media, so a photo without a caption is no longer a record with
+  `"text": null` and nothing else. `media_type` is the store's vocabulary —
+  `photo`, `video`, `voice`, `document`, `web_page` (a link preview) … — the
+  same key the store output of this command carries (#2361), read off the
+  live message by the same classifier the collector stores; `null` for a text
+  post. (The text mode keeps its own marker, `[media: MessageMediaPhoto]`.)
+  `grouped_id` is the album the message belongs to — the same value on every
+  message of an album, `null` for a single post. Empty result = a clean empty
+  envelope, not an error.
+  An id at or above the message-id range (`2**31 - 1`:
   Telegram carries message ids as 32-bit integers) names no message and is
   answered without a history request (#2319) — such an `--after-id` or
   `--topic-id` is that clean empty page, exit 0; such an `--offset-id` reads
@@ -1352,7 +1363,8 @@ sent-list` for a channel or supergroup, the key of `dialogs export-history`), `d
 `dialog_title` (from the account's dialog cache, else the resolved peer's own name, `null`
 when the resolve answered an input peer — so a cold cache can answer `null`) come last, after
 the existing fields in their order; the CSV also gains the `reply_to_id` the JSON branch emits.
-The text output is unchanged. One chat has two id spellings in the CLI's output, both
+The final field is `grouped_id` (#2343): all messages in an album share it; single posts have
+`null` (or an empty CSV cell). The text output is unchanged. One chat has two id spellings in the CLI's output, both
 deliberate: `channel_id` is the bare stored channel id (`channel list`, `messages read`,
 `channel probe --json`); `dialog_id` / `chat_id` is the marked id — `-(10^12 + channel_id)` for
 channels and supergroups, a user id for private chats, `-<chat id>` for basic groups
@@ -1371,7 +1383,9 @@ stdout for `--json`; the cache is built per account (`dialogs refresh --phone �
 `dialogs export-history <chat_ids> --output FILE [--limit N] [--offset-date ISO] [--topic-id ID] [--no-resume] [--phone P]`
 exports live chat history to a structured JSON file ({"chats": {...}} keyed by dialog id),
 read-only: walks newest→oldest in pages of up to 100 messages through the established read
-path. `--limit` bounds messages per chat (default: full history) and sizes each history
+path; each record's last field is `grouped_id` (#2343) — the album its message belongs to,
+`null` for a single post — as in `dialogs read`, so an album is not exported as unrelated
+single photos. `--limit` bounds messages per chat (default: full history) and sizes each history
 request to what it still lacks; `--offset-date` keeps only messages before an ISO date; the
 output file doubles as resume state, and every entry records what its chat was read with
 (`limit`, `offset_date` beside `messages_exported`). A re-run skips a chat only when the
