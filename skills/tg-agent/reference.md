@@ -559,7 +559,7 @@ search-query list | get | add | edit | delete | toggle | run | stats
   refused whole before anything runs; per-dialog failures and the refusals of
   `dm drafts` and `stop`/`restart` put their reason on stderr (#1965). `dialogs
   leave` with a channel/supergroup this account created among the ids is refused
-  whole the same way (#2341): the creator does not leave — Telegram would take
+  whole while the dialog cache holds it (#2341): the creator does not leave — Telegram would take
   the account out for good — transfer ownership first, or `dialogs delete`. A refused
   argument exits 1 the
   same way — a bad node spec, an invalid regex, an FTS5 query SQLite cannot
@@ -826,11 +826,16 @@ never the bare promote. `--rights` cannot go with `--no-admin`.
 `dialogs leave` never leaves a channel/supergroup this account created (#2341) —
 the creator cannot come back without an admin's invite. The dialog cache's
 `is_own` refuses the whole list before the prompt: exit 1, the reason on stderr,
-nothing on stdout, nothing sent. Where the cache does not know the channel (a
+nothing on stdout, nothing sent — a cache match is what stops the entire list,
+half of it never runs (#2337 review). Where the cache does not know the channel (a
 stale cache, an id in another form) the pool reads `creator` off the live
-entity: the channel is `failed` in the table and no leave request is sent.
+entity: the channel is `failed` in the table and no leave request is sent for
+it, while the other dialogs of the list still go out — the command exits 1
+naming the one left undone.
 Transfer ownership first, or `dialogs delete` when the channel should go; DMs,
-bots and groups the account merely joined are left.
+bots and groups the account merely joined are left, and a legacy basic group
+the account created is a plain chat to the pool — its creator leaves it, the
+preflight does not stop on it (#2337 review).
 `dialogs delete` is permanent, and what it destroys follows the type the dialog
 cache holds for each id (`dialogs list` prints it; the preview before the prompt repeats it),
 not the wording of the request: a channel or supergroup this account created is deleted itself

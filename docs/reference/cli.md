@@ -215,7 +215,7 @@ python -m tg_agent.main scheduler clear-pending
 python -m tg_agent.main dialogs list [--phone PHONE]
 python -m tg_agent.main dialogs refresh [--phone PHONE]
 python -m tg_agent.main dialogs resolve IDENTIFIER [--phone PHONE]
-python -m tg_agent.main dialogs leave DIALOG_ID [DIALOG_ID ...] [--phone PHONE] [--yes]   # a channel/supergroup this account created is refused whole, exit 1, nothing sent (#2341)
+python -m tg_agent.main dialogs leave DIALOG_ID [DIALOG_ID ...] [--phone PHONE] [--yes]   # a channel/supergroup this account created is refused whole while the cache holds it — exit 1, nothing sent; a channel the cache misses is refused by the pool live, alone (#2341)
 python -m tg_agent.main dialogs delete DIALOG_ID [DIALOG_ID ...] [--phone PHONE] [--yes]   # permanent: an owned channel itself, a private dialog's history, all of Saved Messages (#2372)
 python -m tg_agent.main dialogs topics --channel-id ID [--phone PHONE]
 python -m tg_agent.main dialogs export-history CHAT_IDS --output FILE [--limit N] [--offset-date ISO] [--topic-id ID] [--no-resume] [--phone PHONE]   # live chat history to a JSON file that doubles as resume state; --topic-id takes one forum topic of each chat (#2284)

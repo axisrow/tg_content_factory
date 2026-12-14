@@ -1751,6 +1751,30 @@ class TestCliLeave:
             "`dialogs delete`. Nothing was done."
         )
 
+    def test_leave_a_cached_group_created_by_the_account_passes_the_preflight(self, cli_db, capsys):
+        """#2337 review: the sweep records ``is_own`` from ``entity.creator`` for a
+        legacy basic ``group`` too. Its creator the pool addresses as a
+        ``PeerChat`` and can simply leave — no ownership to transfer — so the
+        preflight does not block the list over it and the live path runs."""
+        pool, _ = _mock_pool()
+        own_group = {
+            "channel_id": 1900000107,
+            "title": "Own Basic Group",
+            "username": None,
+            "channel_type": "group",
+            "deactivate": False,
+            "is_own": True,
+        }
+        pool.leave_channels = AsyncMock(return_value={1900000107: True, -100222: True})
+        with patch(_SVC_DIALOGS, new_callable=AsyncMock, return_value=[own_group, _FAKE_DIALOGS[1]]):
+            _run_cli("leave", pool, cli_db, {
+                "phone": _PHONE, "dialog_ids": ["1900000107", "-100222"], "yes": True,
+            })
+        captured = capsys.readouterr()
+        assert "created it" not in captured.err
+        pool.leave_channels.assert_awaited_once()
+        assert "1900000107: left" in captured.out
+
     def test_leave_no_accounts(self, cli_db, capsys):
         pool, _ = _mock_pool(clients={})
         with pytest.raises(typer.Exit):

@@ -108,8 +108,11 @@ def _print_dialog_results(result, *, verb: str) -> None:
 def _refuse_own_dialogs(dialog_ids: list[int], dialogs_info: list[dict]) -> None:
     """Refuse a leave list holding a channel this account created (#2341).
 
-    The dialog cache records ``is_own`` from ``entity.creator`` at the sweep. One
-    own channel refuses the whole request — a destructive dialog command never
+    The dialog cache records ``is_own`` from ``entity.creator`` at the sweep —
+    for a legacy basic ``group`` too, whose creator the pool still addresses as
+    a ``PeerChat`` and who can simply leave; the preflight is for the marked
+    peers the advice fits and leaves a basic group to the live path. One own
+    channel refuses the whole request — a destructive dialog command never
     runs half of a list (#1965) — before the prompt and before any request. The
     cache is not the last word (a leave clears it, a newer channel is not in it
     yet): the pool's ``leave_channels`` refuses by the live entity as well.
@@ -117,7 +120,7 @@ def _refuse_own_dialogs(dialog_ids: list[int], dialogs_info: list[dict]) -> None
     own = {
         dialog["channel_id"]: str(dialog.get("title") or dialog["channel_id"])
         for dialog in dialogs_info
-        if dialog.get("is_own")
+        if dialog.get("is_own") and dialog.get("channel_type") != "group"
     }
     named = [f"{channel_id} {own[channel_id]}" for channel_id in dialog_ids if channel_id in own]
     if not named:
