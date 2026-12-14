@@ -34,6 +34,7 @@ from tg_agent.cli.commands import export as export_cmd
 from tg_agent.cli.commands import filter as filter_cmd
 from tg_agent.cli.commands import global_store as global_store_cmd
 from tg_agent.cli.commands import image as image_cmd
+from tg_agent.cli.commands import init as init_cmd
 from tg_agent.cli.commands import messages as messages_cmd
 from tg_agent.cli.commands import notification as notification_cmd
 from tg_agent.cli.commands import photo_loader as photo_loader_cmd
@@ -93,7 +94,7 @@ from tg_agent.cli.commands.telegraph import telegraph_app
 from tg_agent.cli.commands.test import test_app
 from tg_agent.cli.commands.test_db import test_db_app
 from tg_agent.cli.commands.translate import translate_app
-from tg_agent.cli.typer_app import app, apply_startup, run_async
+from tg_agent.cli.typer_app import CliState, app, apply_startup, run_async
 
 _COMMAND_MODULE_ALIASES_FOR_TEST_PATCHING = (
     account_cmd,
@@ -171,6 +172,37 @@ def worker(ctx: typer.Context) -> None:
     """Start the Telegram worker runtime (managed daemon: PID file, no web panel)."""
     apply_startup(ctx, rotate_log=True)
     worker_cmd.serve_worker(ctx.obj.config)
+
+
+# --------------------------------------------------------------------------- #
+# init — first-run onboarding (#2437)
+# --------------------------------------------------------------------------- #
+
+
+@app.command()
+def init(
+    ctx: typer.Context,
+    force: bool = typer.Option(
+        False,
+        "--force",
+        help="Overwrite an existing config.yaml with the skeleton (default: refuse).",
+    ),
+) -> None:
+    """Create the default project root (~/.tg-agent/config.yaml) and print next steps.
+
+    The one command that runs before ``apply_startup``: it exists to create the
+    root the #1959 resolver demands. Target: a deliberate ``--config`` (global
+    option; the file itself, its parent becomes the root), then ``--root``/
+    ``TG_AGENT_ROOT``, then ``~/.tg-agent``.
+    """
+    state = ctx.ensure_object(CliState)
+    # Deliberately no apply_startup here (#2437): init must work exactly where
+    # root resolution fails — it creates what the resolver looks for.
+    init_cmd.init_impl(
+        root=state.root,
+        config=state.config if state.config_explicit else None,
+        force=force,
+    )
 
 
 # --------------------------------------------------------------------------- #

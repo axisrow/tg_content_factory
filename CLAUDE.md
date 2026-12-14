@@ -134,6 +134,7 @@ python -m tg_agent.main test all|read|write|telegram|benchmark
 python -m tg_agent.main test-db build   # fixture test DB from committed seeds (#1770); the runtime auto-switches to it when the real DB is absent (warning "test mode is on"; TGCF_DISABLE_TEST_DB_FALLBACK=1 opts out)
 
 python -m tg_agent.main stop|restart   # restart = stop + run the worker daemon; --force = provenance escape hatch
+python -m tg_agent.main init [--force]   # first run (#2437): create the default root (~/.tg-agent/config.yaml skeleton + empty configured DB, so the #1770 test-DB fallback never captures a fresh project) and print next steps (steps carry the selected --root/--config; SESSION_ENCRYPTION_KEY included — account add refuses without it); refuses an existing config without --force
 python -m tg_agent.main daemon status  # read-only daemon provenance check (up/down, PID, store, executable; #1714)
 python -m tg_agent.main search-query list|get|add|edit|delete|toggle|run|stats
 python -m tg_agent.main pipeline list|show|add|dry-run-count|edit|delete|toggle|run|generate|generate-stream|runs|run-show|queue|moderation-list|moderation-view|publish|approve|reject|bulk-approve|bulk-reject|refinement-steps|export|import|templates|from-template|ai-edit|filter|node|edge|graph

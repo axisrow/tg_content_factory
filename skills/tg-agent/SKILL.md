@@ -120,6 +120,10 @@ Sending a wrong message or kicking a wrong member is not reversible by you.
   recipient list and content.
 - On `FloodWait` errors: stop and wait the reported seconds (or tell the user); do not retry
   in a loop.
+- First run on a clean machine: when a command fails with the `no tg-agent root` cause,
+  the fix is `tg-agent init` — it creates the default root (`~/.tg-agent/config.yaml`
+  skeleton) and prints the onboarding steps; it refuses to overwrite an existing config
+  without `--force` (#2437).
 - A tool may return a local floodgate deferral reply («Локальный floodgate откладывает
   "…": повторите через N сек/мин … НЕ повторяйте вызов немедленно (код: FLOODGATE-ERR-…»)
   before any Telegram work happens (#1851): schedule the retry after the stated delay or

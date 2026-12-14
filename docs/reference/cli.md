@@ -9,11 +9,24 @@ python -m tg_agent.main [--config CONFIG] <command> [subcommand] [options]
 ## worker / restart / stop / daemon status
 
 ```bash
+python -m tg_agent.main init [--force]   # первый запуск (#2437): скелет config.yaml в ~/.tg-agent (или --root/--config) + следующие шаги
 python -m tg_agent.main restart          # stop any previous daemon, then run the worker in this process
 python -m tg_agent.main worker           # same worker runtime without the stop-first step (tmux/systemd)
 python -m tg_agent.main stop [--force]   # stop the managed daemon (--force: operator provenance escape hatch)
 python -m tg_agent.main daemon status    # read-only: up/down, PID, PID file, store, executable
 ```
+
+`init` — путь первого запуска (#2437): резолвер #1959 отказывается изобретать
+state и требует готовый root, а `init` его создаёт. Цель — как в резолвере:
+явный `--config` (сам файл; его каталог становится root), затем
+`--root`/`TG_AGENT_ROOT`, затем `~/.tg-agent`. Заодно создаётся пустой файл
+настроенной базы — fallback тестовой БД #1770 не перехватывает новый проект.
+Существующий конфиг не перезаписывается молча: отказ, либо явный `--force`
+(с печатной пометкой). Напечатанные шаги переносят выбранный `--root`/`--config`
+в каждую следующую команду (включая `SESSION_ENCRYPTION_KEY` — без него
+`account add` отказывает до отправки кода). Любая другая команда при
+отсутствующем root по-прежнему отвечает exit 1 с причиной и хинтом
+«первый запуск? → tg-agent init» — machine-readable форма не менялась.
 
 The worker daemon runs scheduled collection, the queues and dispatchers under a
 managed PID file. While it runs it owns every account's Telegram connection and

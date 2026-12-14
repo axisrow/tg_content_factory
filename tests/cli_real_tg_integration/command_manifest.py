@@ -157,6 +157,10 @@ CLI_REAL_TG_MANUAL_OR_EXCLUDED_COMMANDS: dict[tuple[str, ...], str] = {
         "read-only provenance view of the managed daemon PID files (#1714); "
         "no live Telegram, covered by offline CLI tests"
     ),
+    ("init",): (
+        "first-run skeleton creation at a local project root — file-only, "
+        "no Telegram; covered by offline CLI tests (#2437)"
+    ),
     ("account", "attach"): "project grant mutation; two-project gateway acceptance scenario",
     ("account", "detach"): "project grant mutation; two-project gateway acceptance scenario",
     ("global", "migrate"): "legacy database migration; offline snapshots and interrupted-migration acceptance",
