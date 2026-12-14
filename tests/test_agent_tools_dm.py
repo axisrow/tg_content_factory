@@ -4,7 +4,7 @@ Fake-first: без живого Telegram — реальная ``Database(":memor
 через те же репозитории, что используют web/REST (#1579) и CLI. Приёмо-
 сдаточные доказательства: каждый tool возвращает реальное состояние журнала/
 черновиков/архива, а approve/reject/create реально мутируют ``dm_reply_drafts``
-(проверяется чтением БД после вызова), idempotent no-op на sending/sent/unconfirmed.
+(проверяется чтением БД после вызова), idempotent no-op на sending/sent.
 """
 
 from __future__ import annotations
@@ -59,6 +59,10 @@ async def _seed_draft(
         await db.repos.dm_reply_drafts.decide(draft_id, "approved")
         assert await db.repos.dm_reply_drafts.claim_for_send(draft_id)
         await db.repos.dm_reply_drafts.mark_sent(draft_id, 900)
+    elif status == "unconfirmed":
+        await db.repos.dm_reply_drafts.decide(draft_id, "approved")
+        assert await db.repos.dm_reply_drafts.claim_for_send(draft_id)
+        await db.repos.dm_reply_drafts.mark_unconfirmed(draft_id)
     return draft_id
 
 
@@ -284,6 +288,35 @@ async def test_reject_dm_draft_mutates_db(db, handlers):
     assert "rejected" in text
     draft = await db.repos.dm_reply_drafts.get(draft_id)
     assert draft.status == "rejected"
+
+
+@pytest.mark.anyio
+async def test_reject_dm_draft_closes_an_unconfirmed_draft(db, handlers):
+    """#2377: a send that answered without a message id is closed by `reject`, as the
+    CLI closes it — the state has a verb that settles it."""
+    dm_id = await _seed_journal(db)
+    draft_id = await _seed_draft(db, dm_id, status="unconfirmed")
+
+    text = _text(await handlers["reject_dm_draft"]({"draft_id": draft_id}))
+
+    assert "unconfirmed → rejected" in text
+    draft = await db.repos.dm_reply_drafts.get(draft_id)
+    assert (draft.status, draft.sent_message_id) == ("rejected", None)
+
+
+@pytest.mark.anyio
+async def test_approve_dm_draft_on_an_unconfirmed_draft_names_the_verbs(db, handlers):
+    """An approval is not that verb: the draft stays unconfirmed and the answer says
+    which commands settle it."""
+    dm_id = await _seed_journal(db)
+    draft_id = await _seed_draft(db, dm_id, status="unconfirmed")
+
+    text = _text(await handlers["approve_dm_draft"]({"draft_id": draft_id}))
+
+    assert "остался в статусе 'unconfirmed'" in text
+    assert f"dm drafts send {draft_id}" in text
+    assert f"dm drafts reject {draft_id}" in text
+    assert (await db.repos.dm_reply_drafts.get(draft_id)).status == "unconfirmed"
 
 
 @pytest.mark.anyio

@@ -24,10 +24,20 @@ from telethon_floodgate import TelegramRateLimitedError
 from tests.helpers import plain_terminal_text
 from tg_agent.cli.commands import dm as dm_cli
 from tg_agent.config import AppConfig
-from tg_agent.models import Account, IncomingDm, TelegramCommand, TelegramCommandStatus
+from tg_agent.database.repositories.dm_reply_drafts import DmReplyDraftsRepository
+from tg_agent.models import (
+    Account,
+    DialogMessage,
+    IncomingDm,
+    MessagesResult,
+    TelegramCommand,
+    TelegramCommandStatus,
+)
+from tg_agent.services.dispatcher import dm_mixin
 from tg_agent.services.dispatcher._errors import TelegramCommandRetryLaterError
 from tg_agent.services.telegram_actions import TelegramActionClientUnavailableError
 from tg_agent.services.telegram_command_dispatcher import TelegramCommandDispatcher
+from tg_agent.utils.datetime import normalize_utc
 
 
 async def _make_draft(db, *, status: str = "draft", incoming_dm_id: int = 1) -> int:
@@ -53,6 +63,19 @@ async def _make_draft(db, *, status: str = "draft", incoming_dm_id: int = 1) -> 
     elif status == "sending":
         assert await db.repos.dm_reply_drafts.claim_for_send(draft_id)
     return draft_id
+
+
+async def _make_unconfirmed_draft(db, *, incoming_dm_id: int = 1) -> int:
+    """Черновик там, куда отправка попадает без id (#1981): sending → unconfirmed."""
+    draft_id = await _make_draft(db, status="approved", incoming_dm_id=incoming_dm_id)
+    assert await db.repos.dm_reply_drafts.claim_for_send(draft_id)
+    assert await db.repos.dm_reply_drafts.mark_unconfirmed(draft_id)
+    return draft_id
+
+
+async def _attempt_start(db, draft_id: int) -> datetime:
+    """Когда попытка началась — по нашим часам (штамп клейма на строке черновика)."""
+    return normalize_utc((await db.repos.dm_reply_drafts.get(draft_id)).updated_at)
 
 
 def _mock_pool():
@@ -193,20 +216,124 @@ async def test_rejecting_a_draft_cancels_its_queued_send(db):
     assert await commands.claim_next_command() is None
 
 
+async def test_reject_closes_an_unconfirmed_draft(db):
+    """#2377: the owner who checked the chat closes an unconfirmed draft with `reject`.
+    A send queued for it meanwhile is cancelled in the same transaction (#2036); a
+    neighbour's command is not touched, and nothing is ever sent for the closed draft."""
+    drafts = db.repos.dm_reply_drafts
+    commands = db.repos.telegram_commands
+    queued_for = await _make_unconfirmed_draft(db, incoming_dm_id=31)
+    quiet = await _make_unconfirmed_draft(db, incoming_dm_id=32)
+    neighbour = await _make_draft(db, status="approved", incoming_dm_id=33)
+    queued = await commands.create_command(
+        TelegramCommand(
+            command_type="dm.send_reply", payload={"draft_id": queued_for, "phone": "+10000000001"}
+        )
+    )
+    others = await commands.create_command(
+        TelegramCommand(
+            command_type="dm.send_reply", payload={"draft_id": neighbour, "phone": "+10000000001"}
+        )
+    )
+
+    # Nothing was queued for the second draft: there is nothing to cancel, and it closes all the same.
+    assert [await drafts.decide(d, "rejected") for d in (queued_for, quiet)] == [True, True]
+
+    for draft_id in (queued_for, quiet):
+        draft = await drafts.get(draft_id)
+        assert (draft.status, draft.sent_message_id) == ("rejected", None)
+        assert await drafts.claim_for_send(draft_id) is False
+    assert (await commands.get_command(queued)).status == TelegramCommandStatus.CANCELLED
+    assert (await commands.get_command(others)).status == TelegramCommandStatus.PENDING
+
+
+async def test_approve_does_not_reopen_an_unconfirmed_draft(db):
+    """An approval is not the verb for an unconfirmed draft: back in `approved`, the
+    worker would send it like any approved draft, without the chat check."""
+    drafts = db.repos.dm_reply_drafts
+    draft_id = await _make_unconfirmed_draft(db, incoming_dm_id=34)
+
+    assert await drafts.decide(draft_id, "approved") is False
+
+    assert (await drafts.get(draft_id)).status == "unconfirmed"
+
+
+async def test_unconfirmed_draft_keeps_the_stamp_of_its_attempt(db):
+    """`mark_unconfirmed` leaves `updated_at` at the claim: the attempt's start by our
+    clock is the floor the chat check reads (#2377), as #2063 stamps a ping before
+    its send. A stamp taken after the answer would sit behind a slow send."""
+    drafts = db.repos.dm_reply_drafts
+    draft_id = await _make_draft(db, status="approved", incoming_dm_id=41)
+    assert await drafts.claim_for_send(draft_id)
+    # The send took a while: the claim's stamp is minutes before the answer came back.
+    await db.execute_write(
+        "UPDATE dm_reply_drafts SET updated_at = datetime('now', '-5 minutes') WHERE id = ?",
+        (draft_id,),
+    )
+    attempt_start = (await drafts.get(draft_id)).updated_at
+
+    assert await drafts.mark_unconfirmed(draft_id) is True
+
+    assert (await drafts.get(draft_id)).updated_at == attempt_start
+
+
+async def test_claim_unconfirmed_for_send_claims_exactly_once(db):
+    """The resend takes its own atomic claim (#2377): two consumers that both read the
+    chat claim once; the ordinary statuses are not claimed by it."""
+    drafts = db.repos.dm_reply_drafts
+    draft_id = await _make_unconfirmed_draft(db, incoming_dm_id=35)
+
+    claims = await asyncio.gather(
+        drafts.claim_unconfirmed_for_send(draft_id), drafts.claim_unconfirmed_for_send(draft_id)
+    )
+
+    assert sorted(claims) == [False, True]
+    assert (await drafts.get(draft_id)).status == "sending"
+    for status, incoming_dm_id in (("draft", 36), ("approved", 37), ("rejected", 38)):
+        other = await _make_draft(db, status=status, incoming_dm_id=incoming_dm_id)
+        assert await drafts.claim_unconfirmed_for_send(other) is False
+
+
+async def test_confirm_landed_closes_an_unconfirmed_draft_with_the_id(db):
+    """The chat showed the reply: `unconfirmed → sent` with the id the history gave."""
+    drafts = db.repos.dm_reply_drafts
+    draft_id = await _make_unconfirmed_draft(db, incoming_dm_id=39)
+
+    assert await drafts.confirm_landed(draft_id, 4242) is True
+
+    draft = await drafts.get(draft_id)
+    assert (draft.status, draft.sent_message_id) == ("sent", 4242)
+    # A draft that was never sent is not "landed": the write is guarded like the other transitions.
+    approved = await _make_draft(db, status="approved", incoming_dm_id=40)
+    assert await drafts.confirm_landed(approved, 1) is False
+    assert (await drafts.get(approved)).status == "approved"
+
+
 # --------------------------------------------------------------------------- #
 # Хендлер воркера: клейм → отправка → mark_sent
 # --------------------------------------------------------------------------- #
 
 
-def _patched_action(send_message: AsyncMock):
+def _patched_action(send_message: AsyncMock, read_history: AsyncMock | None = None):
     """TelegramActionService в dm_mixin — единственная точка Telegram-транспорта."""
     svc_cls = MagicMock()
     svc_cls.return_value.send_message = send_message
+    if read_history is not None:
+        svc_cls.return_value.read_history = read_history
     return patch("tg_agent.services.dispatcher.dm_mixin.TelegramActionService", svc_cls)
 
 
 def _send_result_mock(phone: str, message_id: int | None):
     return MagicMock(phone=phone, message_id=message_id)
+
+
+def _history_page(messages: list[DialogMessage], chat_id: int) -> MessagesResult:
+    """Одна страница истории диалога, как её возвращает read_history: старые первыми."""
+    return MessagesResult(phone="+10000000001", dialog_id=chat_id, messages=messages)
+
+
+def _chat_message(message_id: int, date: datetime, *, out: bool, chat_id: int) -> DialogMessage:
+    return DialogMessage(id=message_id, dialog_id=chat_id, out=out, date=date, text="сообщение")
 
 
 async def test_handler_claims_sends_once_and_marks_sent(db):
@@ -416,7 +543,8 @@ async def test_handler_missing_draft_raises(db):
 
 async def test_handler_without_a_message_id_leaves_the_draft_unconfirmed(db):
     """#1981: `sent` means the worker got a message id. A send Telegram did not
-    confirm is its own terminal state — named, and never sent again."""
+    confirm is its own state — named, and never sent again blind. #2377: a repeat
+    of the command reads the chat first; the reply there closes the draft as `sent`."""
     draft_id = await _make_draft(db, status="approved")
     send_message = AsyncMock(return_value=_send_result_mock("+10000000001", None))
     dispatcher = TelegramCommandDispatcher(db, _mock_pool())
@@ -427,23 +555,295 @@ async def test_handler_without_a_message_id_leaves_the_draft_unconfirmed(db):
     draft = await db.repos.dm_reply_drafts.get(draft_id)
     assert draft.status == "unconfirmed"
     assert draft.sent_message_id is None
-    # A repeat of the command fails the same way instead of answering `already_sent`.
-    with _patched_action(send_message), pytest.raises(RuntimeError, match="draft_unconfirmed"):
-        await dispatcher._dispatch("dm.send_reply", {"draft_id": draft_id})
+    landed = _chat_message(
+        4242, normalize_utc(draft.updated_at) + timedelta(seconds=2), out=True, chat_id=556
+    )
+    history = AsyncMock(return_value=_history_page([landed], 556))
+
+    with _patched_action(send_message, history):
+        rerun = await dispatcher._dispatch("dm.send_reply", {"draft_id": draft_id})
+
+    assert rerun == {"draft_id": draft_id, "already_sent": True, "message_id": 4242}
     send_message.assert_awaited_once()
+    assert (await db.repos.dm_reply_drafts.get(draft_id)).status == "sent"
 
 
-async def test_unconfirmed_draft_is_terminal(db):
-    """No decision and no claim reopens it: the reply may already be in the chat."""
+async def test_unconfirmed_draft_is_not_reopened_by_the_ordinary_verbs(db):
+    """No approval and no ordinary claim reopens it: the reply may already be in the
+    chat. The verbs that settle it are the worker's checked resend and the owner's reject."""
     drafts = db.repos.dm_reply_drafts
     draft_id = await _make_draft(db, status="sending")
 
     assert await drafts.mark_unconfirmed(draft_id) is True
-    for decision in ("approved", "rejected"):
-        assert await drafts.decide(draft_id, decision) is False
+    assert await drafts.decide(draft_id, "approved") is False
     assert await drafts.claim_for_send(draft_id) is False
     assert await drafts.release_claim(draft_id) is False
     assert (await drafts.get(draft_id)).status == "unconfirmed"
+    assert await drafts.decide(draft_id, "rejected") is True
+    assert (await drafts.get(draft_id)).status == "rejected"
+
+
+async def test_handler_unconfirmed_reply_that_landed_is_closed_not_resent(db):
+    """#2377: `send` is run again on an unconfirmed draft and the worker reads the chat
+    first. The reply is there — nothing is sent, the draft closes as `sent` with the id
+    the history gave, and the registry carries the row the id-less send left missing."""
+    draft_id = await _make_unconfirmed_draft(db, incoming_dm_id=51)
+    chat_id = 555 + 51
+    attempt = await _attempt_start(db, draft_id)
+    history = AsyncMock(
+        return_value=_history_page(
+            [
+                _chat_message(4242, attempt + timedelta(seconds=2), out=True, chat_id=chat_id),
+                _chat_message(4243, attempt + timedelta(minutes=3), out=False, chat_id=chat_id),
+            ],
+            chat_id,
+        )
+    )
+    send_message = AsyncMock()
+    dispatcher = TelegramCommandDispatcher(db, _mock_pool())
+
+    with _patched_action(send_message, history):
+        result = await dispatcher._dispatch("dm.send_reply", {"draft_id": draft_id})
+
+    assert result == {"draft_id": draft_id, "already_sent": True, "message_id": 4242}
+    send_message.assert_not_awaited()
+    history.assert_awaited_once()
+    assert history.await_args.kwargs["phone"] == "+10000000001"
+    assert history.await_args.kwargs["chat_id"] == chat_id
+    draft = await db.repos.dm_reply_drafts.get(draft_id)
+    assert (draft.status, draft.sent_message_id) == ("sent", 4242)
+    rows = await db.repos.sent_messages.list(phone="+10000000001", source="dm_draft")
+    assert [(row["message_id"], row["ref"], row["text"]) for row in rows] == [(4242, str(draft_id), "ответ")]
+
+
+async def test_handler_unconfirmed_reply_that_never_landed_is_sent_once(db):
+    """Nothing of ours in the chat since the attempt — an earlier reply of ours is
+    older than it, the contact's answer is not ours: the reply goes out, exactly once."""
+    draft_id = await _make_unconfirmed_draft(db, incoming_dm_id=52)
+    chat_id = 555 + 52
+    attempt = await _attempt_start(db, draft_id)
+    history = AsyncMock(
+        return_value=_history_page(
+            [
+                _chat_message(4200, attempt - timedelta(minutes=5), out=True, chat_id=chat_id),
+                _chat_message(4241, attempt + timedelta(seconds=1), out=False, chat_id=chat_id),
+            ],
+            chat_id,
+        )
+    )
+    send_message = AsyncMock(return_value=_send_result_mock("+10000000001", 4242))
+    dispatcher = TelegramCommandDispatcher(db, _mock_pool())
+
+    with _patched_action(send_message, history):
+        result = await dispatcher._dispatch("dm.send_reply", {"draft_id": draft_id})
+
+    assert result == {
+        "draft_id": draft_id,
+        "phone": "+10000000001",
+        "message_id": 4242,
+        "sent": True,
+    }
+    send_message.assert_awaited_once()
+    history.assert_awaited_once()
+    draft = await db.repos.dm_reply_drafts.get(draft_id)
+    assert (draft.status, draft.sent_message_id) == ("sent", 4242)
+
+
+@pytest.mark.parametrize(
+    ("refusal", "expected"),
+    [
+        (ConnectionError("network down"), ConnectionError),
+        # A guard's refusal is translated, as for any send: the command waits for its deadline.
+        (TelegramRateLimitedError("+10000000001", "send", 60), TelegramCommandRetryLaterError),
+    ],
+    ids=["unknown-outcome", "local-guard"],
+)
+async def test_handler_resend_that_did_not_go_out_leaves_the_draft_unconfirmed(db, refusal, expected):
+    """The resend fails or a guard refuses it: the draft returns to `unconfirmed`, never
+    to `approved` — the next `send` reads the chat again instead of sending blind."""
+    draft_id = await _make_unconfirmed_draft(db, incoming_dm_id=58)
+    chat_id = 555 + 58
+    attempt = await _attempt_start(db, draft_id)
+    history = AsyncMock(
+        return_value=_history_page(
+            [
+                _chat_message(4200, attempt - timedelta(minutes=5), out=False, chat_id=chat_id),
+                _chat_message(4241, attempt + timedelta(seconds=1), out=False, chat_id=chat_id),
+            ],
+            chat_id,
+        )
+    )
+    send_message = AsyncMock(side_effect=refusal)
+    dispatcher = TelegramCommandDispatcher(db, _mock_pool())
+
+    with _patched_action(send_message, history), pytest.raises(expected):
+        await dispatcher._dispatch("dm.send_reply", {"draft_id": draft_id})
+
+    send_message.assert_awaited_once()
+    draft = await db.repos.dm_reply_drafts.get(draft_id)
+    assert (draft.status, draft.sent_message_id) == ("unconfirmed", None)
+
+
+async def test_handler_unconfirmed_check_walks_back_to_the_attempt(db):
+    """A busy chat: the first page is all newer than the attempt, the page after it
+    reaches past it. The walk reads two pages, finds the reply on the second and
+    sends nothing."""
+    draft_id = await _make_unconfirmed_draft(db, incoming_dm_id=53)
+    chat_id = 555 + 53
+    attempt = await _attempt_start(db, draft_id)
+    history = AsyncMock(
+        side_effect=[
+            _history_page(
+                [
+                    _chat_message(5001, attempt + timedelta(seconds=30), out=False, chat_id=chat_id),
+                    _chat_message(5002, attempt + timedelta(seconds=60), out=False, chat_id=chat_id),
+                    _chat_message(5003, attempt + timedelta(seconds=90), out=False, chat_id=chat_id),
+                ],
+                chat_id,
+            ),
+            _history_page(
+                [
+                    _chat_message(4999, attempt - timedelta(minutes=5), out=False, chat_id=chat_id),
+                    _chat_message(5000, attempt + timedelta(seconds=1), out=True, chat_id=chat_id),
+                ],
+                chat_id,
+            ),
+        ]
+    )
+    send_message = AsyncMock()
+    dispatcher = TelegramCommandDispatcher(db, _mock_pool())
+
+    with _patched_action(send_message, history):
+        result = await dispatcher._dispatch("dm.send_reply", {"draft_id": draft_id})
+
+    assert result == {"draft_id": draft_id, "already_sent": True, "message_id": 5000}
+    send_message.assert_not_awaited()
+    assert [call.kwargs["offset_id"] for call in history.await_args_list] == [0, 5001]
+
+
+async def test_handler_unconfirmed_check_refuses_to_decide_past_its_page_budget(db):
+    """A chat too busy to reach the attempt within the page budget: the command fails
+    saying so — nothing is sent, and the draft stays unconfirmed for the owner to settle."""
+    draft_id = await _make_unconfirmed_draft(db, incoming_dm_id=54)
+    chat_id = 555 + 54
+    attempt = await _attempt_start(db, draft_id)
+    history = AsyncMock(
+        side_effect=[
+            _history_page(
+                [
+                    _chat_message(
+                        10_000 - page * 50 - n, attempt + timedelta(minutes=10), out=False, chat_id=chat_id
+                    )
+                    for n in range(50)
+                ],
+                chat_id,
+            )
+            for page in range(dm_mixin._UNCONFIRMED_MAX_PAGES + 1)
+        ]
+    )
+    send_message = AsyncMock()
+    dispatcher = TelegramCommandDispatcher(db, _mock_pool())
+
+    with (
+        _patched_action(send_message, history),
+        pytest.raises(RuntimeError, match="draft_unconfirmed_undecided"),
+    ):
+        await dispatcher._dispatch("dm.send_reply", {"draft_id": draft_id})
+
+    send_message.assert_not_awaited()
+    assert history.await_count == dm_mixin._UNCONFIRMED_MAX_PAGES
+    assert (await db.repos.dm_reply_drafts.get(draft_id)).status == "unconfirmed"
+
+
+async def test_handler_unconfirmed_draft_without_an_attempt_stamp_is_not_decided(db):
+    """No stamp, no floor: the check cannot say whether the reply landed, so nothing is
+    read on a guess and nothing is sent — the command fails saying so."""
+    draft_id = await _make_unconfirmed_draft(db, incoming_dm_id=59)
+    await db.execute_write("UPDATE dm_reply_drafts SET updated_at = NULL WHERE id = ?", (draft_id,))
+    history = AsyncMock()
+    send_message = AsyncMock()
+    dispatcher = TelegramCommandDispatcher(db, _mock_pool())
+
+    with (
+        _patched_action(send_message, history),
+        pytest.raises(RuntimeError, match="draft_unconfirmed_undecided"),
+    ):
+        await dispatcher._dispatch("dm.send_reply", {"draft_id": draft_id})
+
+    history.assert_not_awaited()
+    send_message.assert_not_awaited()
+    assert (await db.repos.dm_reply_drafts.get(draft_id)).status == "unconfirmed"
+
+
+async def test_handler_unconfirmed_check_refused_by_a_guard_defers_the_command(db):
+    """The chat read is refused by a local guard: nothing was sent and nothing changed.
+    The command waits for the guard's deadline, as a refused send does."""
+    draft_id = await _make_unconfirmed_draft(db, incoming_dm_id=55)
+    history = AsyncMock(side_effect=TelegramRateLimitedError("+10000000001", "history", 60))
+    send_message = AsyncMock()
+    dispatcher = TelegramCommandDispatcher(db, _mock_pool())
+    before = datetime.now(timezone.utc)
+
+    with _patched_action(send_message, history), pytest.raises(TelegramCommandRetryLaterError) as caught:
+        await dispatcher._dispatch("dm.send_reply", {"draft_id": draft_id})
+
+    assert before + timedelta(seconds=61) <= caught.value.run_after
+    send_message.assert_not_awaited()
+    assert (await db.repos.dm_reply_drafts.get(draft_id)).status == "unconfirmed"
+
+
+async def test_handler_unconfirmed_landed_but_left_unconfirmed_meanwhile(db):
+    """The draft moved on between the chat read and the closing write: the command is
+    deferred and a retry reads the new state; nothing is sent here."""
+    draft_id = await _make_unconfirmed_draft(db, incoming_dm_id=56)
+    chat_id = 555 + 56
+    attempt = await _attempt_start(db, draft_id)
+    landed = _chat_message(4242, attempt + timedelta(seconds=2), out=True, chat_id=chat_id)
+    history = AsyncMock(return_value=_history_page([landed], chat_id))
+    send_message = AsyncMock()
+    dispatcher = TelegramCommandDispatcher(db, _mock_pool())
+
+    with (
+        _patched_action(send_message, history),
+        patch.object(DmReplyDraftsRepository, "confirm_landed", AsyncMock(return_value=False)),
+        pytest.raises(TelegramCommandRetryLaterError, match="chat check"),
+    ):
+        await dispatcher._dispatch("dm.send_reply", {"draft_id": draft_id})
+
+    send_message.assert_not_awaited()
+    assert (await db.repos.dm_reply_drafts.get(draft_id)).status == "unconfirmed"
+
+
+async def test_handler_unconfirmed_landed_reports_a_draft_settled_as_sent_meanwhile(db):
+    """Another consumer closed it as `sent` first: the answer is the one a rerun after
+    a send gets — nothing is sent, and the registry keeps the one row the message has."""
+    draft_id = await _make_unconfirmed_draft(db, incoming_dm_id=57)
+    chat_id = 555 + 57
+    attempt = await _attempt_start(db, draft_id)
+    landed = _chat_message(4242, attempt + timedelta(seconds=2), out=True, chat_id=chat_id)
+    history = AsyncMock(return_value=_history_page([landed], chat_id))
+    send_message = AsyncMock()
+    dispatcher = TelegramCommandDispatcher(db, _mock_pool())
+
+    async def settled_by_someone_else(draft_id_: int, message_id: int) -> bool:
+        await db.execute_write(
+            "UPDATE dm_reply_drafts SET status = 'sent', sent_message_id = ? WHERE id = ?",
+            (message_id, draft_id_),
+        )
+        return False
+
+    with (
+        _patched_action(send_message, history),
+        patch.object(
+            DmReplyDraftsRepository, "confirm_landed", AsyncMock(side_effect=settled_by_someone_else)
+        ),
+    ):
+        result = await dispatcher._dispatch("dm.send_reply", {"draft_id": draft_id})
+
+    assert result == {"draft_id": draft_id, "already_sent": True}
+    send_message.assert_not_awaited()
+    rows = await db.repos.sent_messages.list(phone="+10000000001", source="dm_draft")
+    assert [row["message_id"] for row in rows] == [4242]
 
 
 # --------------------------------------------------------------------------- #
@@ -544,21 +944,69 @@ def test_cli_reject_then_approve_leaves_nothing_for_the_worker_to_send(cli_db, c
     ]
 
 
-def test_cli_send_refuses_an_unconfirmed_draft(cli_db, capsys):
-    """#1981: a send Telegram never confirmed is not «уже отправлен» — the
-    operator is told to look at the chat, and nothing is enqueued."""
-    draft_id = asyncio.run(_make_draft(cli_db, status="sending"))
+def test_cli_send_on_an_unconfirmed_draft_queues_the_chat_check(cli_db, capsys):
+    """#2377: `send` on an unconfirmed draft is not refused any more — it queues the
+    command whose run reads the chat and sends only what is not there (#1981)."""
+    draft_id = asyncio.run(_make_unconfirmed_draft(cli_db))
+
+    out = _run_dm_impl(lambda: dm_cli.send_impl("cfg", draft_id=draft_id), cli_db, capsys)
+
+    assert "без подтверждения" in out
+    assert "истори" in out
+    assert [(c.command_type, c.payload, c.status) for c in _commands(cli_db)] == [
+        (
+            "dm.send_reply",
+            {"draft_id": draft_id, "phone": "+10000000001"},
+            TelegramCommandStatus.PENDING,
+        )
+    ]
+
+
+def test_cli_reject_closes_an_unconfirmed_draft(cli_db, capsys):
+    """The owner who checked the chat closes it: `unconfirmed → rejected`, exit 0."""
+    draft_id = asyncio.run(_make_unconfirmed_draft(cli_db))
+
+    out = _run_dm_impl(
+        lambda: dm_cli.decide_impl("cfg", draft_id=draft_id, decision="rejected"), cli_db, capsys
+    )
+
+    assert "unconfirmed → rejected" in out
     _reopen(cli_db)
-    asyncio.run(cli_db.repos.dm_reply_drafts.mark_unconfirmed(draft_id))
+    assert asyncio.run(cli_db.repos.dm_reply_drafts.get(draft_id)).status == "rejected"
+
+
+def test_cli_approve_on_an_unconfirmed_draft_refuses_and_names_the_verbs(cli_db, capsys):
+    """An approval cannot settle the state: the reason on stderr, exit 1, the two verbs
+    that can — and the draft untouched."""
+    draft_id = asyncio.run(_make_unconfirmed_draft(cli_db))
 
     with pytest.raises(typer.Exit) as excinfo:
-        _run_dm_impl(lambda: dm_cli.send_impl("cfg", draft_id=draft_id), cli_db, capsys)
+        _run_dm_impl(
+            lambda: dm_cli.decide_impl("cfg", draft_id=draft_id, decision="approved"), cli_db, capsys
+        )
 
     assert excinfo.value.exit_code == 1
     captured = capsys.readouterr()
-    assert "без подтверждения" in captured.err
-    assert "без подтверждения" not in captured.out
-    assert _commands(cli_db) == []
+    assert captured.out == ""
+    assert "dm drafts send" in captured.err
+    assert "dm drafts reject" in captured.err
+    _reopen(cli_db)
+    assert asyncio.run(cli_db.repos.dm_reply_drafts.get(draft_id)).status == "unconfirmed"
+
+
+def test_cli_list_shows_the_state_an_unconfirmed_draft_is_in(cli_db, capsys):
+    """`list` names the state its verbs settle, and the id once the chat check found the reply."""
+    draft_id = asyncio.run(_make_unconfirmed_draft(cli_db))
+
+    out = _run_dm_impl(lambda: dm_cli.list_impl("cfg", status=None, limit=100), cli_db, capsys)
+    assert "unconfirmed" in out
+
+    _reopen(cli_db)
+    asyncio.run(cli_db.repos.dm_reply_drafts.confirm_landed(draft_id, 4242))
+    out = _run_dm_impl(lambda: dm_cli.list_impl("cfg", status=None, limit=100), cli_db, capsys)
+    assert "unconfirmed" not in out
+    assert "sent" in out
+    assert "4242" in out
 
 
 def test_cli_approve_is_idempotent_report(cli_db, capsys):
