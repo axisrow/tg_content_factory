@@ -70,11 +70,20 @@ def _sender_label(msg: Message) -> str:
 
 
 def _print_messages(messages: list[Message], fmt: str, total: int, has_more: bool = False) -> None:
+    """Store output of ``messages read``: a bare JSON list, CSV, or text.
+
+    ``id`` is the Telegram message id in every mode (#2320) — the value the
+    live envelope and the text ``#N`` carry, the one ``dialogs edit-message``
+    / ``delete-message`` / ``--reply-to`` / ``--after-id`` take — with
+    ``message_id`` beside it; the store row's primary key is ``row_id``. In
+    the CSV it sits before the sender block, so every column #1914 pinned
+    keeps its position.
+    """
     if fmt == "json":
         items = []
         for msg in messages:
             items.append({
-                "id": msg.id,
+                "id": msg.message_id,
                 "channel_id": msg.channel_id,
                 "message_id": msg.message_id,
                 "date": str(msg.date) if msg.date else None,
@@ -84,6 +93,7 @@ def _print_messages(messages: list[Message], fmt: str, total: int, has_more: boo
                 "views": msg.views,
                 "forwards": msg.forwards,
                 "reactions": parse_reactions_json(msg.reactions_json),
+                "row_id": msg.id,
                 "sender": _sender_ref(msg),
                 "sender_id": msg.sender_id,
                 "sender_name": msg.sender_name,
@@ -97,17 +107,18 @@ def _print_messages(messages: list[Message], fmt: str, total: int, has_more: boo
         writer.writerow(
             ["id", "channel_id", "message_id", "date", "text",
              "topic_id", "topic_title", "views", "forwards", "reactions",
-             "sender_id", "sender_name", "sender_username", "sender_kind"]
+             "row_id", "sender_id", "sender_name", "sender_username", "sender_kind"]
         )
         for msg in messages:
             writer.writerow([
-                msg.id, msg.channel_id, msg.message_id,
+                msg.message_id, msg.channel_id, msg.message_id,
                 str(msg.date) if msg.date else "",
                 csv_safe_cell(msg.text or ""),
                 msg.topic_id,
                 csv_safe_cell(msg.topic_title or ""),
                 msg.views, msg.forwards,
                 format_reactions_json(msg.reactions_json),
+                msg.id,
                 msg.sender_id,
                 csv_safe_cell(msg.sender_name or ""),
                 csv_safe_cell(msg.sender_username or ""),
