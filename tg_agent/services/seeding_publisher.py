@@ -9,9 +9,10 @@ SEED_DUE-ран (#1757): воркер атомарно захватывает du
 не в ``scheduled``, отправка без ``tg_message_id`` невоспроизводима.
 
 Рельсы безопасности — ``validate_schedule_rails``, этап ``seeding schedule``
-(CLI отклоняет сам, не надеясь на композер): запрет ссылок, минимальный
-зазор между аккаунтами, дневной лимит реплик на аккаунт, тихие часы чата
-(выученный профиль, как в композере #1756).
+(CLI отклоняет сам, не надеясь на композер): аккаунты персон — активные
+аккаунты проекта (#2339), запрет ссылок, минимальный зазор между аккаунтами,
+дневной лимит реплик на аккаунт, тихие часы чата (выученный профиль, как в
+композере #1756).
 
 Автоматизации планировщика НЕТ: SEED_DUE ставится только явными действиями
 владельца (``seeding schedule``) или resume-цепочкой уже апрувнутого
@@ -22,8 +23,9 @@ SEED_DUE-ран (#1757): воркер атомарно захватывает du
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterable
 from datetime import datetime, timedelta, timezone
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from tg_agent.models import (
     CollectionTaskType,
@@ -39,6 +41,7 @@ from tg_agent.services.seeding_composer import (
     compute_chat_statistics,
     load_chat_messages,
 )
+from tg_agent.services.telegram_actions import TelegramActionClientUnavailableError
 from tg_agent.utils.errors import error_text
 
 if TYPE_CHECKING:
@@ -56,14 +59,126 @@ PER_ACCOUNT_DAILY_LIMIT = 12
 #: поэтому запоздавший schedule требует пере-create с будущим --start-at.
 PAST_SCHEDULE_TOLERANCE_SECONDS = 300
 
-#: Потолок claims за один SEED_DUE-ран (repлика отправляется синхронно,
-#: цикл не должен крутиться вечно при потоке due-строк).
+#: Горизонт ``--start-at`` (#2368): старт дальше этого от текущего момента отклоняется
+#: там же, где и старт старше past-допуса, — композером (``validate``/``add``), а не
+#: лишь рельсами ``schedule``. Публичное имя: тесты пинят значение.
+START_AT_MAX_AHEAD_DAYS = 30
+
+#: Потолок зазора догона (#2357). Воркер, вернувшийся после planned_at, шлёт
+#: по одной реплике за прогон и вооружает следующий на плановый зазор — не
+#: меньше CROSS_PERSONA_MIN_GAP_SECONDS и не больше этого потолка: трёхчасовая
+#: пауза сценария не держит хвост три часа, а залпа не бывает. Публичное имя:
+#: тесты пинят значение.
+CATCH_UP_MAX_GAP_SECONDS = 600
+
+#: Потолок claims за один SEED_DUE-ран. С #2357 один прогон — одна реплика: долг
+#: разбирают прогоны, вооружённые на зазор, а не цикл; предел остаётся верхней
+#: границей параметра.
 _RUN_CLAIM_LIMIT = 50
 
 _RESTART_ERROR_TEXT = (
     "воркер перезапущен во время отправки; исход RPC неизвестен — "
     "сверь чат вручную и перепланируй осознанно"
 )
+
+#: Исходы реплики, после которых она уже не отправится сама. Тред, все реплики
+#: которого здесь, закрывается (#2356): ``done`` при одной отправленной, иначе
+#: ``failed``.
+_TERMINAL_MESSAGE_STATUSES = frozenset({
+    SeedingMessageStatus.SENT,
+    SeedingMessageStatus.FAILED,
+    SeedingMessageStatus.CANCELLED,
+})
+
+
+class PersonaAccounts(NamedTuple):
+    """Вердикт гейта аккаунтов персон (#2339)."""
+
+    #: По строке на персону, чей номер не отправит реплику; пусто — отправит каждая.
+    unsendable: list[str]
+    #: Активные аккаунты проекта — то, что подключает пул и чем отправляет воркер.
+    active_phones: list[str]
+
+
+async def check_persona_accounts(
+    db: "Database", personas: Iterable[tuple[str, str]]
+) -> PersonaAccounts:
+    """Каждая персона — на активном аккаунте этого проекта? (#2339)
+
+    ``personas`` — пары «имя, номер». Публикатор отправляет реплику от аккаунта
+    её персоны, и пул подключает активные строки ``accounts``. Номер вне их —
+    персона композера до сопоставления с реальным аккаунтом посева, или аккаунт
+    проекта, записанный без «+» — не отправит ничего, а узнаётся это было лишь
+    в воркере: реплика падала в своё плановое время с «client unavailable».
+    Строка отказа называет номер; аккаунт проекта, отличающийся лишь «+», —
+    тоже, чтобы номер записали так, как его хранит ``account list``.
+    """
+    accounts = await db.repos.accounts.get_account_summaries()
+    by_phone = {account.phone: account for account in accounts}
+    unsendable: list[str] = []
+    for name, phone in sorted(set(personas)):
+        account = by_phone.get(phone)
+        if account is None:
+            line = f"аккаунт {phone} ({name}) — не аккаунт этого проекта"
+            twin = next(
+                (
+                    known
+                    for known in sorted(by_phone)
+                    if known != phone and known.lstrip("+") == phone.lstrip("+")
+                ),
+                None,
+            )
+            if twin is not None:
+                line += f"; в проекте есть {twin} — пиши номер так, как его хранит account list"
+            unsendable.append(line)
+        elif not account.is_active:
+            unsendable.append(
+                f"аккаунт {phone} ({name}) — аккаунт проекта выключен "
+                "(Active=No; включи: account toggle)"
+            )
+    return PersonaAccounts(
+        unsendable, sorted(account.phone for account in accounts if account.is_active)
+    )
+
+
+def describe_project_accounts(active_phones: list[str]) -> str:
+    """Строка об аккаунтах проекта в отказе гейта аккаунтов (#2339)."""
+    if active_phones:
+        return f"аккаунты проекта: {', '.join(active_phones)}"
+    return "аккаунты проекта: нет (account add)"
+
+
+def _utc(value: datetime) -> datetime:
+    """Наивное время — UTC: так ``--start-at`` читает CLI, а даты — композер."""
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def start_at_window_violation(start_at: datetime, *, now: datetime | None = None) -> str | None:
+    """Окно ``--start-at`` (#2368) — общий рельс ``validate`` и ``add``; ``None`` = внутри окна.
+
+    ``_parse_start_at`` принимал любой ISO-datetime, и старт в 2020 или в 2099 отвечал
+    «Scenario OK.»: время проверялось лишь тихими часами и каденсом, а past-рельс — на
+    ``schedule``, после того как ``add`` и ``approve`` записали реплики. Окно одно для
+    обеих команд: не старше допуса past-рельса (``PAST_SCHEDULE_TOLERANCE_SECONDS`` —
+    такой черновик ``schedule`` всё равно отклонил бы) и не дальше
+    ``START_AT_MAX_AHEAD_DAYS``. Внутри окна ничего не меняется. Отказ называет старт,
+    оба края и ту сторону, где старт выпал. ``now`` — точка отсчёта (тесты).
+    """
+    now = _utc(now or datetime.now(timezone.utc))
+    start_utc = _utc(start_at)
+    earliest = now - timedelta(seconds=PAST_SCHEDULE_TOLERANCE_SECONDS)
+    latest = now + timedelta(days=START_AT_MAX_AHEAD_DAYS)
+    if earliest <= start_utc <= latest:
+        return None
+    side = "в прошлом" if start_utc < earliest else "в будущем"
+    return (
+        f"--start-at {start_utc:%Y-%m-%d %H:%M} UTC вне окна посева ({side}): старт — не старше "
+        f"{PAST_SCHEDULE_TOLERANCE_SECONDS // 60} мин от текущего времени и не дальше "
+        f"{START_AT_MAX_AHEAD_DAYS} дней вперёд; сейчас {now:%Y-%m-%d %H:%M} UTC, окно "
+        f"{earliest:%Y-%m-%d %H:%M} … {latest:%Y-%m-%d %H:%M} UTC. Передай --start-at внутри окна."
+    )
 
 
 async def validate_schedule_rails(
@@ -76,11 +191,12 @@ async def validate_schedule_rails(
     """Рельсы безопасности на этапе ``seeding schedule``; пустой список = проход.
 
     Применяются к апрувнутому (``scheduled`` тред, ``approved`` реплики)
-    сценарию с уже проставленным ``planned_at`` (#1756 add): ссылки,
-    межаккаунтный зазор, просроченные planned_at (залповый префикс — ровно
-    машинный паттерн, от которого рельсы защищают), дневной лимит на аккаунт
-    (по всем тредам), тихие часы выученного профиля чата. CLI отклоняет
-    запуск по непустому списку. ``now`` — точка отсчёта past-рельса (тесты).
+    сценарию с уже проставленным ``planned_at`` (#1756 add): аккаунты персон —
+    активные аккаунты проекта (#2339), ссылки, межаккаунтный зазор,
+    просроченные planned_at (залповый префикс — ровно машинный паттерн, от
+    которого рельсы защищают), дневной лимит на аккаунт (по всем тредам),
+    тихие часы выученного профиля чата. CLI отклоняет запуск по непустому
+    списку. ``now`` — точка отсчёта past-рельса (тесты).
     """
     repo = db.repos.seeding
     thread = await repo.get_thread(thread_id)
@@ -106,6 +222,16 @@ async def validate_schedule_rails(
     ordered = sorted(messages, key=lambda m: m.position)
     now = now or datetime.now(timezone.utc)
     past_cutoff = now - timedelta(seconds=PAST_SCHEDULE_TOLERANCE_SECONDS)
+
+    # 0. Аккаунты персон — активные аккаунты этого проекта (#2339): реплику
+    # отправляет её аккаунт, и номер вне хранилища аккаунтов не отправит ничего.
+    accounts = await check_persona_accounts(
+        db, [(m.persona_name, m.account_phone) for m in ordered]
+    )
+    if accounts.unsendable:
+        violations.extend(
+            [*accounts.unsendable, describe_project_accounts(accounts.active_phones)]
+        )
 
     # 1. Ссылки запрещены эпиком (spam-reportable) — ретроспективная проверка:
     # композер мог быть обойдён прямой записью в БД.
@@ -211,25 +337,29 @@ class SeedingPublisherService:
     async def run_due(
         self, *, now: datetime | None = None, limit: int = _RUN_CLAIM_LIMIT
     ) -> int:
-        """Отправить все due-реплики; вернуть число успешно отправленных.
+        """Отправить due-реплики; вернуть число успешно отправленных.
 
-        ``now`` фиксирован на старте рана: последующие реплики со сдвинутым
-        ``planned_at`` забирает цепочечный SEED_DUE (``_enqueue_next_run``),
-        а не тот же цикл — диалог идёт по расписанию, а не залпом.
+        Один прогон — одна реплика (#2357). ``now`` фиксирован на старте рана:
+        следующие реплики забирает цепочечный SEED_DUE (``_enqueue_next_run``),
+        а не тот же цикл — диалог идёт по расписанию, и воркер, вернувшийся
+        после planned_at, не отправляет просроченный долг залпом.
         """
         now = now or datetime.now(timezone.utc)
         sent = 0
         touched: set[int] = set()
+        paced_by: SeedingMessage | None = None
         for _ in range(limit):
             msg = await self._db.repos.seeding.claim_next_due_message(now)
             if msg is None:
                 break
             touched.add(msg.thread_id)
+            paced_by = msg
             if await self._send_claimed(msg):
                 sent += 1
+            break  # the rest is the next run's, armed on the planned gap
         for thread_id in sorted(touched):
             await self._sync_thread_status(thread_id)
-        await self._enqueue_next_run(dedup_active=False)
+        await self._enqueue_next_run(dedup_active=False, paced_by=paced_by, now=now)
         return sent
 
     async def _send_claimed(self, msg: SeedingMessage) -> bool:
@@ -237,16 +367,18 @@ class SeedingPublisherService:
         try:
             tg_message_id = await self._send_one(msg)
         except Exception as exc:
+            reason = await self._failure_reason(msg, exc)
             logger.warning(
-                "Seeding send failed for message #%s (thread %s): %s",
+                "Seeding send failed for message #%s (thread %s, account %s): %s",
                 msg.position,
                 msg.thread_id,
-                exc,
+                msg.account_phone,
+                reason,
             )
             await self._db.repos.seeding.set_message_status(
                 msg.id,
                 SeedingMessageStatus.FAILED,
-                error_text=error_text(exc),
+                error_text=reason,
             )
             return False
         await self._db.repos.seeding.set_message_status(
@@ -255,6 +387,19 @@ class SeedingPublisherService:
             tg_message_id=tg_message_id,
         )
         return True
+
+    async def _failure_reason(self, msg: SeedingMessage, exc: Exception) -> str:
+        """Причина отказа на строке реплики (#2339): «нет клиента» называет аккаунт,
+        от которого реплика должна была уйти. Хранилище знает, чем этот номер не
+        подходит проекту (его там нет, он выключен) — иначе аккаунт на месте, и
+        это воркер его не подключил."""
+        reason = error_text(exc)
+        if not isinstance(exc, TelegramActionClientUnavailableError):
+            return reason
+        accounts = await check_persona_accounts(self._db, [(msg.persona_name, msg.account_phone)])
+        if accounts.unsendable:
+            return f"{accounts.unsendable[0]} ({reason})"
+        return f"аккаунт {msg.account_phone} не подключён у воркера ({reason})"
 
     async def _send_one(self, msg: SeedingMessage) -> int:
         thread = await self._db.repos.seeding.get_thread(msg.thread_id)
@@ -283,23 +428,31 @@ class SeedingPublisherService:
 
     async def _sync_thread_status(self, thread_id: int) -> None:
         """Переходы треда по факту рана: scheduled→active (есть отправленные),
-        →done (все реплики терминальны). Guarded-запись молча пропускает
-        нелегальные переходы (например, all-failed из scheduled остаётся)."""
+        →done (все реплики терминальны и хоть одна отправлена), →failed (все
+        терминальны, ни одна не отправлена). Тред, которому нечего больше
+        отправлять, закрывается сам (#2356): all-failed из scheduled в done
+        перейти не мог и оставался scheduled навсегда. Guarded-запись молча
+        пропускает лишь гонку — тред уже отменён или переведён другой рукой."""
         messages = await self._db.repos.seeding.list_messages_for_thread(thread_id)
         if not messages:
             return
-        if any(m.status is SeedingMessageStatus.SENT for m in messages):
+        sent = any(m.status is SeedingMessageStatus.SENT for m in messages)
+        if sent:
             await self._db.repos.seeding.set_thread_status(
                 thread_id, SeedingThreadStatus.ACTIVE
             )
-        if all(
-            m.status
-            in (SeedingMessageStatus.SENT, SeedingMessageStatus.FAILED, SeedingMessageStatus.CANCELLED)
-            for m in messages
-        ):
-            await self._db.repos.seeding.set_thread_status(thread_id, SeedingThreadStatus.DONE)
+        if all(m.status in _TERMINAL_MESSAGE_STATUSES for m in messages):
+            await self._db.repos.seeding.set_thread_status(
+                thread_id, SeedingThreadStatus.DONE if sent else SeedingThreadStatus.FAILED
+            )
 
-    async def _enqueue_next_run(self, *, dedup_active: bool) -> int | None:
+    async def _enqueue_next_run(
+        self,
+        *,
+        dedup_active: bool,
+        paced_by: SeedingMessage | None = None,
+        now: datetime | None = None,
+    ) -> int | None:
         """Цепочка уже апрувнутого расписания: следующий SEED_DUE на ближайший
         planned_at (без крона и без участия планировщика).
 
@@ -308,8 +461,18 @@ class SeedingPublisherService:
         ``planned_at``, расписание обслужит (due-реплики заберёт, дозревший
         хвост перевзведёт цепочкой) — а активная задача более позднего срока
         ничего не скрывает: прерванный ``schedule`` без своей задачи получает
-        её обратно. ``False`` (хвост рана — задача этого рана ещё RUNNING,
-        дедуп по активности подавил бы вставку) — через idempotency_key.
+        её обратно. Активна здесь — pending alone (#2357): ``running`` на старте
+        воркера оставил мёртвый воркер, диспетчер тут же её уронит. ``False``
+        (хвост рана — задача этого рана ещё RUNNING, дедуп по активности
+        подавил бы вставку) — через idempotency_key.
+
+        ``paced_by`` — реплика только что отправленного прогона, ``now`` — часы
+        этого прогона. Пока ближайший ``planned_at`` не наступил, хвост
+        вооружается на него, как прежде. Если долг ещё остался, следующий прогон
+        ставится на плановый зазор между отправленной и следующей репликой — не
+        меньше рельса 20 s и не больше ``CATCH_UP_MAX_GAP_SECONDS`` (#2357):
+        воркер, вернувшийся после planned_at, не отправляет просроченный хвост
+        залпом — зазором в одну латентность RPC.
 
         ponytail: ключ ``seed_due_chain:<ts>`` переживает завершённую задачу —
         перепланировка ровно на тот же момент не перезакинет задачу; дыру
@@ -318,26 +481,43 @@ class SeedingPublisherService:
         next_at = await self._db.repos.seeding.earliest_scheduled_planned_at()
         if next_at is None:
             return None
+        title = "Отправка посевных реплик (SEED_DUE)"
         if dedup_active:
             return await self._db.repos.tasks.create_generic_task_if_inactive(
                 CollectionTaskType.SEED_DUE,
-                title="Отправка посевных реплик (SEED_DUE)",
+                title=title,
                 run_after=next_at,
                 covered_by=next_at,
+                pending_only=True,
+            )
+        run_after = next_at
+        if paced_by is not None and now is not None and next_at <= now:
+            assert paced_by.planned_at is not None, "a claimed replica carries its planned_at"
+            gap = (next_at - paced_by.planned_at).total_seconds()
+            run_after = now + timedelta(
+                seconds=max(min(gap, CATCH_UP_MAX_GAP_SECONDS), CROSS_PERSONA_MIN_GAP_SECONDS)
             )
         return await self._db.repos.tasks.create_generic_task(
             CollectionTaskType.SEED_DUE,
-            title="Отправка посевных реплик (SEED_DUE)",
-            run_after=next_at,
-            idempotency_key=f"seed_due_chain:{next_at.astimezone(timezone.utc).isoformat()}",
+            title=title,
+            run_after=run_after,
+            idempotency_key=f"seed_due_chain:{run_after.astimezone(timezone.utc).isoformat()}",
         )
 
     async def reconcile_on_startup(self) -> int:
         """reconcile старта воркера (#1757): зависшие ``sending`` → ``failed``
         (повтор мог бы задублировать — исход RPC неизвестен) + перевзвод
-        цепочечного SEED_DUE на оставшееся расписание. Вернуть число упавших."""
+        цепочечного SEED_DUE на оставшееся расписание — и на долг, который воркер
+        проспал: догон идёт с плановыми зазорами (#2357). Вернуть число упавших.
+
+        Провалив зависшие реплики, старт закрывает и их треды (#2356): такая
+        реплика могла быть последней живой — как реплика упавшего прогона, —
+        и ни один прогон этот тред больше не тронет."""
+        stuck_threads = await self._db.repos.seeding.list_sending_thread_ids()
         stuck = await self._db.repos.seeding.fail_stuck_sending(_RESTART_ERROR_TEXT)
         if stuck:
             logger.warning("Seeding reconcile: %d stuck 'sending' replicas failed on startup", stuck)
+        for thread_id in stuck_threads:
+            await self._sync_thread_status(thread_id)
         await self._enqueue_next_run(dedup_active=True)
         return stuck

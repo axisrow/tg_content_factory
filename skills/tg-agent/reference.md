@@ -1000,10 +1000,10 @@ seeding samples --chat <chat-id> [--days N] [--windows N] [--window N] [--sender
                 [--gap-minutes N] [--min-messages N] [--min-speakers N] [--format text|json]
                 [--live] [--phone P] [--limit N]
 seeding stats <chat-id> [--days N] [--live] [--phone P] [--limit N]
-seeding validate <scenario.json> --chat <chat-id> [--days N] [--start-at ISO] [--transcript]
+seeding validate <scenario.json> --chat <chat-id> [--days N] [--start-at ISO; window: 5 min back … 30 days ahead, #2368] [--transcript]
 seeding thread-create --chat <chat-id> --personas personas.json [--ref REF]
-seeding add <scenario.json> --thread <thread-id> --start-at ISO [--days N]
-seeding list [--status draft|scheduled|active|done|cancelled] [--limit N]
+seeding add <scenario.json> --thread <thread-id> --start-at ISO (window: 5 min back … 30 days ahead, #2368) [--days N]
+seeding list [--status draft|scheduled|active|done|failed|cancelled] [--limit N]
 seeding show <thread-id> [--transcript]
 seeding approve <thread-id>
 seeding schedule <thread-id> [--days N]
@@ -1050,17 +1050,46 @@ instead of validating against an empty profile or rejecting on "quiet hours".
 «name → account_phone» in `personas_json`); `add` records the scenario as
 `seeding_messages` rows with `status=draft` and `planned_at` = `--start-at`
 + cumulative `delay_seconds` (draft schedule visible immediately).
-Scenario writes are accepted only while the thread is in `draft`.
+`--start-at` of `validate` and `add` lies inside one window (#2368): no more
+than 5 minutes in the past — the publisher's past-rail tolerance, such a
+draft would be refused at `schedule` anyway — and no more than 30 days
+ahead. A start outside it (2020 or 2099 alike) is refused by both commands
+first, before the profile is read and before anything is written: exit 1,
+nothing on stdout, `--start-at <start> UTC вне окна посева (в прошлом |
+в будущем): старт — не старше 5 мин от текущего времени и не дальше 30 дней
+вперёд; сейчас <now> UTC, окно <earliest> … <latest> UTC`. Inside the
+window the behaviour is unchanged; `validate` without `--start-at` has no
+window to check.
+Scenario writes are accepted only while the thread is in `draft`. Every
+persona's `account_phone` must be an ACTIVE account of this project, spelled
+as `account list` stores it (with the `+`) — the worker sends each replica
+from its persona's account: `thread-create` and `add` refuse another number
+before any write (exit 1, `Personas: … аккаунт <phone> (<name>) — не аккаунт
+этого проекта` / `… — аккаунт проекта выключен (Active=No; включи: account
+toggle)`, then `аккаунты проекта: <phones>`; for an account that differs only
+by the `+` the line adds `в проекте есть <phone> — пиши номер так, как его
+хранит account list`), and `approve` refuses a thread whose personas do
+(#2339).
 
 Publisher half (#1757), each publish run gated on explicit owner consent:
 
 - `seeding approve <thread-id>` — the owner's YES: thread `draft→scheduled`,
-  messages `draft→approved` (atomic). Not sending yet.
+  messages `draft→approved` (atomic). Not sending yet. A thread without
+  replicas is refused before any write (`Тред #<id> без реплик — нечего
+  утверждать (запиши сценарий: seeding add).`, exit 1) and stays `draft`, so
+  the advice it gives holds (#2356). A thread whose persona names a number
+  that is not an active account of this project is refused before the
+  transition the same way (exit 1, the `Personas:` text above; the thread
+  stays `draft`) — its personas do not change: `thread-create` a fresh one.
 - `seeding schedule <thread-id>` — safety rails, then messages
   `approved→scheduled` and a SEED_DUE worker task of its own, armed at the
   earliest `planned_at` across threads (a task already pending for a later time
   never stands in for it); the command names this thread's first send (UTC).
-  Rails REJECT the whole scheduling on: any link in any text (spam-reportable),
+  Rails REJECT the whole scheduling on: a replica whose account is not an
+  active account of this project (`Scenario INVALID — … аккаунт <phone>
+  (<name>) — не аккаунт этого проекта` and `аккаунты проекта: <phones>` —
+  nothing is scheduled and no SEED_DUE task is armed for a number that cannot
+  send, #2339), any link in any text (spam-reportable),
   a gap < 20s between consecutive messages of different accounts, any message
   planned more than 5 minutes in the past (an overdue prefix would fire as one
   burst — the machine pattern the rails exist to prevent; re-record the
@@ -1069,11 +1098,40 @@ Publisher half (#1757), each publish run gated on explicit owner consent:
   hours. There is NO scheduler automation: SEED_DUE is created only by `seeding schedule`, by the resume chain of an already
   approved schedule, or by worker-startup reconcile (stuck `sending` replicas
   fail with an error instead of re-sending — a restart mid-send never
-  duplicates; sent replicas are idempotent by `tg_message_id`).
+  duplicates; sent replicas are idempotent by `tg_message_id`). A replica the
+  pool had no client for fails naming its account: `аккаунт <phone> (<name>)
+  — не аккаунт этого проекта (client unavailable)` when the store does not
+  hold the number or holds it switched off, `аккаунт <phone> не подключён у
+  воркера (client unavailable)` for an account the project does hold — in
+  `error_text` and in the `Seeding send failed for message #N (thread T,
+  account <phone>): …` log line; `seeding show` prints a failed replica's
+  stored reason on its line (#2339). One SEED_DUE
+  run sends one replica and arms the next on the remaining `planned_at`; when
+  the run came back late (downtime, a restart), the next run is armed on the
+  planned gap — at least 20 s, at most 10 min — so an overdue schedule is never
+  sent as one burst (#2357). The startup reconcile counts pending tasks alone
+  as coverage: a SEED_DUE row the dead worker left `running` hides nothing.
+- A thread ends by itself once none of its replicas will send any more
+  (#2356): when every replica is terminal (`sent`/`failed`/`cancelled`) the
+  thread closes `done` if at least one was sent, `failed` if none was — after
+  the run that ended the last replica, and at the worker start that fails the
+  replicas a dead worker left `sending`. Both are terminal (`seeding cancel`
+  answers `терминальный`, exit 1) and the thread is no longer among `seeding
+  list --status scheduled`. Before, a thread whose every send failed stayed
+  `scheduled` for ever — no task, nothing to run; `seeding cancel` was the
+  only exit.
 - `seeding cancel <thread-id>` — thread → `cancelled`, unsent messages →
-  `cancelled` (in-flight `sending`/already `sent` untouched).
+  `cancelled` (in-flight `sending`/already `sent` untouched); a pending SEED_DUE
+  task no scheduled replica waits for any more is cancelled in the same
+  transaction (`SEED_DUE-задач отменено: 1 (scheduled-реплик не осталось).`).
 - `seeding status <thread-id>` — message status counts, due-now count, next
-  planned send, whether a SEED_DUE task is active.
+  planned send, and this thread's SEED_DUE task (#2357): `SEED_DUE-задача:
+  активна — #<id> (<status>, run_after <utc>)` names the active task firing at
+  or before the thread's first planned send; `SEED_DUE-задача: нет — реплик
+  scheduled без задачи: N; старт воркера перевзведёт цепочку` says the
+  scheduled replicas have no task (only another thread's later task is active,
+  or the task was lost) and the next worker start re-arms the chain; a plain
+  `нет` — the thread has nothing scheduled.
 
 ## ping — friendly pings for dormant DM chats (#1415)
 
@@ -1182,7 +1240,13 @@ RUNNING collection at the collector's next check — and on a generic task such 
 CONTENT_GENERATE or PIPELINE_RUN it flips the row to `cancelled`, which the
 handler reads back once its generation returns, before any AUTO publication: the
 cancelled generation sends nothing and its AUTO draft is withdrawn, see content
-pipelines above (#2043, #2194, #2208); `clear-pending`
+pipelines above (#2043, #2194, #2208); on a SEED_DUE task the cancel, when no
+active SEED_DUE is left, returns the `scheduled` replicas of the seeding threads
+that have not sent yet to `approved` — the state `seeding schedule <thread>`
+accepts again — and prints `N seeding replicas returned to approved — seeding
+schedule <thread> arms them again`; what a thread that already sent (`active`)
+still has `scheduled` stays so and is named (`M scheduled replica(s) of active
+threads stay — the next worker start re-arms them`) (#2357); `clear-pending`
 also drains the worker's in-memory queue and flood-wait timers). Without a daemon
 the DB effect is immediate; the command executes on the next worker start.
 

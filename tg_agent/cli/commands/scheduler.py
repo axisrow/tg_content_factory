@@ -255,10 +255,27 @@ async def task_cancel_impl(config_path: str, *, task_id: int) -> None:
     The DB flip covers the PENDING case; the ``collection.cancel_task`` command
     makes the worker set the in-flight cancel event, so a RUNNING task stops at
     the collector's next check instead of finishing the whole channel.
+
+    A SEED_DUE task takes its schedule with it (#2357): the chain task is one
+    global row, and a thread whose task was cancelled stayed ``scheduled`` with
+    nothing to run it — the rails refuse a re-schedule of anything but
+    ``approved``. When no active SEED_DUE is left, the ``scheduled`` replicas of
+    the threads that have not sent yet return to ``approved`` in the same
+    transaction: the state ``seeding schedule`` accepts again. What an
+    ``active`` thread still has ``scheduled`` stays so — the next worker start
+    re-arms it — and the command says that too.
     """
     _, db = await runtime.init_db(config_path)
     try:
-        ok = await db.repos.tasks.cancel_collection_task(task_id)
+        task = await db.repos.tasks.get_collection_task(task_id)
+        if task is None:
+            cli_error(f"Task {task_id} not found or already completed.")
+        released = kept = 0
+        async with db.transaction() as conn:
+            ok = await db.repos.tasks.cancel_collection_task(task_id, conn=conn)
+            if ok and task.task_type is CollectionTaskType.SEED_DUE:
+                released = await db.repos.seeding.release_scheduled_without_task(conn=conn)
+                kept = await db.repos.seeding.count_scheduled(conn=conn)
         if not ok:
             cli_error(f"Task {task_id} not found or already completed.")
         command_id = await TelegramCommandService(db).enqueue(
@@ -269,6 +286,16 @@ async def task_cancel_impl(config_path: str, *, task_id: int) -> None:
         print(
             f"Task {task_id} cancelled (command #{command_id} interrupts a live run)."
         )
+        if released:
+            print(
+                f"{released} seeding replicas returned to approved — "
+                "seeding schedule <thread> arms them again."
+            )
+        if kept:
+            print(
+                f"{kept} scheduled replica(s) of active threads stay — the next worker start "
+                "re-arms them (seeding cancel <thread> stops a thread)."
+            )
     finally:
         await db.close()
 

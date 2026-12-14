@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import sys
+from collections.abc import Iterable
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
@@ -65,9 +66,22 @@ from tg_agent.services.seeding_composer import (
     load_chat_messages,
     validate_scenario,
 )
-from tg_agent.services.seeding_publisher import validate_schedule_rails
+from tg_agent.services.seeding_publisher import (
+    PAST_SCHEDULE_TOLERANCE_SECONDS,
+    START_AT_MAX_AHEAD_DAYS,
+    check_persona_accounts,
+    describe_project_accounts,
+    start_at_window_violation,
+    validate_schedule_rails,
+)
 from tg_agent.telegram.collector_message_parse import build_message_from_telethon
 from tg_agent.utils.errors import error_text
+
+#: Окно ``--start-at`` в справке обеих команд (#2368) — из тех же констант, что и рельс.
+_START_AT_WINDOW_HELP = (
+    f"not more than {PAST_SCHEDULE_TOLERANCE_SECONDS // 60} min back "
+    f"or {START_AT_MAX_AHEAD_DAYS} days ahead"
+)
 
 
 def _parse_start_at(value: str) -> datetime:
@@ -77,6 +91,20 @@ def _parse_start_at(value: str) -> datetime:
     except ValueError:
         cli_error(f"--start-at: не ISO datetime: {value!r}")
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def _refuse_start_at_outside_window(start_at: datetime | None) -> None:
+    """Окно ``--start-at`` (#2368) — общий рельс ``validate`` и ``add``, до открытия БД.
+
+    ``_parse_start_at`` принимает любой ISO-datetime, и старт в 2020 или в 2099 отвечал
+    «Scenario OK.»: past-рельс стоял лишь на ``schedule`` — после записи реплик. Без старта
+    (``validate`` без ``--start-at``) проверять нечего.
+    """
+    if start_at is None:
+        return
+    violation = start_at_window_violation(start_at)
+    if violation is not None:
+        cli_error(violation)
 
 
 def _read_json(path: str) -> Any:
@@ -385,6 +413,7 @@ async def validate_impl(
     start_at: datetime | None,
     transcript: bool = False,
 ) -> list[str]:
+    _refuse_start_at_outside_window(start_at)
     scenario = _load_scenario(scenario_path)
     if scenario.chat_channel_id != chat:
         cli_error(
@@ -417,16 +446,56 @@ async def validate_impl(
     return violations
 
 
+_FIX_PERSONAS_ADVICE = "Назначь персонам аккаунты проекта в personas-файле и повтори."
+_RECREATE_THREAD_ADVICE = (
+    "Персоны записанного треда не меняются: пересоздай тред (seeding thread-create), "
+    "назначив персонам аккаунты проекта."
+)
+
+
+async def _refuse_unsendable_persona_accounts(
+    db, personas: Iterable[tuple[str, str]], *, advice: str
+) -> None:
+    """Отказ до записи (#2339): каждая персона — на активном аккаунте этого проекта.
+
+    Публикатор отправляет реплику от аккаунта её персоны; номер вне хранилища
+    аккаунтов — персона композера до сопоставления с реальным аккаунтом посева,
+    или аккаунт проекта без «+» — не отправит ничего, а падала такая реплика
+    лишь в воркере, в своё плановое время. Отказ называет номер и аккаунты
+    проекта. Ту же проверку проходит ``seeding schedule`` — рельсой.
+    """
+    accounts = await check_persona_accounts(db, personas)
+    if not accounts.unsendable:
+        return
+    cli_error(
+        "Personas: реплику отправляет аккаунт персоны, и это должен быть активный аккаунт "
+        "этого проекта. Отказ до записи — ничего не записано:\n"
+        + "\n".join(
+            f"  - {line}"
+            for line in (*accounts.unsendable, describe_project_accounts(accounts.active_phones))
+        )
+        + f"\n{advice}"
+    )
+
+
 async def thread_create_impl(config_path: str, *, chat: int, personas_path: str, ref: str | None) -> int:
     """Создать тред посева (status=draft); personas_json = «имя → phone».
 
     Полные стили персон (словарь/пунктуация/окно активности) остаются в
     локальном personas-файле композера — консистентность между сессиями
     держится им; в БД хранится карта персон на аккаунты (контракт #1755).
+
+    Персона без аккаунта проекта отказывается ДО записи (#2339): тред с таким
+    номером дошёл бы до schedule, а воркер падал бы на каждой реплике.
     """
     personas = _load_personas(personas_path)
     _, db = await runtime.init_db(config_path)
     try:
+        await _refuse_unsendable_persona_accounts(
+            db,
+            [(p.name, p.account_phone) for p in personas],
+            advice=_FIX_PERSONAS_ADVICE,
+        )
         thread_id = await db.repos.seeding.create_thread(
             SeedingThread(
                 chat_channel_id=chat,
@@ -453,7 +522,9 @@ async def add_impl(
 
     Тред должен существовать и быть в draft; personas сценария — тем же
     набором, что у треда. Валидация по выученной статистике — до записи.
+    Старт — внутри окна ``--start-at`` (#2368), иначе отказ до записи.
     """
+    _refuse_start_at_outside_window(start_at)
     scenario = _load_scenario(scenario_path)
     _, db = await runtime.init_db(config_path)
     try:
@@ -476,6 +547,10 @@ async def add_impl(
                 "Personas сценария не совпадают с тредом — персоны треда "
                 f"{sorted(thread.personas)}, сценария {sorted(scenario_map)}."
             )
+        # Тред мог быть записан до проверки его персон (#2339).
+        await _refuse_unsendable_persona_accounts(
+            db, scenario_map.items(), advice=_RECREATE_THREAD_ADVICE
+        )
         messages = await load_chat_messages(db, scenario.chat_channel_id, days=days)
         if not messages and not await chat_registered(db, scenario.chat_channel_id):
             cli_error(_NOT_REGISTERED_HINT.format(chat=scenario.chat_channel_id))
@@ -519,10 +594,8 @@ async def list_impl(config_path: str, *, status: str | None, limit: int) -> None
         try:
             status_enum = SeedingThreadStatus(status)
         except ValueError:
-            cli_error(
-                f"--status: неизвестный статус {status!r} "
-                "(допустимо: draft|scheduled|active|done|cancelled)"
-            )
+            allowed = "|".join(s.value for s in SeedingThreadStatus)
+            cli_error(f"--status: неизвестный статус {status!r} (допустимо: {allowed})")
     _, db = await runtime.init_db(config_path)
     try:
         threads = await db.repos.seeding.list_threads(limit=limit, status=status_enum)
@@ -593,7 +666,10 @@ async def show_impl(config_path: str, *, thread_id: int, transcript: bool = Fals
         planned = m.planned_at.strftime("%Y-%m-%d %H:%M") if m.planned_at else "-"
         reply = f" reply→#{m.reply_to_position}" if m.reply_to_position is not None else ""
         text = m.text[:60] + ("…" if len(m.text) > 60 else "")
-        print(f"  #{m.position:>2} [{m.status.value}] {m.persona_name} @ {planned}{reply}  {text}")
+        # Хранимая причина падения — на строке реплики (#2339): какой аккаунт
+        # не отправил, видно там, куда смотрят на тред.
+        reason = f"  — {m.error_text}" if m.error_text else ""
+        print(f"  #{m.position:>2} [{m.status.value}] {m.persona_name} @ {planned}{reply}  {text}{reason}")
 
 
 seeding_app = typer.Typer(
@@ -614,7 +690,10 @@ async def approve_impl(config_path: str, *, thread_id: int) -> int:
     """Явное «да» владельца: тред draft→scheduled, реплики draft→approved.
 
     Атомарно (репозиторий): наполовину апрувнутого треда не бывает. Отправка
-    ещё НЕ включается — расписание ставит отдельный ``schedule``.
+    ещё НЕ включается — расписание ставит отдельный ``schedule``. Тред без
+    реплик отказывается ДО записи (#2356): он остаётся draft, и совет отказа
+    (``seeding add``) осуществим. Персона треда без аккаунта проекта — тоже
+    ДО записи (#2339): одобрять нечего, отправить это никто не сможет.
     """
     _, db = await runtime.init_db(config_path)
     try:
@@ -626,6 +705,9 @@ async def approve_impl(config_path: str, *, thread_id: int) -> int:
                 f"Тред #{thread_id} в статусе '{thread.status.value}' — approve "
                 "применим только к draft."
             )
+        await _refuse_unsendable_persona_accounts(
+            db, thread.personas.items(), advice=_RECREATE_THREAD_ADVICE
+        )
         approved = await db.repos.seeding.approve_thread(thread_id)
         if approved is None:
             cli_error(
@@ -646,9 +728,10 @@ async def approve_impl(config_path: str, *, thread_id: int) -> int:
 async def schedule_impl(config_path: str, *, thread_id: int, days: int) -> int:
     """Рельсы безопасности + постановка в расписание + постановка SEED_DUE.
 
-    Рельсы (publishing-rails #1757): ссылки запрещены, минимальный зазор
-    между аккаунтами, дневной лимит на аккаунт, тихие часы чата. Нарушение —
-    отклонение всей постановки (CLI не надеется на валидацию композера).
+    Рельсы (publishing-rails #1757): аккаунты реплик — активные аккаунты
+    проекта (#2339), ссылки запрещены, минимальный зазор между аккаунтами,
+    дневной лимит на аккаунт, тихие часы чата. Нарушение — отклонение всей
+    постановки (CLI не надеется на валидацию композера).
 
     Своя SEED_DUE на каждый schedule (#1793): задача вооружается на ближайший
     ``planned_at`` всех тредов. Дедуп по типу задачи пропускал постановку, пока
@@ -692,13 +775,26 @@ async def schedule_impl(config_path: str, *, thread_id: int, days: int) -> int:
 
 
 async def cancel_impl(config_path: str, *, thread_id: int) -> int:
-    """Отмена треда: тред → cancelled, не-отправленные реплики → cancelled."""
+    """Отмена треда: тред → cancelled, не-отправленные реплики → cancelled.
+
+    Последняя scheduled-реплика ушла — её SEED_DUE-задача осиротела (#2357):
+    отменяется той же транзакцией. Задача, которая ещё ждёт реплик другого
+    треда, остаётся.
+    """
     _, db = await runtime.init_db(config_path)
     try:
         thread = await db.repos.seeding.get_thread(thread_id)
         if thread is None:
             cli_error(f"Тред #{thread_id} не найден.")
-        cancelled_thread, cancelled_messages = await db.repos.seeding.cancel_thread(thread_id)
+        async with db.transaction() as conn:
+            cancelled_thread, cancelled_messages = await db.repos.seeding.cancel_thread(
+                thread_id, conn=conn
+            )
+            orphan_tasks = (
+                await db.repos.seeding.cancel_orphan_chain_task(conn=conn)
+                if cancelled_thread
+                else 0
+            )
     finally:
         await db.close()
     if not cancelled_thread:
@@ -707,11 +803,18 @@ async def cancel_impl(config_path: str, *, thread_id: int) -> int:
         )
     print(f"Тред #{thread_id} отменён; реплик отменено: {cancelled_messages}.")
     print("Реплики в 'sending'/'sent' не тронуты: полёт или уже свершившийся факт.")
+    if orphan_tasks:
+        print(f"SEED_DUE-задач отменено: {orphan_tasks} (scheduled-реплик не осталось).")
     return cancelled_messages
 
 
 async def status_impl(config_path: str, *, thread_id: int) -> None:
-    """Сводка публикатора по треду: статусы реплик, due/next, SEED_DUE-задача."""
+    """Сводка публикатора по треду: статусы реплик, due/next, SEED_DUE-задача.
+
+    Строка SEED_DUE говорит о задаче этого треда (#2357): активная, стреляющая
+    не позже его первой planned-отправки, — с id, статусом и сроком; чужая
+    более поздняя задача его не обслуживает, и тогда строка называет выход.
+    """
     _, db = await runtime.init_db(config_path)
     try:
         thread = await db.repos.seeding.get_thread(thread_id)
@@ -738,7 +841,20 @@ async def status_impl(config_path: str, *, thread_id: int) -> None:
             ),
             default=None,
         )
-        seed_task_active = await db.repos.tasks.has_active_task(CollectionTaskType.SEED_DUE)
+        seed_task_line = "нет"
+        if next_planned is not None:
+            covering = await db.repos.tasks.covering_task(
+                CollectionTaskType.SEED_DUE, covered_by=next_planned
+            )
+            if covering is not None:
+                when = covering.run_after or "-"
+                seed_task_line = f"активна — #{covering.id} ({covering.status.value}, run_after {when})"
+            else:
+                seed_task_line = (
+                    "нет — реплик scheduled без задачи: "
+                    f"{counts[SeedingMessageStatus.SCHEDULED.value]}; "
+                    "старт воркера перевзведёт цепочку"
+                )
     finally:
         await db.close()
     parts = ", ".join(f"{name}: {count}" for name, count in sorted(counts.items())) or "-"
@@ -746,7 +862,7 @@ async def status_impl(config_path: str, *, thread_id: int) -> None:
     print(f"  прогресс: {progress.sent}/{progress.total} sent, {progress.failed} failed")
     print(f"  статусы реплик: {parts}")
     print(f"  due сейчас: {due}; следующая отправка: {next_planned or '-'}")
-    print(f"  SEED_DUE-задача: {'активна' if seed_task_active else 'нет'}")
+    print(f"  SEED_DUE-задача: {seed_task_line}")
 
 
 @seeding_app.command("stats", context_settings=_NEG_ID_POSITIONAL)
@@ -825,7 +941,9 @@ def validate_command(
     chat: int = typer.Option(..., "--chat", help="Chat id whose learned stats validate the timing"),
     days: int = typer.Option(14, "--days", min=1, help="Window over collected messages"),
     start_at: str | None = typer.Option(
-        None, "--start-at", help="ISO datetime (naive = UTC) — enables the quiet-hour checks"
+        None,
+        "--start-at",
+        help=f"ISO datetime (naive = UTC) — enables the quiet-hour checks; {_START_AT_WINDOW_HELP}",
     ),
     transcript: bool = typer.Option(
         False,
@@ -871,7 +989,9 @@ def add_command(
     thread_id: int = typer.Option(..., "--thread", help="Seeding thread id from `seeding thread-create`"),
     days: int = typer.Option(14, "--days", min=1, help="Stats window for scenario validation"),
     start_at: str = typer.Option(
-        ..., "--start-at", help="ISO datetime (naive = UTC): base of the planned_at schedule"
+        ...,
+        "--start-at",
+        help=f"ISO datetime (naive = UTC): base of the planned_at schedule; {_START_AT_WINDOW_HELP}",
     ),
 ) -> None:
     """Validate the scenario and record it as draft rows with a planned schedule."""

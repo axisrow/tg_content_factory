@@ -18,6 +18,8 @@ import aiosqlite
 
 from tg_agent.database.pool import ReadConnection
 from tg_agent.models import (
+    CollectionTaskStatus,
+    CollectionTaskType,
     SeedingMessage,
     SeedingMessageStatus,
     SeedingThread,
@@ -36,14 +38,18 @@ def _iso(dt: datetime | None) -> str | None:
 
 
 # Легальные переходы: цель -> множество статусов, из которых она достижима.
-# Терминальные статусы (done/cancelled, sent/cancelled) не фигурируют как
-# ИСТОЧНИКИ: переход из них не матчит WHERE-гард и даёт 0 строк (False с
+# Терминальные статусы (done/failed/cancelled, sent/cancelled) не фигурируют
+# как ИСТОЧНИКИ: переход из них не матчит WHERE-гард и даёт 0 строк (False с
 # обращением к БД). Цель вне карты (например, обратно в draft) отсекается
 # раньше, без обращения к БД.
 _THREAD_SOURCES: dict[SeedingThreadStatus, frozenset[SeedingThreadStatus]] = {
     SeedingThreadStatus.SCHEDULED: frozenset({SeedingThreadStatus.DRAFT}),
     SeedingThreadStatus.ACTIVE: frozenset({SeedingThreadStatus.SCHEDULED}),
     SeedingThreadStatus.DONE: frozenset({SeedingThreadStatus.ACTIVE}),
+    # Все реплики упали, ни одной не отправлено (#2356): тред, который не
+    # отправлял, в done (источник — только active) перейти не мог и оставался
+    # scheduled навсегда.
+    SeedingThreadStatus.FAILED: frozenset({SeedingThreadStatus.SCHEDULED}),
     SeedingThreadStatus.CANCELLED: frozenset({
         SeedingThreadStatus.DRAFT,
         SeedingThreadStatus.SCHEDULED,
@@ -52,7 +58,12 @@ _THREAD_SOURCES: dict[SeedingThreadStatus, frozenset[SeedingThreadStatus]] = {
 }
 
 _MESSAGE_SOURCES: dict[SeedingMessageStatus, frozenset[SeedingMessageStatus]] = {
-    SeedingMessageStatus.APPROVED: frozenset({SeedingMessageStatus.DRAFT}),
+    SeedingMessageStatus.APPROVED: frozenset({
+        SeedingMessageStatus.DRAFT,
+        # Отмена последней SEED_DUE (#2357): scheduled без задачи возвращаются
+        # в approved — состояние, которое `seeding schedule` принимает снова.
+        SeedingMessageStatus.SCHEDULED,
+    }),
     SeedingMessageStatus.SCHEDULED: frozenset({
         SeedingMessageStatus.DRAFT,
         SeedingMessageStatus.APPROVED,
@@ -237,12 +248,30 @@ class SeedingRepository:
         Один транзакционный блок: либо оба перехода, либо ни одного —
         «наполовину апрувнутый» тред недопустим. ``None`` — тред не найден
         или не в draft; иначе число переведённых реплик.
+
+        Тред без draft-реплик не апрувится (#2356): ``0`` и ни одной записи.
+        Переход треда писался первым, и отказ команды оставлял после себя тред
+        ``scheduled`` с нулём реплик — нечего ни добавить (сценарий пишется
+        только в draft), ни запланировать; завершал его лишь ``seeding
+        cancel``. Оба решения читаются внутри того же ``BEGIN IMMEDIATE``,
+        что и записи, — между чтением и записью никто не вставит реплику.
         """
         assert self._database is not None, (
             "SeedingRepository.approve_thread requires a Database reference"
         )
         now_iso = datetime.now(timezone.utc).isoformat()
         async with self._database.transaction() as conn:
+            cur = await conn.execute("SELECT status FROM seeding_threads WHERE id = ?", (thread_id,))
+            thread = await cur.fetchone()
+            if thread is None or thread["status"] != SeedingThreadStatus.DRAFT.value:
+                return None
+            cur = await conn.execute(
+                "SELECT COUNT(*) AS n FROM seeding_messages WHERE thread_id = ? AND status = ?",
+                (thread_id, SeedingMessageStatus.DRAFT.value),
+            )
+            drafts = await cur.fetchone()
+            if drafts is None or int(drafts["n"]) == 0:
+                return 0
             cur = await conn.execute(
                 "UPDATE seeding_threads SET status = ?, updated_at = ? WHERE id = ? AND status = ?",
                 (
@@ -266,47 +295,135 @@ class SeedingRepository:
             )
             return cur.rowcount or 0
 
-    async def cancel_thread(self, thread_id: int) -> tuple[bool, int]:
+    async def cancel_thread(
+        self, thread_id: int, *, conn: aiosqlite.Connection | None = None
+    ) -> tuple[bool, int]:
         """Отмена треда (#1757): тред → cancelled (из draft/scheduled/active),
         реплики draft/approved/scheduled/failed → cancelled одним блоком.
 
         Реплики в ``sending``/``sent`` не трогаются: отправка в полёте или уже
         случилась — отменить факт нельзя. ``False`` — тред не найден или уже
-        терминален (done/cancelled).
+        терминален (done/failed/cancelled).
+
+        ``conn`` — запись внутри открытой транзакции вызывающего (``seeding
+        cancel`` отменяет тред и осиротевшую SEED_DUE-задачу одним блоком,
+        #2357); без него — собственная транзакция.
         """
         assert self._database is not None, (
             "SeedingRepository.cancel_thread requires a Database reference"
         )
+        if conn is not None:
+            return await self._cancel_thread(thread_id, conn)
+        async with self._database.transaction() as own:
+            return await self._cancel_thread(thread_id, own)
+
+    async def _cancel_thread(self, thread_id: int, conn: aiosqlite.Connection) -> tuple[bool, int]:
         now_iso = datetime.now(timezone.utc).isoformat()
-        async with self._database.transaction() as conn:
-            cur = await conn.execute(
-                "UPDATE seeding_threads SET status = ?, updated_at = ? "
-                "WHERE id = ? AND status IN (?, ?, ?)",
-                (
-                    SeedingThreadStatus.CANCELLED.value,
-                    now_iso,
-                    thread_id,
-                    SeedingThreadStatus.DRAFT.value,
-                    SeedingThreadStatus.SCHEDULED.value,
-                    SeedingThreadStatus.ACTIVE.value,
-                ),
-            )
-            if (cur.rowcount or 0) == 0:
-                return False, 0
-            cur = await conn.execute(
-                "UPDATE seeding_messages SET status = ?, updated_at = ? "
-                "WHERE thread_id = ? AND status IN (?, ?, ?, ?)",
-                (
-                    SeedingMessageStatus.CANCELLED.value,
-                    now_iso,
-                    thread_id,
-                    SeedingMessageStatus.DRAFT.value,
-                    SeedingMessageStatus.APPROVED.value,
-                    SeedingMessageStatus.SCHEDULED.value,
-                    SeedingMessageStatus.FAILED.value,
-                ),
-            )
-            return True, cur.rowcount or 0
+        cur = await conn.execute(
+            "UPDATE seeding_threads SET status = ?, updated_at = ? "
+            "WHERE id = ? AND status IN (?, ?, ?)",
+            (
+                SeedingThreadStatus.CANCELLED.value,
+                now_iso,
+                thread_id,
+                SeedingThreadStatus.DRAFT.value,
+                SeedingThreadStatus.SCHEDULED.value,
+                SeedingThreadStatus.ACTIVE.value,
+            ),
+        )
+        if (cur.rowcount or 0) == 0:
+            return False, 0
+        cur = await conn.execute(
+            "UPDATE seeding_messages SET status = ?, updated_at = ? "
+            "WHERE thread_id = ? AND status IN (?, ?, ?, ?)",
+            (
+                SeedingMessageStatus.CANCELLED.value,
+                now_iso,
+                thread_id,
+                SeedingMessageStatus.DRAFT.value,
+                SeedingMessageStatus.APPROVED.value,
+                SeedingMessageStatus.SCHEDULED.value,
+                SeedingMessageStatus.FAILED.value,
+            ),
+        )
+        return True, cur.rowcount or 0
+
+    async def release_scheduled_without_task(
+        self, *, conn: aiosqlite.Connection | None = None
+    ) -> int:
+        """scheduled → approved реплик тредов в статусе scheduled, если активной SEED_DUE не
+        осталось (#2357); вернуть число.
+
+        Задача SEED_DUE одна на все треды: отменённая (или не перевзведённая)
+        задача оставляла реплики ``scheduled`` навсегда — рельсы требовали
+        ``approved`` на перепланировании. Возвращаются реплики тредов, которые
+        ещё не отправляли: только их ``seeding schedule`` принимает снова (рельсы
+        требуют тред в статусе scheduled). Остаток треда в статусе ``active``
+        (уже отправлял) остаётся ``scheduled`` — его перевзведёт reconcile
+        старта воркера, а остановить его может лишь ``seeding cancel``. Активная
+        (pending/running) задача другого треда заберёт due-реплики и перевзведёт
+        хвост — реплики остаются. ``conn`` — запись внутри транзакции
+        вызывающего (отмена задачи и возврат реплик одним блоком); без него —
+        автокоммитный ``execute_write``.
+        """
+        assert self._database is not None, (
+            "SeedingRepository.release_scheduled_without_task requires a Database reference"
+        )
+        sql = (
+            "UPDATE seeding_messages SET status = ?, updated_at = ? "
+            "WHERE status = ? AND thread_id IN (SELECT id FROM seeding_threads WHERE status = ?) "
+            "AND NOT EXISTS ("
+            "    SELECT 1 FROM collection_tasks WHERE task_type = ? AND status IN (?, ?)"
+            ")"
+        )
+        params = (
+            SeedingMessageStatus.APPROVED.value,
+            datetime.now(timezone.utc).isoformat(),
+            SeedingMessageStatus.SCHEDULED.value,
+            SeedingThreadStatus.SCHEDULED.value,
+            CollectionTaskType.SEED_DUE.value,
+            CollectionTaskStatus.PENDING.value,
+            CollectionTaskStatus.RUNNING.value,
+        )
+        if conn is not None:
+            cur = await conn.execute(sql, params)
+        else:
+            cur = await self._database.execute_write(sql, params)
+        return cur.rowcount or 0
+
+    async def count_scheduled(self, *, conn: aiosqlite.Connection | None = None) -> int:
+        """Число ``scheduled``-реплик (всех тредов); ``conn`` — чтение внутри транзакции вызывающего."""
+        sql = "SELECT COUNT(*) AS n FROM seeding_messages WHERE status = ?"
+        params = (SeedingMessageStatus.SCHEDULED.value,)
+        if conn is not None:
+            cur = await conn.execute(sql, params)
+        else:
+            cur = await self._db.execute(sql, params)
+        row = await cur.fetchone()
+        return int(row["n"]) if row else 0
+
+    async def cancel_orphan_chain_task(self, *, conn: aiosqlite.Connection) -> int:
+        """Ждущие SEED_DUE без единой scheduled-реплики → cancelled (#2357); вернуть число.
+
+        ``seeding cancel`` последнего scheduled-треда: его задача — уже ничья,
+        прогон по ней отправил бы ничего, а строка ждала бы своего срока.
+        ``running`` не трогается: прогон в полёте сам найдёт пусто и ничего не
+        перевзведёт. Только внутри транзакции вызывающего (``conn``): отмена
+        треда и этот вердикт читают друг друга до COMMIT.
+        """
+        cur = await conn.execute(
+            "UPDATE collection_tasks SET status = ?, completed_at = ? "
+            "WHERE task_type = ? AND status = ? "
+            "AND NOT EXISTS (SELECT 1 FROM seeding_messages WHERE status = ?)",
+            (
+                CollectionTaskStatus.CANCELLED.value,
+                datetime.now(timezone.utc).isoformat(),
+                CollectionTaskType.SEED_DUE.value,
+                CollectionTaskStatus.PENDING.value,
+                SeedingMessageStatus.SCHEDULED.value,
+            ),
+        )
+        return cur.rowcount or 0
 
     # ---- messages ----------------------------------------------------------
 
@@ -502,6 +619,16 @@ class SeedingRepository:
         sql += " GROUP BY day"
         cur = await self._db.execute(sql, tuple(params))
         return {row["day"]: int(row["n"]) for row in await cur.fetchall()}
+
+    async def list_sending_thread_ids(self) -> list[int]:
+        """id тредов с репликами в ``sending``. Читается до ``fail_stuck_sending``:
+        старт закрывает и тред, чьи реплики после этого все терминальны, — тем
+        же правилом, что и прогон (#2356)."""
+        cur = await self._db.execute(
+            "SELECT DISTINCT thread_id FROM seeding_messages WHERE status = ?",
+            (SeedingMessageStatus.SENDING.value,),
+        )
+        return [int(row["thread_id"]) for row in await cur.fetchall()]
 
     async def fail_stuck_sending(self, error_text: str) -> int:
         """reconcile старта воркера (#1757): все ``sending`` → ``failed``.
