@@ -19,6 +19,15 @@ unset = direct.
 `TG_CATCH_UP_INTERVAL=<seconds>` (min 30; unset/0 = off) makes the worker daemon re-poll missed
 updates every N seconds after connection gaps, instead of relying on reconnect-time catch-up.
 
+### First run (#2437)
+
+On a clean machine the resolver refusal carries the hint `tg-agent init`. `init` creates the
+default root it names: a skeleton `config.yaml` (loads as pure defaults; `${VAR}` placeholders
+are dropped while their env vars are empty) at `~/.tg-agent`, or at `--root`/`TG_AGENT_ROOT`,
+or the exact file a deliberate `--config` names. An existing config is never overwritten
+silently: `init` refuses, `--force` replaces it loudly. Onboarding after init:
+`account add --phone PHONE` → `account verify-code --phone PHONE --code CODE` → `account list`.
+
 Groups below mirror `tg-agent --help`. This file lists common commands and their notable
 flags; anything not listed — check `--help`.
 
