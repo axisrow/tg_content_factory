@@ -121,7 +121,10 @@ async def telegram_impl(
     """Export a channel in Telegram-Desktop-compatible JSON/HTML tree form."""
     from tg_agent.services.export_service import run_offline_export
 
-    _refuse_media_options_without_media(wait, max_file_size)
+    # The guard is for the export without --with-media (#2348): a media export
+    # is exactly where both options are read.
+    if not with_media:
+        _refuse_media_options_without_media(wait, max_file_size)
     _, db = await runtime.init_db(config_path)
     try:
         if not channel_id:

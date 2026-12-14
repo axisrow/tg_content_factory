@@ -8,6 +8,7 @@ import json
 import os
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 import typer
@@ -298,6 +299,32 @@ def test_telegram_export_refuses_media_options_without_with_media(
     assert "--with-media" in captured.err
     assert not out_dir.exists()
     assert asyncio.run(export_db.repos.tasks.get_collection_tasks()) == []
+
+
+def test_telegram_export_with_media_takes_the_media_options(export_db, capsys, monkeypatch):
+    """#2348 review: the guard is for the export without `--with-media`. A valid
+    `--with-media --wait --max-file-size` export passes it: the task is queued
+    with both options in the payload, and the command waits for the worker."""
+    from tg_agent.cli.commands import export as export_module
+
+    _add_channel(export_db, channel_id=100)
+    _add_message(export_db, channel_id=100, message_id=1, text="from 100")
+    polled = AsyncMock()
+    monkeypatch.setattr(export_module, "_poll_export_task", polled)
+
+    asyncio.run(
+        telegram_impl(
+            "config.yaml", channel_id=100, with_media=True, wait=True, max_file_size=1
+        )
+    )
+
+    captured = capsys.readouterr()
+    assert "Enqueued media export task #" in captured.err
+    tasks = asyncio.run(export_db.repos.tasks.get_collection_tasks())
+    assert len(tasks) == 1
+    assert tasks[0].payload.max_file_size_mb == 1
+    assert tasks[0].payload.with_media is True
+    assert polled.await_count == 1  # --wait is honoured: the command waited for the task
 
 
 # ── a failed write keeps the previous export (#2026) ───────────────────────
