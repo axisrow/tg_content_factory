@@ -507,7 +507,10 @@ search-query list | get | add | edit | delete | toggle | run | stats
   empty search (#1961).
   `export` gives an unknown `--channel-id` exit 1 before anything is queued
   or written; a known channel without messages keeps exit 0 and, with
-  `--output`, a valid empty export (#2018). A run that exits 0 replaces the
+  `--output`, a valid empty export (#2018). In `export json|csv` a record's
+  `id` is the Telegram message id and `row_id` the store key (#2320) — the
+  contract of `messages read` and `search`, and the id `export telegram`
+  always wrote; it used to be the row primary key. A run that exits 0 replaces the
   previous export in that file or directory — `result.json`,
   `export_manifest.json` and every `messages<N>.html` (#2019); media folders
   an earlier `--with-media` export downloaded there stay — and a failed write
@@ -750,7 +753,10 @@ search-query list | get | add | edit | delete | toggle | run | stats
   printer across all of Telegram" is best-effort: reliable for collected channels,
   indicative for the rest), and the Premium daily search quota still applies.
   `--format json|csv` renders the hits with `@username`/title attribution —
-  the AI digest workflow ([digest.md](digest.md)) is built on these.
+  the AI digest workflow ([digest.md](digest.md)) is built on these. A hit's
+  `id` is the Telegram message id in both formats, as in `messages read`
+  (#2320): `message_id` beside it, the store key in `row_id` (`null` for a hit
+  the store did not keep) — it used to be the row primary key.
 - **Batch mode (#1668):** 2+ positional queries — `search "нейросети" "LLM" "OpenAI" …`
   — run every keyword against the same shared filters in ONE call and print a
   single JSON object `{"queries": [<envelope>, ...]}`; each envelope carries the

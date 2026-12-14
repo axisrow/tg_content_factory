@@ -223,30 +223,34 @@ async def _poll_export_task(db, task_id: int, *, timeout: float = 600.0, interva
 
 
 def _export_json(messages) -> str:
+    """Flat JSON export: ``id`` is the Telegram message id, ``row_id`` the store key (#2320)."""
     items = []
     for msg in messages:
         items.append({
-            "id": msg.id,
+            "id": msg.message_id,
             "channel_id": msg.channel_id,
             "message_id": msg.message_id,
             "date": str(msg.date) if msg.date else None,
             "text": msg.text,
             "views": msg.views,
             "forwards": msg.forwards,
+            "row_id": msg.id,
         })
     return json.dumps(items, ensure_ascii=False, indent=2)
 
 
 def _export_csv(messages) -> str:
+    """Flat CSV export: ``id`` is the Telegram message id, ``row_id`` the store key (#2320)."""
     buf = io.StringIO()
     writer = csv.writer(buf)
-    writer.writerow(["id", "channel_id", "message_id", "date", "text", "views", "forwards"])
+    writer.writerow(["id", "channel_id", "message_id", "date", "text", "views", "forwards", "row_id"])
     for msg in messages:
         writer.writerow([
-            msg.id, msg.channel_id, msg.message_id,
+            msg.message_id, msg.channel_id, msg.message_id,
             str(msg.date) if msg.date else "",
             csv_safe_cell(msg.text or ""),
             msg.views, msg.forwards,
+            msg.id,
         ])
     return buf.getvalue()
 
