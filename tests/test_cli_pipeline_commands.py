@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import sqlite3
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -348,6 +349,21 @@ class TestPipelineRunShow:
         assert excinfo.value.exit_code == 1
         assert "not found" in capsys.readouterr().err
 
+    def test_an_orphaned_run_is_shown_but_not_as_live_work(self, cli_env, capsys):
+        """#2350: a run whose pipeline is gone keeps its text readable on stdout, is
+        reported as orphaned, and fails the command — it is no work to continue."""
+        run_id = _create_orphan_run(cli_env)
+
+        with pytest.raises(typer.Exit) as excinfo:
+            run(_ns(pipeline_action="run-show", run_id=run_id))
+        captured = capsys.readouterr()
+
+        assert excinfo.value.exit_code == 1
+        assert f"id={run_id}" in captured.out
+        assert "Leftover text" in captured.out
+        assert "orphaned" in captured.out
+        assert f"Run id={run_id} is orphaned: pipeline id={_ORPHAN_PIPELINE_ID} not found" in captured.err
+
 
 # ---------------------------------------------------------------------------
 # Pipeline approve / reject
@@ -362,6 +378,19 @@ class TestPipelineApprove:
         assert excinfo.value.exit_code == 1
         assert "not found" in capsys.readouterr().err
 
+    def test_an_orphaned_run_is_refused_by_name(self, cli_env, capsys):
+        """#2350: a run whose pipeline is gone is never approved — refused, not reported done."""
+        run_id = _create_orphan_run(cli_env)
+
+        with pytest.raises(typer.Exit) as excinfo:
+            run(_ns(pipeline_action="approve", run_id=run_id))
+        captured = capsys.readouterr()
+
+        assert excinfo.value.exit_code == 1
+        assert f"Run id={run_id} is orphaned: pipeline id={_ORPHAN_PIPELINE_ID} not found" in captured.err
+        assert "Approved" not in captured.out
+        assert _read_run_moderation(cli_env._db_path, run_id) == "pending"
+
 
 class TestPipelineReject:
     def test_not_found(self, cli_env, capsys):
@@ -371,6 +400,61 @@ class TestPipelineReject:
         assert excinfo.value.exit_code == 1
         assert "not found" in capsys.readouterr().err
 
+    def test_an_orphaned_run_can_still_be_rejected(self, cli_env, capsys):
+        """Closing a leftover is the operator's verb, and a rejection sends nothing (#2350)."""
+        run_id = _create_orphan_run(cli_env)
+
+        run(_ns(pipeline_action="reject", run_id=run_id))
+
+        assert f"Rejected run id={run_id}" in capsys.readouterr().out
+        assert _read_run_moderation(cli_env._db_path, run_id) == "rejected"
+
+
+class TestPipelineModerationView:
+    def test_an_orphaned_run_is_shown_but_not_as_live_work(self, cli_env, capsys):
+        """#2350: the moderation view answers like run-show for a run whose pipeline is gone."""
+        run_id = _create_orphan_run(cli_env, status="approved")
+
+        with pytest.raises(typer.Exit) as excinfo:
+            run(_ns(pipeline_action="moderation-view", run_id=run_id))
+        captured = capsys.readouterr()
+
+        assert excinfo.value.exit_code == 1
+        assert f"Run id={run_id} (pipeline_id={_ORPHAN_PIPELINE_ID})" in captured.out
+        assert "Leftover text" in captured.out
+        assert "orphaned" in captured.out
+        assert f"Run id={run_id} is orphaned: pipeline id={_ORPHAN_PIPELINE_ID} not found" in captured.err
+
+
+class TestPipelinePublish:
+    def test_an_orphaned_run_is_refused_before_a_pool_is_opened(self, cli_env, capsys):
+        """#2350: the refusal names the orphan; no Telegram pool is built for it."""
+        run_id = _create_orphan_run(cli_env, status="approved")
+
+        with patch("tg_agent.cli.runtime.init_pool", new=AsyncMock(side_effect=AssertionError("pool"))) as init_pool:
+            with pytest.raises(typer.Exit) as excinfo:
+                run(_ns(pipeline_action="publish", run_id=run_id))
+        captured = capsys.readouterr()
+
+        assert excinfo.value.exit_code == 1
+        assert f"Run id={run_id} is orphaned: pipeline id={_ORPHAN_PIPELINE_ID} not found" in captured.err
+        assert "Published" not in captured.out
+        init_pool.assert_not_called()
+
+
+class TestPipelineModerationList:
+    def test_an_orphaned_draft_is_in_no_queue(self, cli_env, capsys):
+        """#2350: a run that can be neither approved nor published is not a draft awaiting a decision."""
+        live = _create_pending_run(cli_env)
+        _create_orphan_run(cli_env)
+        _create_orphan_run(cli_env, status="approved")
+
+        run(_ns(pipeline_action="moderation-list", pipeline_id=None, limit=20, publishing=False))
+
+        out = capsys.readouterr().out
+        assert re.search(rf"(?m)^{live}\s", out)
+        assert len(re.findall(r"(?m)^\d+\s", out)) == 1
+
 
 # ---------------------------------------------------------------------------
 # Pipeline bulk-approve / bulk-reject
@@ -378,12 +462,42 @@ class TestPipelineReject:
 
 
 def _create_pending_run(cli_env) -> int:
-    """Create a generation run in the CLI DB and return its id."""
+    """Create a pending generation run of pipeline 1 in the CLI DB and return its id.
+
+    The pipeline row is made sure of first: a run under a pipeline that does not
+    exist is an orphan, and an orphan is neither approved nor listed (#2350).
+    """
     loop = asyncio.new_event_loop()
     try:
-        return loop.run_until_complete(cli_env.repos.generation_runs.create_run(1, "tmpl"))
+
+        async def _create() -> int:
+            if await cli_env.repos.content_pipelines.get_by_id(1) is None:
+                await cli_env.execute_write(
+                    "INSERT INTO content_pipelines (id, name, prompt_template) VALUES (1, 'P1', 'tmpl')"
+                )
+            return await cli_env.repos.generation_runs.create_run(1, "tmpl")
+
+        return loop.run_until_complete(_create())
     finally:
         loop.close()
+
+
+#: A pipeline id no row was ever seeded under: a run naming it is an orphan (#2350).
+_ORPHAN_PIPELINE_ID = 1900000107
+
+
+def _create_orphan_run(cli_env, *, status: str = "pending") -> int:
+    """A run left behind by a pipeline deleted before #2350; return its id."""
+    loop = asyncio.new_event_loop()
+    try:
+        run_id = loop.run_until_complete(
+            cli_env.repos.generation_runs.create_run(_ORPHAN_PIPELINE_ID, "leftover text")
+        )
+        loop.run_until_complete(cli_env.repos.generation_runs.save_result(run_id, "Leftover text", {}))
+    finally:
+        loop.close()
+    _set_run_moderation(cli_env._db_path, run_id, status)
+    return run_id
 
 
 def _set_run_moderation(db_path: str, run_id: int, status: str) -> None:
@@ -434,6 +548,21 @@ class TestPipelineBulkApprove:
         assert "run id=999 not found" in captured.err
         assert _read_run_moderation(cli_env._db_path, rid1) == "approved"
         assert _read_run_moderation(cli_env._db_path, rid2) == "published"
+
+    def test_an_orphaned_run_is_left_out_and_named(self, cli_env, capsys):
+        """#2350: a run whose pipeline is gone is not approved; the batch names it and fails."""
+        rid1 = _create_pending_run(cli_env)
+        orphan = _create_orphan_run(cli_env)
+
+        with pytest.raises(typer.Exit) as excinfo:
+            run(_ns(pipeline_action="bulk-approve", run_ids=[rid1, orphan]))
+        captured = capsys.readouterr()
+
+        assert excinfo.value.exit_code == 1
+        assert "Bulk approved: 1/2" in captured.out
+        assert f"run id={orphan} is orphaned: pipeline id={_ORPHAN_PIPELINE_ID} not found" in captured.err
+        assert _read_run_moderation(cli_env._db_path, rid1) == "approved"
+        assert _read_run_moderation(cli_env._db_path, orphan) == "pending"
 
     def test_atomic_on_midbatch_failure(self, cli_env, capsys):
         """RED→GREEN (#1041): a mid-batch failure leaves NO run approved.
@@ -813,6 +942,115 @@ class TestPipelineToggleRW:
         after = _read_pipeline_row(db_path, pid)["is_active"]
         assert after != original
         assert "Toggled pipeline" in capsys.readouterr().out
+
+
+def _seed_action_log(db_path: str, pipeline_id: int) -> None:
+    """One ledger row of a node action the pipeline took (#471)."""
+    db = _open_db(db_path)
+    try:
+        asyncio.run(db.repos.pipeline_action_log.log_action(pipeline_id, "react_0", "react", 1001, 7))
+    finally:
+        _close_db(db)
+
+
+def _seed_pipeline_task(db_path: str, payload) -> int:
+    """A queued task whose payload names a pipeline; return its id."""
+    from tg_agent.models import CollectionTaskType
+
+    db = _open_db(db_path)
+    try:
+        task_type = {
+            "pipeline_run": CollectionTaskType.PIPELINE_RUN,
+            "content_generate": CollectionTaskType.CONTENT_GENERATE,
+            "content_publish": CollectionTaskType.CONTENT_PUBLISH,
+        }[payload.task_kind]
+        return asyncio.run(db.repos.tasks.create_generic_task(task_type, payload=payload))
+    finally:
+        _close_db(db)
+
+
+def _read_task(db_path: str, task_id: int) -> tuple[str, str | None]:
+    conn = sqlite3.connect(db_path)
+    try:
+        cur = conn.execute("SELECT status, note FROM collection_tasks WHERE id = ?", (task_id,))
+        row = cur.fetchone()
+        assert row is not None
+        return row[0], row[1]
+    finally:
+        conn.close()
+
+
+def _count_action_log(db_path: str, pipeline_id: int) -> int:
+    conn = sqlite3.connect(db_path)
+    try:
+        cur = conn.execute("SELECT COUNT(*) FROM pipeline_action_log WHERE pipeline_id = ?", (pipeline_id,))
+        return cur.fetchone()[0]
+    finally:
+        conn.close()
+
+
+class TestPipelineDeleteRW:
+    def test_delete_takes_the_runs_the_action_log_and_the_tasks_with_it(self, tmp_path, cli_init_patch, capsys):
+        """#2350: the pipeline's runs, action log and queued tasks go with it — a worker
+        start finds nothing of it left to fail with "Pipeline id=… not found"."""
+        from datetime import datetime, timezone
+
+        from tg_agent.models import (
+            ContentGenerateTaskPayload,
+            ContentPublishTaskPayload,
+            PipelineRunTaskPayload,
+        )
+
+        db_path = _empty_db_path(tmp_path, "pipeline_delete_rw.db")
+        pid = _seed_minimal_pipeline(db_path)
+        run_id = _seed_generation_run(db_path, pid)
+        _seed_action_log(db_path, pid)
+        queued = [
+            _seed_pipeline_task(db_path, PipelineRunTaskPayload(pipeline_id=pid)),
+            _seed_pipeline_task(db_path, ContentGenerateTaskPayload(pipeline_id=pid)),
+            _seed_pipeline_task(db_path, ContentPublishTaskPayload(pipeline_id=pid)),
+        ]
+
+        _pipeline_cli_run(db_path, cli_init_patch, _pipeline_ns("delete", id=pid))
+
+        assert f"Deleted pipeline id={pid}" in capsys.readouterr().out
+        assert _count_pipelines(db_path) == 0
+        assert _read_run_moderation(db_path, run_id) is None
+        assert _count_action_log(db_path, pid) == 0
+        for task_id in queued:
+            status, note = _read_task(db_path, task_id)
+            assert status == "cancelled"
+            assert note is not None and f"pipeline id={pid} deleted" in note
+        # The worker's queue hands out nothing of the pipeline any more.
+        db = _open_db(db_path)
+        try:
+            tasks = db.repos.tasks
+            claimed = asyncio.run(
+                tasks.claim_next_due_generic_task(
+                    datetime.now(timezone.utc), ["pipeline_run", "content_generate", "content_publish"]
+                )
+            )
+        finally:
+            _close_db(db)
+        assert claimed is None
+
+    def test_delete_is_refused_while_a_run_is_publishing(self, tmp_path, cli_init_patch, capsys):
+        """#2350: a claimed run's send may already be out — nothing is deleted until its record is in."""
+        db_path = _empty_db_path(tmp_path, "pipeline_delete_publishing.db")
+        pid = _seed_minimal_pipeline(db_path)
+        run_id = _seed_generation_run(db_path, pid)
+        _claim_run_for_publish(db_path, run_id)
+
+        with pytest.raises(typer.Exit) as excinfo:
+            _pipeline_cli_run(db_path, cli_init_patch, _pipeline_ns("delete", id=pid))
+        captured = capsys.readouterr()
+
+        assert excinfo.value.exit_code == 1
+        assert f"Pipeline id={pid}" in captured.err
+        assert f"run id={run_id}" in captured.err
+        assert "Deleted" not in captured.out
+        assert _count_pipelines(db_path) == 1
+        assert _read_run_moderation(db_path, run_id) == "publishing"
 
 
 class TestPipelineApproveRW:

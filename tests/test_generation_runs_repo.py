@@ -149,8 +149,17 @@ async def test_list_by_pipeline_can_filter_moderation_status(db):
     assert [run.id for run in rows] == [run_id]
 
 
+async def _seed_pipeline_row(db, pipeline_id: int) -> None:
+    """A run is in the moderation queue only while its pipeline exists (#2350)."""
+    await db.execute_write(
+        "INSERT INTO content_pipelines (id, name, prompt_template) VALUES (?, 'Digest', 'Summarize')",
+        (pipeline_id,),
+    )
+
+
 @pytest.mark.anyio
 async def test_list_pending_moderation_returns_runs(db):
+    await _seed_pipeline_row(db, 42)
     repo = db.repos.generation_runs
     pending_id = await repo.create_run(42, "pending-prompt")
     approved_id = await repo.create_run(42, "approved-prompt")
@@ -174,6 +183,7 @@ async def test_list_pending_moderation_created_at_asc_orders_before_limit(db):
     A small page must start at the oldest created_at, not at the newest ids:
     ties on created_at break by id ASC so the order is deterministic.
     """
+    await _seed_pipeline_row(db, 42)
     repo = db.repos.generation_runs
     for i in range(1, 7):
         run_id = await repo.create_run(42, f"draft-{i}")
