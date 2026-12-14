@@ -19,6 +19,7 @@ from tg_agent.cli.commands.common import (
     stopped_collect_error,
 )
 from tg_agent.database.bundles import ChannelBundle
+from tg_agent.parsers import bare_channel_id
 from tg_agent.services.collection_service import CollectionService
 from tg_agent.services.join_watch import follow_join_request
 from tg_agent.services.task_enqueuer import TaskEnqueuer
@@ -77,6 +78,9 @@ async def collect_impl(
     no pool at all. Without a daemon this process collects itself.
     """
     config, db = await runtime.init_db(config_path)
+    # The store keeps the bare id; ``--channel-id`` takes either spelling (#2358).
+    if channel_id:
+        channel_id = bare_channel_id(channel_id)
     if worker_handoff.serve_is_running(config):
         # Live daemon owns the sessions — queue DB-only, never open a second
         # pool (#1569). Same refusals as the direct path below.
@@ -264,7 +268,7 @@ def collect(
     channel_id: int | None = typer.Option(
         None,
         "--channel-id",
-        help="Collect single channel by channel_id (incremental by default)",
+        help="Collect single channel by channel id, bare or marked -100… (incremental by default)",
     ),
     full: bool = typer.Option(
         False,

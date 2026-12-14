@@ -14,6 +14,7 @@ if TYPE_CHECKING:
     from tg_agent.telegram.client_pool import ClientPool
 from tg_agent.cli.pipeline import requests, responses
 from tg_agent.cli.pipeline.context import PipelineServices, default_services
+from tg_agent.parsers import bare_channel_id
 from tg_agent.services.pipeline_llm_requirements import pipeline_needs_llm
 from tg_agent.services.pipeline_service import (
     PipelineScopeError,
@@ -310,7 +311,10 @@ async def _pipeline_auto_select(args: requests.PipelineAutoSelectCommand, db, co
 
 async def _pipeline_dry_run_count(args: requests.PipelineDryRunCountCommand, db, config, svc: PipelineService) -> None:
     since_h = to_since_hours(args.since_value, args.since_unit)
-    msgs = await db.repos.messages.get_recent_for_channels(args.source, since_h)
+    # The store keeps the bare id; ``--source`` takes either spelling (#2358).
+    msgs = await db.repos.messages.get_recent_for_channels(
+        [bare_channel_id(source) for source in args.source], since_h
+    )
     print(f"Messages found: {len(msgs)} (sources={args.source}, since={args.since_value}{args.since_unit})")
 
 

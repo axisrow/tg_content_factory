@@ -29,6 +29,7 @@ from tg_agent.filters.criteria import (
     DEFAULT_QUICK_SAMPLE_SIZE,
     OPERATOR_STICKY_FLAGS,
 )
+from tg_agent.parsers import bare_channel_id
 from tg_agent.services.channel_service import ChannelService
 from tg_agent.services.filter_deletion_service import FilterDeletionService
 
@@ -369,6 +370,8 @@ async def purge_messages_impl(config_path: str, *, channel_id: int, yes: bool = 
     """Delete all stored messages for a specific channel id (confirmation unless --yes)."""
     _, db = await runtime.init_db(config_path)
     try:
+        # The store keeps the bare id; ``--channel-id`` takes either spelling (#2358).
+        channel_id = bare_channel_id(channel_id)
         # By id, not through ``get_channels()``: that list hides the rows awaiting
         # approval (#1313), which are in the store with their cached messages.
         ch = await db.get_channel_by_channel_id(channel_id)
@@ -612,7 +615,9 @@ def filter_purge(
 @filter_app.command("purge-messages")
 def filter_purge_messages(
     ctx: typer.Context,
-    channel_id: int = typer.Option(..., "--channel-id", help="Channel ID whose messages to delete"),
+    channel_id: int = typer.Option(
+        ..., "--channel-id", help="Channel id whose messages to delete, bare or marked -100…"
+    ),
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt"),
 ) -> None:
     """Delete messages for a specific channel from DB."""

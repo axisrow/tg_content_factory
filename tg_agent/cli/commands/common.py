@@ -12,6 +12,7 @@ import typer
 
 from tg_agent.cli.typer_app import apply_startup as _apply_startup
 from tg_agent.cli.typer_app import run_async as _run_async
+from tg_agent.parsers import bare_channel_id
 from tg_agent.services.telegram_command_service import TelegramCommandService
 from tg_agent.utils.datetime import parse_date_bound, parse_datetime_bound
 from tg_agent.utils.errors import error_text
@@ -424,12 +425,19 @@ def resolve_date_bounds(
 
 
 def resolve_channel(channels: list, identifier: str):
+    """The stored channel row an identifier names: pk, then channel id, then username.
+
+    A numeric identifier is a pk (``channels.id``, never marked) or a Telegram
+    channel id in either spelling — the bare id the store keeps or the marked
+    ``-100<bare>`` form Telegram prints (#2358): the pk is compared as written,
+    the channel id through ``bare_channel_id``.
+    """
     try:
         num = int(identifier)
         ch = next((c for c in channels if c.id == num), None)
         if ch:
             return ch
-        return next((c for c in channels if c.channel_id == num), None)
+        return next((c for c in channels if c.channel_id == bare_channel_id(num)), None)
     except ValueError:
         pass
 

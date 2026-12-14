@@ -32,7 +32,7 @@ from tg_agent.cli.commands.common import (
 from tg_agent.collection_queue import TERMINAL_CODE_MISMATCH, TERMINAL_USERNAME_CODES
 from tg_agent.filters.probe import ProbeMessage, probe_channel_snapshots
 from tg_agent.models import Channel, CollectionTaskStatus, StatsAllTaskPayload
-from tg_agent.parsers import deduplicate_identifiers, parse_file, parse_identifiers
+from tg_agent.parsers import bare_channel_id, deduplicate_identifiers, parse_file, parse_identifiers
 from tg_agent.services.account_service import resolve_default_phone
 from tg_agent.services.channel_onboarding import (
     channel_from_resolved_info,
@@ -1166,7 +1166,10 @@ async def add_bulk_impl(config_path: str, *, phone: str, dialog_ids: str) -> Non
         parsed_ids = requested_ids([dialog_ids], cast=int, what="dialog ID")
         svc = ChannelService(db, pool, None)  # type: ignore[arg-type]
         dialogs_info = await svc.get_my_dialogs(phone)
+        # The dialog cache keeps the bare id; a requested id may come in Telegram's
+        # marked ``-100<bare>`` spelling (#2358).
         info_map = {d["channel_id"]: d for d in dialogs_info}
+        parsed_ids = [bare_channel_id(did) for did in parsed_ids]
         existing = await db.get_channels()
         existing_ids = {ch.channel_id for ch in existing}
         added = skipped = failed = 0
@@ -2052,7 +2055,9 @@ def channel_import(
 def channel_add_bulk(
     ctx: typer.Context,
     phone: str = typer.Option(..., "--phone", help="Account phone"),
-    dialog_ids: str = typer.Option(..., "--dialog-ids", help="Comma-separated dialog IDs to add as channels"),
+    dialog_ids: str = typer.Option(
+        ..., "--dialog-ids", help="Comma-separated dialog ids to add as channels (bare or marked -100…)"
+    ),
 ) -> None:
     """Add channels from an account's dialogs by id list."""
     apply_startup(ctx)
