@@ -1233,8 +1233,8 @@ class TelegramActionService:
         topic is there — :meth:`get_forum_topic` does.
 
         The result names the chat it read (#2360): ``dialog_id`` is its marked
-        id, ``dialog_type`` and ``dialog_title`` what is at hand without a
-        request — the account's dialog cache, else the resolved peer.
+        id, ``dialog_type`` its class — refined by the account's dialog cache,
+        which also answers ``dialog_title`` — all of it without a request.
 
         See `tg_agent/telegram/dm_history.py` for why this never opens a second
         Telethon connection on the same session.
@@ -1258,7 +1258,7 @@ class TelegramActionService:
                 reply_to=topic_id,
             )
             # The resolve above answers an input peer, which carries no title:
-            # the type and title come from the account's dialog cache.
+            # the type is the marked id's class, the title the dialog cache's.
             dialog = await describe_dialog(self._pool, acquired_phone, entity, peer)
             return MessagesResult(
                 phone=acquired_phone,

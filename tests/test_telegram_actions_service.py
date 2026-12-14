@@ -10,13 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from telethon.errors import ChatWriteForbiddenError, MessageIdInvalidError, MessageNotModifiedError
 from telethon.tl.functions.messages import EditMessageRequest
-from telethon.tl.types import (
-    Channel,
-    ChatPhotoEmpty,
-    InputPeerChannel,
-    InputPeerChat,
-    InputPeerUser,
-)
+from telethon.tl.types import Channel, ChatPhotoEmpty, InputPeerChannel, InputPeerUser
 
 from tg_agent.services.telegram_actions import (
     TelegramActionClientUnavailableError,
@@ -1222,7 +1216,7 @@ async def test_read_history_names_the_chat_from_the_dialog_cache():
     its title, looked up by the marked id the read answers."""
     pool = _history_pool(_history_client(InputPeerChannel(1900000107, 7)))
     pool._get_cached_dialog = AsyncMock(
-        return_value={"channel_type": "supergroup", "title": "Probe Room"}
+        return_value={"channel_id": 1900000107, "channel_type": "supergroup", "title": "Probe Room"}
     )
 
     result = await _read_history(pool)
@@ -1235,40 +1229,54 @@ async def test_read_history_names_the_chat_from_the_dialog_cache():
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    ("entity", "dialog_type", "dialog_title"),
+    ("peer", "dialog_type"),
+    [(-1001900000107, "channel"), (9000000042, "dm"), (-77, "group")],
+    ids=["channel", "private-chat", "basic-group"],
+)
+async def test_read_history_names_the_chat_from_the_marked_id_alone(peer, dialog_type):
+    """#2360: the type is read off the marked id the read answers — a peer
+    standing in for a resolved one (a plain namespace in a CLI double) is cast
+    nowhere — and a pool that does not expose the cache lookup (a double, an
+    older build) is asked for nothing."""
+    client = AsyncMock()
+    client.get_input_entity = AsyncMock(return_value=SimpleNamespace(id=1))
+    client.get_peer_id = AsyncMock(return_value=peer)
+    pool = _history_pool(client)
+
+    result = await _read_history(pool)
+
+    assert (result.dialog_id, result.dialog_type, result.dialog_title) == (peer, dialog_type, None)
+    pool._get_cached_dialog.assert_not_called()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("entity", "peer", "dialog_type", "dialog_title"),
     [
         (
             Channel(
                 id=1900000107, title="Probe Room", photo=ChatPhotoEmpty(),
                 date=datetime(2025, 1, 1, tzinfo=timezone.utc),
             ),
+            READ_MARKED_ID,
             "channel",
             "Probe Room",
         ),
-        (InputPeerChannel(1900000107, 7), "channel", None),
-        (InputPeerUser(9000000042, 7), "dm", None),
+        (InputPeerChannel(1900000107, 7), READ_MARKED_ID, "channel", None),
+        (InputPeerUser(9000000042, 7), 9000000042, "dm", None),
     ],
     ids=["full-entity", "input-peer-channel", "input-peer-user"],
 )
-async def test_read_history_keeps_the_resolved_peers_answer_when_no_dialog_is_cached(
-    entity, dialog_type, dialog_title
+async def test_read_history_keeps_the_ids_class_and_the_peers_name_when_no_dialog_is_cached(
+    entity, peer, dialog_type, dialog_title
 ):
-    """#2360: a dialog the cache does not hold keeps the resolved peer's own
-    answer — its class, and the name it carries (an input peer carries none)."""
-    pool = _history_pool(_history_client(entity))
+    """#2360: a dialog the cache does not hold keeps the class the marked id names
+    and the name the resolved entity carries — an input peer carries none."""
+    client = _history_client(entity)
+    client.get_peer_id = AsyncMock(return_value=peer)
+    pool = _history_pool(client)
     pool._get_cached_dialog = AsyncMock(return_value=None)
 
     result = await _read_history(pool)
 
     assert (result.dialog_type, result.dialog_title) == (dialog_type, dialog_title)
-
-
-@pytest.mark.anyio
-async def test_read_history_names_the_type_alone_on_a_pool_without_the_cache_lookup():
-    """#2360: a pool that does not expose the cache lookup (a double, an older
-    build) is asked for nothing — the type still comes from the resolved peer."""
-    pool = _history_pool(_history_client(InputPeerChat(77)))
-
-    result = await _read_history(pool)
-
-    assert (result.dialog_id, result.dialog_type, result.dialog_title) == (READ_MARKED_ID, "group", None)

@@ -1072,7 +1072,9 @@ def test_messages_read_live_json_takes_the_chat_from_the_dialog_cache(cli_db, ca
     _, captured = _run_live_read(
         cli_db, "@room", capsys=capsys, messages=[_live_msg(5)],
         entity=TLUser(id=9000000042, first_name="Ann"),
-        cached_dialog={"channel_type": "saved", "title": "Saved Messages"},
+        cached_dialog={
+            "channel_id": 9000000042, "channel_type": "saved", "title": "Saved Messages",
+        },
     )
 
     envelope = json.loads(captured.out)

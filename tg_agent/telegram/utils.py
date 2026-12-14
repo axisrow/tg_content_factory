@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -12,6 +13,7 @@ __all__ = [
     "describe_dialog",
     "entity_title",
     "is_channel_peer_id",
+    "marked_dialog_type",
     "marked_peer_id",
     "normalize_utc",
 ]
@@ -25,6 +27,16 @@ def is_channel_peer_id(chat_id: int | None) -> bool:
     among them — serve channels and supergroups alone (#2154).
     """
     return chat_id is not None and chat_id <= -1_000_000_000_000
+
+
+def marked_dialog_type(marked_id: int) -> str:
+    """The class a marked dialog id names (#2360): ``dm`` for a user id,
+    ``channel`` for the ``-100…`` form (a channel or a supergroup), ``group``
+    for a basic chat's ``-<chat id>`` — the classes :func:`chat_id_and_type`
+    reads off a resolved entity, answered from the id alone."""
+    if marked_id >= 0:
+        return "dm"
+    return "channel" if is_channel_peer_id(marked_id) else "group"
 
 
 def chat_id_and_type(entity: Any) -> tuple[int | None, str]:
@@ -44,11 +56,9 @@ def chat_id_and_type(entity: Any) -> tuple[int | None, str]:
         # NULL for the chat anyway (#1936).
         return None, "dm"
     marked = int(utils.get_peer_id(entity))
-    if marked >= 0:
-        return None, "dm"
-    if is_channel_peer_id(marked):
-        return marked, "channel"
-    return None, "group"
+    kind = marked_dialog_type(marked)
+    # The deletion stores key a channel alone; a DM and a basic group carry NULL.
+    return (marked, kind) if kind == "channel" else (None, kind)
 
 
 def marked_peer_id(entity: Any) -> int:
@@ -70,7 +80,7 @@ class DialogKind:
 
     #: The dialog cache's ``channel_type`` — ``channel``, ``supergroup``,
     #: ``dm``, ``bot``, ``saved`` … as the dialog sweep classified it — else
-    #: the resolved peer's class: ``channel``, ``group``, ``dm``.
+    #: the class the marked id names: ``channel``, ``group``, ``dm``.
     dialog_type: str
     #: The chat's name; ``None`` when nothing at hand carries one.
     title: str | None = None
@@ -91,26 +101,46 @@ def entity_title(entity: Any) -> str | None:
     return name or None
 
 
+def _cache_says(dialog: Any, fallback: DialogKind) -> DialogKind:
+    """The cache's say over the peer's own — a row is trusted by its shape alone.
+
+    The dialog cache keeps a mapping whose ``channel_id`` is an int; anything
+    else (a row of another shape, one without an id) is not a cached dialog
+    and names nothing. Only a ``str`` type and a ``str`` title count: an absent
+    one keeps the peer's answer.
+    """
+    if not isinstance(dialog, Mapping) or not isinstance(dialog.get("channel_id"), int):
+        return fallback
+    dialog_type = dialog.get("channel_type")
+    title = dialog.get("title")
+    return DialogKind(
+        dialog_type if isinstance(dialog_type, str) and dialog_type else fallback.dialog_type,
+        title if isinstance(title, str) and title else fallback.title,
+    )
+
+
 async def describe_dialog(pool: Any, phone: str, entity: Any, dialog_id: int) -> DialogKind:
     """Name the chat a read addressed (#2360): its type and its title.
+
+    The type is the class the marked ``dialog_id`` names
+    (:func:`marked_dialog_type`) — the entity is not cast a second time: the
+    read that answers the id has resolved the peer already, and anything
+    standing in for one names nothing more. The title is the name the entity
+    carries (:func:`entity_title`) — an input peer, what a write-side resolve
+    answers, carries none.
 
     The dialog cache of the account that read — the list ``dialogs list``
     prints, a local read that makes no Telegram request — knows the type the
     dialog sweep classified the chat as (a bot, Saved Messages, a supergroup)
-    and its title. A dialog it does not hold keeps what the resolved entity
-    says: its class (:func:`chat_id_and_type`) and the name it carries
-    (:func:`entity_title`). A pool that does not expose the lookup (a test
-    double) is asked for nothing.
+    and its title; a row of another shape is not trusted (:func:`_cache_says`).
+    A pool that does not expose the lookup (a test double) is asked for nothing.
 
     ``dialog_id`` is the marked id the read answers — ``-100…`` for channels
     and supergroups, a user id for private chats — the cache keeps the bare
     form and the lookup strips the marker itself.
     """
-    kind = DialogKind(chat_id_and_type(entity)[1], entity_title(entity))
+    kind = DialogKind(marked_dialog_type(dialog_id), entity_title(entity))
     lookup = explicit_pool_method(pool, "_get_cached_dialog")
     if lookup is None:
         return kind
-    dialog = await lookup(phone, dialog_id)
-    if not dialog:
-        return kind
-    return DialogKind(dialog.get("channel_type") or kind.dialog_type, dialog.get("title") or kind.title)
+    return _cache_says(await lookup(phone, dialog_id), kind)
