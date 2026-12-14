@@ -49,17 +49,39 @@ def _pin_cli_root(tmp_path, monkeypatch):
     ``tmp_path``, so every default-rooted invocation lands in test-private
     state. Resolution tests delenv to exercise the real fallbacks.
 
-    The pinned root carries an explicit ``{}`` ``config.yaml`` (#2420): a
-    project without a configuration file is refused before anything is
-    written, so a test that just wants a working project has one — the
-    deliberate opt-in into the defaults. Tests of the refusal itself name
-    their own root without the file.
+    Since #2420 a project without a ``config.yaml`` is refused before anything
+    is written, so the pinned root gets an explicit ``{}`` — the deliberate
+    opt-in into the defaults — but only when a test actually starts the CLI
+    against it: ``tmp_path`` is also every test's scratch directory (the
+    export tests write an output set into it and assert the listing holds
+    nothing else). The strict load is wrapped for that: the first load of
+    ``<pinned root>/config.yaml`` finds the file absent and writes it. A
+    startup against any other root — the refusal tests name a bare one on
+    purpose — is left exactly as the test made it. Tests of the refusal
+    itself name their own root without the file.
     """
-    monkeypatch.setenv("TG_AGENT_ROOT", str(tmp_path))
+    root = tmp_path
+    monkeypatch.setenv("TG_AGENT_ROOT", str(root))
     monkeypatch.delenv("TG_CONFIG_PATH", raising=False)
-    config = tmp_path / "config.yaml"
-    if not config.exists():
-        config.write_text("{}\n", encoding="utf-8")
+    pinned_config = root / "config.yaml"
+
+    def _with_pinned_config(strict_load):
+        def load(config_path="config.yaml", **kwargs):
+            path = Path(config_path).expanduser()
+            if not path.is_absolute():
+                path = Path.cwd() / path
+            if path.resolve() == pinned_config.resolve() and not pinned_config.exists():
+                pinned_config.write_text("{}\n", encoding="utf-8")
+            return strict_load(config_path, **kwargs)
+
+        return load
+
+    # `apply_startup` looks the strict load up as a module global at call
+    # time, and `runtime.validated_config` falls back to its own: both seams.
+    from tg_agent.cli import runtime, typer_app
+
+    monkeypatch.setattr(typer_app, "load_cli_config", _with_pinned_config(typer_app.load_cli_config))
+    monkeypatch.setattr(runtime, "load_cli_config", _with_pinned_config(runtime.load_cli_config))
     yield
 
 
