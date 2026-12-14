@@ -27,7 +27,7 @@ NOW = __import__("datetime").datetime(
 pytestmark = pytest.mark.aiosqlite_serial
 
 
-def _add_message(db, channel_id=100, message_id=1, text="hello", reactions_json=None):
+def _add_message(db, channel_id=100, message_id=1, text="hello", reactions_json=None, media_type=None):
     __import__("asyncio").run(
         db.insert_message(
             Message(
@@ -36,6 +36,7 @@ def _add_message(db, channel_id=100, message_id=1, text="hello", reactions_json=
                 text=text,
                 date=NOW,
                 reactions_json=reactions_json,
+                media_type=media_type,
             )
         )
     )
@@ -1080,3 +1081,76 @@ def test_messages_read_live_json_takes_the_chat_from_the_dialog_cache(cli_db, ca
     envelope = json.loads(captured.out)
     named = (envelope["dialog_id"], envelope["dialog_type"], envelope["dialog_title"])
     assert named == (9000000042, "saved", "Saved Messages")
+
+
+# ---------------------------------------------------------------------------
+# issue #2361: the stored media_type reaches the store output of `messages
+# read` — json, csv and text — so a photo post and a text post no longer
+# render alike; the live text mode always printed `[media: …]`.
+# ---------------------------------------------------------------------------
+
+MEDIA_CHANNEL_ID = 1900000108
+MEDIA_POST_ID = 5002
+
+
+def _seed_photo_and_text_post(db) -> int:
+    """A photo post without a caption and a text post in one channel; the pk is returned."""
+    pk = _add_channel(db, channel_id=MEDIA_CHANNEL_ID, title="MediaCh")
+    _add_message(db, channel_id=MEDIA_CHANNEL_ID, message_id=MEDIA_POST_ID, text=None, media_type="photo")
+    _add_message(
+        db, channel_id=MEDIA_CHANNEL_ID, message_id=MEDIA_POST_ID + 1, text="text post"
+    )
+    return pk
+
+
+def test_messages_read_json_record_carries_the_stored_media_type(cli_env, capsys):
+    """#2361: the store JSON's `media_type` is the stored value — `photo` for a
+    photo post, `null` for a text post — appended after the existing fields."""
+    pk = _seed_photo_and_text_post(cli_env)
+
+    _read_store(str(pk))
+
+    records = {m["message_id"]: m for m in json.loads(capsys.readouterr().out)}
+    assert records[MEDIA_POST_ID]["media_type"] == "photo"
+    assert records[MEDIA_POST_ID]["text"] is None
+    assert records[MEDIA_POST_ID + 1]["media_type"] is None
+    assert list(records[MEDIA_POST_ID])[-1] == "media_type"  # additive: last key
+
+
+def test_messages_read_csv_has_a_media_type_column(cli_env, capsys):
+    """#2361: the store CSV carries `media_type` before the `row_id` the #2320
+    contract appends, so the sender block #1914 pinned stays last; a photo
+    post's cell is `photo`, a text post's is empty."""
+    pk = _seed_photo_and_text_post(cli_env)
+
+    _read_store(str(pk), output_format="csv")
+
+    out = capsys.readouterr().out
+    columns = out.splitlines()[0].split(",")
+    media_at = columns.index("media_type")
+    assert columns[media_at + 1 :] == ["row_id", "sender_id", "sender_name", "sender_username", "sender_kind"]
+    assert columns[: media_at + 1] == [
+        "id", "channel_id", "message_id", "date", "text",
+        "topic_id", "topic_title", "views", "forwards", "reactions", "media_type",
+    ]
+    rows = {r["message_id"]: r for r in csv.DictReader(io.StringIO(out))}
+    assert rows[str(MEDIA_POST_ID)]["media_type"] == "photo"
+    assert rows[str(MEDIA_POST_ID + 1)]["media_type"] == ""
+
+
+def test_messages_read_text_marks_a_photo_post(cli_env, capsys):
+    """#2361: the store text output names a post's media — `[media: photo]` on
+    the preview line, the live text mode's marker — so a photo without a
+    caption no longer prints as a text-less post."""
+    pk = _seed_photo_and_text_post(cli_env)
+
+    _read_store(str(pk), output_format="text")
+
+    out = capsys.readouterr().out
+    assert "[media: photo]" in out
+    lines = out.splitlines()
+    photo_header = next(i for i, line in enumerate(lines) if f"#{MEDIA_POST_ID}" in line)
+    text_header = next(i for i, line in enumerate(lines) if f"#{MEDIA_POST_ID + 1}" in line)
+    assert lines[photo_header + 1].strip() == "[media: photo]"
+    assert lines[text_header + 1].strip() == "text post"  # a text post keeps no marker
+    assert "[media" not in lines[text_header + 1]
