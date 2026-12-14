@@ -82,7 +82,11 @@ not exhaustive (#1750).
 account: a FloodWait on username lookups does not move it to another account,
 and a pause of the account itself comes back as `error` plus `flood_wait`
 with exit 1 (#2071). A FloodWait of the `telegram` mode is stored per account
-and honoured by every later run until its deadline (#2053).
+and honoured by every later run until its deadline (#2053). A live search
+caches its hits and discovers channel rows only for the hits of channels and
+groups — a hit of a private chat files no row for the user id — and a row the
+project already tracks keeps its `channel_type`, `is_active` and approval
+state through a search (#2362).
 
 ## messages
 

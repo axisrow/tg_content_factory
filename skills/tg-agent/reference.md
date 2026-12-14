@@ -770,6 +770,15 @@ search-query list | get | add | edit | delete | toggle | run | stats
   a FloodWait on username lookups leaves the account searchable, and no other
   account's dialogs are read in its place. When the account itself is paused,
   the envelope carries `error` and `flood_wait` and the command exits 1.
+- **A live search writes no channel row it should not (#2362):** a hit is
+  cached whatever its chat is, but only the hit of a channel or a group
+  discovers a row — a hit of a private chat (`my_chats`, or `channel` without
+  `--channel-id`) stores the message and files no `channels` row for the
+  user id, so nothing untyped reaches the approval queue. A row the project
+  already tracks keeps its state through a search: its `channel_type`, its
+  `is_active` (a row automation parked inactive is not switched back on by a
+  hit) and its approval state; only a title or username the search saw afresh
+  is refreshed. A discovered row lands typed (`channel`/`supergroup`/`group`…).
 - **A pinned channel search verifies the stored username's owner (#2248):**
   `--mode channel --channel-id N` whose numeric lookup misses a cold cache falls
   back to the stored username; if that username now resolves to a different
