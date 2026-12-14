@@ -22,9 +22,9 @@ from tg_agent.cli.commands.common import (
     positive_count,
     resolve_date_bounds,
     run_async,
+    stored_channel_id,
     warn_truncated_page,
 )
-from tg_agent.parsers import bare_channel_id
 from tg_agent.utils.errors import error_text
 from tg_agent.utils.files import DirectoryHeldError, replace_files
 from tg_agent.utils.text_safety import csv_safe_cell, escape_xml_text
@@ -62,9 +62,11 @@ async def export_impl(
             # flag hides it from the cross-channel export, not from its own history
             # (#2375, the #1917 rule of `messages read`). Either id form names it,
             # and one that names no stored channel is refused as `export telegram`
-            # refuses it (#2018) — before anything is read or written.
-            stored_id = bare_channel_id(channel_id)
-            if await db.get_channel_by_channel_id(stored_id) is None:
+            # refuses it (#2018) — before anything is read or written. The row's
+            # own id is what goes on: the SQL behind the lookup matches its
+            # spelling (#2358).
+            stored_id = await stored_channel_id(db, channel_id)
+            if stored_id is None:
                 cli_error(f"Error: channel {channel_id} not found.")
             channel_id = stored_id
             include_filtered = True
@@ -146,12 +148,13 @@ async def telegram_impl(
     try:
         if not channel_id:
             cli_error("Error: --channel-id is required for telegram export.")
-        # The store keeps the bare id; the option takes either spelling (#2358).
-        channel_id = int(bare_channel_id(channel_id))
+        # Either spelling names the row; the export runs by the row's own id (#2358).
         # #2018: an unknown channel is refused here, before a task is queued, so every
         # form of the command reports it the same way.
-        if await db.get_channel_by_channel_id(channel_id) is None:
+        stored = await stored_channel_id(db, int(channel_id))
+        if stored is None:
             cli_error(f"Error: channel {channel_id} not found.")
+        channel_id = stored
 
         if with_media:
             # Media download needs the live worker (owns the ClientPool); enqueue an

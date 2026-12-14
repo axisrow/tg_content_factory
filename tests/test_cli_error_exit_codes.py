@@ -2134,7 +2134,7 @@ class TestFilterMissExitCodes:
                 asyncio.run(
                     filter_commands.purge_messages_impl("c", channel_id=-1001001999999, yes=False)
                 )
-        _assert_exit_clean(excinfo, capsys, "Channel 1001999999 not found")
+        _assert_exit_clean(excinfo, capsys, "Channel -1001001999999 not found")
         prompt.assert_not_called()
 
     def test_hard_delete_without_developer_mode_exits_1(self, cli_env, capsys):

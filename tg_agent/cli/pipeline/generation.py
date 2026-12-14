@@ -8,13 +8,12 @@ from typing import TYPE_CHECKING
 import typer
 
 from tg_agent.cli import runtime
-from tg_agent.cli.commands.common import GenerationRunStatus, cli_error
+from tg_agent.cli.commands.common import GenerationRunStatus, channel_id_keys, cli_error
 
 if TYPE_CHECKING:
     from tg_agent.telegram.client_pool import ClientPool
 from tg_agent.cli.pipeline import requests, responses
 from tg_agent.cli.pipeline.context import PipelineServices, default_services
-from tg_agent.parsers import bare_channel_id
 from tg_agent.services.pipeline_llm_requirements import pipeline_needs_llm
 from tg_agent.services.pipeline_service import (
     PipelineScopeError,
@@ -342,10 +341,10 @@ async def _pipeline_auto_select(args: requests.PipelineAutoSelectCommand, db, co
 
 async def _pipeline_dry_run_count(args: requests.PipelineDryRunCountCommand, db, config, svc: PipelineService) -> None:
     since_h = to_since_hours(args.since_value, args.since_unit)
-    # The store keeps the bare id; ``--source`` takes either spelling (#2358).
-    msgs = await db.repos.messages.get_recent_for_channels(
-        [bare_channel_id(source) for source in args.source], since_h
-    )
+    # ``--source`` names a channel in either spelling, and a row may sit under
+    # another: the query lists every id the two spellings cover (#2358).
+    keys = [key for source in args.source for key in channel_id_keys(source)]
+    msgs = await db.repos.messages.get_recent_for_channels(keys, since_h)
     print(f"Messages found: {len(msgs)} (sources={args.source}, since={args.since_value}{args.since_unit})")
 
 

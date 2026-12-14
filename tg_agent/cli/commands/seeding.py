@@ -39,6 +39,7 @@ from tg_agent.cli.commands.common import (
     positive_count,
     raise_connect_deferral,
     run_async,
+    same_channel_id,
 )
 from tg_agent.models import (
     CollectionTaskType,
@@ -389,7 +390,7 @@ async def validate_impl(
     scenario = _load_scenario(scenario_path)
     # Either spelling names the same chat (#2358): the scenario may carry the bare
     # id and ``--chat`` Telegram's marked form, or the other way round.
-    if bare_channel_id(scenario.chat_channel_id) != bare_channel_id(chat):
+    if not same_channel_id(scenario.chat_channel_id, chat):
         cli_error(
             f"Сценарий для чата {scenario.chat_channel_id} не совпадает с --chat {chat} — "
             "валидация по чужому профилю даст неверный вердикт таймингов."
@@ -468,7 +469,7 @@ async def add_impl(
                 f"Тред #{thread_id} в статусе '{thread.status.value}' — сценарий "
                 "пишется только в draft (апрув/планирование — у публикатора)."
             )
-        if bare_channel_id(thread.chat_channel_id) != bare_channel_id(scenario.chat_channel_id):
+        if not same_channel_id(thread.chat_channel_id, scenario.chat_channel_id):
             cli_error(
                 f"Сценарий для чата {scenario.chat_channel_id} не совпадает с тредом "
                 f"#{thread_id} (чат {thread.chat_channel_id})."

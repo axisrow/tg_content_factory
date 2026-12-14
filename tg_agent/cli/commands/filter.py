@@ -20,6 +20,7 @@ from tg_agent.cli.commands.common import (
     apply_startup,
     cli_error,
     run_async,
+    stored_channel_id,
     sync_prompt,
 )
 from tg_agent.database.bundles import ChannelBundle
@@ -29,7 +30,6 @@ from tg_agent.filters.criteria import (
     DEFAULT_QUICK_SAMPLE_SIZE,
     OPERATOR_STICKY_FLAGS,
 )
-from tg_agent.parsers import bare_channel_id
 from tg_agent.services.channel_service import ChannelService
 from tg_agent.services.filter_deletion_service import FilterDeletionService
 
@@ -370,15 +370,17 @@ async def purge_messages_impl(config_path: str, *, channel_id: int, yes: bool = 
     """Delete all stored messages for a specific channel id (confirmation unless --yes)."""
     _, db = await runtime.init_db(config_path)
     try:
-        # The store keeps the bare id; ``--channel-id`` takes either spelling (#2358).
-        channel_id = bare_channel_id(channel_id)
         # By id, not through ``get_channels()``: that list hides the rows awaiting
-        # approval (#1313), which are in the store with their cached messages.
-        ch = await db.get_channel_by_channel_id(channel_id)
-        if ch is None:
+        # approval (#1313), which are in the store with their cached messages. The
+        # id names the row in either spelling, and the prompt, the deletion and
+        # the result use the row's own id (#2358).
+        stored = await stored_channel_id(db, channel_id)
+        if stored is None:
             # Before the prompt: there is nothing to confirm for a channel the
             # store does not hold (#1955).
             cli_error(f"Channel {channel_id} not found")
+        ch = await db.get_channel_by_channel_id(stored)
+        channel_id = stored
         title = ch.title or str(channel_id)
         if not yes:
             confirm = sync_prompt(
