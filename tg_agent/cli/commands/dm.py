@@ -56,7 +56,7 @@ async def create_impl(
     phone: str | None,
     chat_id: int | None,
 ) -> None:
-    _, db = await runtime.init_db(config_path)
+    config, db = await runtime.init_db(config_path)
     try:
         if phone is not None:
             # #2364: the number is checked where it is given. A draft for a number
@@ -64,7 +64,7 @@ async def create_impl(
             # only the worker's `dm.send_reply` failed it — putting the draft back
             # to `approved` like any queued reply. The journal's own phone is the
             # listener's record, not a reference the operator gave.
-            await require_account_phone(db, phone)
+            await require_account_phone(config, db, phone)
         target_phone = phone
         target_chat_id = chat_id
         if target_phone is None or target_chat_id is None:
