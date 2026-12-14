@@ -821,7 +821,10 @@ def _print_dm_messages(result: MessagesResult, fmt: str, *, limit: int | None = 
     ``dialogs export-history`` — with the read's ``dialog_type`` and
     ``dialog_title`` (null when nothing at hand names it). The new keys and
     columns come last; the CSV also gains the ``reply_to_id`` the JSON branch
-    emits. The text output is unchanged.
+    emits. ``grouped_id`` comes last of all (#2343): the album a message
+    belongs to — the same value on every message of an album, null / an empty
+    cell for a single post — so the photos of an album are told apart from
+    unrelated single photos. The text output is unchanged.
     """
     messages = result.messages
     if fmt == "json":
@@ -839,6 +842,7 @@ def _print_dm_messages(result: MessagesResult, fmt: str, *, limit: int | None = 
                 "dialog_id": result.dialog_id,
                 "dialog_type": result.dialog_type,
                 "dialog_title": result.dialog_title,
+                "grouped_id": m.grouped_id,
             }
             for m in messages
         ]
@@ -848,7 +852,7 @@ def _print_dm_messages(result: MessagesResult, fmt: str, *, limit: int | None = 
         writer = csv.writer(buf)
         writer.writerow([
             "id", "sender_id", "sender_name", "out", "date", "text", "media_type", "is_forward",
-            "reply_to_id", "dialog_id", "dialog_type", "dialog_title",
+            "reply_to_id", "dialog_id", "dialog_type", "dialog_title", "grouped_id",
         ])
         for m in messages:
             writer.writerow([
@@ -860,6 +864,9 @@ def _print_dm_messages(result: MessagesResult, fmt: str, *, limit: int | None = 
                 # None — nothing names the chat — is an empty cell, as the other
                 # optional columns render their absence.
                 csv_safe_cell(result.dialog_type), csv_safe_cell(result.dialog_title),
+                # The album id is an int or None — None renders as an empty cell,
+                # the way the absent reply above does.
+                m.grouped_id,
             ])
         print(buf.getvalue(), end="")
     else:

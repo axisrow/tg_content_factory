@@ -341,7 +341,8 @@ search-query list | get | add | edit | delete | toggle | run | stats
   marks it on the preview line as `[media: photo]` — after a caption, alone
   for a photo without one, the live text mode's marker. A photo post and a
   text post no longer render alike. The store keeps no album id (`grouped_id`)
-  and no `reply_to` for a collected message, so neither is a field here.
+  and no `reply_to` for a collected message, so neither is a field here (the
+  live envelope below carries both, #2343).
 - **Store rows name the author (#1914):** JSON and CSV carry `sender_id`,
   `sender_name`, `sender_username`, `sender_kind`; JSON also has `sender`
   (`@username` or name — the live envelope's shape); text prints
@@ -365,7 +366,16 @@ search-query list | get | add | edit | delete | toggle | run | stats
   always in private chats unless own; in groups a @mention of the account or a
   reply to its message), `date` (ISO-8601), `sender` (`@username`/name/chat
   title or null), `reply_to` (the id of the message this one answers, or null
-  for a top-level message — #1938), `text`. Empty result = a clean empty
+  for a top-level message — #1938), `text`, then — last — `media_type` and
+  `grouped_id` (#2343): the live JSON says what the live text says about a
+  message's media, so a photo without a caption is no longer a record with
+  `"text": null` and nothing else. `media_type` is the store's vocabulary —
+  `photo`, `video`, `voice`, `document`, `web_page` (a link preview) … — the
+  same key the store output of this command carries (#2361), read off the
+  live message by the same classifier the collector stores; `null` for a text
+  post. (The text mode keeps its own marker, `[media: MessageMediaPhoto]`.)
+  `grouped_id` is the album the message belongs to — the same value on every
+  message of an album, `null` for a single post. Empty result = a clean empty
   envelope, not an error.
   Composes with `dialogs send` (`… message_id=N via PHONE`): pass the sent id
   as `--after-id` to capture exactly the reply window. A delivery the registry
@@ -935,7 +945,10 @@ list and `--format csv` a table whose every row names the chat it was read from
 key of `dialogs export-history`), `dialog_type` and `dialog_title` (from the
 account's dialog cache, else the resolved peer; `null` when nothing names it)
 come last, after the existing fields in their order; the CSV also gains the
-`reply_to_id` the JSON branch emits. The text output is unchanged. One chat has
+`reply_to_id` the JSON branch emits. `grouped_id` comes last of all (#2343): the
+album a message belongs to — the same value on every message of an album,
+`null` / an empty cell for a single post — so the photos of an album are told
+apart from unrelated single photos. The text output is unchanged. One chat has
 two id spellings in the CLI's output, both deliberate: `channel_id` is the bare
 stored channel id (`channel list`, `messages read`, `channel probe --json`);
 `dialog_id` / `chat_id` is the marked id — `-(10^12 + channel_id)` for channels
@@ -951,7 +964,9 @@ stdout for `--json`; the cache is built per account (`dialogs refresh --phone �
 `dialogs export-history <chat_ids> --output FILE [--limit N] [--offset-date ISO] [--topic-id ID] [--no-resume] [--phone P]`
 exports live chat history to a structured JSON file ({"chats": {...}} keyed by dialog id),
 read-only: walks newest→oldest in pages of up to 100 messages through the established read
-path. `--limit` bounds messages per chat (default: full history) and sizes each history
+path; each record's last field is `grouped_id` (#2343) — the album its message belongs to,
+`null` for a single post — as in `dialogs read`, so an album is not exported as unrelated
+single photos. `--limit` bounds messages per chat (default: full history) and sizes each history
 request to what it still lacks; `--offset-date` keeps only messages before an ISO date; the
 output file doubles as resume state — a re-run skips already-exported chats (disable with
 `--no-resume`) without a request when they are given by numeric id, and a write the disk

@@ -15,6 +15,7 @@ __all__ = [
     "is_channel_peer_id",
     "marked_dialog_type",
     "marked_peer_id",
+    "message_grouped_id",
     "normalize_utc",
 ]
 
@@ -72,6 +73,14 @@ def marked_peer_id(entity: Any) -> int:
     from telethon import utils
 
     return int(utils.get_peer_id(entity))
+
+
+def message_grouped_id(msg: Any) -> int | None:
+    """The album a Telethon message belongs to (#2343): its ``grouped_id``, the
+    same value on every message of an album; ``None`` for a single post — and
+    for a message that carries no such attribute at all (a test double)."""
+    grouped_id = getattr(msg, "grouped_id", None)
+    return int(grouped_id) if grouped_id is not None else None
 
 
 @dataclass(frozen=True)

@@ -242,6 +242,9 @@ class DialogMessage(BaseModel):
     media_type: str | None = None
     reply_to_id: int | None = None
     is_forward: bool = False
+    # The album the message belongs to (#2343): Telegram's ``grouped_id``, the
+    # same value on every message of an album; None for a single post.
+    grouped_id: int | None = None
 
 
 class MessagesResult(BaseModel):
