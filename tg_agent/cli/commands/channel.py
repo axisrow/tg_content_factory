@@ -2135,7 +2135,9 @@ def channel_import(
 def channel_add_bulk(
     ctx: typer.Context,
     phone: str = typer.Option(..., "--phone", help="Account phone"),
-    dialog_ids: str = typer.Option(..., "--dialog-ids", help="Comma-separated dialog IDs to add as channels"),
+    dialog_ids: str = typer.Option(
+        ..., "--dialog-ids", help="Comma-separated dialog ids to add as channels (bare or marked -100…)"
+    ),
 ) -> None:
     """Add channels from an account's dialogs by id list."""
     apply_startup(ctx)

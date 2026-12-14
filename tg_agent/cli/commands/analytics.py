@@ -26,6 +26,7 @@ from tg_agent.filters.authority import (
 )
 from tg_agent.filters.criteria import USEFULNESS_SAMPLE_SIZE
 from tg_agent.filters.usefulness import TIER_ORDER, score_channel
+from tg_agent.parsers import bare_channel_id
 from tg_agent.utils.errors import error_text
 
 # --------------------------------------------------------------------------- #
@@ -317,6 +318,8 @@ async def channel_impl(config_path: str, *, channel_id: int, days: int) -> None:
         from tg_agent.services.channel_analytics_service import ChannelAnalyticsService
 
         svc = ChannelAnalyticsService(db)
+        # The store keeps the bare id; the argument takes either spelling (#2358).
+        channel_id = bare_channel_id(channel_id)
         # The report follows the row, not its title: a collected channel may carry
         # none (#2041). A row the store does not know is the miss (#1951).
         if await db.get_channel_by_channel_id(channel_id) is None:
@@ -428,6 +431,8 @@ async def channel_rate_impl(
         from tg_agent.services.channel_analysis_service import ChannelAnalysisService
         from tg_agent.services.provider_service import build_provider_service
 
+        # The store keeps the bare id; the argument takes either spelling (#2358).
+        channel_id = bare_channel_id(channel_id)
         # A channel the store does not know is a miss — not a channel without posts (#1951).
         if await db.get_channel_by_channel_id(channel_id) is None:
             cli_error(f"Channel {channel_id} not found")
@@ -886,7 +891,9 @@ def analytics_trending_emojis(
 @analytics_app.command("channel", context_settings=_NEG_ID_POSITIONAL)
 def analytics_channel(
     ctx: typer.Context,
-    channel_id: int = typer.Argument(..., help="Telegram channel_id (negative int)"),
+    channel_id: int = typer.Argument(
+        ..., help="Channel id: bare (1001900183) or Telegram-marked (-1001001900183)"
+    ),
     days: int = typer.Option(30, "--days", min=1, help="Time window in days (default: 30)"),
 ) -> None:
     """Per-channel statistics overview."""
@@ -916,7 +923,9 @@ def analytics_channel_rating(
 @analytics_app.command("channel-rate", context_settings=_NEG_ID_POSITIONAL)
 def analytics_channel_rate(
     ctx: typer.Context,
-    channel_id: int = typer.Argument(..., help="Telegram channel_id (bare positive int)"),
+    channel_id: int = typer.Argument(
+        ..., help="Channel id: bare (1001900183) or Telegram-marked (-1001001900183)"
+    ),
     model: str | None = typer.Option(None, "--model", help="LLM model/provider name"),
     sample_size: int = typer.Option(
         40, "--sample-size", help="Number of recent posts to sample for the judge (default: 40)"

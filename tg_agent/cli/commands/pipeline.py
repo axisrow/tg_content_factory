@@ -211,7 +211,9 @@ def pipeline_add(
 @pipeline_app.command("dry-run-count")
 def pipeline_dry_run_count(
     ctx: typer.Context,
-    source: list[int] = typer.Option(..., "--source", help="Source channel id (repeat for multiple)"),
+    source: list[int] = typer.Option(
+        ..., "--source", help="Source channel id, bare or marked -100… (repeat for multiple)"
+    ),
     since_value: int = typer.Option(24, "--since-value"),
     since_unit: SinceUnit = typer.Option(SinceUnit.h, "--since-unit"),
 ) -> None:

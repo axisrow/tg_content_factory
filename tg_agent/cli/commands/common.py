@@ -627,12 +627,19 @@ def _window_is_empty(lower: date | datetime, upper: date | datetime) -> bool:
 
 
 def resolve_channel(channels: list, identifier: str):
+    """The stored channel row an identifier names: pk, then channel id, then username.
+
+    A numeric identifier is a pk (``channels.id``, never marked) or a Telegram
+    channel id in either spelling — the bare id the store keeps or the marked
+    ``-100<bare>`` form Telegram prints (#2358): the pk is compared as written,
+    the channel id through ``bare_channel_id``.
+    """
     try:
         num = int(identifier)
         ch = next((c for c in channels if c.id == num), None)
         if ch:
             return ch
-        return next((c for c in channels if c.channel_id == num), None)
+        return next((c for c in channels if c.channel_id == bare_channel_id(num)), None)
     except ValueError:
         pass
 
