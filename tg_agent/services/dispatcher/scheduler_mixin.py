@@ -17,6 +17,14 @@ else:
     _Base = object
 
 
+#: What a reconcile did — the note on its command row (``dialogs queue status``
+#: prints it as ``detail=``).
+RECONCILE_STARTED = "scheduler started from the stored settings"
+RECONCILE_RESTARTED = "scheduler restarted from the stored settings; unchanged jobs keep their next run"
+RECONCILE_STOPPED = "scheduler stopped (scheduler_autostart is off)"
+RECONCILE_ALREADY_STOPPED = "scheduler was already stopped (scheduler_autostart is off); nothing to apply"
+
+
 class SchedulerCommandsMixin(_Base):
     """``scheduler.*`` and ``collection.*`` command handlers."""
 
@@ -26,14 +34,24 @@ class SchedulerCommandsMixin(_Base):
         autostart = await self._db.get_setting("scheduler_autostart")
         desired_running = autostart == "1"
         if not desired_running:
+            was_running = self._scheduler.is_running
             await self._scheduler.stop()
             await self._scheduler.load_settings()
-            return {"running": False}
+            note = RECONCILE_STOPPED if was_running else RECONCILE_ALREADY_STOPPED
+            return {"running": False, "detail": note}
         # restart(), not stop+load+start: a fresh scheduler computes every
         # deadline as now + interval, which postponed unchanged jobs by a full
-        # interval when one job was toggled (#2230).
-        await self._scheduler.restart()
-        return {"running": True, "interval_minutes": self._scheduler.interval_minutes}
+        # interval when one job was toggled (#2230). A scheduler that is already
+        # running is the normal case — one the bootstrap started a moment before,
+        # when the command was queued while the worker was down or claimed while
+        # it was still starting (#2373): the restart applies the settings and
+        # keeps those deadlines, and is never a SchedulerAlreadyRunningError.
+        restarted = await self._scheduler.restart()
+        return {
+            "running": True,
+            "interval_minutes": self._scheduler.interval_minutes,
+            "detail": RECONCILE_RESTARTED if restarted else RECONCILE_STARTED,
+        }
 
     async def _handle_scheduler_trigger_warm(self, payload: dict[str, Any]) -> dict[str, Any]:
         if self._scheduler is None:
