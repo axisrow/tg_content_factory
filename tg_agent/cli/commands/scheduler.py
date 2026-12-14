@@ -330,15 +330,17 @@ async def clear_pending_impl(config_path: str) -> None:
     """
     _, db = await runtime.init_db(config_path)
     try:
-        task_ids = await db.repos.tasks.list_pending_ids()
-        deleted = await db.repos.tasks.delete_pending_channel_tasks()
+        # One atomic DELETE … RETURNING: the ids the payload names are the rows
+        # this call deleted — a pending row a worker enqueued mid-call cannot
+        # slip out of the list and later run against a reused rowid (#2349).
+        task_ids = await db.repos.tasks.delete_pending_channel_tasks()
         command_id = await TelegramCommandService(db).enqueue(
             "collection.clear_pending",
             payload={"task_ids": task_ids},
             requested_by="cli:scheduler.clear-pending",
         )
         print(
-            f"Cleared {deleted} pending channel_collect tasks "
+            f"Cleared {len(task_ids)} pending channel_collect tasks "
             f"(command #{command_id} drains the live worker queue); "
             "other task types are untouched — scheduler queue-status lists them."
         )

@@ -189,7 +189,7 @@ class CollectionService:
         """
         if self._queue is not None:
             return await self._queue.clear_pending_tasks()
-        return await self._channels.delete_pending_channel_tasks()
+        return len(await self._channels.delete_pending_channel_tasks())
 
     def _require_collector(self) -> Collector:
         """Return the collector, or explain why this call needs one.

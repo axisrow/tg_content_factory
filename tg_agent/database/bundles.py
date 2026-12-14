@@ -578,8 +578,8 @@ class ChannelBundle(_ChannelOps, _CollectionTaskCreateOps, _CollectionTaskReadOp
         """Задачи сбора каналов в статусе PENDING (для постановки в очередь воркером)."""
         return await self.tasks.get_pending_channel_tasks()
 
-    async def delete_pending_channel_tasks(self) -> int:
-        """Удалить все PENDING-задачи сбора каналов; вернуть число удалённых."""
+    async def delete_pending_channel_tasks(self) -> list[int]:
+        """Удалить все PENDING-задачи сбора каналов; вернуть их id по возрастанию."""
         return await self.tasks.delete_pending_channel_tasks()
 
     async def fail_running_collection_tasks_on_startup(self) -> int:

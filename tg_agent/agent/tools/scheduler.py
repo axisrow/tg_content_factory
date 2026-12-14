@@ -282,14 +282,14 @@ def register(db, client_pool, embedding_service, **kwargs):
         if gate:
             return gate
         try:
-            # The command names the rows deleted here (#2349): the worker forgets
-            # exactly those, and a task enqueued after the call keeps its turn.
-            task_ids = await db.repos.tasks.list_pending_ids()
-            deleted = await db.repos.tasks.delete_pending_channel_tasks()
+            # One atomic DELETE … RETURNING (#2349): the ids the payload names
+            # are the rows this call deleted, so a task enqueued after the
+            # call keeps its row and its turn.
+            task_ids = await db.repos.tasks.delete_pending_channel_tasks()
             note = await _enqueue(
                 "collection.clear_pending", {"task_ids": task_ids}, "agent:clear_pending_tasks"
             )
-            return _text_response(f"Удалено ожидающих задач: {deleted} ({note}).")
+            return _text_response(f"Удалено ожидающих задач: {len(task_ids)} ({note}).")
         except Exception as e:
             return _text_response(f"Ошибка очистки очереди: {e}")
 

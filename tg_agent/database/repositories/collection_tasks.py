@@ -862,20 +862,32 @@ class CollectionTasksRepository:
         row = await cur.fetchone()
         return int(row[0]) if row is not None else 0
 
-    async def list_pending_ids(
+    async def delete_pending_channel_tasks(
         self, task_type: str = CollectionTaskType.CHANNEL_COLLECT.value
     ) -> list[int]:
-        """Id ожидающих задач `task_type` по возрастанию (#2349).
+        """Удалить все ожидающие задачи `task_type` (очистить очередь); вернуть их id по возрастанию.
 
-        `scheduler clear-pending` удаляет эти строки сам и называет их id в
-        команде `collection.clear_pending` — воркер забывает из памяти ровно их,
-        что бы ни ожидало к моменту, когда он дошёл до команды.
+        SELECT и DELETE — одна операция (`DELETE … RETURNING id`): двумя
+        отдельными запросами между ними успевала встать строка, которую DELETE
+        удалял мимо списка id — её старый элемент очереди работал бы потом по
+        переиспользованному rowid, потому что пре-диспетчерная валидация ищет
+        строку по id (#2349). Вызвавший передаёт эти id команде
+        `collection.clear_pending`, и воркер забывает из памяти ровно их — что
+        бы ни ожидало к моменту, когда он дошёл до команды.
         """
-        cur = await self._db.execute(
-            "SELECT id FROM collection_tasks WHERE task_type = ? AND status = ? ORDER BY id",
-            (task_type, CollectionTaskStatus.PENDING.value),
+        assert self._database is not None, (
+            "CollectionTasksRepository.delete_pending_channel_tasks requires a Database reference"
         )
-        return [int(row["id"]) for row in await cur.fetchall()]
+        cur = await self._database.execute_write(
+            "DELETE FROM collection_tasks "
+            "WHERE task_type = ? AND status = ? "
+            "RETURNING id",
+            (
+                task_type,
+                CollectionTaskStatus.PENDING.value,
+            ),
+        )
+        return sorted(int(row["id"]) for row in await cur.fetchall())
 
     async def count_active_by_type(self) -> dict[str, tuple[int, int]]:
         """Активные (pending, running) задачи по каждому `task_type` (#2349).
@@ -902,27 +914,6 @@ class CollectionTasksRepository:
             row["task_type"]: (row["pending"] or 0, row["running"] or 0)
             for row in await cur.fetchall()
         }
-
-    async def delete_pending_channel_tasks(self) -> int:
-        """Удалить все ожидающие задачи сбора (очистить очередь); вернуть число удалённых.
-
-        Какие строки ушли, знает вызвавший: он передаёт их id команде
-        `collection.clear_pending` (`list_pending_ids`), и по ним воркер ничего
-        из БД не удаляет — `collection_tasks.id` — обычный rowid, который SQLite
-        отдаёт следующей вставке (#2349).
-        """
-        assert self._database is not None, (
-            "CollectionTasksRepository.delete_pending_channel_tasks requires a Database reference"
-        )
-        cur = await self._database.execute_write(
-            "DELETE FROM collection_tasks "
-            "WHERE task_type = ? AND status = ?",
-            (
-                CollectionTaskType.CHANNEL_COLLECT.value,
-                CollectionTaskStatus.PENDING.value,
-            ),
-        )
-        return cur.rowcount or 0
 
     async def fail_running_collection_tasks_on_startup(self) -> int:
         """На старте пометить «провисшие» RUNNING-задачи сбора как failed; вернуть число помеченных.

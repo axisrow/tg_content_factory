@@ -945,8 +945,9 @@ async def test_clear_pending_with_ids_spares_a_task_enqueued_after_the_command(t
         for channel_id in (-1001, -1002, -1003, -1004):
             await _seed_channel(db, channel_id)
         first_ids = [await _create_pending_task(db, -1001), await _create_pending_task(db, -1002)]
-        # scheduler clear-pending while the worker is down: it lists, then deletes.
-        assert await db.repos.tasks.delete_pending_channel_tasks() == len(first_ids)
+        # scheduler clear-pending while the worker is down: one DELETE … RETURNING
+        # names exactly the rows it deleted (#2349).
+        assert await db.repos.tasks.delete_pending_channel_tasks() == sorted(first_ids)
 
         # The worker starts on the rows written after the command. Pulled one at a
         # time, so the test can tell the delayed-requeue timers apart.

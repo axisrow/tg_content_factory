@@ -323,7 +323,7 @@ async def test_clear_pending_collect_tasks_with_live_queue_delegates():
 async def test_clear_pending_collect_tasks_without_queue_falls_back_to_db():
     """Without a queue the service just deletes PENDING rows — memory lives in the worker."""
     channels = MagicMock()
-    channels.delete_pending_channel_tasks = AsyncMock(return_value=5)
+    channels.delete_pending_channel_tasks = AsyncMock(return_value=[1, 2, 3, 4, 5])
     collector = MagicMock()
 
     svc = CollectionService(channels, collector, collection_queue=None)

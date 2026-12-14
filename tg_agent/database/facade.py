@@ -1333,7 +1333,7 @@ class Database:
         )
         return await self._tasks.get_pending_channel_tasks()
 
-    async def delete_pending_channel_tasks(self) -> int:
+    async def delete_pending_channel_tasks(self) -> list[int]:
         self._require()
         assert self._tasks is not None, (
             "Database.delete_pending_channel_tasks requires initialized CollectionTasksRepository"

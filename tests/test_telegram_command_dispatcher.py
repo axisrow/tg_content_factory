@@ -564,7 +564,7 @@ async def test_collection_clear_pending_drains_real_queue_memory():
     from tg_agent.models import Channel
 
     channels = MagicMock()
-    channels.delete_pending_channel_tasks = AsyncMock(return_value=2)
+    channels.delete_pending_channel_tasks = AsyncMock(return_value=[1, 2])
     q = CollectionQueue(MagicMock(), channels)
     q._queue.put_nowait((1, Channel(channel_id=-8001, title="queued"), False, False))
     q._known_task_ids.add(1)
@@ -579,7 +579,7 @@ async def test_collection_clear_pending_drains_real_queue_memory():
 async def test_collection_clear_pending_without_queue_deletes_rows():
     db = _mock_db()
     db.repos.tasks = MagicMock()
-    db.repos.tasks.delete_pending_channel_tasks = AsyncMock(return_value=3)
+    db.repos.tasks.delete_pending_channel_tasks = AsyncMock(return_value=[1, 2, 3])
     d = _dispatcher(db=db)
     r = await d._handle_collection_clear_pending({})
     assert r == {"deleted": 3}
@@ -601,7 +601,7 @@ async def test_collection_clear_pending_with_ids_without_queue_deletes_no_row():
     # queue has nothing to add — and a row that took a deleted id is not its own.
     db = _mock_db()
     db.repos.tasks = MagicMock()
-    db.repos.tasks.delete_pending_channel_tasks = AsyncMock(return_value=3)
+    db.repos.tasks.delete_pending_channel_tasks = AsyncMock(return_value=[1, 2, 3])
     d = _dispatcher(db=db)
     r = await d._handle_collection_clear_pending({"task_ids": [7]})
     assert r == {"deleted": 0}
@@ -629,7 +629,7 @@ async def test_collection_clear_pending_with_ids_spares_row_enqueued_after_the_c
         )
         first_id = await db.repos.tasks.create_collection_task(-100171, "first collect")
         seen = [first_id]  # what scheduler clear-pending listed and deleted
-        assert await db.repos.tasks.delete_pending_channel_tasks() == 1
+        assert await db.repos.tasks.delete_pending_channel_tasks() == [first_id]
         later_id = await db.repos.tasks.create_collection_task(-100171, "collect again")
         assert later_id == first_id  # the id the command names is the new task's
 

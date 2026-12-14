@@ -86,7 +86,7 @@ class SchedulerCommandsMixin(_Base):
             return {"deleted": deleted}
         if task_ids is not None:
             return {"deleted": 0}
-        deleted = await self._db.repos.tasks.delete_pending_channel_tasks()
+        deleted = len(await self._db.repos.tasks.delete_pending_channel_tasks())
         return {"deleted": deleted}
 
     async def _handle_collection_pause(self, payload: dict[str, Any]) -> dict[str, Any]:

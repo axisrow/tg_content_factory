@@ -347,7 +347,7 @@ class CollectionQueue:
                 forgotten[1],
             )
             return 0
-        deleted = await self._channels.delete_pending_channel_tasks()
+        deleted = len(await self._channels.delete_pending_channel_tasks())
         removed_from_memory = 0
         while True:
             try:
