@@ -2200,6 +2200,48 @@ async def test_search_hybrid_unavailable_returns_friendly_error(db):
     assert result.error and "Семантический поиск недоступен" in result.error
 
 
+@pytest.mark.anyio
+async def test_require_provider_with_both_backends_disabled_is_the_typed_refusal(db):
+    """#2322 review: with neither backend available, `_get_embeddings` raised a
+    bare RuntimeError — it escaped the CLI's refusal arm, which catches the
+    typed errors alone, and the preflight answered with a traceback. The typed
+    refusal is raised (and stays a RuntimeError, so the callers that catch one
+    keep catching it)."""
+    from tg_agent.services.embedding_service import EmbeddingsNotConfiguredError
+
+    service = EmbeddingService(db)
+    service._search = SimpleNamespace(vec_available=False, numpy_available=False)
+    with pytest.raises(EmbeddingsNotConfiguredError) as excinfo:
+        await service.require_provider()
+    assert isinstance(excinfo.value, RuntimeError)
+    assert "Semantic search is unavailable" in str(excinfo.value)
+
+
+def test_cli_semantic_refusal_is_one_line_and_keeps_the_hint(tmp_path, telethon_cli_spy, capsys, monkeypatch):
+    """#2322 review: the provider's words go into the refusal flattened and
+    bounded — ``error_text`` kept internal newlines and truncated the whole
+    message at 500 characters, which broke the one-line diagnostic and could
+    cut the `settings semantic` guidance off its end."""
+    from tg_agent.services.embedding_service import CONFIGURE_EMBEDDINGS_HINT
+
+    def _boom(model_ref, **_kwargs):
+        raise ValueError("provider exploded:\n" + "inner traceback line\n" * 40)
+
+    monkeypatch.setattr("langchain.embeddings.init_embeddings", _boom)
+    db_path = str(tmp_path / "cli.db")
+    asyncio.run(_seed_cli_db(db_path))
+
+    code = _run_search_command(db_path, _cli_config(tmp_path), "needle", "--mode", "semantic", "--format", "json")
+
+    captured = capsys.readouterr()
+    assert code == 1
+    assert captured.out == ""
+    err = captured.err
+    assert "Traceback" not in err and "provider exploded" in err
+    assert err.strip().count("\n") == 0  # one line, however multiline the details were
+    assert CONFIGURE_EMBEDDINGS_HINT in err  # the guidance survives the bound
+
+
 def _set_semantic_backend(engine, *, vec=False, numpy=False):
     # SearchBundle is a frozen dataclass — rebuild it with the desired availability flags
     # instead of mutating in place.

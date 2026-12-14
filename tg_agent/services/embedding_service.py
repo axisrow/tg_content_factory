@@ -33,6 +33,14 @@ CONFIGURE_EMBEDDINGS_HINT = (
 _T = TypeVar("_T")
 
 
+def _detail(exc: BaseException, limit: int = 200) -> str:
+    """The provider's words, one line, bounded — the hint after them survives
+    the CLI's one-line refusal (#2322 review): ``error_text`` keeps internal
+    newlines and truncates the whole message at 500, which broke the shape of
+    the diagnostic and could cut the configuration hint off."""
+    return " ".join(error_text(exc).split())[:limit] or type(exc).__name__
+
+
 class EmbeddingsNotConfiguredError(RuntimeError):
     """No embedding client can be built for the stored provider/model (#2322).
 
@@ -123,7 +131,11 @@ class EmbeddingService:
 
     async def _get_embeddings(self):
         if not self._search.vec_available and not self._search.numpy_available:
-            raise RuntimeError(
+            # Typed (#2322 review): a bare RuntimeError escaped the CLI's refusal
+            # arm — the semantic preflight answered with a traceback when both
+            # backends were unavailable. This class IS a RuntimeError, so the
+            # callers that catch one keep catching it.
+            raise EmbeddingsNotConfiguredError(
                 "Semantic search is unavailable: sqlite-vec extension is not loaded "
                 "and numpy fallback index is not initialised."
             )
@@ -172,12 +184,12 @@ class EmbeddingService:
             package = f"langchain-{cfg.provider.replace('_', '-')}"
             raise EmbeddingsNotConfiguredError(
                 f"Semantic search is not configured: embedding provider '{cfg.provider}' is unavailable. "
-                f"Install '{package}'. {CONFIGURE_EMBEDDINGS_HINT} Детали: {error_text(exc)}"
+                f"Install '{package}'. {CONFIGURE_EMBEDDINGS_HINT} Детали: {_detail(exc)}"
             ) from exc
         except Exception as exc:
             raise EmbeddingsNotConfiguredError(
                 f"Semantic search is not configured: failed to initialize the embeddings provider "
-                f"'{cfg.model_ref}' ({error_text(exc)}). {CONFIGURE_EMBEDDINGS_HINT}"
+                f"'{cfg.model_ref}' ({_detail(exc)}). {CONFIGURE_EMBEDDINGS_HINT}"
             ) from exc
 
     async def _call_provider(self, call: Callable[[], Awaitable[_T]]) -> _T:
@@ -190,7 +202,7 @@ class EmbeddingService:
             return await self._error_recovery.execute_provider_call(call)
         except Exception as exc:
             raise EmbeddingProviderError(
-                f"Embeddings provider '{self._embeddings_ref}' failed: {error_text(exc)}"
+                f"Embeddings provider '{self._embeddings_ref}' failed: {_detail(exc)}"
             ) from exc
 
     async def _embed_documents(self, texts: list[str]) -> list[list[float]]:
