@@ -12,13 +12,14 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import typer
 from telethon.errors import FloodWaitError
+from telethon_floodgate import TelegramRateLimitedError
 
-from tests.helpers import AsyncIterMessages, FakeCliTelethonClient
+from tests.helpers import AsyncIterMessages, FakeCliTelethonClient, make_channel_entity
 from tg_agent.cli.commands.search import search_impl
 from tg_agent.cli.main import main
 from tg_agent.config import AppConfig
 from tg_agent.database import Database
-from tg_agent.models import Account, Message
+from tg_agent.models import Account, Channel, Message
 from tg_agent.search import telegram_search as telegram_search_module
 from tg_agent.search.engine import SearchEngine
 from tg_agent.services.embedding_service import EmbeddingService
@@ -180,7 +181,7 @@ def _make_search_response(messages, chats=None, users=None):
 def _make_resolved_message(
     chat_id=100123,
     chat_title="My Chat",
-    chat_username="my_chat",
+    chat_username: str | None = "my_chat",
     msg_id=42,
     text="resolved message",
     sender_id=999,
@@ -860,6 +861,247 @@ async def test_search_my_chats_follows_the_default_account_rule(db, real_pool_ha
         result = await SearchEngine(db, pool=harness.pool).search_my_chats("query")
         assert result.error is None
         assert [message.text for message in result.messages] == ["from the other account"]
+
+
+# ---------------------------------------------------------------------------
+# A channel search keeps the account that resolved the channel (#2290)
+# ---------------------------------------------------------------------------
+
+CLOSED_CHANNEL_ID = 1900000107
+_NO_SUCH_PEER = ValueError("Could not find the input entity for PeerChannel")
+
+
+def _closed_channel_account(text: str, *, member: bool = True, entity_resolver=None) -> FakeCliTelethonClient:
+    """A closed channel is read by its members alone: another account cannot resolve the peer."""
+    return FakeCliTelethonClient(
+        dialogs=[],
+        entity_resolver=entity_resolver
+        or (
+            (lambda _peer: make_channel_entity(CLOSED_CHANNEL_ID))
+            if member
+            else (lambda _peer: _NO_SUCH_PEER)
+        ),
+        iter_messages_factory=lambda *args, **kwargs: AsyncIterMessages(
+            [
+                _make_resolved_message(
+                    chat_id=CLOSED_CHANNEL_ID,
+                    chat_title="Closed Test Channel",
+                    chat_username=None,
+                    text=text,
+                )
+            ]
+        ),
+    )
+
+
+def test_cli_batch_channel_search_keeps_the_account_that_resolved_the_channel(
+    tmp_path,
+    telethon_cli_spy,
+    capsys,
+):
+    """#2290. The lease pool's round robin handed the batch's second query to the
+    next account — no member of the closed channel, which could not resolve it —
+    while the same term alone, on a fresh pool, asked the primary, a member."""
+    db_path = str(tmp_path / "cli.db")
+    member = _closed_channel_account("found", member=True)
+    outsider = _closed_channel_account("found", member=False)
+    telethon_cli_spy.bind(PRIMARY_PHONE, member)
+    telethon_cli_spy.bind(OTHER_PHONE, outsider)
+    asyncio.run(
+        _seed_cli_db(
+            db_path,
+            Account(phone=PRIMARY_PHONE, session_string="session-1", is_primary=True),
+            Account(phone=OTHER_PHONE, session_string="session-2"),
+        )
+    )
+    config = _cli_config(tmp_path)
+    options = dict(mode="channel", channel_id=CLOSED_CHANNEL_ID)
+
+    # The control: the second term alone — a fresh pool asks the primary, a member.
+    code, out, err = _run_search_cli(db_path, config, capsys, query="second", **options)
+    assert code == 0 and err == ""
+    assert [hit["text"] for hit in json.loads(out)["messages"]] == ["found"]
+
+    # The batch of both terms: the same store, the same two accounts. The outsider
+    # is compared with its own count before the batch — the control's metadata
+    # fetch for the channel it discovered takes any available account (#808),
+    # which is not the batch's doing.
+    asked = (outsider.get_entity.call_count, outsider.get_dialogs.call_count)
+    code, out, err = _run_search_cli(db_path, config, capsys, query=["first", "second"], **options)
+    envelopes = json.loads(out)["queries"]
+    assert [envelope["error"] for envelope in envelopes] == [None, None]
+    assert [[hit["text"] for hit in envelope["messages"]] for envelope in envelopes] == [["found"], ["found"]]
+    assert code == 0 and err == ""
+    assert (outsider.get_entity.call_count, outsider.get_dialogs.call_count) == asked
+    assert outsider.iter_messages.call_count == 0
+
+
+@pytest.mark.anyio
+async def test_channel_search_forgets_an_account_that_stopped_resolving_the_channel(
+    db,
+    real_pool_harness_factory,
+):
+    """The remembered account outlives its access only until its own miss: the
+    query after it picks afresh instead of asking the same account again."""
+    reading = True
+
+    def _member_resolver(_peer):
+        nonlocal reading
+        return make_channel_entity(CLOSED_CHANNEL_ID) if reading else _NO_SUCH_PEER
+
+    member = _closed_channel_account("found", entity_resolver=_member_resolver)
+    outsider = _closed_channel_account("found", member=False)
+    harness = real_pool_harness_factory()
+    await _connect_search_account(
+        harness, phone=PRIMARY_PHONE, session_string="session-1", client=member
+    )
+    await _connect_second_account(harness, outsider)
+    engine = SearchEngine(db, pool=harness.pool)
+
+    assert (await engine.search_in_channel(CLOSED_CHANNEL_ID, "first")).error is None
+    reading = False
+    assert (await engine.search_in_channel(CLOSED_CHANNEL_ID, "second")).error is not None
+    asked = member.get_entity.call_count, outsider.get_entity.call_count
+
+    await engine.search_in_channel(CLOSED_CHANNEL_ID, "third")
+
+    assert member.get_entity.call_count == asked[0]  # the account that missed is not asked again
+    assert outsider.get_entity.call_count > asked[1]  # the pick moved on
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "unanswered",
+    [
+        asyncio.TimeoutError(),
+        TelegramRateLimitedError("+70000000009", "resolve", 5.0),
+        ValueError("Request was unsuccessful 6 time(s)"),
+    ],
+    ids=["timeout", "refusal", "transient"],
+)
+async def test_channel_search_keeps_the_remembered_account_through_an_unanswered_resolve(
+    db,
+    real_pool_harness_factory,
+    unanswered,
+):
+    """A resolve that did not answer is not a miss (#2150): the account stays
+    remembered, and the next query asks it again instead of rotating away.
+    Telethon's «Request was unsuccessful» is such an answer although it is a
+    ValueError (#1245)."""
+    unanswered_now = False
+
+    def _member_resolver(_peer):
+        nonlocal unanswered_now
+        return unanswered if unanswered_now else make_channel_entity(CLOSED_CHANNEL_ID)
+
+    member = _closed_channel_account("found", entity_resolver=_member_resolver)
+    outsider = _closed_channel_account("found", member=False)
+    harness = real_pool_harness_factory()
+    await _connect_search_account(
+        harness, phone=PRIMARY_PHONE, session_string="session-1", client=member
+    )
+    await _connect_second_account(harness, outsider)
+    engine = SearchEngine(db, pool=harness.pool)
+
+    assert (await engine.search_in_channel(CLOSED_CHANNEL_ID, "first")).error is None
+    unanswered_now = True
+    assert (await engine.search_in_channel(CLOSED_CHANNEL_ID, "second")).error is not None
+    unanswered_now = False
+    asked = outsider.get_entity.call_count
+
+    result = await engine.search_in_channel(CLOSED_CHANNEL_ID, "third")
+
+    assert result.error is None
+    assert [message.text for message in result.messages] == ["found"]
+    assert outsider.get_entity.call_count == asked  # the member was asked again, not another account
+
+
+EXTRA_PHONES = ("+79000000001", "+79000000002")
+
+
+@pytest.mark.anyio
+async def test_channel_search_keeps_the_remembered_account_when_another_account_misses(
+    db,
+    real_pool_harness_factory,
+):
+    """A miss by another account says nothing about the remembered one (#1245). While
+    the reading account's lease is taken, the pick moves on and that account misses;
+    the reading account stays remembered for the query after it."""
+    member = _closed_channel_account("found", member=True)
+    outsiders = [_closed_channel_account("found", member=False) for _ in range(3)]
+    harness = real_pool_harness_factory()
+    await _connect_search_account(
+        harness, phone=PRIMARY_PHONE, session_string="session-1", client=member
+    )
+    for phone, outsider in zip((OTHER_PHONE, *EXTRA_PHONES), outsiders, strict=True):
+        harness.queue_cli_client(phone=phone, client=outsider)
+        await harness.add_account(phone=phone, session_string=f"session-{phone}")
+        await harness.initialize_connected_accounts()
+    engine = SearchEngine(db, pool=harness.pool)
+
+    assert (await engine.search_in_channel(CLOSED_CHANNEL_ID, "first")).error is None
+    # A collection pass of this channel holds the reading account's lease.
+    taken = await harness.pool.get_client_by_phone(PRIMARY_PHONE)
+    assert taken is not None
+    assert (await engine.search_in_channel(CLOSED_CHANNEL_ID, "second")).error is not None
+    asked = [outsider.get_entity.call_count for outsider in outsiders]
+    await harness.pool.release_client(PRIMARY_PHONE)
+
+    result = await engine.search_in_channel(CLOSED_CHANNEL_ID, "third")
+
+    assert result.error is None
+    assert [message.text for message in result.messages] == ["found"]
+    assert [outsider.get_entity.call_count for outsider in outsiders] == asked  # nobody else was asked
+
+
+PUBLIC_CHANNEL_ID = 2000000001
+
+
+def _public_channel_account(text: str, msg_id: int) -> FakeCliTelethonClient:
+    """A channel with a username: every account resolves it; this one answers with ``text``."""
+    return FakeCliTelethonClient(
+        dialogs=[],
+        entity_resolver=lambda _peer: make_channel_entity(PUBLIC_CHANNEL_ID, username="public_channel"),
+        iter_messages_factory=lambda *args, **kwargs: AsyncIterMessages(
+            [
+                _make_resolved_message(
+                    chat_id=PUBLIC_CHANNEL_ID,
+                    chat_title="Public Test Channel",
+                    chat_username="public_channel",
+                    msg_id=msg_id,
+                    text=text,
+                )
+            ]
+        ),
+    )
+
+
+@pytest.mark.anyio
+async def test_channel_search_lets_a_username_channel_keep_the_round_robin(db, real_pool_harness_factory):
+    """Only a channel without a username is bound to one account. One with a username
+    is readable from every account, so consecutive queries keep taking their turn
+    over them — and the history budget of each — as they did before."""
+    first = _public_channel_account("from the first account", msg_id=81)
+    second = _public_channel_account("from the second account", msg_id=82)
+    harness = real_pool_harness_factory()
+    await _connect_search_account(
+        harness, phone=PRIMARY_PHONE, session_string="session-1", client=first
+    )
+    await _connect_second_account(harness, second)
+    # The channel is known to the store: the first query discovers nothing, so
+    # no metadata read takes a pick between the two queries.
+    await db.add_channel(
+        Channel(channel_id=PUBLIC_CHANNEL_ID, title="Public Test Channel", username="public_channel")
+    )
+    engine = SearchEngine(db, pool=harness.pool)
+
+    results = [await engine.search_in_channel(PUBLIC_CHANNEL_ID, query) for query in ("first", "second")]
+
+    assert [result.error for result in results] == [None, None]
+    assert [[message.text for message in result.messages] for result in results] == [
+        ["from the first account"],
+        ["from the second account"],
+    ]
 
 
 # ---------------------------------------------------------------------------
