@@ -6,6 +6,8 @@ The digest workflow (skills/tg-agent/digest.md) pulls its 24h window through
 from __future__ import annotations
 
 import asyncio
+import csv
+import io
 import json
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -231,6 +233,9 @@ def test_search_channel_id_reaches_semantic_and_hybrid_engines(mode):
 
     called = engine.search_semantic if mode == "semantic" else engine.search_hybrid
     assert called.await_args.kwargs["channel_id"] == CHANNEL
+
+
+# ---------------------------------------------------------------------------
 # issue #2345: --format csv has no envelope for `has_more`, so a cut says so on stderr
 # ---------------------------------------------------------------------------
 
@@ -268,3 +273,54 @@ def test_search_json_cut_keeps_it_in_the_envelope_and_adds_no_stderr_line(cli_en
     captured = capsys.readouterr()
     assert json.loads(captured.out)["has_more"] is True
     assert captured.err == ""
+
+
+# ---------------------------------------------------------------------------
+# issue #2320: a hit's `id` is the Telegram message id in json and csv alike —
+# it used to be the row primary key, unlike every live output.
+# ---------------------------------------------------------------------------
+
+IDS_POST_ID = 5001
+
+
+def _store_key(db, message_id: int) -> int:
+    """The primary key of the row ``message_id`` is stored under."""
+    rows = asyncio.run(db.repos.messages.get_messages_by_channel_message_ids([(100, message_id)]))
+    assert len(rows) == 1
+    return rows[0].id
+
+
+def _seed_hit_apart_from_its_key(db) -> int:
+    """One more hit whose Telegram id is not its row key; the key is returned."""
+    _add_message(db, IDS_POST_ID, "нейросети под другим id", FRESH)
+    key = _store_key(db, IDS_POST_ID)
+    assert key != IDS_POST_ID  # the fixture keeps the two id spaces apart
+    return key
+
+
+def test_search_json_id_is_the_telegram_message_id(cli_env, capsys):
+    """#2320: `id` is the Telegram message id — the value `messages read` and the
+    live outputs carry, the one `dialogs delete-message` takes — with
+    `message_id` beside it and the store key in `row_id`."""
+    _seed(cli_env)
+    key = _seed_hit_apart_from_its_key(cli_env)
+
+    _run_search(output_format="json")
+
+    hit = next(m for m in json.loads(capsys.readouterr().out)["messages"] if m["message_id"] == IDS_POST_ID)
+    assert hit["id"] == IDS_POST_ID
+    assert hit["row_id"] == key
+
+
+def test_search_csv_id_is_the_telegram_message_id(cli_env, capsys):
+    """#2320: the CSV `id` column is the Telegram message id too; the store key
+    has a `row_id` column of its own."""
+    _seed(cli_env)
+    key = _seed_hit_apart_from_its_key(cli_env)
+
+    _run_search(output_format="csv")
+
+    rows = csv.DictReader(io.StringIO(capsys.readouterr().out))
+    row = next(r for r in rows if r["message_id"] == str(IDS_POST_ID))
+    assert row["id"] == str(IDS_POST_ID)
+    assert row["row_id"] == str(key)
