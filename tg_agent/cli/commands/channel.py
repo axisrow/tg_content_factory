@@ -1164,6 +1164,13 @@ async def refresh_card_impl(config_path: str, *, all_channels: bool, identifier:
         await db.close()
 
 
+# A dialog the cache types as a private chat, a bot or Saved Messages is a user,
+# not a channel or a group (#2318): `channel add` refuses it (`resolve_channel` —
+# a user has no title) and no pass can read its history as a channel's, so
+# `channel add-bulk` tracks none of them.
+_NON_CHANNEL_DIALOG_TYPES = frozenset({"dm", "bot", "saved"})
+
+
 async def add_bulk_impl(config_path: str, *, phone: str, dialog_ids: str) -> None:
     """``channel add-bulk`` — add channels from an account's dialogs by id list."""
     config, db = await runtime.init_db(config_path)
@@ -1189,7 +1196,7 @@ async def add_bulk_impl(config_path: str, *, phone: str, dialog_ids: str) -> Non
                 title=i["title"],
                 username=i.get("username"),
                 channel_type=i.get("channel_type"),
-                is_active=True,
+                is_active=not i.get("deactivate", False),
                 filtered_origin="human" if not i.get("username") else "auto",
                 created_at=i.get("created_at"),
             )
@@ -1201,6 +1208,13 @@ async def add_bulk_impl(config_path: str, *, phone: str, dialog_ids: str) -> Non
                 print(f"SKIP: {did} — not found in dialogs")
                 failed += 1
                 continue
+            channel_type = info.get("channel_type")
+            if channel_type in _NON_CHANNEL_DIALOG_TYPES:
+                # In the dialogs, but not a channel or a group: nothing is
+                # written and no stats task is queued for it (#2318).
+                print(f"SKIP: {did} — not a channel or group ({channel_type})")
+                skipped += 1
+                continue
             channel = await _persist_new_channel(
                 db, pool, info, existing_ids, stats_channel_ids, _build_dialog_channel
             )
@@ -1208,7 +1222,8 @@ async def add_bulk_impl(config_path: str, *, phone: str, dialog_ids: str) -> Non
                 print(f"SKIP: {did} — already exists ({info.get('title', '')})")
                 skipped += 1
                 continue
-            print(f"OK: {info.get('title', did)} ({info['channel_id']})")
+            status = f"WARN ({channel_type})" if info.get("deactivate") else "OK"
+            print(f"{status}: {info.get('title', did)} ({info['channel_id']})")
             added += 1
         await enqueue_stats_for_new_channels(
             db.create_stats_task,
