@@ -859,7 +859,9 @@ def test_cli_run_due_in_a_gateway_project_refuses_a_dialog_another_project_owns(
 
 def test_cli_run_due_in_a_gateway_project_refuses_an_unclaimed_channel(cli_db):
     """A dialog that is no personal one keeps needing the claim: nobody's channel is
-    not made pingable by an unclaimed row, and the reason names the dialog's kind."""
+    not made pingable by an unclaimed row, and the reason names the dialog's kind. A
+    bare channel id is told from a user id by the dialog cache alone (#2364)."""
+    _seed_account_dialogs(cli_db, dialogs=((NEWS, "channel", "News"),))
     _seed_monitors(cli_db, NEWS)
     actions = _silent_dialog_actions(NEWS)
 
@@ -867,8 +869,21 @@ def test_cli_run_due_in_a_gateway_project_refuses_an_unclaimed_channel(cli_db):
 
     actions.send_message.assert_not_awaited()
     error = _monitors(cli_db)[0].error
-    assert "channel" in error
+    assert "it is a channel" in error
     assert f"gateway reply-owner {ACCOUNT} {NEWS}" in error
+
+
+def test_cli_run_due_in_a_gateway_project_refuses_a_marked_channel_by_its_form(cli_db):
+    """The marked ``-100…`` form names a channel with no cache to ask: a monitor that
+    predates #2364 is still not pinged, and the reason names the kind."""
+    marked = -1001900000107
+    _seed_monitors(cli_db, marked)
+    actions = _silent_dialog_actions(marked)
+
+    _run_due_in_a_gateway_project(cli_db, actions=actions, answer="unclaimed")
+
+    actions.send_message.assert_not_awaited()
+    assert "it is a channel" in _monitors(cli_db)[0].error
 
 
 def test_cli_run_due_in_a_gateway_project_names_an_account_the_catalog_does_not_hold(cli_db):

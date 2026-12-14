@@ -232,8 +232,9 @@ async def run_due_impl(config_path: str) -> None:
 
         guard = None
         if shared_project(config) and pool.relay is not None:
-            # Another project may own automatic replies in a dialog; the
-            # gateway answers who, as for the worker (#1868).
+            # Another project may own automatic replies in a dialog; the gateway
+            # answers who, as for the worker (#1868) — a personal dialog nobody
+            # claimed is pinged, a refusal is worded and kept on the row (#2340).
             from tg_agent.gateway.client import TelegramGatewayClient
 
             guard = auto_reply_guard(db, TelegramGatewayClient(pool.relay))
