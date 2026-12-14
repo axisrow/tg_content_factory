@@ -191,6 +191,11 @@ async def search_impl(
         # every mode: the repository's ``m.channel_id = ?`` and the live
         # ``PeerChannel`` lookup both take the bare id.
         channel_id = bare_channel_id(channel_id)
+        # ``0`` survives normalization and the repository filter tests
+        # ``if channel_id`` — an explicit zero would silently answer with
+        # every channel's posts. It names no channel: refuse it (#2374).
+        if channel_id == 0:
+            cli_error("--channel-id 0 names no channel.")
     config, db = await runtime.init_db(config_path)
 
     if purge_cache:

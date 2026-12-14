@@ -1216,6 +1216,44 @@ def test_cli_search_refuses_a_date_window_before_any_account_is_asked(tmp_path, 
     assert telethon_cli_spy.created == []
 
 
+def test_cli_search_refuses_channel_id_zero_before_any_search(tmp_path, telethon_cli_spy, capsys):
+    """``--channel-id 0`` names no channel: a refusal, never every channel's posts (#2374).
+
+    A matching post sits in a stored channel; the zero refusal must answer
+    before any search, so the post is never returned and nothing hits stdout.
+    """
+    db_path = str(tmp_path / "cli.db")
+    asyncio.run(_seed_cli_db(db_path))
+
+    async def _seed_post() -> None:
+        db = Database(db_path, session_encryption_secret=_CLI_SECRET)
+        await db.initialize()
+        try:
+            await db.insert_messages_batch(
+                [
+                    Message(
+                        channel_id=2900000104,
+                        message_id=1,
+                        text="needle in another channel",
+                        date=datetime.now(timezone.utc),
+                    )
+                ]
+            )
+        finally:
+            await db.close()
+
+    asyncio.run(_seed_post())
+
+    code = _run_search_command(db_path, _cli_config(tmp_path), "needle", "--channel-id", "0", "--format", "json")
+
+    captured = capsys.readouterr()
+    assert code == 1
+    assert captured.out == ""
+    assert "--channel-id 0 names no channel." in captured.err
+    assert "needle in another channel" not in captured.out
+    assert telethon_cli_spy.created == []
+
+
 @pytest.mark.parametrize("mode", ["channel", "my_chats", "telegram"])
 def test_cli_search_without_an_account_exits_nonzero(mode, tmp_path, telethon_cli_spy, capsys):
     """A live mode with no configured account is a failure — never a silent success."""
