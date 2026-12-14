@@ -25,6 +25,7 @@ from tg_agent.cli.commands.common import (
     resolve_channel,
     resolve_date_bounds,
     run_async,
+    stored_channel_peer,
 )
 from tg_agent.models import Message
 from tg_agent.parsers import marked_channel_id
@@ -513,7 +514,9 @@ async def messages_wait_incoming_impl(
 ) -> None:
     """Block until an incoming message arrives in ``chat`` — the settled burst (#1871).
 
-    ``chat`` is a chat id / @username / phone, or ``"any"`` for inbox mode.
+    ``chat`` is a chat id / @username / phone, or ``"any"`` for inbox mode. A
+    number naming a stored channel row — its pk, or its channel id — is that
+    channel (#2359); a phone number is a name, never ``int()``'s user id.
     The event producer depends on who owns the connection: with the session-owner
     relay live (worker daemon or gateway) matches are pushed by the ``wait.messages``
     relay op — a relayed client never sees updates; without a daemon this process
@@ -545,11 +548,23 @@ async def messages_wait_incoming_impl(
 
         target_chat_id: int | None = None
         if chat != "any":
+            # A phone number (``+7900…``) is the name spelling the option
+            # promises, not a chat id: ``int()`` takes the leading ``+`` and the
+            # digits went to Telegram as a user id (#2359).
             try:
-                entity_id = int(chat)
+                entity_id = None if chat.startswith("+") else int(chat)
             except ValueError:
                 entity_id = None
             resolve_target = entity_id if entity_id is not None else chat
+            if entity_id is not None:
+                # A number that names a stored channel row — its pk, or its
+                # channel id in either spelling — is that channel (#2359): the
+                # wait stands on the row's peer, the one ``messages read
+                # --live`` addresses (#2249), never on a bare user id built
+                # from the number. A number naming no row stays a dialog id.
+                stored = stored_channel_peer(await db.get_channels(), chat)
+                if stored is not None:
+                    resolve_target = stored
             try:
                 entity = await pool.resolve_entity_with_warm(
                     client, phone, resolve_target, operation="cli_messages_wait_resolve"
@@ -849,7 +864,8 @@ def messages_wait(
         None,
         "--chat",
         help="Deletion mode: channel id, bare (e.g. 1900000107) or marked (-100…) — #1926. "
-        "Incoming mode (long-poll): chat id / @username / phone, or 'any' for every conversation",
+        "Incoming mode (long-poll): chat id / @username / phone, or 'any' for every conversation; "
+        "a number naming a stored channel (its pk or channel id) is that channel (#2359)",
     ),
     timeout: int | None = typer.Option(
         None,

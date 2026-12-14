@@ -356,6 +356,43 @@ def test_validate_impl_chat_mismatch(cli_db, capsys, tmp_path):
     assert "не совпадает с --chat" in err
 
 
+def test_validate_impl_marked_chat_matches_a_bare_scenario(cli_db, capsys, tmp_path):
+    """#2358: сценарий с голым id валидируется и с ``--chat -100<bare>`` — та же
+    форма, что принимают остальные seeding-чтения; сравнение шло по сырым id."""
+    bare_chat = 1001900193
+    _reopen(cli_db)
+    asyncio.run(
+        cli_db.repos.channels.add_channel(
+            Channel(channel_id=bare_chat, title="Голый чат", channel_type="supergroup")
+        )
+    )
+    base = datetime.now(timezone.utc).replace(tzinfo=None, second=0, microsecond=0) - timedelta(hours=6)
+    for i, minute in enumerate((0, 5, 11, 58, 240)):
+        asyncio.run(
+            cli_db.repos.messages.insert_message(
+                Message(
+                    channel_id=bare_chat,
+                    message_id=i + 1,
+                    date=base + timedelta(minutes=minute),
+                    text=f"тестовое сообщение номер {i + 1}",
+                    sender_id=(i % 2) + 1,
+                    sender_name="Аня" if i % 2 == 0 else "Борис",
+                )
+            )
+        )
+    path = _scenario_file(tmp_path, chat_id=bare_chat, delays=[400, 600])
+
+    violations, out = _run_impl(
+        lambda: seeding_cli.validate_impl(
+            "cfg", scenario_path=path, chat=-1001001900193, days=14, start_at=None
+        ),
+        cli_db,
+        capsys,
+    )
+    assert violations == []
+    assert "Scenario OK." in out
+
+
 def test_validate_impl_schema_error_exits(cli_db, capsys, tmp_path):
     _seed_chat(cli_db)
     path = _write_json(tmp_path, "scenario.json", {"chat_channel_id": CHAT_ID, "personas": [], "messages": 5})
@@ -1143,3 +1180,47 @@ def test_samples_live_unresolvable_chat_without_a_message_names_the_class(cli_db
         )
     err = capsys.readouterr().err
     assert f"Cannot resolve chat {MARKED_CHAT_ID} via account +79990000001: TimeoutError." in err
+
+
+TRACKED_CHANNEL_ID = 1900000107
+
+
+def _tracked_channel_pk(db) -> int:
+    """A stored channel row whose pk differs from its Telegram id; the row's pk."""
+    return asyncio.run(db.add_channel(Channel(channel_id=TRACKED_CHANNEL_ID, title="PkCh")))
+
+
+def test_samples_live_channel_pk_reads_that_channel(cli_db, capsys, monkeypatch):
+    """#2359: ``--chat <pk>`` naming a stored channel row is that channel — the live
+    read addresses the row's peer and the samples speak the row's channel id, never
+    a bare user id built from the local pk (the rule of ``messages read <pk> --live``,
+    #2249)."""
+    from telethon.tl.types import PeerChannel
+
+    pk = _tracked_channel_pk(cli_db)
+    pool = _FakeNativePool(_raw_native_msgs(7))
+    _patch_live_pools(monkeypatch, cli_db, pool)
+
+    samples = seeding_cli.run_async(
+        seeding_cli.samples_impl("cfg", chat=pk, days=1, live=True, min_messages=4, min_speakers=3)
+    )
+
+    assert pool.resolved_target == PeerChannel(TRACKED_CHANNEL_ID)
+    assert samples.chat_channel_id == TRACKED_CHANNEL_ID
+    assert samples.message_count == 7
+    assert f"Chat {TRACKED_CHANNEL_ID}:" in capsys.readouterr().out
+
+
+def test_stats_live_channel_pk_reads_that_channel(cli_db, capsys, monkeypatch):
+    """#2359: the same rule for ``seeding stats <pk> --live``."""
+    from telethon.tl.types import PeerChannel
+
+    pk = _tracked_channel_pk(cli_db)
+    pool = _FakeNativePool(_raw_native_msgs(7))
+    _patch_live_pools(monkeypatch, cli_db, pool)
+
+    stats = seeding_cli.run_async(seeding_cli.stats_impl("cfg", chat=pk, days=14, live=True, limit=5))
+
+    assert pool.resolved_target == PeerChannel(TRACKED_CHANNEL_ID)
+    assert stats.chat_channel_id == TRACKED_CHANNEL_ID
+    assert stats.message_count == 5

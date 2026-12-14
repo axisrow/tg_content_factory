@@ -177,6 +177,40 @@ def test_export_with_channel_filter(cli_env, capsys):
     assert any(m["text"] == "from 100" for m in data)
 
 
+@pytest.mark.parametrize("action", ["json", "csv", "rss"])
+def test_export_channel_id_accepts_the_marked_form(cli_env, capsys, action):
+    """#2358: ``--channel-id -100<bare>`` exports the channel stored under the bare
+    id; it used to answer "channel -100… not found." with exit 1."""
+    _add_channel(cli_env, channel_id=1001900187, title="MarkedExport")
+    _add_channel(cli_env, channel_id=2000000001, title="OtherCh")
+    _add_message(cli_env, channel_id=1001900187, message_id=1, text="from marked")
+    _add_message(cli_env, channel_id=2000000001, message_id=2, text="from other")
+
+    from tg_agent.cli.commands.export import run
+
+    run(_ns(export_action=action, limit=10, channel_id=-1001001900187, output=None))
+
+    captured = capsys.readouterr()
+    assert "from marked" in captured.out
+    assert "from other" not in captured.out
+    assert "not found" not in captured.err
+
+
+def test_export_channel_id_finds_a_row_kept_under_its_own_negative_id(cli_env, capsys):
+    """#2358: a row an older import stored under a small negative id is still exported
+    by that spelling — both sides of the lookup go through ``bare_channel_id``."""
+    _add_channel(cli_env, channel_id=-100600, title="LegacyNeg")
+    _add_message(cli_env, channel_id=-100600, message_id=1, text="legacy row")
+
+    from tg_agent.cli.commands.export import run
+
+    run(_ns(export_action="json", limit=10, channel_id=-100600, output=None))
+
+    captured = capsys.readouterr()
+    assert [m["text"] for m in json.loads(captured.out)] == ["legacy row"]
+    assert captured.err == ""
+
+
 # ── the output mirrors the run that reported success (#2018) ───────────────
 
 
@@ -250,6 +284,19 @@ def test_telegram_export_unknown_channel_exits_1_and_keeps_previous_tree(export_
     assert excinfo.value.exit_code == 1
     assert "channel 999 not found" in capsys.readouterr().err
     assert {p.name: p.read_bytes() for p in out_dir.iterdir()} == previous
+
+
+def test_telegram_export_channel_id_accepts_the_marked_form(export_db, tmp_path):
+    """#2358: ``export telegram --channel-id -100<bare>`` exports the channel stored
+    under the bare id instead of refusing it as unknown."""
+    _add_channel(export_db, channel_id=1001900188, title="MarkedTree")
+    _add_message(export_db, channel_id=1001900188, message_id=1, text="from marked")
+    out_dir = tmp_path / "out"
+
+    _export_telegram(-1001001900188, str(out_dir), fmt="json")
+
+    result = json.loads((out_dir / "result.json").read_text(encoding="utf-8"))
+    assert [m["text"] for m in result["messages"]] == ["from marked"]
 
 
 def test_telegram_export_with_media_unknown_channel_exits_1_without_task(export_db, capsys):

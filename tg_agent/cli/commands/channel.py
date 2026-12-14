@@ -28,11 +28,12 @@ from tg_agent.cli.commands.common import (
     run_async,
     stop_on_termination,
     stopped_collect_error,
+    stored_channel_peer,
 )
 from tg_agent.collection_queue import TERMINAL_CODE_MISMATCH, TERMINAL_USERNAME_CODES
 from tg_agent.filters.probe import ProbeMessage, probe_channel_snapshots
 from tg_agent.models import Channel, CollectionTaskStatus, StatsAllTaskPayload
-from tg_agent.parsers import deduplicate_identifiers, parse_file, parse_identifiers
+from tg_agent.parsers import bare_channel_id, deduplicate_identifiers, parse_file, parse_identifiers
 from tg_agent.services.account_service import resolve_default_phone
 from tg_agent.services.channel_onboarding import (
     channel_from_resolved_info,
@@ -1166,7 +1167,11 @@ async def add_bulk_impl(config_path: str, *, phone: str, dialog_ids: str) -> Non
         parsed_ids = requested_ids([dialog_ids], cast=int, what="dialog ID")
         svc = ChannelService(db, pool, None)  # type: ignore[arg-type]
         dialogs_info = await svc.get_my_dialogs(phone)
+        # The dialog cache keeps the bare id; a requested id may come in Telegram's
+        # marked ``-100<bare>`` spelling, and both are compared through
+        # ``bare_channel_id`` — the exact spelling is tried first (#2358).
         info_map = {d["channel_id"]: d for d in dialogs_info}
+        bare_map = {bare_channel_id(d["channel_id"]): d for d in dialogs_info if d.get("channel_id")}
         existing = await db.get_channels()
         existing_ids = {ch.channel_id for ch in existing}
         added = skipped = failed = 0
@@ -1184,7 +1189,7 @@ async def add_bulk_impl(config_path: str, *, phone: str, dialog_ids: str) -> Non
             return channel_with_meta(channel, meta)
 
         for did in parsed_ids:
-            info = info_map.get(did)
+            info = info_map.get(did) or bare_map.get(bare_channel_id(did))
             if not info:
                 print(f"SKIP: {did} — not found in dialogs")
                 failed += 1
@@ -1376,7 +1381,13 @@ async def probe_impl(
         if result is None:
             cli_error(f"Client for {phone} unavailable (flood-wait or not connected).")
         client, _ = result
-        peer = int(identifier) if identifier.lstrip("-").isdigit() else identifier
+        # A number naming a stored channel row — its pk, or its channel id in
+        # either spelling — is that channel (#2359): the card is read from the
+        # row's peer, never from a bare user id built from the number. A number
+        # naming no row stays a dialog id; a name resolves live.
+        peer = stored_channel_peer(await db.get_channels(), identifier)
+        if peer is None:
+            peer = int(identifier) if identifier.lstrip("-").isdigit() else identifier
         entity = await pool.resolve_entity_with_warm(
             client, phone, peer, operation="channel_probe_resolve"
         )
@@ -2052,7 +2063,9 @@ def channel_import(
 def channel_add_bulk(
     ctx: typer.Context,
     phone: str = typer.Option(..., "--phone", help="Account phone"),
-    dialog_ids: str = typer.Option(..., "--dialog-ids", help="Comma-separated dialog IDs to add as channels"),
+    dialog_ids: str = typer.Option(
+        ..., "--dialog-ids", help="Comma-separated dialog ids to add as channels (bare or marked -100…)"
+    ),
 ) -> None:
     """Add channels from an account's dialogs by id list."""
     apply_startup(ctx)

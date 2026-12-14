@@ -15,6 +15,7 @@ from tg_agent.cli.commands.common import (
     cli_error,
     interrupted_collect_advice,
     run_async,
+    same_channel_id,
     stop_on_termination,
     stopped_collect_error,
 )
@@ -83,7 +84,10 @@ async def collect_impl(
         try:
             if channel_id:
                 channels = await db.get_channels()
-                channel = next((ch for ch in channels if ch.channel_id == channel_id), None)
+                # Either spelling names the row, on both sides (#2358).
+                channel = next(
+                    (ch for ch in channels if same_channel_id(ch.channel_id, channel_id)), None
+                )
                 if channel is None and await report_pending_approval(db, str(channel_id)):
                     return
                 if channel is None:
@@ -117,7 +121,9 @@ async def collect_impl(
 
         if channel_id:
             channels = await db.get_channels()
-            channel = next((ch for ch in channels if ch.channel_id == channel_id), None)
+            channel = next(
+                    (ch for ch in channels if same_channel_id(ch.channel_id, channel_id)), None
+                )
             if channel is None and await report_pending_approval(db, str(channel_id)):
                 return
             if not channel:
@@ -264,7 +270,7 @@ def collect(
     channel_id: int | None = typer.Option(
         None,
         "--channel-id",
-        help="Collect single channel by channel_id (incremental by default)",
+        help="Collect single channel by channel id, bare or marked -100… (incremental by default)",
     ),
     full: bool = typer.Option(
         False,

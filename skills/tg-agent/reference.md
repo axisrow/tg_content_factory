@@ -93,6 +93,24 @@ channel import | add-bulk | list-for-import | candidates | pending-list | reject
 filter analyze | apply | reset | precheck | suspects | toggle | flag | purge | purge-messages | hard-delete
 ```
 
+- A channel identifier is one rule across these commands (#2358): the pk, the Telegram
+  channel id in either spelling — the bare id the store keeps and `channel list`
+  prints (`1001900183`) or Telegram's marked `-1001001900183` — or `@username`. Every
+  local lookup compares the row's id and the given one through `bare_channel_id` on
+  both sides, so an id names its row whichever spelling the row was stored under
+  (a small negative id from an older import by its own form as well): `channel
+  delete|toggle|collect|stats|refresh-meta|refresh-card`, `messages read` from the
+  store, `collect --channel-id`, `filter purge-messages --channel-id`, `channel
+  add-bulk --dialog-ids` (the dialog cache keeps the bare id), `export …
+  --channel-id`, `analytics channel|channel-rate`, `pipeline dry-run-count --source`.
+  `channel add -100…` stores the bare id, so the row is addressed the same way by
+  all of them; a "not found" refusal echoes the id as it was given.
+- The same rule on the live reads that take a channel (#2359): `messages wait --chat`,
+  `seeding samples|stats --chat --live`, `search --mode channel --channel-id` and
+  `channel probe` read a number that names a stored channel row — its pk, or its
+  channel id in either spelling — as that channel, by the row's own peer (a tracked
+  channel is a `PeerChannel` even on a cold entity cache); a number naming no row
+  stays a dialog id. A local pk is never sent to Telegram as a bare user id.
 - `channel import FILE_OR_TEXT`: in a file, a line holding exactly one value is read as the
   text argument reads it — `@name`, `name` without `@`, a `t.me/` link, an id — and a `#`
   line is a comment. Any other line (a csv row, prose) and a spreadsheet are scanned for the
@@ -127,7 +145,8 @@ filter analyze | apply | reset | precheck | suspects | toggle | flag | purge | p
   In gateway mode a restarted gateway is picked up by the next request (the relay
   reconnects); a channel whose request was in flight during the restart counts as failed.
 - `channel probe <id|@username> [--limit 300] [--json]` — quality card from a LIVE
-  sample of the last N posts, WITHOUT adding the channel: flags use the analyzer's own
+  sample of the last N posts, WITHOUT adding the channel (`<id>` is a channel id, a
+  tracked channel's pk included, #2359): flags use the analyzer's own
   thresholds (engagement vs subscribers, forwards share, auto-feed, uniqueness,
   language, suspicious username). DB-history metrics (cross-channel spam) are listed
   as not checked. Read-only live read.
@@ -315,10 +334,10 @@ search-query list | get | add | edit | delete | toggle | run | stats
 
 - `messages read` accepts t.me links, @usernames or internal ids as `<identifier>`;
   `--live` reads directly from Telegram instead of the local DB. A numeric id that
-  names a stored channel — its pk or its Telegram channel_id, the same precedence
-  the DB read uses — addresses that channel in `--live` too (#2249); a numeric id
-  naming no stored row stays a dialog id. A filtered
-  channel's stored history is read like any other (#1917) — the filter flag
+  names a stored channel — its pk or its Telegram channel_id in either spelling, bare
+  or marked `-100…` (#2358), the same precedence the DB read uses — addresses that
+  channel in `--live` too (#2249); a numeric id naming no stored row stays a dialog id.
+  A filtered channel's stored history is read like any other (#1917) — the filter flag
   hides a channel from cross-channel `search`, not from its own read.
   `--query`, `--date-from` and `--date-to` filter the DB read alone: with
   `--live` they are refused by name — the option on stderr, exit 1, no Telegram
@@ -372,8 +391,10 @@ search-query list | get | add | edit | delete | toggle | run | stats
   verified. The store prunes deletions after 7 days.
 - **Incoming long-poll (`messages wait --chat …`, #1871):** one blocking call
   instead of a `messages read --live` polling loop — send X, then wait for the
-  peer's reply. `--chat` takes a chat id / `@username` / phone, or `any` for
-  every conversation (inbox mode). The first matching **incoming** message
+  peer's reply. `--chat` takes a chat id — for a tracked channel its pk or channel
+  id, and the wait stands on that channel's own peer (#2359) — `@username`, a phone
+  number (resolved as a name: a contact of the account), or `any` for every
+  conversation (inbox mode). The first matching **incoming** message
   (`out=false`) must arrive within `--timeout` (default 60 s; exit **1** with
   `{"event": false, "reason": "timeout"}` on `--json`, plain text otherwise);
   afterwards every further message in the same chat within `--settle-ms`
@@ -776,6 +797,12 @@ search-query list | get | add | edit | delete | toggle | run | stats
   channel (a vacated name was re-claimed), the command reports the mismatch
   naming both ids and exits 1 — it searches and caches nothing from the other
   channel. Refresh the channel (`channel refresh-meta`) or fix the row, then retry.
+- **A tracked channel is searched by its own id (#2359):** `--mode channel
+  --channel-id N` where N names a stored channel row — its local pk, or its
+  channel id in either spelling — searches that channel: the live search reads
+  the row's channel id, never the bare number (a pk used to be looked up as a
+  channel id of its own and answered «Не удалось найти канал … (нет username для
+  fallback)», exit 1).
 - **The Premium search pause outlives the process (#2053):** a FloodWait on
   `--mode telegram` is stored per account (family `premium_search`) and every
   later run honours it until the deadline, a restarted daemon and a new CLI
@@ -1036,11 +1063,14 @@ channel posts and the anonymous admin excluded) — a hint, exit code stays 0.
 pause, reply chain, full text) for the owner's line-by-line review loop
 before the one-shot `add`.
 Every seeding read accepts the chat id bare (as stored, `1997034059`) or
-Telegram-marked (`-1001997034059`). By default both read collected messages
-from the DB; an unregistered chat is reported as such with two ways out —
+Telegram-marked (`-1001997034059`); `validate --chat` compares it with the
+scenario's `chat_channel_id` in either spelling too (#2358). By default both
+read collected messages from the DB; an unregistered chat is reported as such with two ways out —
 `--live` (read the last `--limit`, default 500, messages straight from
 Telegram via the same read-only path as `messages read --live`; nothing is
-saved; `samples`/`stats` note the live read and its coverage) or
+saved; `samples`/`stats` note the live read and its coverage; with `--live` a
+tracked channel's pk names that channel too — the read goes to the row's peer
+and the stats speak the row's channel id, #2359) or
 `channel add <chat-id>` + collect, which the publisher rails require.
 A registered chat with no qualifying windows keeps the widen/backfill hint;
 `validate`/`add`/`schedule` on an unregistered chat name the real cause
@@ -1206,8 +1236,9 @@ analytics authority [--days 30] [--apply] [--json] [--limit 100]
 over the window (default 30 days): subscribers and deltas, ERR, post counts,
 average views/forwards/reactions, forward citations and the hour × weekday
 heatmap. The report follows the row, not its title: a channel that carries no
-title is headed by its username or its id (#2041). `Channel <id> not found`
-(exit 1) is only for an id the store has no row for; the agent tool
+title is headed by its username or its id (#2041). `<channel_id>` is the bare id or
+Telegram's marked `-100…` form — both name the stored row (#2358). `Channel <id>
+not found` (exit 1) is only for an id the store has no row for; the agent tool
 `get_channel_analytics` decides the same way.
 
 `analytics trending-emojis [--days N] [--limit N]` — the most-used reactions of
@@ -1362,6 +1393,10 @@ worker                                  # default daemon: worker runtime + CLI r
 restart                                 # stop + start the worker daemon (managed PID file)
 agent threads | chat | messages | ...   # legacy embedded agent
 ```
+
+`export json|csv|rss --channel-id` and `export telegram --channel-id` take the channel
+id bare or Telegram-marked `-100…` (#2358); an id the store has no row for is
+`channel <id> not found.` on stderr, exit 1 (#2018).
 
 `account send-code` / `verify-code` are part of interactive phone authorization — the user
 runs these and types the code; agents must not drive them unattended.

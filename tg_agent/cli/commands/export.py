@@ -21,6 +21,7 @@ from tg_agent.cli.commands.common import (
     cli_error,
     resolve_date_bounds,
     run_async,
+    stored_channel_id,
 )
 from tg_agent.utils.errors import error_text
 from tg_agent.utils.files import DirectoryHeldError, replace_files
@@ -49,6 +50,12 @@ async def export_impl(
     _, db = await runtime.init_db(config_path)
     try:
         capped_limit = max(1, min(limit, 10000))
+        if channel_id is not None:
+            # Either spelling names the row; its own id is what the SQL matches
+            # (#2358). An unknown id stays as given, for the refusal below.
+            stored = await stored_channel_id(db, channel_id)
+            if stored is not None:
+                channel_id = stored
 
         page = await db.search_messages(
             channel_id=channel_id,
@@ -105,17 +112,20 @@ async def telegram_impl(
     try:
         if not channel_id:
             cli_error("Error: --channel-id is required for telegram export.")
+        # Either spelling names the row; the export runs by the row's own id (#2358).
         # #2018: an unknown channel is refused here, before a task is queued, so every
         # form of the command reports it the same way.
-        if await db.get_channel_by_channel_id(int(channel_id)) is None:
+        stored = await stored_channel_id(db, int(channel_id))
+        if stored is None:
             cli_error(f"Error: channel {channel_id} not found.")
+        channel_id = stored
 
         if with_media:
             # Media download needs the live worker (owns the ClientPool); enqueue an
             # EXPORT task and optionally wait for it.
             await _enqueue_media_export(
                 db,
-                channel_id=int(channel_id),
+                channel_id=channel_id,
                 export_format=export_format,
                 max_file_size=max_file_size,
                 date_from=date_from,
@@ -129,7 +139,7 @@ async def telegram_impl(
         try:
             summary = await run_offline_export(
                 db,
-                int(channel_id),
+                channel_id,
                 fmt=export_format,
                 date_from=date_from,
                 date_to=date_to,
@@ -349,7 +359,9 @@ def _export_flat(
 @export_app.command("json")
 def export_json(
     ctx: typer.Context,
-    channel_id: int | None = typer.Option(None, "--channel-id", help="Filter by channel ID"),
+    channel_id: int | None = typer.Option(
+        None, "--channel-id", help="Filter by channel id (bare or marked -100…)"
+    ),
     limit: int = typer.Option(200, "--limit", help="Max messages (default: 200)"),
     output: str | None = typer.Option(None, "--output", "-o", help="Output file (default: stdout)"),
 ) -> None:
@@ -360,7 +372,9 @@ def export_json(
 @export_app.command("csv")
 def export_csv(
     ctx: typer.Context,
-    channel_id: int | None = typer.Option(None, "--channel-id", help="Filter by channel ID"),
+    channel_id: int | None = typer.Option(
+        None, "--channel-id", help="Filter by channel id (bare or marked -100…)"
+    ),
     limit: int = typer.Option(200, "--limit", help="Max messages (default: 200)"),
     output: str | None = typer.Option(None, "--output", "-o", help="Output file (default: stdout)"),
 ) -> None:
@@ -371,7 +385,9 @@ def export_csv(
 @export_app.command("rss")
 def export_rss(
     ctx: typer.Context,
-    channel_id: int | None = typer.Option(None, "--channel-id", help="Filter by channel ID"),
+    channel_id: int | None = typer.Option(
+        None, "--channel-id", help="Filter by channel id (bare or marked -100…)"
+    ),
     limit: int = typer.Option(200, "--limit", help="Max messages (default: 200)"),
     output: str | None = typer.Option(None, "--output", "-o", help="Output file (default: stdout)"),
 ) -> None:
@@ -382,7 +398,9 @@ def export_rss(
 @export_app.command("telegram")
 def export_telegram(
     ctx: typer.Context,
-    channel_id: int | None = typer.Option(None, "--channel-id", help="Telegram channel ID to export (required)"),
+    channel_id: int | None = typer.Option(
+        None, "--channel-id", help="Telegram channel id to export, bare or marked -100… (required)"
+    ),
     export_format: ExportFormat = typer.Option(ExportFormat.json, "--format", help="Output format (default: json)"),
     with_media: bool = typer.Option(
         False, "--with-media", help="Download media artifacts (enqueues a worker task)"

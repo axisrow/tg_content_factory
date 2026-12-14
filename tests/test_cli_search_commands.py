@@ -297,7 +297,9 @@ def test_my_chats_search(capsys):
 
 
 def test_channel_search(capsys):
-    db = make_cli_db()
+    # #2359: the channel mode asks the store whether the number names a channel
+    # row; this store holds none, so the id reaches the engine as given.
+    db = make_cli_db(get_channels=AsyncMock(return_value=[]))
     config = make_cli_config()
     pool = _make_pool()
     result = MagicMock(total=0, query="test", messages=[], error=None)
@@ -309,6 +311,7 @@ def test_channel_search(capsys):
          patch("asyncio.run", fake_asyncio_run):
         run(_args(mode="channel", channel_id=100))
     assert "Found 0" in capsys.readouterr().out
+    assert mock_engine.search_in_channel.await_args.args[0] == 100
 
 
 # ---------------------------------------------------------------------------

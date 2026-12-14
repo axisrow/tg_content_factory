@@ -439,6 +439,31 @@ def test_collect_channel_id_unknown_channel(collect_cli, capsys):
     assert "not found in DB" in capsys.readouterr().err
 
 
+def test_collect_channel_id_accepts_the_marked_id(collect_cli, capsys):
+    """#2358: ``collect --channel-id -100<bare>`` names the row stored bare; it
+    used to answer "not found in DB". The task is queued for the stored id."""
+    db = collect_cli
+    _add_channel(db, 1001900189, "MarkedCollect")
+
+    init_pool = AsyncMock()
+    with (
+        patch("tg_agent.cli.commands.collect.worker_handoff.serve_is_running", return_value=True),
+        patch("tg_agent.cli.commands.collect.runtime.init_pool", init_pool),
+    ):
+        from tg_agent.cli.commands.collect import collect_impl
+
+        asyncio.run(collect_impl("config.yaml", channel_id=-1001001900189, full=False))
+
+    init_pool.assert_not_awaited()
+    captured = capsys.readouterr()
+    assert "очередь" in captured.out.lower()
+    assert captured.err == ""
+
+    _ensure_db_open(db)
+    tasks = asyncio.run(db.get_collection_tasks(limit=5))
+    assert [t.channel_id for t in tasks] == [1001900189]
+
+
 def test_collect_enqueue_all_hands_off_when_serve_is_running(collect_cli, capsys):
     """Bare `collect` (enqueue-all) must not open a pool against a live daemon.
 
