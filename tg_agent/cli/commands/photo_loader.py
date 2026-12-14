@@ -77,7 +77,7 @@ async def _run_with_services(
     pool = None
     try:
         if phone is not None:
-            await require_account_phone(db, phone)
+            await require_account_phone(config, db, phone)
         _, pool = await runtime.init_pool(config, db)
         bundle = PhotoLoaderBundle.from_database(db)
         publish = PhotoPublishService(pool, db=db)

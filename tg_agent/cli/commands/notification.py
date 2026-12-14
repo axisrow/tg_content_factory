@@ -152,14 +152,14 @@ async def test_impl(config_path: str, *, message: str = "Тестовое уве
 
 async def set_account_impl(config_path: str, *, phone: str) -> None:
     """Set the account used by the notification bot."""
-    _, db = await runtime.init_db(config_path)
+    config, db = await runtime.init_db(config_path)
     try:
         # #2364: checked where it is given — the setting used to switch the target
         # to a number that is no account, and only `status` said the chosen
         # account was gone. The account store answers, so no account is connected
         # for it: the target can be chosen while the daemon or gateway is down,
         # and `status` is what reports an account that is not connected.
-        await require_account_phone(db, phone)
+        await require_account_phone(config, db, phone)
         await NotificationTargetService(db).set_configured_phone(phone)
         print(f"Notification bot account set to: {phone}")
     finally:
