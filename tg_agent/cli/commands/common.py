@@ -336,7 +336,7 @@ def raise_connect_deferral(pool: object, phone: str | None) -> None:
             raise deferral
 
 
-async def require_account_phone(db, phone: str) -> None:
+async def require_account_phone(config, db, phone: str) -> None:
     """A ``--phone`` option must name an account of this project (#2364).
 
     The number is stored on a row the worker later sends from (a ping monitor,
@@ -346,7 +346,18 @@ async def require_account_phone(db, phone: str) -> None:
     Checked where the reference is given — as ``pipeline add --target`` does —
     before anything is written and before a pool opens. The row is read without
     decrypting its session, so an account with an unusable one is still an account.
+
+    A gateway-bound project refreshes its account mirror first (#2364 review):
+    the mirror answers the check, and a grant attached after the last sync made
+    a newly attached phone «not an account of this project» while a stale mirror
+    let a removed one pass a DB-only write. Best effort — the gateway being down
+    leaves the cached copy answering, as before; a project with no gateway
+    section has nothing to refresh and no mirror to judge.
     """
+    from tg_agent.cli import runtime
+
+    if isinstance(getattr(config, "gateway", None), dict) and bool(config.gateway):
+        await runtime.refresh_gateway_catalog(config, db)
     if not await account_row_exists(db, phone):
         cli_error(f"Account {phone} is not an account of this project. See `account list`.")
 

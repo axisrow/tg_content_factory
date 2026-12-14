@@ -87,7 +87,7 @@ async def create_impl(
         # #2364: both references are checked where they are given, before the row —
         # a monitor for a number that is no account, or for a dialog the account
         # does not have, is one `run-due` could only fail.
-        await require_account_phone(db, phone)
+        await require_account_phone(config, db, phone)
         resolved_title = title
         if dialog_id is None and username:
             _, pool = await runtime.init_pool(config, db)

@@ -709,3 +709,43 @@ def test_a_channel_is_a_usage_error_on_the_terminal(cli_env, option, value, kind
     assert isinstance(raised.exception, typer.BadParameter)
     assert raised.exception.param_hint == option
     assert _monitors(cli_env) == []
+
+
+def test_cli_create_accepts_a_phone_a_fresh_gateway_grant_attached(cli_db, monkeypatch):
+    """#2364 review: the account mirror answers the check, and a stale mirror
+    judged a grant attached after the last sync «not an account of this
+    project». The catalog is refreshed where the reference is judged; offline,
+    the cached copy decides, as before."""
+    from tg_agent.cli import runtime
+    from tg_agent.cli.commands.common import require_account_phone
+
+    refreshed = {"count": 0}
+
+    async def _fresh_grant(_config, db):
+        refreshed["count"] += 1
+        await db.add_account(Account(phone=STRANGER, session_string="session-1", is_primary=False))
+        return [{"phone": STRANGER}]
+
+    async def _offline(_config, _db):
+        refreshed["count"] += 1
+        return None  # the gateway is down: the cached mirror keeps what it had
+
+    gateway_config = SimpleNamespace(gateway={"root": "/tmp/qa-gateway"})
+
+    # Offline: the refresh answers nothing new, the cached mirror still refuses.
+    monkeypatch.setattr(runtime, "refresh_gateway_catalog", _offline)
+    with pytest.raises(typer.Exit) as refused:
+        asyncio.run(require_account_phone(gateway_config, cli_db, STRANGER))
+    assert refused.value.exit_code == 1
+    assert refreshed["count"] == 1
+
+    # A grant lands in the mirror between the syncs: the refresh brings it, the
+    # phone that was no account of the project is one now.
+    monkeypatch.setattr(runtime, "refresh_gateway_catalog", _fresh_grant)
+    asyncio.run(require_account_phone(gateway_config, cli_db, STRANGER))
+    assert refreshed["count"] == 2
+
+    # A project with no gateway section refreshes nothing: the store alone answers.
+    refreshed["count"] = 0
+    asyncio.run(require_account_phone(SimpleNamespace(), cli_db, STRANGER))
+    assert refreshed["count"] == 0
