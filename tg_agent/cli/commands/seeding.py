@@ -67,12 +67,21 @@ from tg_agent.services.seeding_composer import (
     validate_scenario,
 )
 from tg_agent.services.seeding_publisher import (
+    PAST_SCHEDULE_TOLERANCE_SECONDS,
+    START_AT_MAX_AHEAD_DAYS,
     check_persona_accounts,
     describe_project_accounts,
+    start_at_window_violation,
     validate_schedule_rails,
 )
 from tg_agent.telegram.collector_message_parse import build_message_from_telethon
 from tg_agent.utils.errors import error_text
+
+#: Окно ``--start-at`` в справке обеих команд (#2368) — из тех же констант, что и рельс.
+_START_AT_WINDOW_HELP = (
+    f"not more than {PAST_SCHEDULE_TOLERANCE_SECONDS // 60} min back "
+    f"or {START_AT_MAX_AHEAD_DAYS} days ahead"
+)
 
 
 def _parse_start_at(value: str) -> datetime:
@@ -82,6 +91,20 @@ def _parse_start_at(value: str) -> datetime:
     except ValueError:
         cli_error(f"--start-at: не ISO datetime: {value!r}")
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def _refuse_start_at_outside_window(start_at: datetime | None) -> None:
+    """Окно ``--start-at`` (#2368) — общий рельс ``validate`` и ``add``, до открытия БД.
+
+    ``_parse_start_at`` принимает любой ISO-datetime, и старт в 2020 или в 2099 отвечал
+    «Scenario OK.»: past-рельс стоял лишь на ``schedule`` — после записи реплик. Без старта
+    (``validate`` без ``--start-at``) проверять нечего.
+    """
+    if start_at is None:
+        return
+    violation = start_at_window_violation(start_at)
+    if violation is not None:
+        cli_error(violation)
 
 
 def _read_json(path: str) -> Any:
@@ -390,6 +413,7 @@ async def validate_impl(
     start_at: datetime | None,
     transcript: bool = False,
 ) -> list[str]:
+    _refuse_start_at_outside_window(start_at)
     scenario = _load_scenario(scenario_path)
     if scenario.chat_channel_id != chat:
         cli_error(
@@ -498,7 +522,9 @@ async def add_impl(
 
     Тред должен существовать и быть в draft; personas сценария — тем же
     набором, что у треда. Валидация по выученной статистике — до записи.
+    Старт — внутри окна ``--start-at`` (#2368), иначе отказ до записи.
     """
+    _refuse_start_at_outside_window(start_at)
     scenario = _load_scenario(scenario_path)
     _, db = await runtime.init_db(config_path)
     try:
@@ -915,7 +941,9 @@ def validate_command(
     chat: int = typer.Option(..., "--chat", help="Chat id whose learned stats validate the timing"),
     days: int = typer.Option(14, "--days", min=1, help="Window over collected messages"),
     start_at: str | None = typer.Option(
-        None, "--start-at", help="ISO datetime (naive = UTC) — enables the quiet-hour checks"
+        None,
+        "--start-at",
+        help=f"ISO datetime (naive = UTC) — enables the quiet-hour checks; {_START_AT_WINDOW_HELP}",
     ),
     transcript: bool = typer.Option(
         False,
@@ -961,7 +989,9 @@ def add_command(
     thread_id: int = typer.Option(..., "--thread", help="Seeding thread id from `seeding thread-create`"),
     days: int = typer.Option(14, "--days", min=1, help="Stats window for scenario validation"),
     start_at: str = typer.Option(
-        ..., "--start-at", help="ISO datetime (naive = UTC): base of the planned_at schedule"
+        ...,
+        "--start-at",
+        help=f"ISO datetime (naive = UTC): base of the planned_at schedule; {_START_AT_WINDOW_HELP}",
     ),
 ) -> None:
     """Validate the scenario and record it as draft rows with a planned schedule."""

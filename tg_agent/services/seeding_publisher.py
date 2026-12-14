@@ -59,6 +59,11 @@ PER_ACCOUNT_DAILY_LIMIT = 12
 #: поэтому запоздавший schedule требует пере-create с будущим --start-at.
 PAST_SCHEDULE_TOLERANCE_SECONDS = 300
 
+#: Горизонт ``--start-at`` (#2368): старт дальше этого от текущего момента отклоняется
+#: там же, где и старт старше past-допуса, — композером (``validate``/``add``), а не
+#: лишь рельсами ``schedule``. Публичное имя: тесты пинят значение.
+START_AT_MAX_AHEAD_DAYS = 30
+
 #: Потолок зазора догона (#2357). Воркер, вернувшийся после planned_at, шлёт
 #: по одной реплике за прогон и вооружает следующий на плановый зазор — не
 #: меньше CROSS_PERSONA_MIN_GAP_SECONDS и не больше этого потолка: трёхчасовая
@@ -141,6 +146,39 @@ def describe_project_accounts(active_phones: list[str]) -> str:
     if active_phones:
         return f"аккаунты проекта: {', '.join(active_phones)}"
     return "аккаунты проекта: нет (account add)"
+
+
+def _utc(value: datetime) -> datetime:
+    """Наивное время — UTC: так ``--start-at`` читает CLI, а даты — композер."""
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def start_at_window_violation(start_at: datetime, *, now: datetime | None = None) -> str | None:
+    """Окно ``--start-at`` (#2368) — общий рельс ``validate`` и ``add``; ``None`` = внутри окна.
+
+    ``_parse_start_at`` принимал любой ISO-datetime, и старт в 2020 или в 2099 отвечал
+    «Scenario OK.»: время проверялось лишь тихими часами и каденсом, а past-рельс — на
+    ``schedule``, после того как ``add`` и ``approve`` записали реплики. Окно одно для
+    обеих команд: не старше допуса past-рельса (``PAST_SCHEDULE_TOLERANCE_SECONDS`` —
+    такой черновик ``schedule`` всё равно отклонил бы) и не дальше
+    ``START_AT_MAX_AHEAD_DAYS``. Внутри окна ничего не меняется. Отказ называет старт,
+    оба края и ту сторону, где старт выпал. ``now`` — точка отсчёта (тесты).
+    """
+    now = _utc(now or datetime.now(timezone.utc))
+    start_utc = _utc(start_at)
+    earliest = now - timedelta(seconds=PAST_SCHEDULE_TOLERANCE_SECONDS)
+    latest = now + timedelta(days=START_AT_MAX_AHEAD_DAYS)
+    if earliest <= start_utc <= latest:
+        return None
+    side = "в прошлом" if start_utc < earliest else "в будущем"
+    return (
+        f"--start-at {start_utc:%Y-%m-%d %H:%M} UTC вне окна посева ({side}): старт — не старше "
+        f"{PAST_SCHEDULE_TOLERANCE_SECONDS // 60} мин от текущего времени и не дальше "
+        f"{START_AT_MAX_AHEAD_DAYS} дней вперёд; сейчас {now:%Y-%m-%d %H:%M} UTC, окно "
+        f"{earliest:%Y-%m-%d %H:%M} … {latest:%Y-%m-%d %H:%M} UTC. Передай --start-at внутри окна."
+    )
 
 
 async def validate_schedule_rails(
