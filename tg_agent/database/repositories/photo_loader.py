@@ -132,22 +132,38 @@ class PhotoLoaderRepository(TaskJournalMixin):
 
     @staticmethod
     def _to_auto_job(row: aiosqlite.Row) -> PhotoAutoUploadJob:
-        return PhotoAutoUploadJob(
-            id=row["id"],
-            phone=row["phone"],
-            target_dialog_id=row["target_dialog_id"],
-            target_title=row["target_title"],
-            target_type=row["target_type"],
-            folder_path=row["folder_path"],
-            send_mode=PhotoSendMode(row["send_mode"]),
-            caption=row["caption"],
-            interval_minutes=row["interval_minutes"],
-            is_active=bool(row["is_active"]),
-            error=row["error"],
-            last_run_at=parse_datetime(row["last_run_at"]),
-            last_seen_marker=row["last_seen_marker"],
-            created_at=parse_datetime(row["created_at"]),
+        # The raw conversions — an enum by value, the timestamps — raised a
+        # bare ValueError, an error class no row reader caught: a row stored
+        # with an unknown mode or a malformed timestamp killed the whole list
+        # and locked itself out of its own repair (#2355 review). Every field
+        # now goes through the model, whose one ValidationError every reader
+        # normalizes per row.
+        return PhotoAutoUploadJob.model_validate(
+            {
+                "id": row["id"],
+                "phone": row["phone"],
+                "target_dialog_id": row["target_dialog_id"],
+                "target_title": row["target_title"],
+                "target_type": row["target_type"],
+                "folder_path": row["folder_path"],
+                "send_mode": row["send_mode"],
+                "caption": row["caption"],
+                "interval_minutes": row["interval_minutes"],
+                "is_active": row["is_active"],
+                "error": row["error"],
+                "last_run_at": row["last_run_at"],
+                "last_seen_marker": row["last_seen_marker"],
+                "created_at": row["created_at"],
+            }
         )
+
+    async def raw_auto_job(self, job_id: int) -> aiosqlite.Row | None:
+        """Сырая строка авто-задания, без чтения через модель (#2355 review).
+
+        Ремонт строки, которую модель не принимает, проверяет её stored
+        identity — папку, диалог и аккаунт знает строка, а не модель."""
+        cur = await self._db.execute("SELECT * FROM photo_auto_upload_jobs WHERE id = ?", (job_id,))
+        return await cur.fetchone()
 
     @staticmethod
     def _batch_insert_params(batch: PhotoBatch) -> tuple:

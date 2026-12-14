@@ -165,6 +165,24 @@ class PhotoAutoUploadService:
             interval_minutes=interval_minutes,
             is_active=is_active,
         )
+        # The twin check above runs for a readable job on a folder change. A
+        # row stored but unreadable (#2355) reads as absent here, so repairing
+        # it — an interval-only change included — would arm a second job on
+        # the folder one created meanwhile, and both would post the same
+        # files. The stored identity is checked itself, from the raw row; a
+        # repair that pauses the job posts nothing and is refused by nothing.
+        stored = await self._bundle.raw_auto_job(job_id)
+        if stored is not None and is_active is not False:
+            try:
+                await self._bundle.get_auto_job(job_id)
+            except ValidationError:
+                await self._refuse_watched_folder(
+                    stored["phone"],
+                    stored["target_dialog_id"],
+                    folder_path if folder_path is not None else stored["folder_path"],
+                    target_type=stored["target_type"],
+                    except_job_id=job_id,
+                )
         await self._bundle.update_auto_job(
             job_id,
             folder_path=folder_path,

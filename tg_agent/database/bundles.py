@@ -16,6 +16,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
+import aiosqlite
+
 from tg_agent.database.repositories.accounts import AccountsRepository
 from tg_agent.database.repositories.channel_ratings import ChannelRatingsRepository
 from tg_agent.database.repositories.channel_stats import ChannelStatsRepository
@@ -828,6 +830,10 @@ class PhotoLoaderBundle:
     async def get_auto_job(self, job_id: int) -> PhotoAutoUploadJob | None:
         """Авто-задание по id, либо None."""
         return await self.photo_loader.get_auto_job(job_id)
+
+    async def raw_auto_job(self, job_id: int) -> aiosqlite.Row | None:
+        """Сырая строка авто-задания, без чтения через модель (#2355 review)."""
+        return await self.photo_loader.raw_auto_job(job_id)
 
     async def list_auto_jobs(self, active_only: bool = False) -> list[PhotoAutoUploadJob]:
         """Список авто-заданий; `active_only` — только активные."""
