@@ -31,6 +31,8 @@ from tg_agent.cli.commands.common import (
     caller_path,
     cli_error,
     raise_connect_deferral,
+    require_account_phone,
+    require_connected_phone,
     run_async,
 )
 from tg_agent.database.bundles import PhotoLoaderBundle
@@ -58,28 +60,41 @@ class _Services:
         self.channel_service = channel_service
 
 
-async def _run_with_services(config_path: str, body: Callable[[_Services], Awaitable[T]]) -> T | None:
+async def _run_with_services(
+    config_path: str, body: Callable[[_Services], Awaitable[T]], *, phone: str | None = None
+) -> T | None:
     """Build the photo-loader service stack, run ``body``, then tear the pool down.
 
     A ``ValueError`` from an unresolvable target (bad username, "me" without a
     connected account, …) is reported cleanly and exits 1 — matching the pre-Typer
     behaviour, not a raw traceback.
+
+    ``phone`` is the account a command acts for (#2364). It is checked where it is
+    given: an account of the project, named before any account connects, and
+    connected in this pool — a row for an account with no client here (a batch, an
+    item, a job) is one the worker would fail with ``no_client`` at its due tick.
     """
     config, db = await runtime.init_db(config_path)
-    _, pool = await runtime.init_pool(config, db)
-    bundle = PhotoLoaderBundle.from_database(db)
-    publish = PhotoPublishService(pool, db=db)
-    tasks = PhotoTaskService(bundle, publish)
-    auto = PhotoAutoUploadService(bundle, publish)
-    channel_service = ChannelService(db, pool, None)  # type: ignore[arg-type]
-    services = _Services(db, pool, bundle, publish, tasks, auto, channel_service)
+    pool = None
     try:
+        if phone is not None:
+            await require_account_phone(db, phone)
+        _, pool = await runtime.init_pool(config, db)
+        bundle = PhotoLoaderBundle.from_database(db)
+        publish = PhotoPublishService(pool, db=db)
+        tasks = PhotoTaskService(bundle, publish)
+        auto = PhotoAutoUploadService(bundle, publish)
+        channel_service = ChannelService(db, pool, None)  # type: ignore[arg-type]
+        services = _Services(db, pool, bundle, publish, tasks, auto, channel_service)
+        if phone is not None:
+            require_connected_phone(pool, phone)
         return await body(services)
     except ValueError as exc:
         print(f"Error: {error_text(exc)}", file=sys.stderr)
         sys.exit(1)
     finally:
-        await pool.disconnect_all()
+        if pool is not None:
+            await pool.disconnect_all()
         await db.close()
 
 
@@ -217,7 +232,7 @@ async def refresh_impl(config_path: str, *, phone: str) -> None:
                 "saved to dialog_cache, stale entries were kept. Run the refresh again to continue."
             )
         print(f"Dialogs refreshed: {len(dialogs)} total.")
-    await _run_with_services(config_path, _body)
+    await _run_with_services(config_path, _body, phone=phone)
 
 
 async def send_impl(
@@ -243,7 +258,7 @@ async def send_impl(
                 "The published files are live — rerun only the failed ones."
             )
         print(f"Sent photo item #{item.id} status={item.status}")
-    await _run_with_services(config_path, _body)
+    await _run_with_services(config_path, _body, phone=phone)
 
 
 async def schedule_send_impl(
@@ -283,7 +298,7 @@ async def schedule_send_impl(
                 "before retrying them."
             )
         print(f"Scheduled photo item #{item.id} status={item.status}")
-    await _run_with_services(config_path, _body)
+    await _run_with_services(config_path, _body, phone=phone)
 
 
 def _anchor_manifest_entries(entries: list[dict], manifest: str) -> list[dict]:
@@ -321,7 +336,7 @@ async def batch_create_impl(
             caption=caption,
         )
         print(f"Created photo batch #{batch_id}")
-    await _run_with_services(config_path, _body)
+    await _run_with_services(config_path, _body, phone=phone)
 
 
 async def _auto_job_or_missing(s: _Services, job_id: int):
@@ -468,7 +483,7 @@ async def auto_create_impl(
             )
         )
         print(f"Created auto job #{job_id}")
-    await _run_with_services(config_path, _body)
+    await _run_with_services(config_path, _body, phone=phone)
 
 
 async def auto_list_impl(config_path: str) -> None:

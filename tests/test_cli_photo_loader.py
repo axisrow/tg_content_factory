@@ -189,6 +189,7 @@ def test_refresh_action_fails_on_partial_sweep(tmp_path, cli_init_patch, capsys)
 
     async def fake_init_pool(_config, _db):
         pool = MagicMock()
+        pool.clients = {"+100": object()}  # connected, as --phone must be (#2364)
         pool.disconnect_all = AsyncMock()
         return MagicMock(), pool
 
@@ -233,6 +234,7 @@ def test_refresh_action_reports_success_on_complete_sweep(tmp_path, cli_init_pat
 
     async def fake_init_pool(_config, _db):
         pool = MagicMock()
+        pool.clients = {"+100": object()}  # connected, as --phone must be (#2364)
         pool.disconnect_all = AsyncMock()
         return MagicMock(), pool
 
@@ -293,6 +295,7 @@ def test_send_action(tmp_path, cli_init_patch, capsys):
 
     async def fake_init_pool(_config, _db):
         pool = MagicMock()
+        pool.clients = {"+100": object()}  # connected, as --phone must be (#2364)
         pool.resolve_channel = AsyncMock(
             return_value={"channel_id": -100, "title": "Target", "channel_type": "channel"}
         )
@@ -342,6 +345,7 @@ def test_photo_loader_send_reports_a_gate_refusal(tmp_path, cli_init_patch, caps
 
     async def fake_init_pool(_config, _db):
         pool = MagicMock()
+        pool.clients = {"+100": object()}  # connected, as --phone must be (#2364)
         pool.disconnect_all = AsyncMock()
         return MagicMock(), pool
 
@@ -381,6 +385,7 @@ def test_schedule_send_action(tmp_path, cli_init_patch, capsys):
 
     async def fake_init_pool(_config, _db):
         pool = MagicMock()
+        pool.clients = {"+100": object()}  # connected, as --phone must be (#2364)
         pool.resolve_channel = AsyncMock(
             return_value={"channel_id": -100, "title": "Target", "channel_type": "channel"}
         )
@@ -429,6 +434,7 @@ def test_schedule_send_action_exits_one_on_a_partial_schedule(tmp_path, cli_init
 
     async def fake_init_pool(_config, _db):
         pool = MagicMock()
+        pool.clients = {"+100": object()}  # connected, as --phone must be (#2364)
         pool.disconnect_all = AsyncMock()
         return MagicMock(), pool
 
@@ -485,6 +491,7 @@ def _run_schedule_send(tmp_path, db_name: str, cli_init_patch, capsys, side_effe
 
     async def fake_init_pool(_config, _db):
         pool = MagicMock()
+        pool.clients = {"+100": object()}  # connected, as --phone must be (#2364)
         pool.disconnect_all = AsyncMock()
         return MagicMock(), pool
 
@@ -554,6 +561,7 @@ def test_batch_create_action(tmp_path, cli_init_patch, capsys):
 
     async def fake_init_pool(_config, _db):
         pool = MagicMock()
+        pool.clients = {"+100": object()}  # connected, as --phone must be (#2364)
         pool.resolve_channel = AsyncMock(
             return_value={"channel_id": -100, "title": "Target", "channel_type": "channel"}
         )
@@ -673,6 +681,7 @@ def test_auto_create_action(tmp_path, cli_init_patch, capsys):
 
     async def fake_init_pool(_config, _db):
         pool = MagicMock()
+        pool.clients = {"+100": object()}  # connected, as --phone must be (#2364)
         pool.resolve_channel = AsyncMock(
             return_value={"channel_id": -100, "title": "Target", "channel_type": "channel"}
         )

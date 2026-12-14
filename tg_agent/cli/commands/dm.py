@@ -14,7 +14,13 @@ from typing import Literal
 import typer
 
 from tg_agent.cli import runtime
-from tg_agent.cli.commands.common import DmDraftStatus, apply_startup, cli_error, run_async
+from tg_agent.cli.commands.common import (
+    DmDraftStatus,
+    apply_startup,
+    cli_error,
+    require_account_phone,
+    run_async,
+)
 from tg_agent.services.telegram_command_service import TelegramCommandService
 from tg_agent.telegram.dm_catchup import (
     DmCatchupSettingsError,
@@ -58,6 +64,13 @@ async def create_impl(
 ) -> None:
     _, db = await runtime.init_db(config_path)
     try:
+        if phone is not None:
+            # #2364: the number is checked where it is given. A draft for a number
+            # that is no account was created, approved and queued at exit 0, and
+            # only the worker's `dm.send_reply` failed it — putting the draft back
+            # to `approved` like any queued reply. The journal's own phone is the
+            # listener's record, not a reference the operator gave.
+            await require_account_phone(db, phone)
         target_phone = phone
         target_chat_id = chat_id
         if target_phone is None or target_chat_id is None:
