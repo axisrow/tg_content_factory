@@ -149,7 +149,13 @@ filter analyze | apply | reset | precheck | suspects | toggle | flag | purge | p
   tracked channel's pk included, #2359): flags use the analyzer's own
   thresholds (engagement vs subscribers, forwards share, auto-feed, uniqueness,
   language, suspicious username). DB-history metrics (cross-channel spam) are listed
-  as not checked. Read-only live read.
+  as not checked. Read-only live read. The card carries the channel it probed
+  (`channel_id`; a pk names its row's channel, #2326). Whatever cannot be probed is a
+  refusal with exit 1 — a name nobody uses, an id that is no channel, a user id or a
+  bot, a private channel the account cannot read, a flood wait (the retry deadline in
+  the reason): one line on stderr, and under `--json` one object `{"identifier",
+  "channel_id" (when a tracked channel was named), "error"}` and nothing else —
+  never a traceback over an empty stdout. `--limit` is a positive integer.
 - `channel collect <channel-id-or-username>` — incremental collection for one channel; the
   identifier argument is required (there is no interactive selection). One-off; exit when
   done. With a live daemon the channel is queued to the daemon's collection queue.
