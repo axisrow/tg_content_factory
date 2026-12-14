@@ -1418,6 +1418,23 @@ None of the four changes a run that is publishing or published: each names it
 stdout) and leaves it out of its count — `approve | reject` print no `Approved` /
 `Rejected` line for such a run (#2024).
 
+`pipeline delete <id>` takes what belongs to the pipeline with it, in one
+transaction: its runs, its action log, and the queued tasks that name it —
+`pipeline_run` / `content_generate` / `content_publish` (and the `draft_notify`
+tasks of its runs) turn `cancelled` with the note `Pipeline id=<id> deleted`, so a
+worker start finds nothing of it to fail with `Pipeline id=… not found`. A run still
+claimed for publishing stops the delete before anything is removed (`Pipeline id=<id>
+has run id=<run> claimed for publishing: wait for the publish to finish (pipeline
+moderation-list --publishing), then delete again`, exit 1): the claim is the record
+of a send that may already be out. A run that outlived its pipeline — deleted before
+this rule, or written by a generation that ended after the delete — is an orphan:
+`pipeline run-show` / `moderation-view` print it, then `orphaned: its pipeline no
+longer exists; it can be neither approved nor published` on stdout, the reason on
+stderr, exit 1; it is in no moderation list; `pipeline approve`, `bulk-approve` and
+`publish` refuse it by name (`Run id=<run> is orphaned: pipeline id=<id> not found`,
+exit 1; a bulk summary counts it out and fails). `pipeline reject` still closes an
+orphan — a rejection sends nothing.
+
 A run left `publishing` by a publisher that died is a lease that ends (#2344): the
 claim names its holder, and a claim older than ten minutes whose holder is gone is
 released — at the worker's start and by its tick, at most once a minute — back to the

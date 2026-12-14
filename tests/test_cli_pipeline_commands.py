@@ -1020,7 +1020,7 @@ class TestPipelineDeleteRW:
         for task_id in queued:
             status, note = _read_task(db_path, task_id)
             assert status == "cancelled"
-            assert note is not None and f"pipeline id={pid} deleted" in note
+            assert note is not None and f"Pipeline id={pid} deleted" in note
         # The worker's queue hands out nothing of the pipeline any more.
         db = _open_db(db_path)
         try:

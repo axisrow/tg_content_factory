@@ -4,7 +4,7 @@ import logging
 
 import pytest
 
-from tg_agent.database.repositories.content_pipelines import PipelineDeleteRefused
+from tg_agent.database.repositories.content_pipelines import PipelineDeleteRefusedError
 from tg_agent.models import ContentPipeline, PipelineTarget
 
 
@@ -243,18 +243,22 @@ async def test_delete_removes_the_runs_the_action_log_and_the_tasks_of_the_pipel
     for task_id in (queued, claimed, batch, alert):
         status, note = await state(task_id)
         assert status == CollectionTaskStatus.CANCELLED
-        assert note is not None and f"pipeline id={pipeline_id} deleted" in note
+        assert note is not None and f"Pipeline id={pipeline_id} deleted" in note
     assert (await state(other_alert))[0] == CollectionTaskStatus.PENDING
     assert (await state(every_batch))[0] == CollectionTaskStatus.PENDING
     assert (await state(finished))[0] == CollectionTaskStatus.COMPLETED
-    # The worker has nothing of the pipeline left to claim, and the handler that held
-    # the claimed task cannot write its verdict over the cancellation (#633).
+    # The worker's queue hands out nothing of the pipeline — what is left to claim is
+    # the every-pipeline batch alone — and the handler that held the claimed task
+    # cannot write its verdict over the cancellation (#633).
     pipeline_types = [
         CollectionTaskType.PIPELINE_RUN.value,
         CollectionTaskType.CONTENT_GENERATE.value,
         CollectionTaskType.CONTENT_PUBLISH.value,
     ]
-    assert await tasks.claim_next_due_generic_task(now, pipeline_types) is None
+    claimed_next = []
+    while (task := await tasks.claim_next_due_generic_task(now, pipeline_types)) is not None:
+        claimed_next.append(task.id)
+    assert claimed_next == [every_batch]
     assert (
         await tasks.update_collection_task(
             claimed, CollectionTaskStatus.COMPLETED, note=f"Pipeline id={pipeline_id} not found"
@@ -282,7 +286,7 @@ async def test_delete_is_refused_while_one_of_its_runs_is_publishing(content_pip
         CollectionTaskType.PIPELINE_RUN, payload=PipelineRunTaskPayload(pipeline_id=pipeline_id)
     )
 
-    with pytest.raises(PipelineDeleteRefused) as excinfo:
+    with pytest.raises(PipelineDeleteRefusedError) as excinfo:
         await content_pipelines_repo.delete(pipeline_id)
 
     assert excinfo.value.pipeline_id == pipeline_id
