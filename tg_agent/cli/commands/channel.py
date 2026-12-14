@@ -22,6 +22,7 @@ from tg_agent.cli.commands.common import (
     caller_path,
     cli_error,
     interrupted_collect_advice,
+    marked_id_misses_cached_peer,
     raise_connect_deferral,
     requested_ids,
     resolve_channel,
@@ -1186,7 +1187,13 @@ async def add_bulk_impl(config_path: str, *, phone: str, dialog_ids: str) -> Non
         for did in parsed_ids:
             # The dialog cache keeps bare-positive ids: a marked ``-100<bare>`` id
             # (the form `dialogs join-status` prints) finds its row too (#2336).
+            # The same type check as `_resolve_dialog_targets` (#2336): a marked
+            # id whose only bare-number match is a DM, a bot, Saved Messages or
+            # a legacy group names a channel the cache does not hold — that row
+            # is a different peer and is never imported.
             info = info_map.get(bare_channel_id(did))
+            if info is not None and marked_id_misses_cached_peer(did, info.get("channel_type")):
+                info = None
             if not info:
                 print(f"SKIP: {did} — not found in dialogs")
                 failed += 1
