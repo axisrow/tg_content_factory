@@ -333,6 +333,15 @@ search-query list | get | add | edit | delete | toggle | run | stats
   `--after-id` take — with `message_id` beside it; the store row's primary key
   is `row_id` (CSV: its own column, right before the sender block). The text
   output is unchanged.
+- **The store output names a post's media (#2361):** the store JSON carries
+  `media_type` — the stored media class, `photo`, `video`, `video_note`,
+  `voice`, `audio`, `gif`, `sticker`, `document`, `web_page` (a link preview,
+  not an attachment), `location`, `poll` … — as the last key, `null` for a
+  text post; the CSV has the column right before `row_id`; the text output
+  marks it on the preview line as `[media: photo]` — after a caption, alone
+  for a photo without one, the live text mode's marker. A photo post and a
+  text post no longer render alike. The store keeps no album id (`grouped_id`)
+  and no `reply_to` for a collected message, so neither is a field here.
 - **Store rows name the author (#1914):** JSON and CSV carry `sender_id`,
   `sender_name`, `sender_username`, `sender_kind`; JSON also has `sender`
   (`@username` or name — the live envelope's shape); text prints
@@ -521,7 +530,9 @@ search-query list | get | add | edit | delete | toggle | run | stats
   `--output`, a valid empty export (#2018). In `export json|csv` a record's
   `id` is the Telegram message id and `row_id` the store key (#2320) — the
   contract of `messages read` and `search`, and the id `export telegram`
-  always wrote; it used to be the row primary key. A run that exits 0 replaces the
+  always wrote; it used to be the row primary key. `media_type` is the last
+  field/column — the stored media class (`photo`, `video`, `document` …),
+  `null` / an empty cell for a text post (#2361). A run that exits 0 replaces the
   previous export in that file or directory — `result.json`,
   `export_manifest.json` and every `messages<N>.html` (#2019); media folders
   an earlier `--with-media` export downloaded there stay — and a failed write
@@ -767,7 +778,10 @@ search-query list | get | add | edit | delete | toggle | run | stats
   the AI digest workflow ([digest.md](digest.md)) is built on these. A hit's
   `id` is the Telegram message id in both formats, as in `messages read`
   (#2320): `message_id` beside it, the store key in `row_id` (`null` for a hit
-  the store did not keep) — it used to be the row primary key.
+  the store did not keep) — it used to be the row primary key. `media_type` is
+  the last field/column — the media class (`photo`, `video`, `document` …),
+  `null` / an empty cell for a text post (#2361); a Premium-search hit carries
+  the class read off the live message.
 - **Batch mode (#1668):** 2+ positional queries — `search "нейросети" "LLM" "OpenAI" …`
   — run every keyword against the same shared filters in ONE call and print a
   single JSON object `{"queries": [<envelope>, ...]}`; each envelope carries the

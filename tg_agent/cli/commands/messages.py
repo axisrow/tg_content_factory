@@ -78,6 +78,13 @@ def _print_messages(messages: list[Message], fmt: str, total: int, has_more: boo
     ``message_id`` beside it; the store row's primary key is ``row_id``. In
     the CSV it sits before the sender block, so every column #1914 pinned
     keeps its position.
+
+    ``media_type`` (#2361) is the stored media class — ``photo``, ``video``,
+    ``document`` … ; ``None`` for a text post — so a photo post and a text
+    post no longer render alike: the last JSON key, the CSV column before
+    ``row_id`` (the sender block stays last), and in the text output a
+    ``[media: <type>]`` marker on the preview line — the live text mode's
+    marker — so a photo without a caption is not an empty post.
     """
     if fmt == "json":
         items = []
@@ -99,6 +106,7 @@ def _print_messages(messages: list[Message], fmt: str, total: int, has_more: boo
                 "sender_name": msg.sender_name,
                 "sender_username": msg.sender_username,
                 "sender_kind": msg.sender_kind,
+                "media_type": msg.media_type,
             })
         print(json.dumps(items, ensure_ascii=False, indent=2))
     elif fmt == "csv":
@@ -107,7 +115,7 @@ def _print_messages(messages: list[Message], fmt: str, total: int, has_more: boo
         writer.writerow(
             ["id", "channel_id", "message_id", "date", "text",
              "topic_id", "topic_title", "views", "forwards", "reactions",
-             "row_id", "sender_id", "sender_name", "sender_username", "sender_kind"]
+             "media_type", "row_id", "sender_id", "sender_name", "sender_username", "sender_kind"]
         )
         for msg in messages:
             writer.writerow([
@@ -118,6 +126,7 @@ def _print_messages(messages: list[Message], fmt: str, total: int, has_more: boo
                 csv_safe_cell(msg.topic_title or ""),
                 msg.views, msg.forwards,
                 format_reactions_json(msg.reactions_json),
+                msg.media_type or "",
                 msg.id,
                 msg.sender_id,
                 csv_safe_cell(msg.sender_name or ""),
@@ -135,6 +144,8 @@ def _print_messages(messages: list[Message], fmt: str, total: int, has_more: boo
             preview = text[:200].replace("\n", " ")
             if len(text) > 200:
                 preview += "..."
+            if msg.media_type:
+                preview = f"{preview} [media: {msg.media_type}]".strip()
             reactions = format_reactions_json(msg.reactions_json)
             fields = [f"#{msg.message_id}{_sender_label(msg)}"]
             if msg.topic_id is not None:
