@@ -30,9 +30,12 @@ tg-agent --version
   `.env` copies — `tg-agent key set` (macOS Keychain / Windows Credential Manager / secret-tool;
   `key status` / `key clear` manage it). An explicit env/config key still wins; nothing is
   stored unless the owner runs `key set`.
-- Check an account is authorized: `tg-agent account list`. If none, first authorization is
-  **interactive** — the user must run `tg-agent account add` themselves (they receive a
-  Telegram login code). Never try to automate the code entry.
+- Check an account is authorized: `tg-agent account list`. If none, the user authorizes one in
+  two steps — the commands prompt for nothing, the phone goes on the command line:
+  `tg-agent account add --phone <PHONE>` sends the login code (alias of `account send-code`);
+  `tg-agent account add --phone <PHONE> --code <CODE>` verifies it (alias of
+  `account verify-code`; `--password` when two-step verification is on). A bare `account add`
+  is a usage error (exit 2). Never try to automate the code entry.
 - Fresh project shows `No accounts found`? Accounts are per-project by default. Attach the
   project to the machine-wide account gateway once with `tg-agent global enable --account
   <PHONE>` (repeatable; requires explicit grants) — shared accounts become visible without
