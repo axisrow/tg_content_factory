@@ -14,6 +14,7 @@ from tg_agent.cli.typer_app import apply_startup as _apply_startup
 from tg_agent.cli.typer_app import run_async as _run_async
 from tg_agent.parsers import bare_channel_id, marked_channel_id
 from tg_agent.services.telegram_command_service import TelegramCommandService
+from tg_agent.telegram.collector_resolve import _channel_peer
 from tg_agent.utils.datetime import parse_date_bound, parse_datetime_bound
 from tg_agent.utils.errors import error_text
 
@@ -484,3 +485,23 @@ def resolve_channel(channels: list, identifier: str):
 
     uname = identifier.lstrip("@").lower()
     return next((c for c in channels if (c.username or "").lower() == uname), None)
+
+
+def stored_channel_peer(channels: list, identifier: str):
+    """The MTProto peer of the stored channel row a numeric identifier names — or ``None`` (#2359).
+
+    The rule ``messages read --live`` follows since #2249, for every live read
+    that takes a numeric identifier: a number naming a local channel row — by
+    ``resolve_channel``'s precedence, the pk first and then the channel id in
+    either spelling — is that channel, addressed by the peer of its stored
+    type (``_channel_peer``: a legacy basic group is a ``PeerChat``, not a
+    ``PeerChannel``). A number naming no row answers ``None`` and the caller
+    keeps its dialog-id path; a name is not this helper's — it resolves live.
+    A local pk is thereby never sent to Telegram as a bare user id.
+    """
+    try:
+        int(identifier)
+    except ValueError:
+        return None
+    local = resolve_channel(channels, identifier)
+    return _channel_peer(local, local.channel_id) if local is not None else None

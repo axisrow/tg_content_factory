@@ -6,7 +6,7 @@ import csv
 import io
 
 from tg_agent.cli import runtime
-from tg_agent.cli.commands.common import cli_error
+from tg_agent.cli.commands.common import cli_error, resolve_channel
 from tg_agent.search.engine import DATE_BOUNDED_SEARCH_MODES, TELEGRAM_SEARCH_MODES, SearchEngine
 from tg_agent.services.embedding_service import EmbeddingService
 from tg_agent.utils.json import safe_json_dumps
@@ -222,6 +222,15 @@ async def search_impl(
         queries = [q for q in queries if q]
         if not queries:
             cli_error("Search query is required unless --index-now is used.")
+
+        if mode == "channel" and channel_id is not None:
+            # A number naming a stored channel row — its pk, or its channel id
+            # in either spelling — is that channel (#2359): the live search
+            # reads the row's channel, the one ``messages read <pk> --live``
+            # addresses (#2249), never a bare id Telegram looks up as a user.
+            stored = resolve_channel(await db.get_channels(), str(channel_id))
+            if stored is not None:
+                channel_id = stored.channel_id
 
         engine = SearchEngine(db, pool, config=config)
 
