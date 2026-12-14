@@ -16,6 +16,12 @@ Telegram; задуман для переноса в будущий пакет tg
 Проверка, которая не удалась, — неудача прогона, а не непроверенный монитор
 (#2365): причина остаётся на строке монитора и возвращается вызывающему
 вместе с ним — `ping run-due` и задача PING_DUE читают её.
+
+В проекте на общем шлюзе сторож (``auto_reply_guard``) решает, может ли проект
+отправлять автоматические сообщения в диалоге: ``None`` — может, строка —
+почему нет (#2340). Причина отказа остаётся на строке монитора (`ping list`
+печатает её) и в одной строке лога; диалог, который никто не застолбил, —
+собственный чат аккаунта, и пинг в него уходит.
 """
 
 from __future__ import annotations
@@ -122,11 +128,12 @@ class PingMonitorService:
         repo: PingMonitorRepository,
         actions: TelegramActionService,
         *,
-        auto_reply_guard: Callable[[str, int], Awaitable[bool]] | None = None,
+        auto_reply_guard: Callable[[str, int], Awaitable[str | None]] | None = None,
     ):
         self._repo = repo
         self._actions = actions
-        # Gateway projects: may this project send automatic messages in a dialog?
+        # Gateway projects: ``None`` — this project may send automatic messages in the
+        # dialog; a string — why it may not (#2340), kept on the row and logged.
         self._auto_reply_guard = auto_reply_guard
 
     async def create_monitor(self, monitor: PingMonitor) -> int:
@@ -250,13 +257,17 @@ class PingMonitorService:
         threshold = _next_threshold_days(monitor.silence_threshold_days, monitor.cycle_count)
         if anchor + timedelta(days=threshold) > now:
             return
-        # Shared gateway: another project may own automatic replies in this
-        # dialog; the gateway answers who (#1868 — was enforced per operation).
-        if self._auto_reply_guard is not None and not await self._auto_reply_guard(
-            monitor.phone, monitor.dialog_id
-        ):
-            logger.info("ping %s skipped: another project owns automatic replies in this dialog", monitor_id)
-            return
+        # Shared gateway: another project may own automatic replies in this dialog;
+        # the gateway answers who (#1868 — was enforced per operation). The guard
+        # words a refusal (#2340): it goes on the row — `ping list` prints it — and
+        # into one log line. A personal dialog nobody claimed is not a refusal: it is
+        # the account's own chat, and it is pinged.
+        if self._auto_reply_guard is not None:
+            refusal = await self._auto_reply_guard(monitor.phone, monitor.dialog_id)
+            if refusal is not None:
+                logger.warning("ping %s skipped: %s", monitor_id, refusal)
+                await self._repo.update(monitor_id, error=refusal)
+                return
         sent = await self._actions.send_message(
             phone=monitor.phone,
             recipient=monitor.dialog_id,

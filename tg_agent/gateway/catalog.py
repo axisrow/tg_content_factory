@@ -9,8 +9,13 @@ from pathlib import Path
 
 from tg_agent.gateway.client import GatewayRequestError, TelegramGatewayClient
 from tg_agent.telegram.relay import RelayConnection, RelayEndpoint, RelayRemoteError
+from tg_agent.telegram.utils import chat_id_and_type
 
 logger = logging.getLogger(__name__)
+
+#: What the dialog cache and the resolver call a personal dialog: a user, a bot, the
+#: account's own Saved Messages — the kinds `ping create` accepts (#2364).
+_PERSONAL_DIALOG_KINDS = ("dm", "bot", "saved")
 
 
 class GatewayAdministrator:
@@ -137,14 +142,55 @@ async def gateway_account_id(db, phone: str) -> str | None:
     return row[0] if row else None
 
 
-def auto_reply_guard(db, client: TelegramGatewayClient):
-    """``(phone, dialog_id) -> bool``: may this project send automatic messages there?"""
+async def _dialog_kind(db, phone: str, dialog_id: int) -> str:
+    """What kind of dialog ``dialog_id`` names for the account: by its form first — a
+    marked ``-100…`` id is a channel or a supergroup, a negative one a basic group —
+    then by the account's dialog cache, where a bare channel id is told from a user id
+    by nothing else; an id the cache does not hold keeps what its form said."""
+    kind = chat_id_and_type(dialog_id)[1]
+    if kind == "dm":
+        dialog = await db.repos.dialog_cache.get_dialog(phone, dialog_id)
+        if dialog is not None:
+            kind = dialog["channel_type"]
+    return kind
 
-    async def guard(phone: str, dialog_id: int) -> bool:
+
+def auto_reply_guard(db, client: TelegramGatewayClient):
+    """``(phone, dialog_id) -> str | None``: ``None`` — this project may send automatic
+    messages in the dialog; a string — why it may not, worded for the row and the log
+    (#2340).
+
+    The gateway answers who holds the claim (#1868), and the decision is the project's:
+    a dialog another project claims is refused, and a personal dialog nobody claims is
+    the account's own chat — a monitor the operator created for it is the operator's
+    decision, and it is pinged. Personal is what `ping create --dialog-id` accepts
+    (``_dialog_kind``); a channel or a group keeps needing the claim. A gateway of an
+    older build answers a bare bool and cannot say which of the two refusals it was:
+    that reason claims nothing about another project.
+    """
+
+    async def guard(phone: str, dialog_id: int) -> str | None:
         account_id = await gateway_account_id(db, phone)
         if account_id is None:
-            return False
-        return await client.can_auto_reply(account_id, dialog_id)
+            return f"account {phone} is not an account of this gateway project"
+        claim = f"gateway reply-owner {phone} {dialog_id}"
+        state = await client.can_auto_reply(account_id, dialog_id)
+        if state == "owner":
+            return None
+        if state == "other":
+            return (
+                "another project owns automatic replies in this dialog; "
+                f"{claim} claims it for this project once it is released"
+            )
+        if state == "unclaimed":
+            kind = await _dialog_kind(db, phone, dialog_id)
+            if kind in _PERSONAL_DIALOG_KINDS:
+                return None
+            return (
+                f"automatic replies in dialog {dialog_id} are claimed by nobody, and it is a "
+                f"{kind}: only the owner may ping there; {claim} claims them for this project"
+            )
+        return f"this project does not own automatic replies in this dialog; {claim} claims it for this project"
 
     return guard
 
