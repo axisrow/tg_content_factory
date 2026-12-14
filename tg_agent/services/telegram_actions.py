@@ -21,8 +21,11 @@ from telethon.errors import (
     UserNotParticipantError,
 )
 from telethon.tl.types import (
+    ChannelParticipantAdmin,
     ChannelParticipantBanned,
+    ChannelParticipantCreator,
     ChannelParticipantLeft,
+    ChannelParticipantSelf,
     ForumTopic,
     InputPeerChannel,
     InputPeerChat,
@@ -139,6 +142,11 @@ class TelegramActionPathEscapeError(TelegramActionError):
 class AdminRightsError(TelegramActionError):
     """An explicit admin grant (#2282) did not land as the named rights alone, or could not be
     shown to have landed. ``str()`` says which — and whether anything went out."""
+
+
+class TelegramActionCreatorError(TelegramActionError):
+    """(#2325) The user a kick, a restriction or a demotion was aimed at created the chat — the
+    one standing none of them can change. Nothing was sent."""
 
 
 #: The one admin flag no grant names and none can take away: Telegram sets it beside any right
@@ -373,6 +381,16 @@ def membership_of(participant: Any) -> Standing:
     return MEMBER
 
 
+@dataclass(frozen=True)
+class MemberStanding:
+    """(#2325) What one ``channels.getParticipant`` says about the user a kick, a restriction or
+    a demotion is aimed at, read before the edit's request leaves."""
+
+    membership: Standing
+    is_admin: bool
+    is_creator: bool
+
+
 def _marked_id(entity: Any) -> int | None:
     """The marked chat id of a joined peer; ``None`` where the answer names no peer.
 
@@ -385,6 +403,14 @@ def _marked_id(entity: Any) -> int | None:
     except Exception:
         return None
     return marked if type(marked) is int else None
+
+
+def _asks_standing(entity: Any) -> bool:
+    """Whether ``channels.getParticipant`` serves the chat ``entity``: channels and supergroups
+    alone (#2154). A basic group, a user and Saved Messages have no standing to ask — an edit
+    there goes out as it did — and a peer whose id cannot be read is asked all the same."""
+    marked = _marked_id(entity)
+    return marked is None or is_channel_peer_id(marked)
 
 
 # The outcome of an edit that had nothing to change (#2116): the message already
@@ -1495,6 +1521,66 @@ class TelegramActionService:
             stats = await client.get_broadcast_stats(entity)
             return BroadcastStatsResult(phone=acquired_phone, stats=stats)
 
+    async def _member_standing(self, client: Any, entity: Any, user: Any) -> MemberStanding | None:
+        """The standing of ``user`` in the chat ``entity`` by the one ``channels.getParticipant``
+        (#2154), as a kick, a restriction or a demotion reads it before its request leaves
+        (#2325): a user who was never in the chat answers ``LEFT`` like one who is gone. ``None``
+        for a chat the request does not serve — a basic group has no standing to ask.
+
+        The account asking about itself gets ``channelParticipantSelf``, which carries no rights
+        of its own, so the chat entity says whether it created the chat or administers it — the
+        read ``set_admin_rights`` judges a grant by (#2282).
+        """
+        if not _asks_standing(entity):
+            return None
+        get_participant = self._require_explicit_operation(client, "get_participant")
+        try:
+            participant = (await get_participant(entity, user)).participant
+        except UserNotParticipantError:
+            return MemberStanding(LEFT, is_admin=False, is_creator=False)
+        if isinstance(participant, ChannelParticipantSelf):
+            channel = await client.get_entity(entity)
+            creator = bool(getattr(channel, "creator", False))
+            is_admin = creator or getattr(channel, "admin_rights", None) is not None
+            return MemberStanding(MEMBER, is_admin=is_admin, is_creator=creator)
+        is_creator = isinstance(participant, ChannelParticipantCreator)
+        return MemberStanding(
+            membership_of(participant),
+            is_admin=is_creator or isinstance(participant, ChannelParticipantAdmin),
+            is_creator=is_creator,
+        )
+
+    async def _judge_target(
+        self,
+        client: Any,
+        entity: Any,
+        user: Any,
+        *,
+        chat_id: Any,
+        user_id: Any,
+        refusal: str,
+        demotion: bool = False,
+    ) -> str | None:
+        """(#2325) What a kick, a restriction or a demotion must find in its target before its
+        request leaves: a member who is not the creator — and, for a demotion, an admin. The
+        target's standing is read first, as a delete reads its ids (#2195). An answer that leaves
+        nothing to do is the note the caller shows in place of its success line; ``None`` means
+        the edit applies. The creator raises :class:`TelegramActionCreatorError`, ``refusal``
+        saying why for this edit. A read that cannot be made is no verdict: it passes as itself.
+        """
+        standing = await self._member_standing(client, entity, user)
+        if standing is None:
+            return None
+        if standing.membership == LEFT:
+            return f"is not a member of {chat_id} — nothing to change"
+        if standing.is_creator:
+            raise TelegramActionCreatorError(
+                f"{user_id} is the creator of {chat_id} — {refusal}. Nothing was sent."
+            )
+        if demotion and not standing.is_admin:
+            return f"is not an admin in {chat_id} — nothing to demote"
+        return None
+
     async def edit_admin(
         self,
         *,
@@ -1504,9 +1590,20 @@ class TelegramActionService:
         is_admin: bool,
         title: str | None = None,
     ) -> TelegramActionResult:
+        """The plain toggle: ``is_admin=True`` grants every right, ``False`` demotes (#2282 names
+        the explicit grant). A demotion reads its target first (#2325): a user who is not in the
+        chat, or who is no admin, has nothing to demote and nothing is sent; the creator is
+        refused. A promotion is not read — a broadcast channel takes an admin who is not a member."""
         async with self._client(phone=phone, native=True) as (client, acquired_phone):
             entity = await self._resolve_entity(client, phone=acquired_phone, identifier=chat_id)
             user = await self._resolve_entity(client, phone=acquired_phone, identifier=user_id, is_user=True)
+            if not is_admin:
+                note = await self._judge_target(
+                    client, entity, user, chat_id=chat_id, user_id=user_id, demotion=True,
+                    refusal="a creator cannot be demoted",
+                )
+                if note is not None:
+                    return TelegramActionResult(phone=acquired_phone, note=note)
             kwargs: dict[str, Any] = {"is_admin": bool(is_admin)}
             if title:
                 kwargs["title"] = title
@@ -1575,9 +1672,17 @@ class TelegramActionService:
         send_messages: bool | None = None,
         send_media: bool | None = None,
     ) -> TelegramActionResult:
+        """A restriction of a member of a channel or supergroup (#2325: a user who is not in the
+        chat has nothing to restrict and nothing is sent; the creator is refused)."""
         async with self._client(phone=phone, native=True) as (client, acquired_phone):
             entity = await self._resolve_entity(client, phone=acquired_phone, identifier=chat_id)
             user = await self._resolve_entity(client, phone=acquired_phone, identifier=user_id, is_user=True)
+            note = await self._judge_target(
+                client, entity, user, chat_id=chat_id, user_id=user_id,
+                refusal="a creator's permissions cannot be changed",
+            )
+            if note is not None:
+                return TelegramActionResult(phone=acquired_phone, note=note)
             kwargs: dict[str, Any] = {}
             if until_date is not None:
                 kwargs["until_date"] = until_date
@@ -1595,9 +1700,18 @@ class TelegramActionService:
         chat_id: Any,
         user_id: Any,
     ) -> TelegramActionResult:
+        """A kick of a member of a channel or supergroup (#2325): Telegram takes the request for
+        a user who is not in the chat and changes nothing, so the standing is read first and the
+        answer is the note, not a kick. The creator — the one user no kick can remove — is
+        refused before any request. A basic group is not asked (#2154)."""
         async with self._client(phone=phone, native=True) as (client, acquired_phone):
             entity = await self._resolve_entity(client, phone=acquired_phone, identifier=chat_id)
             user = await self._resolve_entity(client, phone=acquired_phone, identifier=user_id, is_user=True)
+            note = await self._judge_target(
+                client, entity, user, chat_id=chat_id, user_id=user_id, refusal="a creator cannot be kicked",
+            )
+            if note is not None:
+                return TelegramActionResult(phone=acquired_phone, note=note)
             await client.kick_participant(entity, user)
             return TelegramActionResult(phone=acquired_phone)
 

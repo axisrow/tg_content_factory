@@ -1193,14 +1193,14 @@ async def _dialogs_edit_admin(args, db, pool) -> None:
     if not _confirm_or_abort(args, f"Edit admin rights for {args.user_id} in {args.chat_id}"):
         return
     try:
-        await TelegramActionService(pool).edit_admin(
+        result = await TelegramActionService(pool).edit_admin(
             phone=phone,
             chat_id=args.chat_id,
             user_id=args.user_id,
             is_admin=args.is_admin,
             title=args.title or None,
         )
-        print(f"Admin rights updated for {args.user_id}.")
+        _print_edited_or_note(args, result, f"Admin rights updated for {args.user_id}.")
     except TelegramActionClientUnavailableError:
         cli_error(f"Client for {phone} unavailable.")
     except Exception as exc:
@@ -1233,7 +1233,7 @@ async def _dialogs_edit_permissions(args, db, pool) -> None:
         until_date = None
         if args.until_date:
             until_date = parse_required_datetime(args.until_date)
-        await TelegramActionService(pool).edit_permissions(
+        result = await TelegramActionService(pool).edit_permissions(
             phone=phone,
             chat_id=args.chat_id,
             user_id=args.user_id,
@@ -1241,7 +1241,7 @@ async def _dialogs_edit_permissions(args, db, pool) -> None:
             send_messages=send_messages,
             send_media=send_media,
         )
-        print(f"Permissions updated for {args.user_id}.")
+        _print_edited_or_note(args, result, f"Permissions updated for {args.user_id}.")
     except TelegramActionClientUnavailableError:
         cli_error(f"Client for {phone} unavailable.")
     except Exception as exc:
@@ -1255,12 +1255,12 @@ async def _dialogs_kick(args, db, pool) -> None:
     if not _confirm_or_abort(args, f"Kick {args.user_id} from {args.chat_id}"):
         return
     try:
-        await TelegramActionService(pool).kick_participant(
+        result = await TelegramActionService(pool).kick_participant(
             phone=phone,
             chat_id=args.chat_id,
             user_id=args.user_id,
         )
-        print(f"{args.user_id} kicked from {args.chat_id}.")
+        _print_edited_or_note(args, result, f"{args.user_id} kicked from {args.chat_id}.")
     except TelegramActionClientUnavailableError:
         cli_error(f"Client for {phone} unavailable.")
     except Exception as exc:
@@ -1303,6 +1303,16 @@ async def _dialogs_export_invite(args, db, pool) -> None:
         cli_error(f"Client for {phone} unavailable.")
     except Exception as exc:
         cli_error(f"Error exporting invite link: {error_text(exc)}")
+
+
+def _print_edited_or_note(args, result, success: str) -> None:
+    """The success line of a member edit — or, when the service had nothing to do (#2325: the
+    target is not in the chat, or is no admin to demote), its note in its place. Nothing was
+    sent then, and the line says so where the success line would have claimed the edit."""
+    if result.note:
+        print(f"{args.user_id} {result.note}.")
+    else:
+        print(success)
 
 
 async def _dialogs_broadcast_stats(args, db, pool) -> None:

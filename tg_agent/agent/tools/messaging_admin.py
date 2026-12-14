@@ -101,13 +101,16 @@ def register_admin_moderation_tools(ctx: Any, client_pool: Any) -> list[Any]:
         if gate:
             return gate
         try:
-            await TelegramActionService(client_pool).edit_admin(
+            result = await TelegramActionService(client_pool).edit_admin(
                 phone=phone,
                 chat_id=chat_id,
                 user_id=user_id,
                 is_admin=is_admin,
                 title=title,
             )
+            if result.note:
+                # #2325: a demotion with nothing to demote sends nothing — the note says so.
+                return _text_response(f"{user_id} {result.note}.")
             return _text_response(f"Права администратора обновлены для {user_id} в {chat_id}.")
         except TelegramActionClientUnavailableError:
             return _text_response(f"Клиент для {phone} не найден или flood-wait активен.")
@@ -150,7 +153,7 @@ def register_admin_moderation_tools(ctx: Any, client_pool: Any) -> list[Any]:
         if gate:
             return gate
         try:
-            await TelegramActionService(client_pool).edit_permissions(
+            result = await TelegramActionService(client_pool).edit_permissions(
                 phone=phone,
                 chat_id=chat_id,
                 user_id=user_id,
@@ -158,6 +161,9 @@ def register_admin_moderation_tools(ctx: Any, client_pool: Any) -> list[Any]:
                 send_messages=send_messages,
                 send_media=send_media,
             )
+            if result.note:
+                # #2325: a restriction of a user who is not in the chat sends nothing — the note says so.
+                return _text_response(f"{user_id} {result.note}.")
             return _text_response(f"Ограничения обновлены для {user_id} в {chat_id}.")
         except TelegramActionClientUnavailableError:
             return _text_response(f"Клиент для {phone} не найден или flood-wait активен.")
@@ -190,11 +196,14 @@ def register_admin_moderation_tools(ctx: Any, client_pool: Any) -> list[Any]:
         if gate:
             return gate
         try:
-            await TelegramActionService(client_pool).kick_participant(
+            result = await TelegramActionService(client_pool).kick_participant(
                 phone=phone,
                 chat_id=chat_id,
                 user_id=user_id,
             )
+            if result.note:
+                # #2325: a user who is not in the chat is not kicked — the note says so.
+                return _text_response(f"{user_id} {result.note}.")
             return _text_response(f"{user_id} исключён из {chat_id}.")
         except TelegramActionClientUnavailableError:
             return _text_response(f"Клиент для {phone} не найден или flood-wait активен.")
