@@ -624,7 +624,7 @@ def _live_msg(i, *, text="m", out=False, mentioned=False, sender=None, reply_to=
 
 
 def _run_live_read(cli_db, identifier, *, capsys, messages, entity, output_format="json",
-                   after_id=None, offset_id=None, limit=10):
+                   after_id=None, offset_id=None, limit=10, cached_dialog=None):
     from tg_agent.cli.commands.messages import messages_read_impl
 
     pool = MagicMock()
@@ -634,6 +634,8 @@ def _run_live_read(cli_db, identifier, *, capsys, messages, entity, output_forma
     pool.get_native_client_by_phone = AsyncMock(return_value=(fake_client, "+90000000009"))
     pool.resolve_entity_with_warm = AsyncMock(return_value=entity)
     pool.disconnect_all = AsyncMock()
+    if cached_dialog is not None:
+        pool._get_cached_dialog = AsyncMock(return_value=cached_dialog)
 
     async def fake_init_db(_):
         return AppConfig(), cli_db
@@ -729,7 +731,12 @@ def test_messages_read_live_json_empty_is_clean_envelope(cli_db, capsys):
         cli_db, "@friend", capsys=capsys, messages=[],
         entity=TLUser(id=4242, first_name="Ann"), after_id=99,
     )
-    assert json.loads(captured.out) == {"messages": [], "newest_id": None, "has_more": False}
+    envelope = json.loads(captured.out)
+    # The chat is named even by an empty read (#2360); the rest is the #1872 envelope.
+    assert {key: value for key, value in envelope.items() if not key.startswith("dialog_")} == {
+        "messages": [], "newest_id": None, "has_more": False
+    }
+    assert envelope["dialog_id"] == 4242
 
 
 def test_messages_read_live_json_group_addressed_by_mention(cli_db, capsys):
@@ -1020,3 +1027,54 @@ def test_messages_read_store_and_live_json_name_one_id(tmp_path, cli_init_patch,
     assert stored["id"] == live["id"]
     assert stored["message_id"] == live["id"]
     assert stored["row_id"] == key
+
+
+# ---------------------------------------------------------------------------
+# issue #2360: the live envelope names the chat it read — a channel, Saved
+# Messages and a bot chat used to answer one shape with nothing to tell them
+# apart.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("entity", "dialog_id", "dialog_type", "dialog_title"),
+    [
+        (
+            TLChannel(id=1900000107, title="Room", photo=ChatPhotoEmpty(), date=NOW),
+            -1001900000107,
+            "channel",
+            "Room",
+        ),
+        (TLUser(id=9000000042, first_name="Ann", last_name="Lee"), 9000000042, "dm", "Ann Lee"),
+    ],
+    ids=["channel", "private-chat"],
+)
+def test_messages_read_live_json_names_the_chat_it_read(
+    cli_db, capsys, entity, dialog_id, dialog_type, dialog_title
+):
+    """#2360: the envelope carries the marked dialog id of the chat it read — the
+    form `dialogs export-history` and `messages wait --json` use — with its type
+    and title, after the fields #1872 pinned."""
+    _, captured = _run_live_read(
+        cli_db, "@room", capsys=capsys, messages=[_live_msg(5)], entity=entity
+    )
+
+    envelope = json.loads(captured.out)
+    assert list(envelope) == ["messages", "newest_id", "has_more", "dialog_id", "dialog_type", "dialog_title"]
+    named = (envelope["dialog_id"], envelope["dialog_type"], envelope["dialog_title"])
+    assert named == (dialog_id, dialog_type, dialog_title)
+
+
+def test_messages_read_live_json_takes_the_chat_from_the_dialog_cache(cli_db, capsys):
+    """#2360: the dialog cache of the account that read names the chat the way
+    `dialogs list` does — a user id the cache holds as Saved Messages reads
+    `saved`, not one more private chat."""
+    _, captured = _run_live_read(
+        cli_db, "@room", capsys=capsys, messages=[_live_msg(5)],
+        entity=TLUser(id=9000000042, first_name="Ann"),
+        cached_dialog={"channel_type": "saved", "title": "Saved Messages"},
+    )
+
+    envelope = json.loads(captured.out)
+    named = (envelope["dialog_id"], envelope["dialog_type"], envelope["dialog_title"])
+    assert named == (9000000042, "saved", "Saved Messages")
