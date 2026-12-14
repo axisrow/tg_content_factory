@@ -462,17 +462,32 @@ async def test_scheduler_reconcile_off():
     d = _dispatcher(db=db, scheduler=s)
     r = await d._handle_scheduler_reconcile({})
     assert r["running"] is False
+    assert r["detail"] == "scheduler was already stopped (scheduler_autostart is off); nothing to apply"
+
+
+async def test_scheduler_reconcile_off_was_running():
+    db = _mock_db()
+    db.get_setting.return_value = "0"
+    s = MagicMock(is_running=True)
+    s.stop = AsyncMock()
+    s.load_settings = AsyncMock()
+    d = _dispatcher(db=db, scheduler=s)
+    r = await d._handle_scheduler_reconcile({})
+    assert r["running"] is False
+    assert r["detail"] == "scheduler stopped (scheduler_autostart is off)"
+    s.stop.assert_awaited_once()
 
 
 async def test_scheduler_reconcile_on():
     db = _mock_db()
     db.get_setting.return_value = "1"
     s = MagicMock(is_running=False, interval_minutes=30)
-    s.restart = AsyncMock()
+    s.restart = AsyncMock(return_value=False)
     d = _dispatcher(db=db, scheduler=s)
     r = await d._handle_scheduler_reconcile({})
     assert r["running"] is True
     assert r["interval_minutes"] == 30
+    assert r["detail"] == "scheduler started from the stored settings"
     s.restart.assert_awaited_once()
 
 
@@ -2783,20 +2798,28 @@ async def test_scheduler_reconcile_on_was_running():
     db = _mock_db()
     db.get_setting.return_value = "1"
     s = MagicMock(is_running=True, interval_minutes=15)
-    s.restart = AsyncMock()
+    s.restart = AsyncMock(return_value=True)
     d = _dispatcher(db=db, scheduler=s)
     r = await d._handle_scheduler_reconcile({})
     assert r["running"] is True
     assert r["interval_minutes"] == 15
+    assert r["detail"] == "scheduler restarted from the stored settings; unchanged jobs keep their next run"
     s.restart.assert_awaited_once()
 
 
-def _scheduler_manager(collect_interval_minutes: int, settings: dict[str, str]):
-    """A real SchedulerManager on a real AsyncIOScheduler with one pipeline job."""
+def _scheduler_manager(collect_interval_minutes: int, settings: dict[str, str], *, db_reads_yield: bool = False):
+    """A real SchedulerManager on a real AsyncIOScheduler with one pipeline job.
+
+    ``db_reads_yield``: every settings read hands control to the event loop
+    first, as a real aiosqlite read does — two coroutines driving the manager
+    then interleave across each other's awaits (#2373).
+    """
     from tg_agent.config import SchedulerConfig
     from tg_agent.scheduler.service import SchedulerManager
 
     async def get_setting(key: str) -> str | None:
+        if db_reads_yield:
+            await asyncio.sleep(0)
         return settings.get(key)
 
     bundle = MagicMock()
@@ -2863,6 +2886,112 @@ async def test_scheduler_reconcile_interval_change_gets_fresh_deadline():
     assert (after - datetime.now(timezone.utc)).total_seconds() > 29 * 60
 
     await mgr.stop()
+
+
+# --- _handle_scheduler_reconcile: queued while the worker was down, or while it starts (#2373) ---
+
+
+def _startup_container(db, scheduler):
+    """What ``_start_scheduler`` reads off the runtime container."""
+    return SimpleNamespace(runtime_mode="worker", db=db, scheduler=scheduler)
+
+
+@pytest.mark.anyio
+async def test_scheduler_reconcile_claimed_while_the_scheduler_starts_succeeds():
+    """Issue 2373: a ``scheduler.reconcile`` queued while the worker was down is
+    claimed by the command loop while the bootstrap is still starting the
+    scheduler. Two coroutines drove the manager at once and the command failed
+    with SchedulerAlreadyRunningError at every such start; serialised, both land
+    and the command's row ends ``succeeded``."""
+    from tg_agent.runtime import bootstrap
+
+    db = _mock_db()
+    db.get_setting.return_value = "1"
+    db.repos.telegram_commands.claim_next_command = AsyncMock(
+        return_value=TelegramCommand(
+            id=1, command_type="scheduler.reconcile", payload={}, requested_by="cli:pipeline.delete"
+        )
+    )
+    mgr = _scheduler_manager(60, {}, db_reads_yield=True)
+    d = _dispatcher(db=db, scheduler=mgr)
+    startup = asyncio.create_task(
+        bootstrap._start_scheduler(_startup_container(db, mgr), runtime_mode="worker", t_start=time.monotonic())
+    )
+    reconcile = asyncio.create_task(d._run_iteration())
+    try:
+        await asyncio.gather(startup, reconcile)
+        update = db.repos.telegram_commands.update_command.await_args.kwargs
+        assert update["status"] is TelegramCommandStatus.SUCCEEDED, update.get("error")
+        assert update["result_payload"]["running"] is True
+        assert mgr.is_running
+        assert mgr._scheduler is not None
+        # One scheduler holds every job once — none doubled by the two starts.
+        job_ids = sorted(job.id for job in mgr._scheduler.get_jobs())
+        assert job_ids == ["collect_all", "content_generate_7", "photo_auto", "photo_due", "ping_due"]
+    finally:
+        await mgr.stop()
+
+
+@pytest.mark.anyio
+async def test_scheduler_reconcile_on_a_running_scheduler_applies_and_reports(tmp_path):
+    """Issue 2373: on a running scheduler the reconcile stays a restart — the
+    toggle lands and the scheduler is running after it — and the command's row
+    ends ``succeeded`` with a note saying what was done."""
+    db = Database(str(tmp_path / "test.db"), session_encryption_secret="test-session-encryption-key")
+    await db.initialize()
+    try:
+        await db.set_setting("scheduler_autostart", "1")
+        command_id = await db.repos.telegram_commands.create_command(
+            TelegramCommand(command_type="scheduler.reconcile", payload={}, requested_by="cli:scheduler.job-toggle")
+        )
+        settings: dict[str, str] = {}
+        mgr = _scheduler_manager(60, settings)
+        await mgr.start()
+        # The operator toggled collect_all off while the scheduler was running.
+        settings["scheduler_job_disabled:collect_all"] = "1"
+
+        await _dispatcher(db=db, scheduler=mgr)._run_iteration()
+
+        row = await db.repos.telegram_commands.get_command(command_id)
+        assert row is not None and row.status == TelegramCommandStatus.SUCCEEDED, row and row.error
+        assert row.result_payload == {
+            "running": True,
+            "interval_minutes": 60,
+            "detail": "scheduler restarted from the stored settings; unchanged jobs keep their next run",
+        }
+        assert mgr.is_running
+        assert mgr.get_job_next_run("collect_all") is None
+        assert mgr.get_job_next_run("content_generate_7") is not None
+    finally:
+        await mgr.stop()
+        await db.close()
+
+
+@pytest.mark.anyio
+async def test_scheduler_reconcile_autostart_off_on_a_stopped_scheduler_is_a_noop(tmp_path):
+    """Issue 2373: autostart off and the scheduler stopped is already the state
+    asked for — the reconcile starts nothing and ends ``succeeded``, saying so."""
+    db = Database(str(tmp_path / "test.db"), session_encryption_secret="test-session-encryption-key")
+    await db.initialize()
+    try:
+        await db.set_setting("scheduler_autostart", "0")
+        command_id = await db.repos.telegram_commands.create_command(
+            TelegramCommand(command_type="scheduler.reconcile", payload={}, requested_by="cli:scheduler.stop")
+        )
+        mgr = _scheduler_manager(60, {})
+
+        await _dispatcher(db=db, scheduler=mgr)._run_iteration()
+
+        row = await db.repos.telegram_commands.get_command(command_id)
+        assert row is not None and row.status == TelegramCommandStatus.SUCCEEDED, row and row.error
+        assert row.result_payload == {
+            "running": False,
+            "detail": "scheduler was already stopped (scheduler_autostart is off); nothing to apply",
+        }
+        assert not mgr.is_running
+        assert mgr._scheduler is None
+    finally:
+        await db.close()
 
 
 # --- _handle_scheduler_trigger_warm: no scheduler ---
