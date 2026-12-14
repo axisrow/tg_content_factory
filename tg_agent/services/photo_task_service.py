@@ -690,7 +690,17 @@ class PhotoTaskService:
             await self._complete_published(item, read.ids)
             return True
         if expired:
-            await self._end_reads(item, read)
+            if read.contested_owner is not None:
+                # The post near the time is recorded for another photo item:
+                # this item's own post is not in the chat, and saying whose it
+                # is ends the reads without a never-sent verdict (#2330 review).
+                seen = (
+                    "the photo post(s) it holds near the time are recorded for another photo item "
+                    f"({read.contested_owner})"
+                )
+                await self._keep_scheduled(item, self._unconfirmed_reason(seen), uncertain=True)
+            else:
+                await self._end_reads(item, read)
         return False
 
     async def _complete_published(self, item: PhotoBatchItem, ids: list[int]) -> None:

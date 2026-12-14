@@ -72,6 +72,29 @@ class SentMessagesRepository:
         cur = await self._database.executemany_write(sql, seq)
         return cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
 
+    async def refs_for_messages(
+        self, chat_id: int | None, message_ids: list[int]
+    ) -> dict[int, str | None]:
+        """The ref each registry row of these ids carries (#2330).
+
+        The confirmation of a scheduled photo asks this before it completes
+        the item: a row another ref holds means the post the chat carries at
+        the schedule time belongs to that one, not to this item.
+        """
+        if not message_ids:
+            return {}
+        where = "message_id IN ({})".format(", ".join("?" * len(message_ids)))
+        params: list[object] = [int(message_id) for message_id in message_ids]
+        if chat_id is None:
+            where = f"chat_id IS NULL AND {where}"
+        else:
+            where = f"chat_id = ? AND {where}"
+            params = [chat_id, *params]
+        cur = await self._db.execute(
+            f"SELECT message_id, ref FROM sent_messages WHERE {where}", tuple(params)
+        )
+        return {row["message_id"]: row["ref"] for row in await cur.fetchall()}
+
     async def list(
         self,
         *,

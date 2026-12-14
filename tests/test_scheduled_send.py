@@ -179,7 +179,12 @@ class _Telegram:
             for held in due:
                 self._release(held)
         until = kwargs.get("offset_date")
-        held_back = [message for message in self.chat if until is None or message.date < until]
+        below = kwargs.get("offset_id")
+        held_back = [
+            message
+            for message in self.chat
+            if (until is None or message.date < until) and (below is None or message.id < below)
+        ]
         return AsyncIterMessages(held_back[: kwargs.get("limit")])
 
 
@@ -1022,6 +1027,164 @@ async def test_another_post_of_the_account_at_the_schedule_time_leaves_the_item_
 
     assert await service.run_due() == 0
     assert len(telegram.reads) == reads  # the row's note is where the reads stop
+
+
+@pytest.mark.anyio
+async def test_an_album_of_more_than_one_page_is_completed_in_full(
+    db, tmp_path, clock, real_pool_harness_factory
+):
+    """#2330 review: 21 photos are three Telegram albums — more messages than one
+    read of the chat takes. The read goes on page by page until the matching
+    window is covered, and the item is completed with all 21 live ids."""
+    telegram = _Telegram(clock)
+    service = await _photo_service(real_pool_harness_factory, db, telegram)
+    item = await _schedule(service, clock, _images(tmp_path, 21), 60, mode=PhotoSendMode.ALBUM, caption="cap")
+    assert item.id is not None
+    assert item.telegram_message_ids == list(range(501, 522))
+    _time_is_up(clock, item)
+
+    assert await service.run_due() == 0
+
+    row, batch = await _stored(db, item.id)
+    assert row.status is PhotoBatchStatus.COMPLETED
+    assert row.telegram_message_ids == list(range(1001, 1022))
+    assert batch.status is PhotoBatchStatus.COMPLETED
+    assert await _registry(db) == list(range(1001, 1022))
+    assert len(telegram.reads) >= 2  # one page could not hold the whole album
+
+
+@pytest.mark.anyio
+async def test_one_published_photo_does_not_confirm_two_items(
+    db, tmp_path, clock, real_pool_harness_factory
+):
+    """#2330 review: two uncaptioned single photos scheduled for the same chat at
+    the same second, one removed on Telegram. The one post left matches either
+    row, and the registry says whose it is: the first item completes, the second
+    stays scheduled — its own post is not in the chat — with the post named as
+    another item's, and is read no more."""
+    telegram = _Telegram(clock)
+    service = await _photo_service(real_pool_harness_factory, db, telegram)
+    image = tmp_path / "one.jpg"
+    image.write_bytes(b"x")
+    first = await _schedule(service, clock, [str(image)], 60)
+    second = await _schedule(service, clock, [str(image)], 60)
+    assert first.id is not None and second.id is not None
+    _time_is_up(clock, first)
+    # Telegram publishes what is due as the chat is read: both posts are out.
+    async for _message in telegram.iter_messages(_CHANNEL):
+        pass
+    assert len(telegram.chat) == 2
+    telegram.chat.pop(0)  # one was removed on Telegram's side
+
+    assert await service.run_due() == 0
+
+    done, _kept = await _stored(db, first.id)
+    kept, batch = await _stored(db, second.id)
+    assert done.status is PhotoBatchStatus.COMPLETED
+    assert kept.status is PhotoBatchStatus.SCHEDULED
+    assert batch.status is PhotoBatchStatus.SCHEDULED
+    live_id = done.telegram_message_ids[0]
+    assert await _registry_rows(db) == [(live_id, "photo_publish", f"photo_item:{first.id}")]
+
+    clock["now"] += 24 * 60 * 60
+    assert await service.run_due() == 0
+
+    kept, batch = await _stored(db, second.id)
+    assert kept.status is PhotoBatchStatus.SCHEDULED
+    assert kept.error is not None
+    assert f"photo_item:{first.id}" in kept.error and "stays scheduled" in kept.error
+    assert batch.status is PhotoBatchStatus.SCHEDULED
+    reads = len(telegram.reads)
+    # A targeted run answers the same way: the post is not taken for this item.
+    assert await service.run_due(item_id=second.id) == 0
+    assert len(telegram.reads) == reads
+
+
+@pytest.mark.anyio
+async def test_a_full_page_does_not_hide_a_post_below_its_boundary(
+    db, tmp_path, clock, real_pool_harness_factory
+):
+    """#2330 review: the read does not stop at a full page — a competing post just
+    below its boundary is seen before the item is judged. A day later the row
+    says the chat holds photo posts near the time, not that the read came short."""
+    telegram = _Telegram(clock)
+    service = await _photo_service(real_pool_harness_factory, db, telegram)
+    image = tmp_path / "one.jpg"
+    image.write_bytes(b"x")
+    item = await _schedule(service, clock, [str(image)], 60)
+    assert item.id is not None and item.schedule_at is not None
+    telegram.holds_back = True  # the scheduled photo itself never goes out
+    stamp = item.schedule_at
+    # A full page of chatter newer than the window, and one own photo below it.
+    telegram.chat = [
+        types.Message(
+            id=2100 + offset, peer_id=_CHANNEL, message="chat", date=stamp - timedelta(seconds=offset)
+        )
+        for offset in range(20)
+    ] + telegram.chat
+    telegram.chat.append(_members_photo(stamp - timedelta(seconds=25), 2099, own=True))
+    _time_is_up(clock, item)
+
+    assert await service.run_due() == 0
+    row, _batch = await _stored(db, item.id)
+    assert row.status is PhotoBatchStatus.SCHEDULED
+    assert row.error is None
+
+    clock["now"] += 24 * 60 * 60
+    assert await service.run_due() == 0
+
+    row, batch = await _stored(db, item.id)
+    assert row.status is PhotoBatchStatus.SCHEDULED
+    assert row.error is not None
+    assert "photo post(s) near the time" in row.error
+    assert "did not reach back" not in row.error
+    assert batch.status is PhotoBatchStatus.SCHEDULED
+
+
+@pytest.mark.anyio
+async def test_a_lost_registry_write_is_made_by_the_next_run_without_resending(
+    db, tmp_path, clock, real_pool_harness_factory, monkeypatch, caplog
+):
+    """#2330 review: the confirmation's registry write is checked — a write that
+    fails leaves the item scheduled with one warning, and the next run makes the
+    row and completes the item. Nothing is sent again for it."""
+    telegram = _Telegram(clock)
+    service = await _photo_service(real_pool_harness_factory, db, telegram)
+    image = tmp_path / "one.jpg"
+    image.write_bytes(b"x")
+    item = await _schedule(service, clock, [str(image)], 60)
+    assert item.id is not None
+    _time_is_up(clock, item)
+
+    original = db.repos.sent_messages.record_many
+    state = {"fail_once": True}
+
+    async def maybe_fail_once(*args: Any, **kwargs: Any):
+        if state["fail_once"]:
+            state["fail_once"] = False
+            raise RuntimeError("simulated one-shot registry failure")
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(db.repos.sent_messages, "record_many", maybe_fail_once)
+
+    with caplog.at_level(logging.WARNING, logger="tg_agent.services.photo_task_service"):
+        assert await service.run_due() == 0
+    row, batch = await _stored(db, item.id)
+    assert row.status is PhotoBatchStatus.SCHEDULED  # the post is not lost to the write
+    assert batch.status is PhotoBatchStatus.SCHEDULED
+    assert await _registry(db) == []
+    assert any("did not answer" in record.getMessage() for record in caplog.records)
+
+    state["fail_once"] = False
+    assert await service.run_due() == 0
+
+    row, batch = await _stored(db, item.id)
+    assert row.status is PhotoBatchStatus.COMPLETED
+    assert row.telegram_message_ids == [1001]
+    assert batch.status is PhotoBatchStatus.COMPLETED
+    assert await _registry(db) == [1001]
+    # Nothing was sent again: the schedule request is all Telegram ever saw.
+    assert [type(request) for request in telegram.requests] == [SendMediaRequest]
 
 
 @pytest.mark.anyio

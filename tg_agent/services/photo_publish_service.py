@@ -17,6 +17,7 @@ from tg_agent.models import PhotoSendMode
 from tg_agent.services.sent_registry import record_send
 from tg_agent.telegram.backends import ScheduledDeletion, SchedulePublishedImmediatelyError, adapt_transport_session
 from tg_agent.telegram.client_pool import ClientPool
+from tg_agent.telegram.utils import chat_id_and_type
 
 if TYPE_CHECKING:
     from tg_agent.database.facade import Database
@@ -38,8 +39,12 @@ SCHEDULE_DATE_TOLERANCE_SEC = 5
 SCHEDULED_NEARBY_SEC = 30
 
 #: How many messages one read of the chat takes (#2330): enough to reach back
-#: past the time in any chat that is not in the middle of a burst.
+#: past the time in any chat that is not in the middle of a burst. A long
+#: album is more groups than one page holds, so the confirmation reads page
+#: after page until the window is covered — this many pages beyond the album's
+#: own stand in for the chatter of a busy chat.
 SCHEDULED_READ_LIMIT = 20
+_READ_PAGE_SLACK = 2
 
 
 @dataclass(frozen=True)
@@ -47,17 +52,22 @@ class ScheduledPostRead:
     """What the chat holds at a schedule's time (#2330).
 
     ``ids``: the live ids of the item's own post — empty unless the chat holds
-    exactly the post the row describes. ``nearby``: the photo posts near the
-    time that keep a post that was not matched from being declared never sent
-    — the account's own within ``SCHEDULED_NEARBY_SEC``, and anyone's within
+    exactly the post the row describes, and one the registry does not hold for
+    another item. ``nearby``: the photo posts near the time that keep a post
+    that was not matched from being declared never sent — the account's own
+    within ``SCHEDULED_NEARBY_SEC``, and anyone's within
     ``SCHEDULE_DATE_TOLERANCE_SEC``. ``spans``: the read reached back past the
     whole window, so an empty ``ids`` with nothing ``nearby`` says no post went
     out at the time; a read that stopped short of it says nothing either way.
+    ``contested_owner``: the ref the registry holds the matched post for when
+    that is not this item's — the chat does carry a post at the time, but it is
+    recorded for another photo item (#2330 review).
     """
 
     ids: list[int]
     nearby: int
     spans: bool
+    contested_owner: str | None = None
 
 
 def _is_photo(message: Any) -> bool:
@@ -339,15 +349,20 @@ class PhotoPublishService:
         and record the post when the chat holds exactly it.
 
         A ``scheduled`` row is no due work (#2076): Telegram publishes the post
-        itself, and this read is what finds it. One history read takes the
-        messages back past the time; the item's post is the account's own photo
-        posts dated at it, as many as the row holds scheduled ids
-        (:func:`match_scheduled_post`). Found, the registry holds it before the
-        caller completes the item — a delivered photo is never lost to a write
-        that did not come. Nothing is sent and nothing is unscheduled, and
-        nothing waits: the read runs before the due items are claimed, so a
-        flooded account leaves the item for the next run instead of holding
-        them up.
+        itself, and this read is what finds it. The history read takes the
+        messages back past the time — page after page, until the matching
+        window is covered, for a long album is more groups than one page holds
+        and a full page can hide a competing post just below its boundary
+        (#2330 review). The item's post is the account's own photo posts dated
+        at it, as many as the row holds scheduled ids (:func:`match_scheduled_post`),
+        and one the registry does not already hold for another photo item — one
+        published photo is one item's delivery, never two (#2330 review).
+        Found, the registry holds it before the caller completes the item — the
+        write is checked: a write that did not come leaves the item scheduled
+        for the next run, not completed without its delivery record. Nothing is
+        sent and nothing is unscheduled, and nothing waits: the read runs
+        before the due items are claimed, so a flooded account leaves the item
+        for the next run instead of holding them up.
         """
         if schedule_at.tzinfo is None:
             schedule_at = schedule_at.replace(tzinfo=timezone.utc)
@@ -356,16 +371,39 @@ class PhotoPublishService:
             phone, target_dialog_id, target_type, wait_for_flood=False
         ) as (session, acquired_phone, entity):
             messages: list[Any] = []
+            covered = False
 
             async def _read() -> None:
-                # The messages up to the end of the window, newest first: a chat
-                # that went on after the time costs nothing to read back through.
-                async for message in session.iter_messages(
-                    entity,
-                    limit=SCHEDULED_READ_LIMIT,
-                    offset_date=schedule_at + timedelta(seconds=SCHEDULED_NEARBY_SEC),
-                ):
-                    messages.append(message)
+                # The messages up to the end of the window, newest first, page
+                # after page until the window is covered: a page that ran short
+                # (the chat ended) or one reaching below the window's start
+                # ends the read; a bound met first says nothing either way.
+                nonlocal covered
+                offset_id = 0
+                for _ in range(-(-expected // SCHEDULED_READ_LIMIT) + _READ_PAGE_SLACK):
+                    batch: list[Any] = []
+                    async for message in session.iter_messages(
+                        entity,
+                        limit=SCHEDULED_READ_LIMIT,
+                        offset_date=schedule_at + timedelta(seconds=SCHEDULED_NEARBY_SEC),
+                        offset_id=offset_id or None,
+                    ):
+                        batch.append(message)
+                    if not batch:
+                        covered = True  # the chat holds nothing older: everything is behind us
+                        return
+                    messages.extend(batch)
+                    dates = [
+                        at
+                        for at in (_utc(getattr(message, "date", None)) for message in batch)
+                        if at is not None
+                    ]
+                    if len(batch) < SCHEDULED_READ_LIMIT or (
+                        dates and min(dates) <= when - SCHEDULED_NEARBY_SEC
+                    ):
+                        covered = True
+                        return
+                    offset_id = min(int(message.id) for message in batch)
 
             await run_with_flood_wait(
                 _read(),
@@ -381,6 +419,18 @@ class PhotoPublishService:
                 album=send_mode is PhotoSendMode.ALBUM,
                 caption=caption,
             )
+            contested_owner: str | None = None
+            if ids and self._db is not None:
+                chat_id, _peer_type = chat_id_and_type(entity)
+                refs = await self._db.repos.sent_messages.refs_for_messages(chat_id, ids)
+                for held in (refs.get(message_id) for message_id in ids):
+                    if held is not None and held != ref:
+                        contested_owner = held
+                        break
+            if contested_owner is not None:
+                # The post the chat holds at the time is recorded for another
+                # photo item: this item's own post is not here (#2330 review).
+                ids = []
             if ids:
                 await record_send(
                     self._db,
@@ -391,18 +441,9 @@ class PhotoPublishService:
                     text=caption,
                     source="photo_publish",
                     ref=ref,
+                    checked=True,
                 )
-            # The read covers the whole window when the page ran short (the chat
-            # ended) or reaches back past where the window starts.
-            dates = [
-                at
-                for at in (_utc(getattr(message, "date", None)) for message in messages)
-                if at is not None
-            ]
-            spans = len(messages) < SCHEDULED_READ_LIMIT or (
-                bool(dates) and min(dates) <= when - SCHEDULED_NEARBY_SEC
-            )
-            return ScheduledPostRead(ids, nearby, spans)
+            return ScheduledPostRead(ids, nearby, covered, contested_owner)
 
     async def unschedule(
         self,

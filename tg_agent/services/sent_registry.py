@@ -28,6 +28,7 @@ async def record_send(
     source: str,
     ref: str | None = None,
     chat_type: str | None = None,
+    checked: bool = False,
 ) -> None:
     """Registry rows for delivered messages; never fails the caller.
 
@@ -35,7 +36,10 @@ async def record_send(
     confirmed id — relay/timeout uncertainty) records nothing: an id-less
     row could neither dedupe nor join the deletion store. ``chat_type``
     overrides the class read off the entity — a comment lands in a
-    discussion group but is recorded as what it is (#1946).
+    discussion group but is recorded as what it is (#1946). ``checked``
+    raises instead: the caller cannot vouch for what the write was to
+    record — a confirmed photo is not confirmed until its row landed
+    (#2330) — and retries on its next run.
     """
     if db is None or not message_ids:
         return
@@ -52,6 +56,8 @@ async def record_send(
             ref=ref,
         )
     except Exception:
+        if checked:
+            raise
         logger.warning(
             "sent_messages registry write failed for %d id(s)", len(message_ids), exc_info=True
         )

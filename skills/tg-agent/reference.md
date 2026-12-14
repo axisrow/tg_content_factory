@@ -659,7 +659,11 @@ search-query list | get | add | edit | delete | toggle | run | stats
   alone when nothing of it is due to send, and runs no auto job. The read
   takes as the item's post only the account's own photo posts dated at the
   schedule time, as many as the row holds scheduled ids, with the item's
-  caption — a post that does not match exactly is never taken. An item whose
+  caption — a post that does not match exactly is never taken, and neither is
+  a post the registry already records for another photo item: the read goes
+  page after page until it covers the whole window (a long album is more
+  messages than one page holds), and the one published photo stays the one
+  item's delivery. An item whose
   post is not found is read again on each run for a day; then it is
   `cancelled` only when the chat holds no photo post near the time — none of
   the account's in the window, none of anyone else's at the very second (the
@@ -669,7 +673,9 @@ search-query list | get | add | edit | delete | toggle | run | stats
   read — nor a line in `run-due --dry-run`. A read the flood refused is a
   warning in the log, retried on the next run for that day — a confirmation
   never waits out a flood, so due items are not held up — and a read that
-  keeps failing ends the same way. `run-due --dry-run` names both
+  keeps failing ends the same way; so does a registry write that did not
+  come — the item is not completed without its row in `messages sent`, and
+  the next run makes the row and completes it, sending nothing again. `run-due --dry-run` names both
   kinds — `Would process N due photo item(s)` and `Would read the chat for N
   scheduled photo item(s) past their time: #id (since <utc>)` — and reads
   nothing; with `--item-id N` it previews that item alone and no auto job, as
