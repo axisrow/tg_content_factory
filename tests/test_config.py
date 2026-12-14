@@ -241,6 +241,29 @@ def test_load_config_names_a_mistyped_section_as_the_unknown_key(
     assert "schedul.collect_interval_minutes" not in warnings[0]
 
 
+def test_load_config_names_an_unknown_key_whose_unset_placeholder_dropped_it(
+    tmp_path, caplog, no_fallback_model_env, monkeypatch
+):
+    """#2353 review: the unknown-key check ran on the SUBSTITUTED mapping, and a
+    key whose placeholder resolved to an empty string was dropped by it — a
+    mistyped key behind ``${INTERVAL}`` with the variable unset warned about
+    nothing and left the default in force, silently. The keys are read off the
+    raw mapping; the substituted values are what the model still validates."""
+    monkeypatch.delenv("INTERVAL", raising=False)
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text('scheduler:\n  colect_interval_minutes: "${INTERVAL}"\n')
+    caplog.set_level("WARNING")
+
+    config = load_config(config_file)
+
+    assert config.scheduler.collect_interval_minutes == 60  # the dropped key defaulted, the file loads
+    warnings = _config_warnings(caplog)
+    assert len(warnings) == 1, warnings
+    assert str(config_file) in warnings[0]
+    assert "scheduler.colect_interval_minutes" in warnings[0]  # the typo, still named
+    assert "scheduler.collect_interval_minutes" in warnings[0]
+
+
 def test_load_config_lists_every_unknown_key_of_a_file_in_one_warning(
     tmp_path, caplog, no_fallback_model_env
 ):
