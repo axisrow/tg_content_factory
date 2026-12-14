@@ -193,6 +193,21 @@ def test_search_channel_id_normalises_marked_form(cli_env, capsys):
     assert [hit["channel_id"] for hit in data["messages"]] == [CHANNEL]
 
 
+def test_search_channel_id_zero_names_no_channel(cli_env, capsys):
+    """#2321 review: ``--channel-id 0`` names no peer. Left in, it fell through
+    the repository's ``if channel_id`` as falsy and the "selection" answered
+    every channel — the unrelated matching post went out as the chosen one's."""
+    _seed_two_channels(cli_env)
+
+    with pytest.raises(typer.Exit) as excinfo:
+        _run_search(channel_id=0, output_format="json")
+
+    assert excinfo.value.exit_code == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""  # the matching posts of both channels stayed back
+    assert "--channel-id" in captured.err
+
+
 @pytest.mark.parametrize("mode", ["semantic", "hybrid"])
 def test_search_channel_id_reaches_semantic_and_hybrid_engines(mode):
     # semantic/hybrid took the option the same way and dropped it (#2374): the

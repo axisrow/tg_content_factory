@@ -186,6 +186,11 @@ async def search_impl(
     if mode == "tg":  # SearchMode.tg alias (#1753) — normalize before any dispatch
         mode = "telegram"
     if channel_id is not None:
+        if channel_id == 0:
+            # An id of 0 names no peer: left in, it fell through the
+            # repository's ``if channel_id`` as falsy and the "selection"
+            # answered every channel (#2321 review).
+            cli_error("Invalid --channel-id: 0 names no channel.")
         # The store keeps ``channels.channel_id`` bare-positive; the marked
         # ``-100<bare>`` spelling names the same channel (#2374). One place for
         # every mode: the repository's ``m.channel_id = ?`` and the live
