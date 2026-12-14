@@ -12,7 +12,16 @@ import pytest
 import typer
 from telethon.errors import ChannelInvalidError, ChannelPrivateError
 from telethon.tl.types import Channel as TLChannel
-from telethon.tl.types import ChatPhotoEmpty, PeerChannel
+from telethon.tl.types import (
+    ChatPhotoEmpty,
+    Document,
+    DocumentAttributeAudio,
+    DocumentAttributeVideo,
+    MessageMediaDocument,
+    MessageMediaPhoto,
+    MessageMediaWebPage,
+    PeerChannel,
+)
 from telethon.tl.types import User as TLUser
 
 from tests.helpers import cli_add_channel as _add_channel
@@ -617,10 +626,11 @@ def test_messages_read_live_rejects_csv_format(cli_env, capsys):
 # ---------------------------------------------------------------------------
 
 
-def _live_msg(i, *, text="m", out=False, mentioned=False, sender=None, reply_to=None):
+def _live_msg(i, *, text="m", out=False, mentioned=False, sender=None, reply_to=None,
+              media=None, grouped_id=None):
     return SimpleNamespace(
-        id=i, date=NOW, sender=sender, text=text, media=None, out=out, mentioned=mentioned,
-        reply_to=reply_to,
+        id=i, date=NOW, sender=sender, text=text, media=media, out=out, mentioned=mentioned,
+        reply_to=reply_to, grouped_id=grouped_id,
     )
 
 
@@ -1154,3 +1164,83 @@ def test_messages_read_text_marks_a_photo_post(cli_env, capsys):
     assert lines[photo_header + 1].strip() == "[media: photo]"
     assert lines[text_header + 1].strip() == "text post"  # a text post keeps no marker
     assert "[media" not in lines[text_header + 1]
+
+
+# ---------------------------------------------------------------------------
+# issue #2343: the live JSON says what the live text says about a message's
+# media — `media_type`, in the vocabulary the store output carries (#2361) —
+# and names the album a message belongs to (`grouped_id`); a photo without a
+# caption used to be a record with `"text": null` and nothing else.
+# ---------------------------------------------------------------------------
+
+ALBUM_ID = 5900000001
+#: The keys of a live record: the #1872 fields in their order, the new ones last.
+_LIVE_RECORD_KEYS = [
+    "id", "out", "addressed", "date", "sender", "reply_to", "text", "media_type", "grouped_id",
+]
+
+
+def _document(*attributes):
+    """A document message as Telethon hands it over — its kind is in the attributes."""
+    return MessageMediaDocument(document=Document(
+        id=2000000001, access_hash=7, file_reference=b"", date=NOW, mime_type="application/octet-stream",
+        size=5, dc_id=2, attributes=list(attributes),
+    ))
+
+
+def test_messages_read_live_json_names_the_media_and_the_album(cli_db, capsys):
+    """#2343: every record carries `media_type` and `grouped_id`, appended after
+    the #1872 fields — a photo without a caption is `photo`, the photos of an
+    album share one `grouped_id`, a single photo and a text post carry none."""
+    msgs = [
+        _live_msg(5, text=None, media=MessageMediaPhoto(), grouped_id=ALBUM_ID),
+        _live_msg(6, text=None, media=MessageMediaPhoto(), grouped_id=ALBUM_ID),
+        _live_msg(7, text="album caption", media=MessageMediaPhoto(), grouped_id=ALBUM_ID),
+        _live_msg(8, text=None, media=MessageMediaPhoto()),
+        _live_msg(9, text="plain text"),
+    ]
+    _, captured = _run_live_read(
+        cli_db, "@room", capsys=capsys, messages=msgs, entity=TLUser(id=9000000042, first_name="Ann"),
+    )
+
+    records = json.loads(captured.out)["messages"]
+    assert [list(record) for record in records] == [_LIVE_RECORD_KEYS] * 5
+    assert [(r["media_type"], r["grouped_id"], r["text"]) for r in records] == [
+        ("photo", ALBUM_ID, None), ("photo", ALBUM_ID, None), ("photo", ALBUM_ID, "album caption"),
+        ("photo", None, None), (None, None, "plain text"),
+    ]
+
+
+def test_messages_read_live_json_media_type_is_the_stored_vocabulary(cli_db, capsys):
+    """#2343: `media_type` is the vocabulary the store output of this command
+    carries (#2361) — the one `search` and `export` print — so the key means the
+    same thing in both modes: a voice note, a video and a link preview are told
+    apart, where the text marker names the Telethon class `MessageMediaDocument`."""
+    msgs = [
+        _live_msg(5, media=MessageMediaPhoto()),
+        _live_msg(6, media=_document(DocumentAttributeAudio(duration=1, voice=True))),
+        _live_msg(7, media=_document(DocumentAttributeVideo(duration=1, w=1, h=1))),
+        _live_msg(8, text="see the link", media=MessageMediaWebPage(webpage=None)),
+        _live_msg(9, text="plain text"),
+    ]
+    _, captured = _run_live_read(
+        cli_db, "@room", capsys=capsys, messages=msgs, entity=TLUser(id=9000000042, first_name="Ann"),
+    )
+
+    assert [r["media_type"] for r in json.loads(captured.out)["messages"]] == [
+        "photo", "voice", "video", "web_page", None,
+    ]
+
+
+def test_messages_read_live_text_output_gains_no_field(cli_db, capsys):
+    """#2343: the text output is unchanged — the two fields are machine-readable
+    alone; the text keeps its `[media: …]` marker."""
+    msgs = [_live_msg(5, text=None, media=MessageMediaPhoto(), grouped_id=ALBUM_ID), _live_msg(6, text="t6")]
+    _, captured = _run_live_read(
+        cli_db, "@room", capsys=capsys, messages=msgs, entity=TLUser(id=9000000042, first_name="Ann"),
+        output_format="text",
+    )
+
+    out = captured.out
+    assert "[media: MessageMediaPhoto]" in out
+    assert "media_type" not in out and "grouped_id" not in out

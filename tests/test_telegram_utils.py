@@ -176,3 +176,23 @@ async def test_describe_dialog_keeps_the_peers_answer_where_the_cache_row_is_sil
     kind = await describe_dialog(pool, "+79000000001", peer, MARKED_CHANNEL_ID)
 
     assert (kind.dialog_type, kind.title) == ("channel", "Probe Room")
+
+
+# ---------------------------------------------------------------------------
+# #2343 — the album a message belongs to, read off the Telethon message.
+# ---------------------------------------------------------------------------
+
+ALBUM_ID = 5900000001
+
+
+def test_message_grouped_id_is_the_album_of_a_telethon_message():
+    """#2343: Telegram's `grouped_id` — the same value on every message of an
+    album — as an int; a single post's is None, and so is a message that does
+    not carry the attribute at all (a test double)."""
+    from telethon.tl.types import Message, PeerUser
+
+    from tg_agent.telegram.utils import message_grouped_id
+
+    assert message_grouped_id(Message(id=9000000042, peer_id=PeerUser(9000000042), grouped_id=ALBUM_ID)) == ALBUM_ID
+    assert message_grouped_id(Message(id=9000000043, peer_id=PeerUser(9000000042))) is None
+    assert message_grouped_id(SimpleNamespace(id=9000000044)) is None

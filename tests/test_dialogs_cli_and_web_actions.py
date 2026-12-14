@@ -924,7 +924,40 @@ class TestCliRead:
             # and its class — the double's id is no `-100…` channel id — with no
             # title at hand: the entity is no Telegram peer and no dialog is cached.
             "dialog_id": -100777, "dialog_type": "group", "dialog_title": None,
+            # The album the message belongs to (#2343); none for a single message.
+            "grouped_id": None,
         }]
+
+    def test_read_json_names_the_album_of_the_messages(self, cli_db, capsys):
+        """#2343: the album id is read off the Telethon message — tg_messenger's
+        `Message` keeps none — so the photos of an album answer one `grouped_id`
+        and a single photo none, oldest first like the page."""
+        import datetime as dt
+
+        album = 5900000001
+        photos = [
+            SimpleNamespace(
+                id=i, sender_id=42, out=False, date=dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc),
+                text=None, media=object(), photo=object(), reply_to=None, forward=None,
+                sender=None, grouped_id=album,
+            )
+            for i in (7, 6, 5)
+        ]
+        single = SimpleNamespace(
+            id=4, sender_id=42, out=False, date=dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc),
+            text=None, media=object(), photo=object(), reply_to=None, forward=None,
+            sender=None, grouped_id=None,
+        )
+        pool, _ = self._client_with_history([*photos, single])
+        _run_cli("read", pool, cli_db, {
+            "phone": _PHONE, "chat_id": "@ch", "limit": 50, "offset_id": 0, "format": "json",
+        })
+
+        items = json.loads(capsys.readouterr().out)
+        assert [(item["id"], item["media_type"], item["grouped_id"]) for item in items] == [
+            (4, "photo", None), (5, "photo", album), (6, "photo", album), (7, "photo", album),
+        ]
+        assert [list(item)[-1] for item in items] == ["grouped_id"] * 4
 
     def test_read_no_accounts(self, cli_db, capsys):
         pool, _ = _mock_pool(clients={})
@@ -956,11 +989,12 @@ class TestCliExportHistory:
     which hands a page back oldest first.
     """
 
-    def _pool_over_history(self, total, *, flood_on_call=None):
+    def _pool_over_history(self, total, *, flood_on_call=None, albums=None):
         """A pool whose client serves a Telegram-faithful history:
         ``iter_messages`` yields newest→oldest, at most ``limit`` a page,
-        strictly below the exclusive ``offset_id``. Returns the pool and the
-        list every requested ``offset_id`` lands in."""
+        strictly below the exclusive ``offset_id``. ``albums`` is ``{message
+        id: album id}`` — the ``grouped_id`` an album's photos share (#2343).
+        Returns the pool and the list every requested ``offset_id`` lands in."""
         from tg_shared.auth import TelegramAuth
 
         pool, client = _mock_pool()
@@ -970,11 +1004,13 @@ class TestCliExportHistory:
         client.get_entity = AsyncMock(return_value=peer)
         client.get_input_entity = AsyncMock(return_value=peer)
         client.get_peer_id = AsyncMock(side_effect=get_peer_id)
+        albums = albums or {}
         messages = [
             SimpleNamespace(
                 id=i, sender_id=42, out=False,
                 date=datetime(2026, 1, 1, tzinfo=timezone.utc),
                 text=f"m{i}", media=None, reply_to=None, forward=None, sender=None,
+                grouped_id=albums.get(i),
             )
             for i in range(total, 0, -1)
         ]
@@ -1042,6 +1078,23 @@ class TestCliExportHistory:
         assert offsets == [0]
         assert "skipped 1 (already exported), 0 messages" in capsys.readouterr().out
 
+    def test_the_export_keeps_an_album_together(self, cli_db, tmp_path, capsys):
+        """#2343: the photos of an album are written with the `grouped_id` they
+        share — the last field of a record — and a single post with none, so the
+        file no longer lists three photos of one album as unrelated single photos."""
+        album = 5900000001
+        pool, _ = self._pool_over_history(5, albums={3: album, 4: album, 5: album})
+        out = tmp_path / "album.json"
+
+        self._export(pool, cli_db, out)
+
+        records = json.loads(out.read_text(encoding="utf-8"))["chats"]["-1000000000777"]["messages"]
+        assert [(record["id"], record["grouped_id"]) for record in records] == [
+            (5, album), (4, album), (3, album), (2, None), (1, None),
+        ]
+        assert [list(record)[-1] for record in records] == ["grouped_id"] * 5
+        assert "5 messages" in capsys.readouterr().out
+
     def test_blocking_flood_on_a_later_page_fails_the_export(self, cli_db, tmp_path, capsys):
         """A 68 s FloodWait ends the export with exit 1 after the refused
         request — nothing is retried or worked around, and the chat is not
@@ -1089,17 +1142,18 @@ def _forum_topics(*topics: Any) -> types.messages.ForumTopics:
 _FORUM = "-1000000000777"
 
 
-def _pool_over_forum(threads=None, *, lookup=None, phone: str | None = _PHONE):
+def _pool_over_forum(threads=None, *, lookup=None, phone: str | None = _PHONE, albums=None):
     """A pool whose one account reaches Telegram through a real transport
     session (#2284).
 
     ``threads`` is ``{topic id: [message ids, newest first]}``, the key
     ``None`` being the chat's own history; ``lookup`` answers the topic lookup
     (a live topic for every id unless given one); ``phone`` is what the session
-    is bound to. Synthetic: the Telethon iterator and the client's raw call.
-    Returns the pool and what was asked of the client — ``pages``: the
-    ``(offset_id, topic id)`` of every page; ``lookups``: the topic ids of
-    every lookup; ``others``: the type of every other request.
+    is bound to; ``albums`` is ``{message id: album id}`` — the ``grouped_id``
+    an album's photos share (#2343). Synthetic: the Telethon iterator and the
+    client's raw call. Returns the pool and what was asked of the client —
+    ``pages``: the ``(offset_id, topic id)`` of every page; ``lookups``: the
+    topic ids of every lookup; ``others``: the type of every other request.
     """
     from tg_shared.auth import TelegramAuth
 
@@ -1109,6 +1163,7 @@ def _pool_over_forum(threads=None, *, lookup=None, phone: str | None = _PHONE):
     client.get_entity = AsyncMock(return_value=peer)
     client.get_input_entity = AsyncMock(return_value=peer)
     client.get_peer_id = AsyncMock(side_effect=get_peer_id)
+    albums = albums or {}
     pages: list[tuple[int, int | None]] = []
     lookups: list[list[int]] = []
     others: list[str] = []
@@ -1126,6 +1181,7 @@ def _pool_over_forum(threads=None, *, lookup=None, phone: str | None = _PHONE):
                     id=message_id, sender_id=42, out=False,
                     date=datetime(2026, 1, 1, tzinfo=timezone.utc),
                     text=f"m{message_id}", media=None, reply_to=None, forward=None, sender=None,
+                    grouped_id=albums.get(message_id),
                 )
 
         return _FakeGatedIterator(_gen(), client)
@@ -1182,6 +1238,20 @@ class TestCliExportHistoryTopic:
         assert lookups == [[11]]
         assert others == []
         assert "Exported 1 topic(s), skipped 0 (already exported), 2 messages" in capsys.readouterr().out
+
+    def test_an_album_in_the_topic_keeps_its_album_id(self, cli_db, tmp_path, capsys):
+        """#2343: the topic read names the album like the chat read — the photos
+        of one album in the thread share their `grouped_id` in the file."""
+        album = 5900000001
+        pool, _, _, _ = _pool_over_forum({11: [30, 21, 20, 10]}, albums={20: album, 21: album})
+        out = tmp_path / "topic-album.json"
+
+        self._export(pool, cli_db, out, 11)
+
+        records = json.loads(out.read_text(encoding="utf-8"))["topics"][_FORUM]["11"]["messages"]
+        assert [(record["id"], record["grouped_id"]) for record in records] == [
+            (30, None), (21, album), (20, album), (10, None),
+        ]
 
     def test_a_long_topic_is_paged_on_its_own_thread(self, cli_db, tmp_path):
         """250 posts of one topic with another topic's posts between them in the

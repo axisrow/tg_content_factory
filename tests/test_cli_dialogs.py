@@ -959,15 +959,15 @@ def test_print_dm_messages_csv_keeps_full_text(capsys):
 READ_PHONE = "+79000000001"
 READ_MARKED_ID = -1001900000107
 _CHAT_FIELDS = ["dialog_id", "dialog_type", "dialog_title"]
-#: The JSON keys: the existing ones in their order, the chat's last.
+#: The JSON keys: the existing ones in their order, the chat's, the album's last (#2343).
 _READ_JSON_KEYS = [
     "id", "sender_id", "sender_name", "out", "date", "text", "media_type",
-    "reply_to_id", "is_forward", *_CHAT_FIELDS,
+    "reply_to_id", "is_forward", *_CHAT_FIELDS, "grouped_id",
 ]
 #: The CSV header: the existing columns in their places, the new ones last.
 _READ_CSV_HEADER = [
     "id", "sender_id", "sender_name", "out", "date", "text", "media_type",
-    "is_forward", "reply_to_id", *_CHAT_FIELDS,
+    "is_forward", "reply_to_id", *_CHAT_FIELDS, "grouped_id",
 ]
 
 
@@ -995,11 +995,11 @@ def _read_history_result(**kind):
     )
 
 
-def _run_read(cli_db, fmt, **kind):
-    """One ``dialogs read`` over a ``read_history`` double that names its chat."""
+def _run_read_over(cli_db, fmt, result):
+    """One ``dialogs read`` over a ``read_history`` double answering ``result``."""
     pool = _mock_pool()
     pool.clients = {READ_PHONE: MagicMock()}
-    read_history = AsyncMock(return_value=_read_history_result(**kind))
+    read_history = AsyncMock(return_value=result)
     with patch("tg_agent.cli.commands.dialogs.TelegramActionService") as service:
         service.return_value.read_history = read_history
         _run(
@@ -1009,6 +1009,11 @@ def _run_read(cli_db, fmt, **kind):
     read_history.assert_awaited_once_with(
         phone=READ_PHONE, chat_id="@probe_room", limit=50, offset_id=0
     )
+
+
+def _run_read(cli_db, fmt, **kind):
+    """One ``dialogs read`` over a ``read_history`` double that names its chat."""
+    _run_read_over(cli_db, fmt, _read_history_result(**kind))
 
 
 def test_cli_dialogs_read_json_names_the_chat_it_read(cli_db, capsys):
@@ -1033,9 +1038,10 @@ def test_cli_dialogs_read_csv_names_the_chat_and_the_reply(cli_db, capsys):
     header, *rows = csv.reader(capsys.readouterr().out.splitlines())
     assert header == _READ_CSV_HEADER
     assert [row[5] for row in rows] == ["first", "answer"]
+    # The trailing empty cell is the album's column, absent for a single post (#2343).
     assert [row[8:] for row in rows] == [
-        ["", str(READ_MARKED_ID), "supergroup", "Probe Room"],
-        ["11", str(READ_MARKED_ID), "supergroup", "Probe Room"],
+        ["", str(READ_MARKED_ID), "supergroup", "Probe Room", ""],
+        ["11", str(READ_MARKED_ID), "supergroup", "Probe Room", ""],
     ]
 
 
@@ -1050,7 +1056,7 @@ def test_cli_dialogs_read_csv_leaves_an_unnamed_chat_empty(cli_db, capsys):
     """#2360: a chat nothing names is an empty CSV cell, as an absent reply is."""
     _run_read(cli_db, "csv", dialog_type=None, dialog_title=None)
     header, row, _ = csv.reader(capsys.readouterr().out.splitlines())
-    assert row[header.index("dialog_id"):] == [str(READ_MARKED_ID), "", ""]
+    assert row[header.index("dialog_id"):] == [str(READ_MARKED_ID), "", "", ""]
 
 
 def test_cli_dialogs_read_text_output_gains_no_field(cli_db, capsys):
@@ -1060,3 +1066,66 @@ def test_cli_dialogs_read_text_output_gains_no_field(cli_db, capsys):
     out = capsys.readouterr().out
     assert "Total: 2 messages" in out
     assert "dialog_id" not in out
+
+
+# ---------------------------------------------------------------------------
+# #2343 — an album is told apart in `dialogs read`: the photos of one album
+# carry one `grouped_id` — Telegram's id of the album, the same on each — and a
+# single post none; the field comes last in the JSON and in the CSV.
+# ---------------------------------------------------------------------------
+
+ALBUM_ID = 5900000001
+
+
+def _album_history_result():
+    """Three photos of one album and a single photo as ``read_history`` answers them."""
+    from datetime import datetime, timezone
+
+    from tg_agent.models import DialogMessage, MessagesResult
+
+    at = datetime(2026, 10, 20, 12, 0, tzinfo=timezone.utc)
+    return MessagesResult(
+        phone=READ_PHONE,
+        dialog_id=READ_MARKED_ID,
+        messages=[
+            DialogMessage(
+                id=21, dialog_id=READ_MARKED_ID, sender_id=9000000042, date=at,
+                text=None, media_type="photo", grouped_id=ALBUM_ID,
+            ),
+            DialogMessage(
+                id=22, dialog_id=READ_MARKED_ID, sender_id=9000000042, date=at,
+                text=None, media_type="photo", grouped_id=ALBUM_ID,
+            ),
+            DialogMessage(
+                id=23, dialog_id=READ_MARKED_ID, sender_id=9000000042, date=at,
+                text="album caption", media_type="photo", grouped_id=ALBUM_ID,
+            ),
+            DialogMessage(
+                id=24, dialog_id=READ_MARKED_ID, sender_id=9000000042, date=at,
+                text=None, media_type="photo",
+            ),
+        ],
+        dialog_type="supergroup",
+        dialog_title="Probe Room",
+    )
+
+
+def test_cli_dialogs_read_json_names_the_album(cli_db, capsys):
+    """#2343: the photos of an album carry one `grouped_id` — the same value on
+    each — as the last key; a single photo's is null."""
+    _run_read_over(cli_db, "json", _album_history_result())
+
+    items = json.loads(capsys.readouterr().out)
+    assert [list(item) for item in items] == [_READ_JSON_KEYS] * 4
+    assert [item["grouped_id"] for item in items] == [ALBUM_ID, ALBUM_ID, ALBUM_ID, None]
+    assert {item["media_type"] for item in items} == {"photo"}
+
+
+def test_cli_dialogs_read_csv_names_the_album(cli_db, capsys):
+    """#2343: the CSV's last column is `grouped_id` — the album id on each of the
+    album's rows, an empty cell on a single post's, as an absent reply renders."""
+    _run_read_over(cli_db, "csv", _album_history_result())
+
+    header, *rows = csv.reader(capsys.readouterr().out.splitlines())
+    assert header == _READ_CSV_HEADER
+    assert [row[header.index("grouped_id")] for row in rows] == [str(ALBUM_ID)] * 3 + [""]
