@@ -1056,7 +1056,7 @@ class TestServeCommand:
         """Test serve exits when no password is configured."""
         from tg_agent.cli.commands.serve import run
 
-        with patch("tg_agent.cli.commands.serve.load_config") as mock_load:
+        with patch("tg_agent.cli.commands.serve.validated_config") as mock_load:
             config = AppConfig()
             config.web.password = ""
             mock_load.return_value = config
@@ -1069,7 +1069,7 @@ class TestServeCommand:
         from tg_agent.cli.commands.serve import run
 
         with (
-            patch("tg_agent.cli.commands.serve.load_config") as mock_load,
+            patch("tg_agent.cli.commands.serve.validated_config") as mock_load,
             patch_serve_create_app() as mock_create,
             patch("tg_agent.cli.commands.serve.pid_file_path") as mock_pid_path,
             patch("tg_agent.cli.commands.serve.register_current_process"),
@@ -1094,7 +1094,7 @@ class TestServeCommand:
         from tg_agent.cli.commands.serve import run
 
         with (
-            patch("tg_agent.cli.commands.serve.load_config") as mock_load,
+            patch("tg_agent.cli.commands.serve.validated_config") as mock_load,
             patch_serve_create_app() as mock_create,
             patch("tg_agent.cli.commands.serve.pid_file_path") as mock_pid_path,
             patch("tg_agent.cli.commands.serve.register_current_process") as mock_register,
@@ -1118,7 +1118,7 @@ class TestServeCommand:
         from tg_agent.cli.commands.serve import run
 
         with (
-            patch("tg_agent.cli.commands.serve.load_config") as mock_load,
+            patch("tg_agent.cli.commands.serve.validated_config") as mock_load,
             patch_serve_create_app(),
             patch("tg_agent.cli.commands.serve.pid_file_path") as mock_pid_path,
             patch("tg_agent.cli.commands.serve.register_current_process") as mock_register,
