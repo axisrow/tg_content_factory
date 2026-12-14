@@ -266,7 +266,8 @@ def test_test_notification(capsys):
 
 
 def test_set_account(capsys):
-    db = make_cli_db()
+    # The number must be an account of the project (#2364); no pool is opened for it.
+    db = _account_db("+1234567890")
     pool = _make_pool()
     config = make_notification_config()
     mock_svc = MagicMock()

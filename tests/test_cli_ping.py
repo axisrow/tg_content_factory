@@ -32,9 +32,24 @@ def _reopen(db):
         asyncio.run(db.initialize())
 
 
+def _seed_legacy_fixture(db) -> None:
+    """The account and the DM dialog the CRUD fixtures below name: #2364 checks
+    both where they are given, so a create over an empty store is refused."""
+    if asyncio.run(db.get_account_summaries(active_only=False)):
+        return
+    asyncio.run(db.add_account(Account(phone="+1234", session_string="")))
+    asyncio.run(
+        db.repos.dialog_cache.replace_dialogs(
+            "+1234",
+            [{"channel_id": 777, "title": "Contact", "username": None, "channel_type": "dm"}],
+        )
+    )
+
+
 def _run_ping_impl(coro_factory, cli_db, capsys, *, config_path="cfg"):
     """impl закрывает БД в finally — каждый вызов начинает с переоткрытия."""
     _reopen(cli_db)
+    _seed_legacy_fixture(cli_db)
 
     async def fake_init_db(_):
         return None, cli_db
@@ -104,6 +119,8 @@ def test_cli_create_requires_dialog_or_username(cli_db, capsys):
 
 def test_cli_create_resolves_username_via_pool(cli_db, capsys):
     pool = MagicMock()
+    # With a live pool the account must be connected too (#2364).
+    pool.clients = {"+1234": object()}
     pool.resolve_any_entity = AsyncMock(
         return_value={"channel_id": 555, "title": "@friend", "channel_type": "dm"}
     )
@@ -116,6 +133,7 @@ def test_cli_create_resolves_username_via_pool(cli_db, capsys):
         return None, pool
 
     _reopen(cli_db)
+    _seed_legacy_fixture(cli_db)
     with (
         patch("tg_agent.cli.commands.ping.runtime.init_db", side_effect=fake_init_db),
         patch("tg_agent.cli.commands.ping.runtime.init_pool", side_effect=fake_init_pool),
@@ -142,6 +160,7 @@ def test_cli_create_username_refused_is_not_could_not_resolve(cli_db, capsys):
     from telethon_floodgate import TelegramRateLimitedError
 
     pool = MagicMock()
+    pool.clients = {"+1234": object()}  # connected: the refusal below is the lookup's own
     pool.resolve_any_entity = AsyncMock(side_effect=TelegramRateLimitedError("+1234", "default", 497.0))
     pool.disconnect_all = AsyncMock()
 
@@ -152,6 +171,7 @@ def test_cli_create_username_refused_is_not_could_not_resolve(cli_db, capsys):
         return None, pool
 
     _reopen(cli_db)
+    _seed_legacy_fixture(cli_db)
     with (
         patch("tg_agent.cli.commands.ping.runtime.init_db", side_effect=fake_init_db),
         patch("tg_agent.cli.commands.ping.runtime.init_pool", side_effect=fake_init_pool),
@@ -184,6 +204,7 @@ def test_cli_create_username_transport_failure_is_curated(cli_db, capsys, failur
     uses), exit 1, no traceback, no monitor. A refusal keeps its own receipt
     (the test above); a miss stays `could not resolve`."""
     pool = MagicMock()
+    pool.clients = {"+1234": object()}  # connected: the failure below is the lookup's own
     pool.resolve_any_entity = AsyncMock(side_effect=failure)
     pool.disconnect_all = AsyncMock()
 
@@ -194,6 +215,7 @@ def test_cli_create_username_transport_failure_is_curated(cli_db, capsys, failur
         return None, pool
 
     _reopen(cli_db)
+    _seed_legacy_fixture(cli_db)
     with (
         patch("tg_agent.cli.commands.ping.runtime.init_db", side_effect=fake_init_db),
         patch("tg_agent.cli.commands.ping.runtime.init_pool", side_effect=fake_init_pool),

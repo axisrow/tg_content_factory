@@ -588,6 +588,12 @@ search-query list | get | add | edit | delete | toggle | run | stats
   already answered are kept. Files that left for Telegram and got no answer
   are `delivery unknown` — the row names them and the confirmed ids, and
   nothing sends them again: check the chat before sending them yourself.
+  A `--phone` that is no account of the project, or an account not connected in
+  this process, is refused before anything is written (#2364): `photo-loader
+  refresh | send | schedule-send | batch-create | auto-create` exit 1 with the
+  `--phone` rule below, where a batch for a dead number used to be `Created` at
+  exit 0 and its item failed at the due tick. `photo-loader dialogs` keeps its
+  own empty-cache wording (#1977).
   A photo send that went out only in part fails as well (#1981):
   `photo-loader send` and `schedule-send` exit 1, and the line on stderr says
   how many files went out, their message ids and the reason — what went out is
@@ -721,6 +727,17 @@ search-query list | get | add | edit | delete | toggle | run | stats
   is the command's failure reason — `Refused: …` with its retry deadline,
   regardless of other configured accounts (#2237). The remaining `--phone`
   commands still initialize the whole pool.
+- A `--phone` that is stored on a row, or that switches a setting to its account,
+  is checked where it is given (#2364): `ping create`, `notification
+  set-account`, `dm drafts create --phone` and `photo-loader refresh | send |
+  schedule-send | batch-create | auto-create` refuse a number that is no account
+  of the project — exit 1, the line on stderr `Account P is not an account of
+  this project.` naming `account list`, nothing written and no account connected.
+  Where the command opens the pool for that account anyway (`photo-loader …`,
+  `ping create --username`) the account must also be connected in that process:
+  `Account P not connected.`, or `Refused: …` with the deadline when its connect
+  was deferred. A row for any other number used to be created at exit 0 and to
+  fail only in the worker (`client unavailable`, `no_client`).
 - `search --mode` picks local DB (FTS5), direct Telegram API, or AI-powered search.
   `tg` is an accepted alias for the `telegram` mode (#1753); consumers see `telegram`
   semantics either way.
@@ -985,7 +1002,9 @@ delivers it (safe to run while the daemon is up; repeated `send` calls on the
 same approved draft dedupe into one queued command). `create` reads
 phone/chat from the 24h incoming-DM journal by id; pass `--phone`/`--chat-id`
 explicitly if the journal row was already pruned; creating a draft marks the
-journal row processed. A journal id is never handed out twice: a draft outlives
+journal row processed. An explicit `--phone` must be an account of the project
+(the `--phone` rule under *reading & search*, #2364): a number that is no
+account gets no draft. A journal id is never handed out twice: a draft outlives
 its 24h journal row and points at it by id (#2078). Approve after send is a no-op
 — a delivered draft
 cannot be re-queued. A send Telegram answered without a message id ends in
@@ -1096,6 +1115,16 @@ and performs real Telegram reads/sends. While the daemon is up, `run-due` hands 
 to it instead (queues a PING_DUE task, deduped) — no second pool, no double send.
 The CRUD commands are local DB writes and
 safe to run while the daemon is up.
+`create` checks both references where they are given (#2364): `--phone` must be
+an account of the project (the `--phone` rule under *reading & search*), and
+`--dialog-id` a personal dialog of that account — a user id its dialog cache
+holds as `dm`/`bot`/`saved`. An id the cache does not hold is refused with exit 1,
+the line naming `dialogs refresh --phone P`; a channel or group id is a usage
+error (exit 2) naming the type — by the marked `-100…` form of the id, or by the
+cache, where a bare channel id is told from a user id by nothing else.
+`--username` must resolve to a user or a bot: a channel or group is the same
+usage error. `--username` opens the pool, so the account must be connected there
+too.
 
 ## content factory (LLM pipelines)
 
@@ -1315,6 +1344,11 @@ notification setup | status | delete | test | dry-run | set-account
 # so; set notifications.bot_username_prefix for a separate bot. An account at the bot
 # limit creates nothing either: never delete its bots to make room (BotFather advises
 # it, but they may be other projects' live bots) — pick another account with set-account.
+# `set-account --phone P` is checked where it is given (#2364): P must be an account of
+# the project, or the command exits 1 before the setting is written — it used to switch
+# the target to a dead number, and only `status` said so. The account store alone
+# answers: nothing is connected for it, so the target can be chosen while the daemon or
+# gateway is down, and `status` is what reports an account that is not connected.
 telegraph login --short-name N [--author-name A] [--author-url U]
 telegraph create --title T --file f.md [--author-name A] [--author-url U] [--format json]
 # telegraph: publishes a public telegra.ph page from markdown (#1703). `login`
