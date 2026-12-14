@@ -425,7 +425,7 @@ def test_cli_run_due_in_a_gateway_project_respects_the_dialog_owner(cli_db, caps
     _run_ping_impl(_create, cli_db, capsys)
 
     relay = MagicMock()
-    relay.call = AsyncMock(return_value=False)
+    relay.call = AsyncMock(return_value="other")
     pool = MagicMock(relay=relay)
     pool.disconnect_all = AsyncMock()
     actions = MagicMock(spec=TelegramActionService)
@@ -456,6 +456,9 @@ def test_cli_run_due_in_a_gateway_project_respects_the_dialog_owner(cli_db, caps
 
     actions.send_message.assert_not_awaited()
     relay.call.assert_awaited_once_with("reply_owner.check", account_id="account-p", dialog_id=777)
+    # The refusal is on the row for `ping list` (#2340) — it used to leave `error` empty.
+    assert "+1234" in _monitors(cli_db)[0].error
+    assert "gateway reply-owner +1234 777" in _monitors(cli_db)[0].error
 
 
 def test_cli_run_due_hands_off_to_running_worker(cli_db, capsys):
@@ -1017,3 +1020,132 @@ def test_cli_list_shows_the_error_the_row_keeps(cli_db, capsys):
     rows = {line.split()[0]: line.split() for line in lines[2:]}
     assert rows["1"][7:] == ["yes", "-"]  # Active, then the Error column
     assert rows["2"][7:] == ["yes", *NO_DIALOG.split()]
+
+
+# --------------------------------------------------------------------------- #
+# #2340: a gateway project pings a personal dialog nobody claimed
+# --------------------------------------------------------------------------- #
+
+GW_ACCOUNT = "19000001-0000-4000-8000-000000000001"  # the gateway's id for ACCOUNT
+
+
+def _run_due_in_a_gateway_project(db, *, actions, answer, account_id=GW_ACCOUNT):
+    """Run `run_due_impl` without a daemon in a project bound to the shared gateway:
+    the pool is a relay double whose `reply_owner.check` answers ``answer`` (the
+    gateway's, or ``False`` as an older build answers), and ``account_id`` is what the
+    mirrored catalog holds for ACCOUNT (``None``: not an account of this project)."""
+    relay = MagicMock()
+    relay.call = AsyncMock(return_value=answer)
+    pool = MagicMock(relay=relay)
+    pool.disconnect_all = AsyncMock()
+
+    async def fake_init_db(_):
+        return SimpleNamespace(gateway={"project_id": "project-a"}), db
+
+    async def fake_init_pool(_config, _db):
+        return None, pool
+
+    _reopen(db)
+    with (
+        patch("tg_agent.cli.commands.ping.runtime.init_db", side_effect=fake_init_db),
+        patch("tg_agent.cli.commands.ping.runtime.init_pool", side_effect=fake_init_pool),
+        patch("tg_agent.cli.commands.ping.worker_handoff.serve_is_running", return_value=False),
+        patch("tg_agent.services.telegram_actions.TelegramActionService", return_value=actions),
+        patch("tg_agent.gateway.catalog.gateway_account_id", AsyncMock(return_value=account_id)),
+    ):
+        ping_cli.run_async(ping_cli.run_due_impl("cfg"))
+    return relay
+
+
+def _silent_dialog_actions(*dialog_ids):
+    """A `TelegramActionService` double: each dialog's last message is ours and 40 days
+    old — due for a ping; every other dialog answers an empty history."""
+    actions = MagicMock(spec=TelegramActionService)
+    actions.send_message = AsyncMock()
+
+    async def read_history(**kwargs):
+        messages = (
+            [DialogMessage(id=1, dialog_id=kwargs["chat_id"], out=True, date=NOW - timedelta(days=40), text="...")]
+            if kwargs["chat_id"] in dialog_ids
+            else []
+        )
+        return MessagesResult(phone=kwargs["phone"], dialog_id=kwargs["chat_id"], messages=messages)
+
+    actions.read_history = AsyncMock(side_effect=read_history)
+    return actions
+
+
+def test_cli_run_due_in_a_gateway_project_pings_an_unclaimed_personal_dialog(cli_db):
+    """#2340: a monitor the operator created for a dialog of the account is the
+    operator's decision. Nobody ran `gateway reply-owner` for it, and the ping goes
+    out: the guard judges a personal dialog by the account's grant, not by a claim."""
+    _seed_monitors(cli_db, CONTACT)
+    actions = _silent_dialog_actions(CONTACT)
+
+    relay = _run_due_in_a_gateway_project(cli_db, actions=actions, answer="unclaimed")
+
+    actions.send_message.assert_awaited_once_with(
+        phone=ACCOUNT, recipient=CONTACT, text="ping", is_user=True, source="ping", ref="1"
+    )
+    relay.call.assert_awaited_once_with("reply_owner.check", account_id=GW_ACCOUNT, dialog_id=CONTACT)
+    assert _monitors(cli_db)[0].error == ""
+
+
+def test_cli_run_due_in_a_gateway_project_refuses_a_dialog_another_project_owns(cli_db):
+    """The refusal that stays: the reason is on the row naming `gateway reply-owner`,
+    nothing is sent, and the run itself is a clean check — not a failed one."""
+    _seed_monitors(cli_db, CONTACT)
+    actions = _silent_dialog_actions(CONTACT)
+
+    _run_due_in_a_gateway_project(cli_db, actions=actions, answer="other")
+
+    actions.send_message.assert_not_awaited()
+    monitor = _monitors(cli_db)[0]
+    assert monitor.error == (
+        f"another project owns automatic replies in this dialog; "
+        f"gateway reply-owner {ACCOUNT} {CONTACT} claims it for this project once it is released"
+    )
+    assert monitor.last_nudge_sent_at is None
+
+
+def test_cli_run_due_in_a_gateway_project_refuses_an_unclaimed_channel(cli_db):
+    """A dialog that is no personal one keeps needing the claim: nobody's channel is
+    not made pingable by an unclaimed row, and the reason names the dialog's kind."""
+    _seed_monitors(cli_db, NEWS)
+    actions = _silent_dialog_actions(NEWS)
+
+    _run_due_in_a_gateway_project(cli_db, actions=actions, answer="unclaimed")
+
+    actions.send_message.assert_not_awaited()
+    error = _monitors(cli_db)[0].error
+    assert "channel" in error
+    assert f"gateway reply-owner {ACCOUNT} {NEWS}" in error
+
+
+def test_cli_run_due_in_a_gateway_project_names_an_account_the_catalog_does_not_hold(cli_db):
+    """The account is not one this gateway project was granted: the refusal names it,
+    and the gateway is not asked — it could answer nothing about a foreign account."""
+    _seed_monitors(cli_db, CONTACT)
+    actions = _silent_dialog_actions(CONTACT)
+
+    relay = _run_due_in_a_gateway_project(cli_db, actions=actions, answer="unclaimed", account_id=None)
+
+    actions.send_message.assert_not_awaited()
+    relay.call.assert_not_awaited()
+    assert _monitors(cli_db)[0].error == f"account {ACCOUNT} is not an account of this gateway project"
+
+
+def test_cli_run_due_in_a_gateway_project_does_not_blame_another_project_for_an_older_gateway(cli_db):
+    """A gateway of an older build answers a bare `False` for both refusals: the row
+    says this project does not own automatic replies there and names the claim —
+    it does not assert another project's ownership the answer cannot vouch for."""
+    _seed_monitors(cli_db, CONTACT)
+    actions = _silent_dialog_actions(CONTACT)
+
+    _run_due_in_a_gateway_project(cli_db, actions=actions, answer=False)
+
+    actions.send_message.assert_not_awaited()
+    error = _monitors(cli_db)[0].error
+    assert "does not own automatic replies" in error
+    assert "another project" not in error
+    assert f"gateway reply-owner {ACCOUNT} {CONTACT}" in error
