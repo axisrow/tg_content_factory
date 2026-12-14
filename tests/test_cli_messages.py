@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+import csv
+import io
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -16,6 +18,7 @@ from telethon.tl.types import User as TLUser
 from tests.helpers import cli_add_channel as _add_channel
 from tests.helpers import cli_ns as _ns
 from tg_agent.config import AppConfig
+from tg_agent.database import Database
 from tg_agent.models import Account, Channel, Message
 
 NOW = __import__("datetime").datetime(
@@ -916,3 +919,104 @@ def test_messages_read_live_names_every_db_only_filter(cli_env, capsys):
     for flag in ("--query", "--date-from", "--date-to"):
         assert flag in captured.err
     assert captured.out == ""
+
+
+# ---------------------------------------------------------------------------
+# issue #2320: `id` names the Telegram message id in both modes — the store
+# JSON/CSV used to put the row primary key there — and the store key rides
+# beside it as `row_id`.
+# ---------------------------------------------------------------------------
+
+IDS_CHANNEL_ID = 1900000107
+IDS_POST_ID = 5001
+
+
+def _store_key(db, message_id: int) -> int:
+    """The primary key of the row ``message_id`` of the ids channel is stored under."""
+    rows = asyncio.run(
+        db.repos.messages.get_messages_by_channel_message_ids([(IDS_CHANNEL_ID, message_id)])
+    )
+    assert len(rows) == 1
+    return rows[0].id
+
+
+def _read_store(identifier, output_format="json"):
+    """One store read of ``messages read`` through the argparse ``run`` wrapper."""
+    from tg_agent.cli.commands.messages import run
+
+    run(_ns(
+        messages_action="read",
+        identifier=identifier,
+        limit=10,
+        live=False,
+        phone=None,
+        query="",
+        date_from=None,
+        date_to=None,
+        topic_id=None,
+        offset_id=None,
+        output_format=output_format,
+    ))
+
+
+def test_messages_read_json_id_is_the_telegram_message_id(cli_env, capsys):
+    """#2320: the store JSON's `id` is the Telegram message id — the value the
+    live envelope and the text `#N` carry, the one `dialogs delete-message`
+    takes — with `message_id` beside it and the store key in `row_id`."""
+    pk = _add_channel(cli_env, channel_id=IDS_CHANNEL_ID, title="IdsCh")
+    _add_message(cli_env, channel_id=IDS_CHANNEL_ID, message_id=IDS_POST_ID, text="stored post")
+    key = _store_key(cli_env, IDS_POST_ID)
+    assert key != IDS_POST_ID  # the fixture keeps the two id spaces apart
+
+    _read_store(str(pk))
+
+    record = json.loads(capsys.readouterr().out)[0]
+    assert record["id"] == IDS_POST_ID
+    assert record["message_id"] == IDS_POST_ID
+    assert record["row_id"] == key
+
+
+def test_messages_read_csv_id_is_the_telegram_message_id(cli_env, capsys):
+    """#2320: the store CSV's `id` column is the Telegram message id too; the
+    store key has a `row_id` column of its own."""
+    pk = _add_channel(cli_env, channel_id=IDS_CHANNEL_ID, title="IdsCh")
+    _add_message(cli_env, channel_id=IDS_CHANNEL_ID, message_id=IDS_POST_ID, text="csv post")
+    key = _store_key(cli_env, IDS_POST_ID)
+
+    _read_store(str(pk), output_format="csv")
+
+    row = next(csv.DictReader(io.StringIO(capsys.readouterr().out)))
+    assert row["id"] == str(IDS_POST_ID)
+    assert row["message_id"] == str(IDS_POST_ID)
+    assert row["row_id"] == str(key)
+
+
+def test_messages_read_store_and_live_json_name_one_id(tmp_path, cli_init_patch, capsys):
+    """#2320: one post read from the store and live gives one `id` — the
+    Telegram message id — whichever mode answered; `row_id` is the store key."""
+    seed = Database(
+        str(tmp_path / "ids.db"), session_encryption_secret="test-session-encryption-key"
+    )
+    asyncio.run(seed.initialize())
+    try:
+        pk = _add_channel(seed, channel_id=IDS_CHANNEL_ID, title="IdsCh")
+        _add_message(seed, channel_id=IDS_CHANNEL_ID, message_id=IDS_POST_ID, text="same post")
+        key = _store_key(seed, IDS_POST_ID)
+        assert key != IDS_POST_ID
+        # Each command closes the database it was given: the store read opens
+        # its own connection to the seeded file, the live read the seed itself.
+        with cli_init_patch(seed, "tg_agent.cli.runtime.init_db", fresh_database=True):
+            _read_store(str(pk))
+            stored = json.loads(capsys.readouterr().out)[0]
+        _, captured = _run_live_read(
+            seed, str(pk), capsys=capsys, messages=[_live_msg(IDS_POST_ID, text="same post")],
+            entity=TLChannel(id=IDS_CHANNEL_ID, title="IdsCh", photo=ChatPhotoEmpty(), date=NOW),
+        )
+    finally:
+        asyncio.run(seed.close())
+    live = json.loads(captured.out)["messages"][0]
+
+    assert live["id"] == IDS_POST_ID
+    assert stored["id"] == live["id"]
+    assert stored["message_id"] == live["id"]
+    assert stored["row_id"] == key
