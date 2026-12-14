@@ -1424,6 +1424,167 @@ async def test_search_in_channel_runtime_error_returns_search_result(
     assert "channel search failure" in result.error
 
 
+# ---------------------------------------------------------------------------
+# A live search writes no channel row it should not (#2362)
+# ---------------------------------------------------------------------------
+
+
+def _make_private_chat_message(user_id=900000001, *, msg_id=7, text="bot only word"):
+    """A hit of a private chat: ``msg.chat`` is a Telegram ``User`` (no ``title``)."""
+    from telethon.tl.types import User
+
+    chat = User(id=user_id, first_name="Bot", last_name=None, username=None, bot=True)
+    msg = MagicMock()
+    msg.id = msg_id
+    msg.chat = chat
+    msg.sender = chat
+    msg.message = text
+    msg.text = text
+    msg.date = datetime.now(timezone.utc)
+    msg.media = None
+    msg.views = None
+    msg.forwards = None
+    msg.replies = None
+    msg.reactions = None
+    return msg
+
+
+def _make_channel_chat_message(channel_id=1900000107, *, msg_id=9, text="channel only word", title="T"):
+    """A hit of a broadcast channel: ``msg.chat`` carries the channel flags."""
+    from telethon.tl.types import Channel
+
+    chat = Channel(
+        id=channel_id, title=title, photo=None, date=None, access_hash=0, broadcast=True
+    )
+    msg = MagicMock()
+    msg.id = msg_id
+    msg.chat = chat
+    msg.sender = chat
+    msg.message = text
+    msg.text = text
+    msg.date = datetime.now(timezone.utc)
+    msg.media = None
+    msg.views = 11
+    msg.forwards = 1
+    msg.replies = SimpleNamespace(replies=0)
+    msg.reactions = None
+    return msg
+
+
+@pytest.mark.anyio
+async def test_search_my_chats_hit_of_a_private_chat_stores_no_channel_row(
+    db, real_pool_harness_factory
+):
+    """A private chat is not a channel: its hit is stored, no pending row is created.
+
+    The search used to file the bot's user id as a ``channels`` row with
+    ``channel_type`` NULL and ``approval_state='pending'`` — a row ``channel
+    toggle`` then approved into a collectible channel (#2362).
+    """
+    harness = real_pool_harness_factory()
+    msg = _make_private_chat_message()
+    await _connect_search_account(
+        harness,
+        phone="+79000000001",
+        session_string="session-1",
+        client=FakeCliTelethonClient(
+            dialogs=[],
+            iter_messages_factory=lambda *args, **kwargs: AsyncIterMessages([msg]),
+        ),
+    )
+
+    engine = SearchEngine(db, pool=harness.pool)
+    result = await engine.search_my_chats("bot", limit=10)
+
+    assert result.total == 1
+    assert result.messages[0].channel_id == 900000001
+    assert await db.repos.messages.get_messages_by_channel_message_ids([(900000001, 7)]) != []
+    assert await db.repos.channels.get_channel_by_channel_id(900000001) is None
+    assert await db.repos.channels.list_pending_approval() == []
+
+
+@pytest.mark.anyio
+async def test_search_in_channel_hit_keeps_the_stored_channel_type(db, real_pool_harness_factory):
+    """A hit of a tracked channel does not erase its stored ``channel_type``.
+
+    The search built the ``Channel`` from the hit with ``channel_type=None`` and
+    the upsert wrote that NULL over the stored ``channel`` (#2362).
+    """
+    from tg_agent.models import Channel
+
+    pk = await db.add_channel(
+        Channel(
+            channel_id=1900000107,
+            title="Tracked",
+            username="tracked_qa",
+            channel_type="channel",
+        )
+    )
+    harness = real_pool_harness_factory()
+    msg = _make_channel_chat_message()
+    await _connect_search_account(
+        harness,
+        phone="+79000000001",
+        session_string="session-1",
+        client=FakeCliTelethonClient(
+            dialogs=[],
+            entity_resolver=lambda _peer: MagicMock(),
+            iter_messages_factory=lambda *args, **kwargs: AsyncIterMessages([msg]),
+        ),
+    )
+
+    engine = SearchEngine(db, pool=harness.pool)
+    result = await engine.search_in_channel(1900000107, "channel", limit=1)
+
+    assert result.total == 1
+    stored = await db.repos.channels.get_channel_by_pk(pk)
+    assert stored is not None
+    assert stored.channel_type == "channel"
+    assert stored.approval_state == "approved"
+
+
+@pytest.mark.anyio
+async def test_search_hit_does_not_switch_a_parked_row_back_on(db, real_pool_harness_factory):
+    """A row automation parked inactive (``active_origin='auto'``) stays inactive.
+
+    Only a human decision survived the upsert's ``is_active`` clause; a row
+    parked by automation was re-activated by the next search hit (#2362).
+    """
+    from tg_agent.models import Channel
+
+    pk = await db.add_channel(
+        Channel(
+            channel_id=1900000107,
+            title="Parked",
+            username="parked_qa",
+            channel_type="channel",
+            is_active=False,
+        )
+    )
+    harness = real_pool_harness_factory()
+    msg = _make_channel_chat_message(title="Renamed")
+    await _connect_search_account(
+        harness,
+        phone="+79000000001",
+        session_string="session-1",
+        client=FakeCliTelethonClient(
+            dialogs=[],
+            entity_resolver=lambda _peer: MagicMock(),
+            iter_messages_factory=lambda *args, **kwargs: AsyncIterMessages([msg]),
+        ),
+    )
+
+    engine = SearchEngine(db, pool=harness.pool)
+    result = await engine.search_in_channel(1900000107, "channel", limit=1)
+
+    assert result.total == 1
+    stored = await db.repos.channels.get_channel_by_pk(pk)
+    assert stored is not None
+    assert stored.is_active is False
+    assert stored.active_origin == "auto"
+    assert stored.channel_type == "channel"
+
+
 @pytest.mark.anyio
 async def test_search_semantic_unavailable_returns_friendly_error(db):
     engine = SearchEngine(db)
