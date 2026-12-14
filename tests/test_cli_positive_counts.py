@@ -344,6 +344,8 @@ ADAPTERS = [
     ("search_query", {"search_query_action": "add", "query": "needle", "interval": 0}),
     ("search_query", {"search_query_action": "add", "query": "needle", "max_length": 0}),
     ("search_query", {"search_query_action": "edit", "id": 1, "interval": 0}),
+    ("search_query", {"search_query_action": "edit", "id": 1, "max_length": 0}),
+    ("search_query", {"search_query_action": "edit", "id": 1, "max_length": -2}),
     ("search_query", {"search_query_action": "stats", "id": 1, "days": 0}),
     ("debug", {"debug_action": "logs", "limit": 0}),
     ("image", {"image_action": "generated", "limit": 0}),
@@ -375,6 +377,17 @@ def test_an_adapter_refuses_a_count_below_its_bound_before_opening_anything(modu
 
     init_db.assert_not_awaited()
     assert "Invalid value for" in refused.value.format_message()
+
+
+def test_search_query_edit_keeps_the_clear_sentinel():
+    """``--no-max-length`` reaches the body as ``-1``: the sentinel is not a count refusal."""
+    init_db = AsyncMock(side_effect=RuntimeError("stop here"))
+    run = importlib.import_module("tg_agent.cli.commands.search_query").run
+
+    with patch("tg_agent.cli.runtime.init_db", init_db), pytest.raises(RuntimeError):
+        run(cli_ns(**{"search_query_action": "edit", "id": 1, "max_length": -1}))
+
+    init_db.assert_awaited_once()  # the refusal never came; the body opened the store
 
 
 # --------------------------------------------------------------------------- #

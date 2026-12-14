@@ -183,6 +183,11 @@ async def edit_impl(
 ) -> None:
     """Edit an existing search query; unset flags keep their current value."""
     interval = positive_count(interval, "--interval")
+    # ``-1`` is the clear sentinel of ``--no-max-length``; any other count below
+    # 1 is the usage error the add path raises — here, before the store is
+    # opened (#2369 review).
+    if max_length is not None and max_length != -1:
+        max_length = positive_count(max_length, "--max-length")
     _, db = await runtime.init_db(config_path)
     try:
         svc = SearchQueryService(SearchQueryBundle.from_database(db))
