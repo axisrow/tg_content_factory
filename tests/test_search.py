@@ -18,7 +18,7 @@ from tg_agent.cli.commands.search import search_impl
 from tg_agent.cli.main import main
 from tg_agent.config import AppConfig
 from tg_agent.database import Database
-from tg_agent.models import Account, Message
+from tg_agent.models import Account, Channel, Message
 from tg_agent.search import telegram_search as telegram_search_module
 from tg_agent.search.engine import SearchEngine
 from tg_agent.services.embedding_service import EmbeddingService
@@ -1229,6 +1229,215 @@ def test_cli_search_without_an_account_exits_nonzero(mode, tmp_path, telethon_cl
     assert captured.out == ""
     assert "No connected accounts." in captured.err
     assert telethon_cli_spy.created == []
+
+
+# ---------------------------------------------------------------------------
+# The hits of a live search are a purgeable cache (#2333)
+#
+# The issue's own steps through ``main()``: a live `--mode channel` (or
+# `my_chats`) search caches its hits, then `--purge-cache` removes them. Posts
+# the worker collected are never a search cache.
+# ---------------------------------------------------------------------------
+
+_PURGE_PHONE = "+79000000001"
+_PURGE_CHANNEL = 1900000107
+_PURGE_WORD = "needle"
+
+
+def _hit(msg_id: int, text: str = "a needle among the posts"):
+    return _make_resolved_message(
+        chat_id=_PURGE_CHANNEL,
+        chat_title="Synthetic Channel",
+        chat_username=None,
+        msg_id=msg_id,
+        text=text,
+    )
+
+
+def _collected(msg_id: int) -> Message:
+    """A post as the worker stores it."""
+    return Message(
+        channel_id=_PURGE_CHANNEL,
+        message_id=msg_id,
+        text=f"collected post {msg_id} about {_PURGE_WORD}",
+        date=datetime(2026, 10, 1, 12, tzinfo=timezone.utc),
+    )
+
+
+async def _seed_search_store(
+    db_path: str,
+    *,
+    collected: list[Message] = (),
+    tagged: str | None = None,
+    tagged_messages: list[Message] = (),
+) -> None:
+    """A known channel with rows as the worker (no mark) or an earlier search (the query mark) left them."""
+    db = Database(db_path, session_encryption_secret=_CLI_SECRET)
+    await db.initialize()
+    try:
+        await db.add_channel(Channel(channel_id=_PURGE_CHANNEL, title="Synthetic Channel"))
+        if collected:
+            await db.repos.messages.insert_messages_batch(collected)
+        if tagged_messages:
+            await db.repos.messages.insert_messages_batch(tagged_messages, premium_search_query=tagged)
+    finally:
+        await db.close()
+
+
+async def _stored_marks(db_path: str) -> dict[int, str | None]:
+    """``{message_id: search mark}`` of every stored row of the channel."""
+    db = Database(db_path, session_encryption_secret=_CLI_SECRET)
+    await db.initialize()
+    try:
+        rows = await db.execute_fetchall(
+            "SELECT message_id, premium_search_query FROM messages WHERE channel_id = ?",
+            (_PURGE_CHANNEL,),
+        )
+    finally:
+        await db.close()
+    return {row["message_id"]: row["premium_search_query"] for row in rows}
+
+
+async def _pending_channel_ids(db_path: str) -> list[int]:
+    """The ids in the approval queue (#1313)."""
+    db = Database(db_path, session_encryption_secret=_CLI_SECRET)
+    await db.initialize()
+    try:
+        pending = await db.repos.channels.list_pending_approval()
+    finally:
+        await db.close()
+    return [channel.channel_id for channel in pending]
+
+
+def _search_account(db_path: str, tmp_path, telethon_cli_spy, *messages) -> AppConfig:
+    """One configured account whose every dialog read answers with *messages*; the store's CLI config."""
+    asyncio.run(
+        _seed_cli_db(
+            db_path,
+            Account(phone=_PURGE_PHONE, session_string="session-1", is_primary=True),
+        )
+    )
+    telethon_cli_spy.bind(
+        _PURGE_PHONE,
+        FakeCliTelethonClient(
+            dialogs=[],
+            iter_messages_factory=lambda *args, **kwargs: AsyncIterMessages(list(messages)),
+        ),
+    )
+    return _cli_config(tmp_path)
+
+
+def _channel_search(db_path: str, config: AppConfig, capsys) -> list[int]:
+    """The issue's first step; the message ids its envelope returned."""
+    code = _run_search_command(
+        db_path,
+        config,
+        _PURGE_WORD,
+        "--mode",
+        "channel",
+        "--channel-id",
+        str(_PURGE_CHANNEL),
+        "--limit",
+        "50",
+        "--format",
+        "json",
+    )
+    captured = capsys.readouterr()
+    assert code == 0
+    assert captured.err == ""
+    return [hit["message_id"] for hit in json.loads(captured.out)["messages"]]
+
+
+def _purge_cache(db_path: str, config: AppConfig, capsys) -> tuple[int, str, str]:
+    """The issue's second step — ``tg-agent search <word> --purge-cache`` — as a process runs it."""
+    code = _run_search_command(db_path, config, _PURGE_WORD, "--purge-cache", "--format", "json")
+    captured = capsys.readouterr()
+    return code, captured.out, captured.err
+
+
+def test_cli_purge_cache_removes_the_hits_of_a_live_channel_search(tmp_path, telethon_cli_spy, capsys):
+    """#2333: a `--mode channel` search marks its hits with the query, so `--purge-cache` finds them."""
+    db_path = str(tmp_path / "cli.db")
+    asyncio.run(_seed_search_store(db_path))
+    config = _search_account(db_path, tmp_path, telethon_cli_spy, _hit(501))
+
+    assert _channel_search(db_path, config, capsys) == [501]
+    assert asyncio.run(_stored_marks(db_path)) == {501: _PURGE_WORD}
+
+    code, out, err = _purge_cache(db_path, config, capsys)
+
+    assert code == 0
+    assert err == ""
+    assert "Purged 1 cached message(s)" in out
+    assert f"for '{_PURGE_WORD}'" in out
+    assert asyncio.run(_stored_marks(db_path)) == {}
+
+
+def test_cli_purge_cache_removes_the_hits_of_a_live_my_chats_search(tmp_path, telethon_cli_spy, capsys):
+    """The comment's variant: the `--mode my_chats` search caches through the same helper."""
+    db_path = str(tmp_path / "cli.db")
+    config = _search_account(db_path, tmp_path, telethon_cli_spy, _hit(601), _hit(602))
+
+    code = _run_search_command(db_path, config, _PURGE_WORD, "--mode", "my_chats", "--format", "json")
+
+    assert code == 0
+    assert len(json.loads(capsys.readouterr().out)["messages"]) == 2
+
+    code, out, err = _purge_cache(db_path, config, capsys)
+
+    assert code == 0
+    assert err == ""
+    assert "Purged 2 cached message(s)" in out
+    assert asyncio.run(_stored_marks(db_path)) == {}
+    # The chat the search discovered stays in the approval queue (#1313): the
+    # purge is about cached messages — `channel reject` owns a pending row.
+    assert asyncio.run(_pending_channel_ids(db_path)) == [_PURGE_CHANNEL]
+
+
+def test_cli_purge_cache_keeps_a_collected_post_the_search_matched(tmp_path, telethon_cli_spy, capsys):
+    """A post the worker collected before the search is user data: INSERT OR IGNORE never tags it."""
+    db_path = str(tmp_path / "cli.db")
+    asyncio.run(_seed_search_store(db_path, collected=[_collected(501)]))
+    config = _search_account(db_path, tmp_path, telethon_cli_spy, _hit(501, "collected post 501"), _hit(502))
+
+    assert _channel_search(db_path, config, capsys) == [501, 502]
+
+    code, out, err = _purge_cache(db_path, config, capsys)
+
+    assert code == 0
+    assert "Purged 1 cached message(s)" in out
+    assert asyncio.run(_stored_marks(db_path)) == {501: None}
+
+
+def test_cli_purge_cache_keeps_a_hit_the_collection_refreshed(tmp_path, telethon_cli_spy, capsys):
+    """A hit the worker's collection reads afterwards becomes user data: its mark is cleared."""
+    db_path = str(tmp_path / "cli.db")
+    asyncio.run(_seed_search_store(db_path))
+    config = _search_account(db_path, tmp_path, telethon_cli_spy, _hit(501))
+
+    assert _channel_search(db_path, config, capsys) == [501]
+    asyncio.run(_seed_search_store(db_path, collected=[_collected(501)]))  # the worker's pass
+
+    code, out, err = _purge_cache(db_path, config, capsys)
+
+    assert code == 0
+    assert "Purged 0 cached message(s)" in out
+    assert asyncio.run(_stored_marks(db_path)) == {501: None}
+
+
+def test_cli_live_search_keeps_the_mark_an_earlier_search_left(tmp_path, telethon_cli_spy, capsys):
+    """The comment's second finding: a repeated live search must not clear the mark of a row."""
+    db_path = str(tmp_path / "cli.db")
+    asyncio.run(_seed_search_store(db_path, tagged=_PURGE_WORD, tagged_messages=[_collected(501)]))
+    config = _search_account(db_path, tmp_path, telethon_cli_spy, _hit(501))
+
+    assert _channel_search(db_path, config, capsys) == [501]
+
+    code, out, err = _purge_cache(db_path, config, capsys)
+
+    assert code == 0
+    assert "Purged 1 cached message(s)" in out
+    assert asyncio.run(_stored_marks(db_path)) == {}
 
 
 @pytest.mark.anyio
