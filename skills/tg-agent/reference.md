@@ -368,7 +368,11 @@ search-query list | get | add | edit | delete | toggle | run | stats
   reply to its message), `date` (ISO-8601), `sender` (`@username`/name/chat
   title or null), `reply_to` (the id of the message this one answers, or null
   for a top-level message — #1938), `text`. Empty result = a clean empty
-  envelope, not an error.
+  envelope, not an error. An id at or above the message-id range (`2**31 - 1`:
+  Telegram carries message ids as 32-bit integers) names no message and is
+  answered without a history request (#2319) — such an `--after-id` or
+  `--topic-id` is that clean empty page, exit 0; such an `--offset-id` reads
+  from the newest, every message being before it.
   Composes with `dialogs send` (`… message_id=N via PHONE`): pass the sent id
   as `--after-id` to capture exactly the reply window. A delivery the registry
   cannot know is a failure, not a sent message: `dialogs send` whose answer
