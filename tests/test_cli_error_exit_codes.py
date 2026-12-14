@@ -51,7 +51,10 @@ from tg_agent.models import Message
 from tg_agent.services.photo_task_service import CancelItemResult
 from tg_agent.services.pipeline_service import PipelineScopeError, PipelineService
 from tg_agent.services.search_query_service import SearchQueryService
-from tg_agent.services.telegram_actions import TelegramActionClientUnavailableError
+from tg_agent.services.telegram_actions import (
+    TelegramActionClientUnavailableError,
+    TelegramActionNoMediaError,
+)
 
 pytestmark = pytest.mark.aiosqlite_serial
 
@@ -371,6 +374,112 @@ class TestDialogsExitCodes:
                 )
             )
         _assert_exit(excinfo, capsys, fragment)
+
+    @pytest.mark.parametrize(
+        ("result", "fragment"),
+        [
+            (
+                {"status": "error", "error": "В сообщении нет голосового или видеокружка для транскрипции."},
+                "нет голосового или видеокружка",
+            ),
+            (
+                {
+                    "status": "error",
+                    "error": "GROQ_API_KEY is not configured on this server. Use another engine or set GROQ_API_KEY.",
+                },
+                "GROQ_API_KEY is not configured",
+            ),
+            (
+                {
+                    "status": "error",
+                    "error": "Unknown engine 'foobar'. Expected one of: groq, openai, telegram, whisper.",
+                },
+                "Unknown engine 'foobar'",
+            ),
+            (
+                {"status": "premium_required", "error": "Нет аккаунтов с Telegram Premium."},
+                "Нет аккаунтов с Telegram Premium",
+            ),
+            ({"status": "premium_required"}, "Telegram Premium"),
+            ({"status": "pending"}, "pending"),
+            ({"status": "error"}, "Transcription failed."),
+            ({"status": "weird"}, "Transcription failed."),
+        ],
+        ids=[
+            "no-voice-note",
+            "engine-not-configured",
+            "unknown-engine",
+            "premium-required",
+            "premium-required-without-reason",
+            "pending",
+            "failed-without-reason",
+            "unknown-status",
+        ],
+    )
+    def test_transcribe_without_a_transcript_exits_non_zero(self, result, fragment, capsys):
+        """#2334: a status that transcribed nothing — no voice note at the message
+        id, an engine unknown or not configured, no Premium account, a transcript
+        Telegram still holds as pending, a failure — is a failed command: exit 1,
+        the reason on stderr, nothing on stdout. Exit 0 with the explanation
+        printed read as a successful transcription that happens to have no text."""
+        from tg_agent.cli.commands import dialogs
+
+        svc = MagicMock()
+        svc.transcribe_voice = AsyncMock(return_value=result)
+        with pytest.raises(typer.Exit) as excinfo, patch.object(
+            dialogs, "TelegramActionService", return_value=svc
+        ):
+            asyncio.run(
+                dialogs._dialogs_transcribe(
+                    _dlg_args(engine="groq", chat_id=100, message_id=7),
+                    MagicMock(),
+                    _dlg_pool(),
+                )
+            )
+        assert excinfo.value.exit_code == 1
+        captured = capsys.readouterr()
+        assert fragment in captured.err
+        assert captured.out == ""
+
+    def test_transcribe_with_a_transcript_stays_exit_zero(self, capsys):
+        """#2334: a produced transcript is the exit-0 answer — its text on stdout,
+        nothing on stderr."""
+        from tg_agent.cli.commands import dialogs
+
+        svc = MagicMock()
+        svc.transcribe_voice = AsyncMock(
+            return_value={"status": "ok", "text": "текст голосового", "source": "groq", "cached": False}
+        )
+        with patch.object(dialogs, "TelegramActionService", return_value=svc):
+            asyncio.run(
+                dialogs._dialogs_transcribe(
+                    _dlg_args(engine="groq", chat_id=100, message_id=7),
+                    MagicMock(),
+                    _dlg_pool(),
+                )
+            )
+        captured = capsys.readouterr()
+        assert "текст голосового" in captured.out
+        assert "not verbatim" in captured.out
+        assert captured.err == ""
+
+    def test_download_media_without_media_exits_non_zero(self, capsys):
+        """#2334: a message without media is a failed download — exit 1, the reason
+        on stderr — not `No media in this message.` on stdout with exit 0; a
+        missing message id already exits 1."""
+        from tg_agent.cli.commands import dialogs
+
+        svc = MagicMock()
+        svc.download_media = AsyncMock(side_effect=TelegramActionNoMediaError("no_media"))
+        args = _dlg_args(chat_id=100, message_id=7, output_dir=".")
+        with pytest.raises(typer.Exit) as excinfo, patch.object(
+            dialogs, "TelegramActionService", return_value=svc
+        ):
+            asyncio.run(dialogs._dialogs_download_media(args, MagicMock(), _dlg_pool()))
+        assert excinfo.value.exit_code == 1
+        captured = capsys.readouterr()
+        assert "No media in this message." in captured.err
+        assert captured.out == ""
 
     def test_edit_permissions_requires_a_flag(self, capsys):
         from tg_agent.cli.commands.dialogs import _dialogs_edit_permissions
