@@ -5,7 +5,9 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import re
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -116,6 +118,363 @@ def test_channel_probe_with_a_channel_pk_reads_that_channel(cli_env, capsys):
     assert session.fetch_full_channel.await_args.args[0] is entity
     out = capsys.readouterr().out
     assert "PkCh (@—) — 5 subscribers, last 2 posts" in out
+
+
+# ---------------------------------------------------------------------------
+# channel probe <pk> --json / channel probe <not a channel> --json (#2326)
+#
+# Through the Typer command: a pk is reported as the channel it names, and a
+# failure is a refusal — one line on stderr, exit 1, and under --json a JSON
+# object with the identifier and an error key, never a traceback over an empty
+# stdout.
+# ---------------------------------------------------------------------------
+
+#: The CSI escape sequences Rich draws with: every styled span opens and closes
+#: with one.
+_CSI_ESCAPES = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+#: Box drawing and block elements — the frame of a Rich panel.
+_BOX_CHARACTERS = re.compile(r"[─-▟]")
+
+
+def plain_terminal_text(text: str) -> str:
+    """*text* as one line with its terminal rendering taken out.
+
+    Typer shows a usage error through Rich, and on CI the console is forced to
+    a terminal (``GITHUB_ACTIONS``, like ``FORCE_COLOR``): every dash of a flag
+    is styled apart and the sentence is wrapped in a box, so no phrase of it is
+    a substring of the raw output. Escape sequences dropped, box characters
+    removed, whitespace collapsed.
+    """
+    unframed = _BOX_CHARACTERS.sub("", _CSI_ESCAPES.sub("", text))
+    return " ".join(unframed.split())
+
+
+_PROBE_PHONE = "+79000000001"
+_PROBE_USER_ID = 900000001
+_PROBE_CHANNEL_ID = 1900000107
+
+
+def _probe_channel_entity(title="ProbeCh", username=None):
+    from telethon.tl.types import Channel as TLChannel
+    from telethon.tl.types import ChatPhotoEmpty
+
+    return TLChannel(
+        id=_PROBE_CHANNEL_ID,
+        title=title,
+        username=username,
+        photo=ChatPhotoEmpty(),
+        date=datetime(2026, 1, 1, tzinfo=timezone.utc),
+    )
+
+
+def _probe_pool(entity, *, resolve_error: BaseException | None = None):
+    """A pool double whose resolver answers *entity* (or raises *resolve_error*).
+
+    The card read goes through a transport session double whose
+    ``fetch_full_channel`` records the entity it was asked for — a user or a
+    bot must never reach it (#2326: the request is where the ``Cannot cast
+    InputPeerUser to any kind of InputChannel`` traceback came from).
+    """
+    client = SimpleNamespace(
+        iter_messages=lambda _entity, *, limit: AsyncIterMessages([
+            SimpleNamespace(text="пост", views=10, fwd_from=None, entities=None),
+            SimpleNamespace(text="ещё пост", views=12, fwd_from=None, entities=None),
+        ]),
+    )
+    session = SimpleNamespace(
+        fetch_full_channel=AsyncMock(
+            return_value=SimpleNamespace(full_chat=SimpleNamespace(participants_count=5))
+        )
+    )
+    resolve = (
+        AsyncMock(side_effect=resolve_error) if resolve_error is not None
+        else AsyncMock(return_value=entity)
+    )
+    pool = SimpleNamespace(
+        clients={_PROBE_PHONE: object()},
+        get_native_client_by_phone=AsyncMock(return_value=(client, _PROBE_PHONE)),
+        resolve_entity_with_warm=resolve,
+        disconnect_all=AsyncMock(),
+    )
+    return pool, session
+
+
+def _run_probe(db, pool, session, *args):
+    """Invoke the Typer ``channel probe`` command on the pool double; the result."""
+    from typer.testing import CliRunner
+
+    from tg_agent.cli import runtime
+    from tg_agent.cli.commands import channel
+    from tg_agent.cli.typer_app import app
+
+    async def fake_init_pool(_config, _db, **_kwargs):
+        return MagicMock(), pool
+
+    with patch.object(runtime, "init_pool", fake_init_pool), patch.object(
+        channel, "adapt_transport_session", return_value=session
+    ):
+        return CliRunner().invoke(app, ["channel", "probe", *args])
+
+
+def test_channel_probe_json_reports_a_stored_pk_as_the_channel_it_names(cli_env):
+    """#2326: `channel probe <pk> --json` — the card names the channel the pk
+    is: the object carries that channel's id (the pk is a local row number,
+    never a Telegram user id), beside the identifier as given. The peer asked
+    for is the row's own."""
+    from telethon.tl.types import PeerChannel
+
+    pk = _add_channel(cli_env, channel_id=_PROBE_CHANNEL_ID, title="PkCh")
+    pool, session = _probe_pool(_probe_channel_entity(title="PkCh"))
+
+    result = _run_probe(cli_env, pool, session, str(pk), "--limit", "35", "--json")
+
+    assert result.exit_code == 0, result.output
+    card = json.loads(result.stdout)
+    assert pool.resolve_entity_with_warm.await_args.args[2] == PeerChannel(_PROBE_CHANNEL_ID)
+    assert card["identifier"] == str(pk)
+    assert card["channel_id"] == _PROBE_CHANNEL_ID
+    assert card["title"] == "PkCh"
+    assert "error" not in card
+
+
+def test_channel_probe_json_refuses_a_user_id(cli_env):
+    """#2326: the account's own user id — `channel probe <OWN_USER_ID> --json`
+    answered a `TypeError: Cannot cast InputPeerSelf …` traceback over an
+    empty stdout. It is a refusal: one JSON object, exit 1, no card read."""
+    from telethon.tl.types import User
+
+    pool, session = _probe_pool(User(id=_PROBE_USER_ID, is_self=True))
+
+    result = _run_probe(cli_env, pool, session, str(_PROBE_USER_ID), "--limit", "2", "--json")
+
+    assert result.exit_code == 1
+    card = json.loads(result.stdout)
+    assert card["identifier"] == str(_PROBE_USER_ID)
+    assert "channel_id" not in card
+    assert "not a channel" in card["error"]
+    assert set(card) == {"identifier", "error"}
+    session.fetch_full_channel.assert_not_awaited()
+    assert "Traceback" not in result.stderr
+
+
+def test_channel_probe_json_refuses_a_bot_username(cli_env):
+    """#2326: `channel probe @<a bot> --json` answered the InputPeerUser cast
+    traceback. A bot is not a channel either — refused the same way."""
+    from telethon.tl.types import User
+
+    pool, session = _probe_pool(User(id=900000002, bot=True, username="probe_bot_2326"))
+
+    result = _run_probe(cli_env, pool, session, "@probe_bot_2326", "--limit", "2", "--json")
+
+    assert result.exit_code == 1
+    card = json.loads(result.stdout)
+    assert card["identifier"] == "@probe_bot_2326"
+    assert "channel_id" not in card
+    assert "not a channel" in card["error"]
+    assert set(card) == {"identifier", "error"}
+    session.fetch_full_channel.assert_not_awaited()
+
+
+def test_channel_probe_json_refuses_an_unresolvable_username(cli_env):
+    """#2326 comment: `channel probe https://t.me/<a name nobody uses> --json`
+    printed nothing on stdout and `No user has "<name>" as username` on stderr.
+    A definitive miss is a refusal with a JSON error object."""
+    from telethon.errors import UsernameNotOccupiedError
+
+    miss = ValueError('Cannot find any entity corresponding to "nobody_uses_this_2326"')
+    miss.__cause__ = UsernameNotOccupiedError(request=None)
+    pool, session = _probe_pool(None, resolve_error=miss)
+
+    result = _run_probe(cli_env, pool, session, "https://t.me/nobody_uses_this_2326", "--json")
+
+    assert result.exit_code == 1
+    card = json.loads(result.stdout)
+    assert card["identifier"] == "https://t.me/nobody_uses_this_2326"
+    assert card["error"].startswith("Could not resolve channel")
+    assert set(card) == {"identifier", "error"}
+    session.fetch_full_channel.assert_not_awaited()
+    assert "Traceback" not in result.stderr
+
+
+def test_channel_probe_json_refuses_a_marked_id_that_is_no_channel(cli_env):
+    """#2326 comment: `channel probe -100<an id that is no channel> --json` — a
+    peer miss after the warm-up — answered a `ValueError: Could not find the
+    input entity` traceback. The marked spelling stays in the error object."""
+    miss = ValueError(
+        "Could not find the input entity for PeerChannel(channel_id=1900000199) (PeerChannel)."
+    )
+    pool, session = _probe_pool(None, resolve_error=miss)
+
+    result = _run_probe(cli_env, pool, session, "-1001900000199", "--json")
+
+    assert result.exit_code == 1
+    card = json.loads(result.stdout)
+    assert card["identifier"] == "-1001900000199"
+    assert "Could not find the input entity" in card["error"]
+    assert set(card) == {"identifier", "error"}
+    assert "Traceback" not in result.stderr
+
+
+def test_channel_probe_json_refuses_a_private_channel(cli_env):
+    """#2326: a private channel the account cannot read is refused — the
+    `ChannelPrivateError` of the card read becomes the error object, not a
+    traceback. The channel id was known from the request, so the object
+    carries it; a row the number named is named by its channel id too."""
+    from telethon.errors import ChannelPrivateError
+
+    _add_channel(cli_env, channel_id=_PROBE_CHANNEL_ID, title="PkCh")
+    pool, session = _probe_pool(_probe_channel_entity())
+    session.fetch_full_channel = AsyncMock(side_effect=ChannelPrivateError(request=None))
+
+    result = _run_probe(cli_env, pool, session, "1", "--json")
+
+    assert result.exit_code == 1
+    card = json.loads(result.stdout)
+    assert card["identifier"] == "1"
+    assert card["channel_id"] == _PROBE_CHANNEL_ID
+    assert "private" in card["error"]
+    assert set(card) == {"identifier", "channel_id", "error"}
+    assert "Traceback" not in result.stderr
+
+
+def test_channel_probe_json_refuses_a_card_read_that_raised(cli_env):
+    """#2326: a legacy basic group answers the resolve but the card request
+    (`channels.getFullChannel`) casts with the issue's own `Cannot cast
+    InputPeerChat to any kind of InputChannel`; whatever the card read raises
+    is the refusal's reason, never a traceback. The stored channel the number
+    named is in the object."""
+    from telethon.tl.types import Chat
+
+    _add_channel(cli_env, channel_id=_PROBE_CHANNEL_ID, title="Grp")
+    pool, session = _probe_pool(
+        Chat(id=_PROBE_CHANNEL_ID, title="Grp", photo=0, date=0, participants_count=3, version=0)
+    )
+    session.fetch_full_channel = AsyncMock(
+        side_effect=TypeError("Cannot cast InputPeerChat to any kind of InputChannel.")
+    )
+
+    result = _run_probe(cli_env, pool, session, "1", "--json")
+
+    assert result.exit_code == 1
+    card = json.loads(result.stdout)
+    assert card["identifier"] == "1"
+    assert card["channel_id"] == _PROBE_CHANNEL_ID
+    assert card["error"] == "Cannot cast InputPeerChat to any kind of InputChannel."
+    assert set(card) == {"identifier", "channel_id", "error"}
+    assert "Traceback" not in result.stderr
+
+
+def test_channel_probe_json_refuses_a_private_channel_the_resolve_answers_forbidden(cli_env):
+    """#2326: a private channel the account cannot read may be answered by the
+    resolve itself as `ChannelForbidden` — refused there, before any request
+    leaves, nothing read from it."""
+    from telethon.tl.types import ChannelForbidden
+
+    pool, session = _probe_pool(
+        ChannelForbidden(id=_PROBE_CHANNEL_ID, title="ProbeCh", access_hash=0)
+    )
+
+    result = _run_probe(cli_env, pool, session, "@probe_private_2326", "--json")
+
+    assert result.exit_code == 1
+    card = json.loads(result.stdout)
+    assert card["identifier"] == "@probe_private_2326"
+    assert card["error"] == "@probe_private_2326: private channel the account cannot read"
+    assert set(card) == {"identifier", "error"}
+    session.fetch_full_channel.assert_not_awaited()
+
+
+def test_channel_probe_json_refuses_a_flood_wait(cli_env):
+    """#2326: a flood refusal is reported through `describe_rpc_failure` — the
+    curated line with the RPC and the retry deadline — as a JSON error object
+    with exit 1. `Flood wait:` used to go to stdout with exit 0, card or not."""
+    from telethon_floodgate import FloodWaitInfo, HandledFloodWaitError
+
+    refused = HandledFloodWaitError(FloodWaitInfo(
+        operation="channel_probe_full",
+        wait_seconds=17,
+        next_available_at_utc=datetime(2026, 1, 1, 0, 1, tzinfo=timezone.utc),
+        detail="wait",
+        rpc="GetFullChannelRequest",
+        delivery_state="not_sent",
+    ))
+    pool, session = _probe_pool(_probe_channel_entity())
+    session.fetch_full_channel = AsyncMock(side_effect=refused)
+
+    result = _run_probe(cli_env, pool, session, "@probe_ch_2326", "--json")
+
+    assert result.exit_code == 1
+    card = json.loads(result.stdout)
+    assert card["identifier"] == "@probe_ch_2326"
+    assert card["error"].startswith("Telegram FloodWait")
+    assert "rpc=GetFullChannelRequest" in card["error"]
+    assert "retry in 17s" in card["error"]
+    assert set(card) == {"identifier", "error"}
+    assert "Flood wait:" not in result.stdout
+
+
+def test_channel_probe_json_refuses_a_flood_wait_of_the_account_lease(cli_env):
+    """#2326: a flood refusal before any read — the account lease — printed
+    `Flood wait: …` to stdout and exited 0. It is the same refusal: a JSON
+    object naming the channel the pk meant, exit 1."""
+    from datetime import datetime as _dt
+
+    from telethon_floodgate import FloodWaitInfo, HandledFloodWaitError
+
+    pk = _add_channel(cli_env, channel_id=_PROBE_CHANNEL_ID, title="PkCh")
+    refused = HandledFloodWaitError(FloodWaitInfo(
+        operation="acquire_client",
+        wait_seconds=17,
+        next_available_at_utc=_dt(2026, 1, 1, 0, 1, tzinfo=timezone.utc),
+        detail="wait",
+        rpc="GetStateRequest",
+        delivery_state="not_sent",
+    ))
+    pool, session = _probe_pool(_probe_channel_entity())
+    pool.get_native_client_by_phone = AsyncMock(side_effect=refused)
+
+    result = _run_probe(cli_env, pool, session, str(pk), "--limit", "2", "--json")
+
+    assert result.exit_code == 1
+    card = json.loads(result.stdout)
+    assert card["identifier"] == str(pk)
+    assert card["channel_id"] == _PROBE_CHANNEL_ID
+    assert card["error"].startswith("Telegram FloodWait")
+    assert set(card) == {"identifier", "channel_id", "error"}
+    assert "Flood wait:" not in result.stdout
+    pool.resolve_entity_with_warm.assert_not_awaited()
+
+
+def test_channel_probe_plain_refusal_is_one_line_on_stderr(cli_env):
+    """#2326: without --json the refusal is the way `channel add` refuses —
+    one line on stderr, exit 1, nothing on stdout; the entity is not read."""
+    from telethon.tl.types import User
+
+    pool, session = _probe_pool(User(id=_PROBE_USER_ID, is_self=True))
+
+    result = _run_probe(cli_env, pool, session, str(_PROBE_USER_ID), "--limit", "2")
+
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    assert len(result.stderr.strip().splitlines()) == 1
+    assert "not a channel" in result.stderr
+    assert "Traceback" not in result.stderr
+
+
+def test_channel_probe_limit_must_be_positive(cli_env):
+    """#2326: `--limit` is a positive integer — `--limit 0` is a usage error
+    (exit 2), refused before any account is asked for; the rendered message is
+    read through plain_terminal_text (Rich draws the flag on CI)."""
+    from telethon.tl.types import User
+
+    pool, session = _probe_pool(User(id=_PROBE_USER_ID, is_self=True))
+
+    result = _run_probe(cli_env, pool, session, str(_PROBE_CHANNEL_ID), "--limit", "0", "--json")
+
+    assert result.exit_code == 2
+    assert result.stdout == ""
+    assert "Invalid value" in plain_terminal_text(result.output)
+    pool.get_native_client_by_phone.assert_not_awaited()
 
 
 # ---------------------------------------------------------------------------
