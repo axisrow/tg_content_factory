@@ -395,11 +395,12 @@ class TestNoSecondPermissiveLoad:
     ):
         import tg_agent.cli.typer_commands  # noqa: F401  (attaches commands to ``app``)
 
-        # The pinned root carries a config naming a database and a key of its
-        # own, so a run on the defaults is visible: the default path differs
-        # and the key is lost. The conftest's env key would mask the latter.
+        # The pinned root carries a config naming a database in a directory of
+        # its own and a key of its own, so a run on the defaults is visible:
+        # the default directory differs and the key is lost. The conftest's
+        # env key would mask the latter.
         (tmp_path / "config.yaml").write_text(
-            "database:\n  path: data/named.db\nsecurity:\n  session_encryption_key: from-the-file\n",
+            "database:\n  path: named/named.db\nsecurity:\n  session_encryption_key: from-the-file\n",
             encoding="utf-8",
         )
         monkeypatch.delenv("SESSION_ENCRYPTION_KEY", raising=False)
@@ -422,13 +423,14 @@ class TestNoSecondPermissiveLoad:
         # refusal for a file the preflight had already admitted: each reports
         # what the validated configuration named.
         assert "CONFIG_EMPTY" not in result.output
-        assert "tg_search" not in result.output
+        assert "data/tg_search" not in result.output
         assert result.exit_code == 0, result.output
         if argv[0] == "key":
             # The key the file named is still the effective one.
             assert "effective     : env/config" in result.output
         else:
-            assert "named.db" in result.output
+            # The directory the file named, not the default `data/`.
+            assert "named/" in result.output
 
     def test_a_command_reloading_after_the_marker_changed_is_strict_too(self, monkeypatch, tmp_path):
         """``global enable|disable`` re-read with the marker changed: the reload is

@@ -226,6 +226,22 @@ def validated_config(config_path: str) -> AppConfig:
     return load_cli_config(config_path)
 
 
+def reload_validated_config(config_path: str) -> AppConfig:
+    """The configuration re-read strictly from *config_path*, the slot refreshed (#2420).
+
+    For the few commands that change what the configuration depends on under
+    themselves — `global enable` / `global disable` write or remove the
+    gateway marker, which decides `database.path` — and then report the
+    result. The re-read is the strict load, never `load_config`: a file that
+    vanished or was emptied since the preflight is refused, not taken for the
+    defaults. The slot takes the new object, so a later `init_db` of the same
+    command sees the marker's effect and not the stale preflight object.
+    """
+    config = load_cli_config(config_path)
+    remember_validated(config, config_path)
+    return config
+
+
 async def refresh_gateway_catalog(config, db) -> list[dict] | None:
     """Gateway-bound project: mirror the shared catalog (best effort, cached on failure).
 
