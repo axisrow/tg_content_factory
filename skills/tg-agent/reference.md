@@ -130,7 +130,10 @@ filter analyze | apply | reset | precheck | suspects | toggle | flag | purge | p
   sample of the last N posts, WITHOUT adding the channel: flags use the analyzer's own
   thresholds (engagement vs subscribers, forwards share, auto-feed, uniqueness,
   language, suspicious username). DB-history metrics (cross-channel spam) are listed
-  as not checked. Read-only live read.
+  as not checked. Read-only live read. `--json` also answers `channel_id` — the
+  resolved entity's id, the stored channel id form `channel list` prints — beside
+  `identifier` as it was typed, so a probe by username names an id the next command
+  takes (#2360).
 - `channel collect <channel-id-or-username>` — incremental collection for one channel; the
   identifier argument is required (there is no interactive selection). One-off; exit when
   done. With a live daemon the channel is queued to the daemon's collection queue.
@@ -341,6 +344,14 @@ search-query list | get | add | edit | delete | toggle | run | stats
   mutually exclusive, and `--after-id` works only with `--live`). The JSON
   envelope `{"messages": [...], "newest_id": N, "has_more": bool}` is the
   integration loop: read → process → repeat with `--after-id <newest_id>`.
+  The envelope names the chat it read (#2360), by an empty read too:
+  `dialog_id` is the marked id — `-100…` for channels and supergroups, a user
+  id for private chats, the form `dialogs export-history` and `messages wait
+  --json` use — and `dialog_type` / `dialog_title` come from the account's
+  dialog cache (`dialogs list`'s vocabulary: `channel`, `supergroup`, `dm`,
+  `bot`, `saved` …), else from the resolved peer (`channel`, `group`, `dm`;
+  `null` title), so a channel, Saved Messages and a bot chat no longer answer
+  one shape.
   Each record carries `id`, `out` (own message), `addressed` (to the account:
   always in private chats unless own; in groups a @mention of the account or a
   reply to its message), `date` (ISO-8601), `sender` (`@username`/name/chat
@@ -904,7 +915,19 @@ copy of the message — a fresh forum reply carries its topic once the chat's ne
 has stored it, until then its link names the chat and the message alone.
 `dialogs read` supports history reads with limits. A page that filled `--limit` is reported as
 `Read: N messages`; `Total:` appears only when the page came back short (the whole history), and
-`dialogs participants` labels a full page the same way (#1923). `dialogs list` prints the cached
+`dialogs participants` labels a full page the same way (#1923). `--format json` is a bare
+list and `--format csv` a table whose every row names the chat it was read from
+(#2360): `dialog_id` (the marked id — the `chat_id` of `dialogs sent-list`, the
+key of `dialogs export-history`), `dialog_type` and `dialog_title` (from the
+account's dialog cache, else the resolved peer; `null` when nothing names it)
+come last, after the existing fields in their order; the CSV also gains the
+`reply_to_id` the JSON branch emits. The text output is unchanged. One chat has
+two id spellings in the CLI's output, both deliberate: `channel_id` is the bare
+stored channel id (`channel list`, `messages read`, `channel probe --json`);
+`dialog_id` / `chat_id` is the marked id — `-(10^12 + channel_id)` for channels
+and supergroups, a user id for private chats, `-<chat id>` for basic groups
+(`dialogs read`, `messages read --live --format json`, `dialogs sent-list`,
+`dialogs export-history`, `messages wait --json`). `dialogs list` prints the cached
 dialog snapshot and its date; an account with no cached dialogs is an error (exit 1) that names
 `dialogs refresh --phone …` (#1923). `channel list-for-import` reads the same cache across every
 account and answers an unbuilt cache the same way — exit 1 with the reason on stderr, `[]` on

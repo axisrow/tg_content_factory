@@ -40,7 +40,7 @@ from tg_agent.telegram.reactions import (
     normalize_reaction_users_limit,
     parse_reactions_json,
 )
-from tg_agent.telegram.utils import chat_id_and_type, marked_peer_id
+from tg_agent.telegram.utils import DialogKind, chat_id_and_type, describe_dialog, marked_peer_id
 from tg_agent.utils.errors import error_text
 from tg_agent.utils.text_safety import csv_safe_cell
 
@@ -210,11 +210,24 @@ def _live_reply_to(msg) -> int | None:
     return getattr(reply_to, "reply_to_msg_id", None)
 
 
-def _print_live_json(collected: list, *, has_more: bool, chat_type: str) -> None:
-    """Live JSON envelope (#1872): records + the forward cursor.
+async def _live_read_dialog(pool, phone: str, entity) -> tuple[int, DialogKind]:
+    """The chat a live read addressed (#2360): its marked id — the form
+    `dialogs export-history` and `messages wait --json` use — with the type
+    and title at hand (:func:`describe_dialog`)."""
+    dialog_id = marked_peer_id(entity)
+    return dialog_id, await describe_dialog(pool, phone, entity, dialog_id)
+
+
+def _print_live_json(
+    collected: list, *, has_more: bool, chat_type: str, dialog_id: int, dialog: DialogKind
+) -> None:
+    """Live JSON envelope (#1872): records + the forward cursor + the chat.
 
     ``newest_id`` is the next ``--after-id`` for the loop read → process →
-    repeat; ``has_more`` says the page was truncated at ``--limit``.
+    repeat; ``has_more`` says the page was truncated at ``--limit``. The
+    envelope names the chat it read (#2360): ``dialog_id`` is its marked id,
+    ``dialog_type`` and ``dialog_title`` what is at hand — a channel, Saved
+    Messages and a bot chat no longer answer one shape.
     """
     items = []
     for msg in sorted(collected, key=lambda m: m.id):
@@ -241,6 +254,9 @@ def _print_live_json(collected: list, *, has_more: bool, chat_type: str) -> None
         "messages": items,
         "newest_id": items[-1]["id"] if items else None,
         "has_more": has_more,
+        "dialog_id": dialog_id,
+        "dialog_type": dialog.dialog_type,
+        "dialog_title": dialog.title,
     }, ensure_ascii=False, indent=2))
 
 
@@ -412,11 +428,13 @@ async def messages_read_impl(
                 has_more = len(collected) > limit
                 collected = collected[:limit]
                 if output_format == "json":
+                    # The envelope names the chat it read (#2360), by an empty read too.
+                    dialog_id, dialog = await _live_read_dialog(pool, phone, entity)
                     _, live_chat_type = chat_id_and_type(entity)
-                    if not collected:
-                        _print_live_json([], has_more=False, chat_type=live_chat_type)
-                    else:
-                        _print_live_json(collected, has_more=has_more, chat_type=live_chat_type)
+                    _print_live_json(
+                        collected, has_more=has_more and bool(collected),
+                        chat_type=live_chat_type, dialog_id=dialog_id, dialog=dialog,
+                    )
                     return
                 if not collected:
                     print("No messages found.")

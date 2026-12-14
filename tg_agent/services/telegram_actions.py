@@ -47,7 +47,7 @@ from tg_agent.telegram.transcription import (
     marked_chat_id,
     transcribe_cached,
 )
-from tg_agent.telegram.utils import is_channel_peer_id, marked_peer_id
+from tg_agent.telegram.utils import describe_dialog, is_channel_peer_id, marked_peer_id
 from tg_agent.utils.errors import error_text
 from tg_agent.utils.introspection import explicit_pool_method
 from tg_agent.utils.sanitize import sanitize_user_content
@@ -1232,6 +1232,10 @@ class TelegramActionService:
         topic's id on every request. The page says nothing about whether the
         topic is there — :meth:`get_forum_topic` does.
 
+        The result names the chat it read (#2360): ``dialog_id`` is its marked
+        id, ``dialog_type`` and ``dialog_title`` what is at hand without a
+        request — the account's dialog cache, else the resolved peer.
+
         See `tg_agent/telegram/dm_history.py` for why this never opens a second
         Telethon connection on the same session.
         """
@@ -1253,7 +1257,16 @@ class TelegramActionService:
                 offset_id=offset_id,
                 reply_to=topic_id,
             )
-            return MessagesResult(phone=acquired_phone, dialog_id=peer, messages=messages)
+            # The resolve above answers an input peer, which carries no title:
+            # the type and title come from the account's dialog cache.
+            dialog = await describe_dialog(self._pool, acquired_phone, entity, peer)
+            return MessagesResult(
+                phone=acquired_phone,
+                dialog_id=peer,
+                messages=messages,
+                dialog_type=dialog.dialog_type,
+                dialog_title=dialog.title,
+            )
 
     async def get_forum_topic(self, *, phone: str, chat_id: Any, topic_id: int) -> TelegramActionResult:
         """One forum topic by its id (#2284): the export's check that the topic it
