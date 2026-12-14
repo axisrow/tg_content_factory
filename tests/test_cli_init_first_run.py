@@ -37,10 +37,24 @@ MARKER_CONFIG = "database:\n  path: keep.db\n"
 
 @pytest.fixture(autouse=True)
 def _isolated_home(monkeypatch, tmp_path):
-    """No host ``~/.tg-agent``, no inherited root: HOME is this test's tmp."""
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    (tmp_path / "home").mkdir()
+    """No host ``~/.tg-agent``, no inherited root: HOME is this test's tmp.
+
+    ``USERPROFILE`` is pinned too and ``Path.home`` patched outright: on
+    Windows ``Path.home()`` ignores HOME, and ``init --force`` must never be
+    able to reach the real user config (#2438 review). The skeleton credential
+    env vars are cleared so the tests exercise the unset defaults even in a
+    configured shell (load_config substitutes them into the skeleton).
+    """
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
     monkeypatch.delenv(ROOT_ENV, raising=False)  # conftest pins TG_AGENT_ROOT
+    monkeypatch.delenv("TG_API_ID", raising=False)
+    monkeypatch.delenv("TG_API_HASH", raising=False)
+    monkeypatch.delenv("SESSION_ENCRYPTION_KEY", raising=False)
+    assert Path.home() == home  # the resolved home is temporary, never the host's
 
 
 def _invoke(*args: str):
@@ -194,6 +208,7 @@ class TestInitTargets:
         assert result.exit_code == 0, result.output
         assert f"tg-agent --root {target} account add" in result.output
         assert f"tg-agent --root {target} account verify-code" in result.output
+        assert f"tg-agent --root {target} key set" in result.output
 
     def test_steps_carry_explicit_config(self, tmp_path):
         named = tmp_path / "conf" / "prod.yaml"
@@ -202,14 +217,36 @@ class TestInitTargets:
 
         assert result.exit_code == 0, result.output
         assert f"tg-agent --config {named} account add" in result.output
+        assert f"tg-agent --config {named} key set" in result.output
 
-    def test_steps_name_session_key_not_api_flags(self, monkeypatch):
-        """With the conftest test key cleared, the steps must show how to set
-        SESSION_ENCRYPTION_KEY (#2438 review: send-code refuses without it)
-        and must not advertise --api-id/--api-hash (verify-code would not
-        inherit them from the pending login state)."""
-        monkeypatch.delenv("SESSION_ENCRYPTION_KEY", raising=False)
+    def test_relative_root_prints_absolute_and_followup_from_elsewhere(self, monkeypatch, tmp_path):
+        """A relative --root is anchored to the invocation directory before it
+        is printed: the follow-up line must select the same project from any
+        other working directory (#2438 review)."""
+        import shlex
 
+        base = tmp_path / "workbase"
+        base.mkdir()
+        monkeypatch.chdir(base)
+
+        result = _invoke("--root", "proj_rel", "init")
+
+        assert result.exit_code == 0, result.output
+        abs_root = base / "proj_rel"
+        assert (abs_root / DEFAULT_CONFIG_NAME).is_file()
+        assert f"--root {shlex.quote(str(abs_root))} account add" in result.output
+
+        elsewhere = tmp_path / "elsewhere2"
+        elsewhere.mkdir()
+        monkeypatch.chdir(elsewhere)
+        follow = _invoke("--root", str(abs_root), "account", "list")
+        assert follow.exit_code == 0, _message(follow)
+
+    def test_steps_name_session_key_not_api_flags(self):
+        """The steps show how to set SESSION_ENCRYPTION_KEY (#2438 review:
+        send-code refuses without it) and do not advertise --api-id/--api-hash
+        (verify-code would not inherit them from the pending login state).
+        The fixture clears the credential env vars this relies on."""
         result = _invoke("init")
 
         assert result.exit_code == 0, result.output

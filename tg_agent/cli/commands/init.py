@@ -62,7 +62,10 @@ def init_impl(root: str | None, config: str | None, *, force: bool) -> None:
         prefix = f"tg-agent --config {shlex.quote(str(config_path))} "
     else:
         named = (root or "").strip() or os.environ.get(ROOT_ENV, "").strip()
-        root_dir = Path(named).expanduser() if named else Path.home() / USER_ROOT
+        # resolve() anchors a relative --root/TG_AGENT_ROOT to the invocation
+        # directory: the printed commands must select the same project from
+        # any cwd (as resolve_cli_root does, #2438 review).
+        root_dir = (Path(named).expanduser() if named else Path.home() / USER_ROOT).resolve()
         config_path = root_dir / DEFAULT_CONFIG_NAME
         prefix = (
             f"tg-agent --root {shlex.quote(str(root_dir))} " if named else "tg-agent "
@@ -104,7 +107,7 @@ def init_impl(root: str | None, config: str | None, *, force: bool) -> None:
     print("  1. Put Telegram credentials in the environment (my.telegram.org -> API")
     print("     development tools): export TG_API_ID=... TG_API_HASH=...")
     print("  2. Put a session encryption key in the environment (generate a random secret):")
-    print("     export SESSION_ENCRYPTION_KEY=...   # or store it once: tg-agent key set")
+    print(f"     export SESSION_ENCRYPTION_KEY=...   # or store it once: {prefix}key set")
     print(f"  3. {prefix}account add --phone +<country><number>")
     print(f"  4. {prefix}account verify-code --phone <same phone> --code <code from Telegram>")
     print(f"  5. {prefix}account list   # should list the account")
