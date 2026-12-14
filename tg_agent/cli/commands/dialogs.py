@@ -752,7 +752,8 @@ async def _dialogs_download_media(args, db, pool) -> None:
     except TelegramActionMessageNotFoundError:
         cli_error(f"Message #{args.message_id} not found.")
     except TelegramActionNoMediaError:
-        print("No media in this message.")
+        # Not an empty-but-valid answer (#2334): nothing was downloaded.
+        cli_error("No media in this message.")
     except HandledFloodWaitError as exc:
         cli_error(f"Flood wait: {exc.info.detail}")
     except Exception as exc:
@@ -784,13 +785,18 @@ async def _dialogs_transcribe(args, db, pool) -> None:
     except TelegramActionMessageNotFoundError:
         cli_error(f"Message #{args.message_id} not found.")
     except TelegramActionNoMediaError:
-        print("No media in this message.")
-        return
+        cli_error("No media in this message.")
     except HandledFloodWaitError as exc:
         cli_error(f"Flood wait: {exc.info.detail}")
     except Exception as exc:
         cli_error(f"Error transcribing: {error_text(exc)}")
 
+    # Only a produced transcript is exit 0 (#2334). The service answers every
+    # other outcome as a status — no voice note at the id, an engine unknown or
+    # not configured, Premium required, a transcript Telegram still holds as
+    # pending, a failure — and each is a failed command: the reason on stderr,
+    # exit 1, nothing on stdout. Printed with exit 0 they read as successful
+    # transcriptions that happen to have no text.
     status = result.get("status")
     if status == "ok":
         meta = result.get("source") or engine
@@ -801,11 +807,14 @@ async def _dialogs_transcribe(args, db, pool) -> None:
         print(f"[{meta}, not verbatim]")
         print(result.get("text") or "")
     elif status == "premium_required":
-        print(result.get("error") or "Нужен Telegram Premium для движка telegram (или --engine groq|openai|whisper).")
+        cli_error(
+            result.get("error")
+            or "Нужен Telegram Premium для движка telegram (или --engine groq|openai|whisper)."
+        )
     elif status == "pending":
-        print("Telegram ещё не готов транскрипт (pending) — повторите вызов позже.")
+        cli_error("Telegram ещё не готов транскрипт (pending) — повторите вызов позже.")
     else:
-        print(result.get("error") or "Transcription failed.")
+        cli_error(result.get("error") or "Transcription failed.")
 
 
 def _print_dm_messages(messages: list[DialogMessage], fmt: str, *, limit: int | None = None) -> None:
@@ -2075,7 +2084,11 @@ def dialogs_download_media(
     phone: str | None = typer.Option(None, "--phone", help="Account phone (default: primary account)"),
     output_dir: str = typer.Option(".", "--output-dir", help="Directory to save file (default: current dir)"),
 ) -> None:
-    """Download media from a message."""
+    """Download media from a message.
+
+    Exit 0 prints the saved path; a message that is missing or carries no
+    media exits 1 with the reason on stderr.
+    """
     output_dir = caller_path(output_dir)  # caller-relative, pre-chdir (#1959)
     _run_dialogs(ctx, "download-media", chat_id=chat_id, message_id=message_id, phone=phone, output_dir=output_dir)
 
@@ -2094,7 +2107,13 @@ def dialogs_transcribe(
         None, "--phone", help="Account phone (default: primary; telegram engine: premium lease)"
     ),
 ) -> None:
-    """Transcribe a voice note or video note into text (cached in the DB)."""
+    """Transcribe a voice note or video note into text (cached in the DB).
+
+    Exit 0 prints the transcript. A message with no voice or video note, an
+    engine that is unknown or not configured, no Premium account for the
+    telegram engine, or a transcript Telegram still holds as pending exits 1
+    with the reason on stderr.
+    """
     _run_dialogs(ctx, "transcribe", chat_id=chat_id, message_id=message_id, engine=engine, phone=phone)
 
 

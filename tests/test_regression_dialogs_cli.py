@@ -490,8 +490,12 @@ class TestMyTelegramActions:
         assert "повтор" in out and "cached" in out
 
     def test_transcribe_action_premium_required_is_a_clear_message(self, capsys):
+        """#2334: a clear message, and a failed command — the reason on stderr, exit 1."""
         pool = _make_pool_with_clients()
-        with patch("tg_agent.cli.commands.dialogs.TelegramActionService") as service_cls:
+        with (
+            patch("tg_agent.cli.commands.dialogs.TelegramActionService") as service_cls,
+            pytest.raises(typer.Exit) as excinfo,
+        ):
             service_cls.return_value.transcribe_voice = AsyncMock(
                 return_value={
                     "status": "premium_required",
@@ -502,12 +506,18 @@ class TestMyTelegramActions:
                 "transcribe", pool=pool,
                 extra_args={"chat_id": "@ch", "message_id": 42, "engine": "telegram"},
             )
-        out = capsys.readouterr().out
-        assert "Premium" in out
+        assert excinfo.value.exit_code == 1
+        captured = capsys.readouterr()
+        assert "Premium" in captured.err
+        assert captured.out == ""
 
     def test_transcribe_action_engine_error_is_a_clear_message(self, capsys):
+        """#2334: a clear message, and a failed command — the reason on stderr, exit 1."""
         pool = _make_pool_with_clients()
-        with patch("tg_agent.cli.commands.dialogs.TelegramActionService") as service_cls:
+        with (
+            patch("tg_agent.cli.commands.dialogs.TelegramActionService") as service_cls,
+            pytest.raises(typer.Exit) as excinfo,
+        ):
             service_cls.return_value.transcribe_voice = AsyncMock(
                 return_value={
                     "status": "error",
@@ -518,8 +528,10 @@ class TestMyTelegramActions:
                 "transcribe", pool=pool,
                 extra_args={"chat_id": "@ch", "message_id": 42, "engine": "groq"},
             )
-        out = capsys.readouterr().out
-        assert "GROQ_API_KEY" in out
+        assert excinfo.value.exit_code == 1
+        captured = capsys.readouterr()
+        assert "GROQ_API_KEY" in captured.err
+        assert captured.out == ""
 
     def test_transcribe_action_service_error_is_caught(self, capsys):
         pool = _make_pool_with_clients()

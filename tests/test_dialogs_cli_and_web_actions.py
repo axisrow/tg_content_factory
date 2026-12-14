@@ -1567,10 +1567,15 @@ class TestCliDownloadMedia:
 
         client.iter_messages = MagicMock(return_value=_iter_messages(None, None))
         client.download_media = AsyncMock(return_value=None)
-        _run_cli("download-media", pool, cli_db, {
-            "phone": _PHONE, "chat_id": "@ch", "message_id": 1, "output_dir": "/tmp",
-        })
-        assert "No media" in capsys.readouterr().out
+        # #2334: nothing downloaded is a failed command, not an exit-0 note.
+        with pytest.raises(typer.Exit) as excinfo:
+            _run_cli("download-media", pool, cli_db, {
+                "phone": _PHONE, "chat_id": "@ch", "message_id": 1, "output_dir": "/tmp",
+            })
+        assert excinfo.value.exit_code == 1
+        captured = capsys.readouterr()
+        assert "No media in this message." in captured.err
+        assert captured.out == ""
 
     def test_download_media_message_not_found(self, cli_db, capsys):
         pool, client = _mock_pool()
