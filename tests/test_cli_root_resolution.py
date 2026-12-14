@@ -31,6 +31,7 @@ import pytest
 from typer.testing import CliRunner
 
 import tg_agent.cli.typer_commands  # noqa: F401  (attaches commands to ``app``)
+from tests.helpers import run_cli_main
 from tg_agent.cli.typer_app import app
 from tg_agent.paths import (
     ROOT_ENV,
@@ -386,3 +387,38 @@ class TestResolveCliRoot:
         assert not (Path(os.environ["HOME"]) / ".tg-agent").exists()
         with pytest.raises(CliRootNotFoundError, match="no tg-agent root"):
             resolve_cli_root()
+
+
+# --------------------------------------------------------------------------- #
+# A root the process cannot write into: one line, exit 1
+# --------------------------------------------------------------------------- #
+
+
+# The real entry point and startup on a real project directory; the level is
+# said here because the body names no token the level heuristic knows.
+@pytest.mark.integration
+class TestUnusableRootFails:
+    def test_read_only_root_fails_with_one_line_and_writes_nothing(self, tmp_path, capsys, monkeypatch):
+        """#2351: ``--root`` naming a directory the process cannot write into ended
+        in ``PermissionError: [Errno 13] Permission denied: 'data'``."""
+        # As in production the log file and ``data/`` belong to the root; the
+        # root conftest's shared data directory would leave the root writable.
+        monkeypatch.delenv("TG_AGENT_DATA_DIR", raising=False)
+        project, _ = _make_project(tmp_path, "proj_ro")
+        project.chmod(0o555)
+        if os.access(project, os.W_OK):
+            project.chmod(0o755)
+            pytest.skip("this user writes into a read-only directory (root)")
+        try:
+            code, escaped = run_cli_main(["--root", str(project), "channel", "list"])
+        finally:
+            project.chmod(0o755)
+
+        out = capsys.readouterr()
+        assert escaped is None, f"the entry point let {escaped!r} escape"
+        assert code == 1
+        assert out.out == ""
+        assert out.err.count("\n") == 1
+        assert out.err.startswith(f"Error: cannot set up tg-agent root {project}: ")
+        assert "Permission denied" in out.err
+        assert not (project / "data").exists()

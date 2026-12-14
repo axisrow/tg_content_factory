@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import hashlib
 import json
+import re
 import subprocess
 import sys
 import tomllib
@@ -78,10 +79,57 @@ def cli_ns(**kwargs) -> argparse.Namespace:
     return argparse.Namespace(**defaults)
 
 
+def run_cli_main(argv: list[str]) -> tuple[int, BaseException | None]:
+    """``main()`` on *argv*: the exit status, and what escaped the entry point.
+
+    The production entry point answers a refusal with an exit status and a
+    reason; anything else that leaves a command reaches the user as a raw
+    traceback. A ``SystemExit`` is the entry point's own exit and comes back as
+    the status; another exception is returned beside it with the status a
+    traceback leaves the process with, so the caller asserts ``None`` and names
+    what it got (#2351). ``capsys`` reads the streams; the caller's cwd is
+    restored by the root conftest.
+    """
+    from tg_agent.cli.main import main
+
+    with patch("sys.argv", ["tg-agent", *argv]):
+        try:
+            main()
+        except SystemExit as exc:
+            return (exc.code if isinstance(exc.code, int) else 0), None
+        except BaseException as exc:
+            return 1, exc
+    return 0, None
+
+
 def fake_asyncio_run(coro):
     """Run a coroutine in a fresh loop for CLI tests that patch asyncio.run."""
     with asyncio.Runner() as runner:
         return runner.run(coro)
+
+
+#: The CSI escape sequences Rich draws with: every styled span opens and closes
+#: with one.
+_CSI_ESCAPES = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+#: Box drawing and block elements — the frame of a Rich panel (│ ─ ╭ ╰ and the like).
+_BOX_CHARACTERS = re.compile(r"[\u2500-\u259f]")
+
+
+def plain_terminal_text(text: str) -> str:
+    """*text* as one line with its terminal rendering taken out (#2347).
+
+    Typer shows a usage error through Rich, and on CI the console is forced to
+    a terminal (``GITHUB_ACTIONS``, like ``FORCE_COLOR``): the flag is drawn
+    with every dash styled apart — a reset lands between the two of
+    ``--status`` — and the message is wrapped inside a box at the console
+    width, so no phrase of it is a substring of the raw output. Escape
+    sequences are dropped, the box characters removed and the whitespace
+    collapsed; what is left reads as the plain message, whatever the width or
+    the colour it was drawn with. The exit code stays the assertion that does
+    not depend on the rendering at all.
+    """
+    unframed = _BOX_CHARACTERS.sub("", _CSI_ESCAPES.sub("", text))
+    return " ".join(unframed.split())
 
 
 @lru_cache(maxsize=1)
