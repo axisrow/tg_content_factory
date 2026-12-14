@@ -1127,7 +1127,10 @@ as `error=` (`Причина:` in `get_pipeline_run`). The registry's default st
 `DRAFT (default provider): …`, an echo of the prompt — is never saved as a run's
 text or among its A/B variants, and `pipeline publish` refuses a stored one with
 `Run text is the default-provider placeholder, not generated content` (exit 1; a
-batch names the run): reject the run. A DAG without an LLM node needs no provider.
+batch names the run): reject the run. `pipeline ai-edit` (and the `ai_edit_pipeline`
+tool) resolves strictly too (#2331): with no provider registered or an unregistered
+`--llm-model`, it refuses on stderr (exit 1) without changing the pipeline. A DAG
+without an LLM node needs no provider.
 
 `pipeline approve | reject | bulk-approve | bulk-reject` are operator decisions
 (`moderation_origin='human'`, journaled in `decisions`): automation never overrides

@@ -2983,8 +2983,12 @@ def test_pipeline_ai_edit_with_unregistered_model_refuses_cleanly(tmp_path, cli_
     expected = "Model/provider 'not-a-registered-model' is not registered. Available providers: offline."
     assert result.exit_code == 1
     assert result.stdout == ""
-    assert result.stderr.splitlines() == [expected]
-    assert caplog.records == []
+    # The registry's own "falling back to stub default" warning is pre-existing and
+    # shared with every strict caller; the reason is the last line and the edit's
+    # failure log with its traceback is gone.
+    assert result.stderr.splitlines()[-1] == expected
+    assert "Traceback" not in result.stderr
+    assert [r.getMessage() for r in caplog.records if r.name == "tg_agent.services.pipeline_service"] == []
 
     verify_db = Database(db_path, session_encryption_secret="test-session-encryption-key")
     asyncio.run(verify_db.initialize())

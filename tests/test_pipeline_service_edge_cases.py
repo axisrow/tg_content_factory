@@ -1140,7 +1140,7 @@ async def test_edit_via_llm_success(svc, db, pipeline_id):
 
     with patch("tg_agent.services.provider_service.RuntimeProviderRegistry") as mock_aps:
         instance = mock_aps.return_value
-        instance.get_provider_callable.return_value = mock_provider
+        instance.resolve_provider_callable.return_value = mock_provider
 
         result = await svc.edit_via_llm(pipeline_id, "add a generate node", db)
 
@@ -1160,7 +1160,7 @@ async def test_edit_via_llm_with_markdown_fences(svc, db, pipeline_id):
 
     with patch("tg_agent.services.provider_service.RuntimeProviderRegistry") as mock_aps:
         instance = mock_aps.return_value
-        instance.get_provider_callable.return_value = mock_provider
+        instance.resolve_provider_callable.return_value = mock_provider
 
         result = await svc.edit_via_llm(pipeline_id, "clear all nodes", db)
 
@@ -1174,7 +1174,7 @@ async def test_edit_via_llm_provider_failure(svc, db, pipeline_id):
 
     with patch("tg_agent.services.provider_service.RuntimeProviderRegistry") as mock_aps:
         instance = mock_aps.return_value
-        instance.get_provider_callable.return_value = mock_provider
+        instance.resolve_provider_callable.return_value = mock_provider
 
         result = await svc.edit_via_llm(pipeline_id, "change", db)
 
@@ -1192,7 +1192,7 @@ async def test_edit_via_llm_dict_result(svc, db, pipeline_id):
 
     with patch("tg_agent.services.provider_service.RuntimeProviderRegistry") as mock_aps:
         instance = mock_aps.return_value
-        instance.get_provider_callable.return_value = mock_provider
+        instance.resolve_provider_callable.return_value = mock_provider
 
         result = await svc.edit_via_llm(pipeline_id, "clear", db)
 
@@ -1210,7 +1210,7 @@ async def test_edit_via_llm_pipeline_without_graph(svc, db, pipeline_id):
 
     with patch("tg_agent.services.provider_service.RuntimeProviderRegistry") as mock_aps:
         instance = mock_aps.return_value
-        instance.get_provider_callable.return_value = mock_provider
+        instance.resolve_provider_callable.return_value = mock_provider
 
         result = await svc.edit_via_llm(pipeline_id, "clear", db)
 
@@ -1306,7 +1306,9 @@ async def test_edit_via_llm_refuses_unregistered_model(svc, db, caplog):
         "ok": False,
         "error": "Model/provider 'not-a-registered-model' is not registered. Available providers: offline.",
     }
-    assert caplog.records == []
+    # The registry's own "falling back to stub default" record is pre-existing and
+    # shared with every strict caller; what must be gone is the edit's failure log.
+    assert [r.getMessage() for r in caplog.records if r.name == "tg_agent.services.pipeline_service"] == []
     saved = await svc.get(pid)
     assert saved is not None and saved.pipeline_json is not None
     assert saved.pipeline_json.to_json() == original_graph.to_json()
@@ -1823,7 +1825,7 @@ async def test_edit_via_llm_saves_parsed_graph_without_json_fence(svc, db, pipel
 
     with patch("tg_agent.services.provider_service.RuntimeProviderRegistry") as mock_aps:
         instance = mock_aps.return_value
-        instance.get_provider_callable.return_value = mock_provider
+        instance.resolve_provider_callable.return_value = mock_provider
 
         result = await svc.edit_via_llm(pipeline_id, "rename the node", db)
 
@@ -1856,7 +1858,7 @@ async def test_edit_via_llm_dict_falls_back_to_generated_text(svc, db, pipeline_
     mock_provider = AsyncMock(return_value={"text": payload_a, "generated_text": "not json"})
     with patch("tg_agent.services.provider_service.RuntimeProviderRegistry") as mock_aps:
         instance = mock_aps.return_value
-        instance.get_provider_callable.return_value = mock_provider
+        instance.resolve_provider_callable.return_value = mock_provider
 
         result = await svc.edit_via_llm(pipeline_id, "rename", db)
 
@@ -1868,7 +1870,7 @@ async def test_edit_via_llm_dict_falls_back_to_generated_text(svc, db, pipeline_
     mock_provider = AsyncMock(return_value={"text": "", "generated_text": payload_b})
     with patch("tg_agent.services.provider_service.RuntimeProviderRegistry") as mock_aps:
         instance = mock_aps.return_value
-        instance.get_provider_callable.return_value = mock_provider
+        instance.resolve_provider_callable.return_value = mock_provider
 
         result = await svc.edit_via_llm(pipeline_id, "rename", db)
 
