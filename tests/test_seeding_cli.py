@@ -1004,9 +1004,15 @@ def test_status_impl_reports_a_thread_whose_every_replica_failed(cli_db, capsys,
     publisher = SeedingPublisherService(cli_db, transport)
     clock = first + timedelta(minutes=20)  # the whole dialogue is overdue
     _reopen(cli_db)
-    for _ in range(2):  # one replica per run (#2357)
-        assert asyncio.run(publisher.run_due(now=clock)) == 0
-        clock += timedelta(seconds=20)
+    assert asyncio.run(publisher.run_due(now=clock)) == 0
+
+    floor = asyncio.run(publisher._read_send_floor())
+    assert floor is not None and floor > clock  # the paced gap, persisted
+    # A run firing inside the paced gap claims and sends nothing: the earliest
+    # permitted send is enforced at the run's start (#2357 review).
+    assert asyncio.run(publisher.run_due(now=clock + timedelta(seconds=20))) == 0
+    assert transport.calls == 1
+    assert asyncio.run(publisher.run_due(now=floor)) == 0
     assert transport.calls == 2
 
     _, out = _run_impl(lambda: seeding_cli.status_impl("cfg", thread_id=thread_id), cli_db, capsys)
