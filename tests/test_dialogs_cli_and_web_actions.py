@@ -1751,6 +1751,33 @@ class TestCliLeave:
             "`dialogs delete`. Nothing was done."
         )
 
+    def test_leave_cached_legacy_group_with_is_own_blocks_nothing(self, cli_db, capsys):
+        """#2341: a cached legacy ``group`` row with ``is_own=True`` is a ``PeerChat`` —
+        its creator may leave, so the preflight restricts to channel-like rows and the
+        list goes out (the pool refuses nothing for it either)."""
+        pool, _ = _mock_pool()
+        pool.leave_channels = AsyncMock(return_value={-100333: True})
+        own_group = {
+            "channel_id": -100333,
+            "title": "Own Legacy Group",
+            "username": None,
+            "channel_type": "group",
+            "deactivate": False,
+            "is_own": True,
+        }
+        with (
+            patch(_SVC_DIALOGS, new_callable=AsyncMock, return_value=[own_group, _FAKE_DIALOGS[1]]),
+            patch("builtins.input", return_value="y") as prompt,
+        ):
+            _run_cli("leave", pool, cli_db, {
+                "phone": _PHONE, "dialog_ids": ["-100333"], "yes": True,
+            })
+        prompt.assert_not_called()
+        pool.leave_channels.assert_awaited_once()
+        captured = capsys.readouterr()
+        assert "created it" not in captured.err
+        assert "Done: 1 left" in captured.out
+
     def test_leave_no_accounts(self, cli_db, capsys):
         pool, _ = _mock_pool(clients={})
         with pytest.raises(typer.Exit):

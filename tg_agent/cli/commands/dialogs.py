@@ -113,11 +113,18 @@ def _refuse_own_dialogs(dialog_ids: list[int], dialogs_info: list[dict]) -> None
     runs half of a list (#1965) — before the prompt and before any request. The
     cache is not the last word (a leave clears it, a newer channel is not in it
     yet): the pool's ``leave_channels`` refuses by the live entity as well.
+
+    The preflight matches the pool's refusal set: a legacy ``group`` is a
+    ``PeerChat`` — its creator may leave, so an ``is_own`` row of that type
+    blocks nothing — and user-like rows carry no ``creator`` at all. Only a
+    channel-like cache match stops the list; an owned channel the cache misses
+    is refused by the pool alone, item by item, after the confirmation.
     """
     own = {
         dialog["channel_id"]: str(dialog.get("title") or dialog["channel_id"])
         for dialog in dialogs_info
         if dialog.get("is_own")
+        and dialog.get("channel_type") not in ("group", "dm", "bot", "saved")
     }
     named = [f"{channel_id} {own[channel_id]}" for channel_id in dialog_ids if channel_id in own]
     if not named:
