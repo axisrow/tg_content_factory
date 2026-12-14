@@ -622,14 +622,15 @@ class MessagesRepository(MessageEmbeddingsMixin, MessageSearchMixin, MessageAnal
         return rowcount
 
     async def delete_premium_search_results(self, query: str) -> int:
-        """Delete messages cached solely by a Premium global search for *query*.
+        """Delete messages cached by a live search for *query*.
 
-        Only rows tagged with ``premium_search_query`` are removed — messages that
-        already existed (collected by the worker or a prior search) are skipped by
-        ``INSERT OR IGNORE`` and never receive the tag, and later normal collection
-        refreshes clear stale tags, so user data is never touched.
-        Used by the live Premium-search test to clean up after itself. Returns the
-        number of deleted rows.
+        Every live search mode — the Premium global one, ``my_chats`` and
+        ``channel`` — marks the rows it inserts with ``premium_search_query``
+        (#2333), and only rows carrying that mark for *query* are removed.
+        Messages that already existed (collected by the worker or a prior
+        search) are skipped by ``INSERT OR IGNORE`` and never receive the tag,
+        and later normal collection refreshes clear stale tags, so user data is
+        never touched. Returns the number of deleted rows.
         """
         assert self._database is not None, (
             "MessagesRepository.delete_premium_search_results requires a Database reference"

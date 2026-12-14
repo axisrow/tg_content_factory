@@ -186,9 +186,9 @@ async def search_impl(
     if purge_cache:
         try:
             if isinstance(query, list) or not query:
-                cli_error("--purge-cache requires a single query (the Premium search text to purge).")
+                cli_error("--purge-cache requires a single query (the search text to purge).")
             deleted = await db.repos.messages.delete_premium_search_results(query)
-            print(f"Purged {deleted} cached message(s) from Premium search for '{query}'.")
+            print(f"Purged {deleted} cached message(s) from live search for '{query}'.")
         finally:
             await db.close()
         return

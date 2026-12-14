@@ -253,7 +253,7 @@ def search(
     purge_cache: bool = typer.Option(
         False,
         "--purge-cache",
-        help="Delete messages cached by a previous Premium global search for <query> and exit",
+        help="Delete messages cached by a previous live search (telegram/my_chats/channel) for <query> and exit",
     ),
 ) -> None:
     """Search messages."""

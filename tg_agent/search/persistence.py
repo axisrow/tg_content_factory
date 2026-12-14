@@ -38,10 +38,21 @@ class SearchPersistence:
         self,
         channels: dict[int, Channel],
         messages: list[Message],
+        *,
+        query: str,
     ) -> list[Message]:
+        """Cache the hits of a live `my_chats`/`channel` search, marked with *query*.
+
+        The hits are a search cache, not collected posts (#2333): they carry
+        the same ``premium_search_query`` mark as a Premium search's, so
+        ``search --purge-cache`` finds and removes them, and a repeat of a
+        search does not clear the mark of rows an earlier search left. Rows
+        that already exist are skipped by ``INSERT OR IGNORE`` — a collected
+        post is never marked — and a collection pass clears a stale mark.
+        """
         await self._cache_channels(channels.values())
         if messages:
-            await self._search.insert_messages_batch(messages)
+            await self._search.insert_messages_batch(messages, premium_search_query=query)
         return await self._load_persisted_messages(messages)
 
     async def _cache_channels(self, channels: Iterable[Channel]) -> None:
