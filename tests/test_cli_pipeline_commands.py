@@ -1792,6 +1792,46 @@ def _read_run_variants(db_path: str, run_id: int) -> tuple[str | None, int | Non
         conn.close()
 
 
+def _read_run_selection(db_path: str, run_id: int) -> tuple[str | None, int | None, float | None]:
+    """What an auto-select may write: the text, the chosen variant, the recorded score."""
+    conn = sqlite3.connect(db_path)
+    try:
+        cur = conn.execute(
+            "SELECT generated_text, selected_variant, quality_score FROM generation_runs WHERE id = ?",
+            (run_id,),
+        )
+        row = cur.fetchone()
+        return tuple(row) if row else (None, None, None)
+    finally:
+        conn.close()
+
+
+def _judge_registry(scores: dict[str, float] | None = None):
+    """A registry holding only the stub, or one provider answering the quality rubric (#2366)."""
+    import json
+
+    from tg_agent.services.provider_service import RuntimeProviderRegistry
+
+    registry = RuntimeProviderRegistry(env={})
+    if scores is not None:
+
+        async def _judge(prompt: str = "", **kwargs):
+            overall = scores[prompt.split("Контент для оценки:\n", 1)[-1]]
+            return json.dumps(
+                {
+                    "relevance": overall,
+                    "language_quality": overall,
+                    "informativeness": overall,
+                    "structure": overall,
+                    "overall": overall,
+                    "issues": [],
+                }
+            )
+
+        registry.register_provider("offline", _judge)
+    return registry
+
+
 def _seed_run_with_variants(db_path: str, pipeline_id: int, variants: list[str]) -> int:
     db = _open_db(db_path)
     try:
@@ -2027,3 +2067,66 @@ class TestPipelineVariantsCommands:
         assert _read_run_status(db_path, run_id) == ("completed", "SENT TEXT ALPHA")
         _, selected = _read_run_variants(db_path, run_id)
         assert selected is None
+
+    def test_auto_select_without_a_provider_is_refused(self, tmp_path, cli_init_patch, capsys):
+        """#2366: no provider behind the scorer — one line on stderr, exit 1, nothing on
+        stdout, nothing selected and no score recorded (the stub's 0.5 won the tie before)."""
+        db_path = _empty_db_path(tmp_path, "pipeline_auto_select_noprov.db")
+        pid = _seed_minimal_pipeline(db_path)
+        run_id = _seed_run_with_variants(db_path, pid, ["SENT TEXT ALPHA", "OTHER TEXT BETA"])
+
+        # Only the registry's stub: no provider is registered, none is contacted.
+        with (
+            patch(
+                "tg_agent.services.provider_service.build_provider_service",
+                AsyncMock(return_value=_judge_registry()),
+            ),
+            pytest.raises(typer.Exit) as excinfo,
+        ):
+            _pipeline_cli_run(db_path, cli_init_patch, _ns(pipeline_action="auto-select", run_id=run_id))
+        captured = capsys.readouterr()
+
+        assert excinfo.value.exit_code == 1
+        assert "No LLM provider is registered" in captured.err
+        assert captured.out == ""
+        assert _read_run_selection(db_path, run_id) == ("SENT TEXT ALPHA", None, None)
+
+    def test_auto_select_refuses_a_run_with_fewer_than_two_variants(self, tmp_path, cli_init_patch, capsys):
+        """#2366: a run with a single variant is refused — it used to answer `Auto-selected
+        variant 0`, exit 0, a selection where there was nothing to select."""
+        db_path = _empty_db_path(tmp_path, "pipeline_auto_select_one_variant.db")
+        pid = _seed_minimal_pipeline(db_path)
+        run_id = _seed_run_with_variants(db_path, pid, ["ONLY TEXT ALPHA"])
+
+        with (
+            patch(
+                "tg_agent.services.provider_service.build_provider_service",
+                AsyncMock(return_value=_judge_registry()),
+            ),
+            pytest.raises(typer.Exit) as excinfo,
+        ):
+            _pipeline_cli_run(db_path, cli_init_patch, _ns(pipeline_action="auto-select", run_id=run_id))
+        captured = capsys.readouterr()
+
+        assert excinfo.value.exit_code == 1
+        assert f"Run id={run_id} has fewer than two variants" in captured.err
+        assert captured.out == ""
+        assert _read_run_selection(db_path, run_id) == ("ONLY TEXT ALPHA", None, None)
+
+    def test_auto_select_with_a_registered_provider_selects_by_score(self, tmp_path, cli_init_patch, capsys):
+        """The success path is unchanged (#1068): the provider's scores pick the winner,
+        its score is recorded, and the command answers on stdout with exit 0."""
+        db_path = _empty_db_path(tmp_path, "pipeline_auto_select_scored.db")
+        pid = _seed_minimal_pipeline(db_path)
+        run_id = _seed_run_with_variants(db_path, pid, ["SENT TEXT ALPHA", "OTHER TEXT BETA"])
+
+        registry = _judge_registry({"SENT TEXT ALPHA": 0.2, "OTHER TEXT BETA": 0.91})
+        with patch(
+            "tg_agent.services.provider_service.build_provider_service",
+            AsyncMock(return_value=registry),
+        ):
+            _pipeline_cli_run(db_path, cli_init_patch, _ns(pipeline_action="auto-select", run_id=run_id))
+
+        captured = capsys.readouterr()
+        assert captured.out == f"Auto-selected variant 1 for run id={run_id}\n"
+        assert _read_run_selection(db_path, run_id) == ("OTHER TEXT BETA", 1, 0.91)

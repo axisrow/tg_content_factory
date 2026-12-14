@@ -2,8 +2,8 @@
 
 Exercise get_ab_variants / select_variant / auto_select_best against the real
 in-memory ``db`` fixture so the real ABTestingService + generation_runs paths
-run. No real provider — auto_select_best falls back to length-based selection
-when the quality service degrades.
+run. No real provider: auto_select_best refuses without one (#2366) instead of
+degrading to the default stub's scores.
 """
 
 from __future__ import annotations
@@ -108,3 +108,52 @@ async def test_auto_select_best_requires_confirm(db):
     assert "Подтвердите" in _text(result)
     run = await db.repos.generation_runs.get(run_id)
     assert run.selected_variant is None
+
+
+@pytest.mark.anyio
+async def test_auto_select_best_without_a_provider_reports_the_refusal(db):
+    """#2366: the tool scores through the same strict scorer as the CLI — with no
+    provider registered the #2292 refusal is the answer, not `Авто-выбран вариант 0`
+    with the stub's 0.5 recorded as quality."""
+    from unittest.mock import AsyncMock, patch
+
+    from tg_agent.services.provider_service import RuntimeProviderRegistry
+
+    run_id = await _seed_run(db, ["base", "the better variant"])
+    handlers = _get_tool_handlers(db)
+
+    # Only the registry's stub: no provider is registered, none is contacted.
+    with patch(
+        "tg_agent.services.provider_service.build_provider_service",
+        AsyncMock(return_value=RuntimeProviderRegistry(env={})),
+    ):
+        result = await handlers["auto_select_best"]({"run_id": run_id, "confirm": "true"})
+
+    text = _text(result)
+    assert "No LLM provider is registered" in text
+    assert "Авто-выбран" not in text
+    run = await db.repos.generation_runs.get(run_id)
+    assert (run.generated_text, run.selected_variant, run.quality_score) == ("base", None, None)
+
+
+@pytest.mark.anyio
+async def test_auto_select_best_refuses_a_run_with_fewer_than_two_variants(db):
+    """#2366: a run with a single variant is refused in the answer — nothing to select."""
+    from unittest.mock import AsyncMock, patch
+
+    from tg_agent.services.provider_service import RuntimeProviderRegistry
+
+    run_id = await _seed_run(db, ["base"])
+    handlers = _get_tool_handlers(db)
+
+    with patch(
+        "tg_agent.services.provider_service.build_provider_service",
+        AsyncMock(return_value=RuntimeProviderRegistry(env={})),
+    ):
+        result = await handlers["auto_select_best"]({"run_id": run_id, "confirm": "true"})
+
+    text = _text(result)
+    assert "fewer than two variants" in text
+    assert "Авто-выбран" not in text
+    run = await db.repos.generation_runs.get(run_id)
+    assert (run.generated_text, run.selected_variant, run.quality_score) == ("base", None, None)
