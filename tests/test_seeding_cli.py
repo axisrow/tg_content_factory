@@ -356,6 +356,43 @@ def test_validate_impl_chat_mismatch(cli_db, capsys, tmp_path):
     assert "не совпадает с --chat" in err
 
 
+def test_validate_impl_marked_chat_matches_a_bare_scenario(cli_db, capsys, tmp_path):
+    """#2358: сценарий с голым id валидируется и с ``--chat -100<bare>`` — та же
+    форма, что принимают остальные seeding-чтения; сравнение шло по сырым id."""
+    bare_chat = 1001900193
+    _reopen(cli_db)
+    asyncio.run(
+        cli_db.repos.channels.add_channel(
+            Channel(channel_id=bare_chat, title="Голый чат", channel_type="supergroup")
+        )
+    )
+    base = datetime.now(timezone.utc).replace(tzinfo=None, second=0, microsecond=0) - timedelta(hours=6)
+    for i, minute in enumerate((0, 5, 11, 58, 240)):
+        asyncio.run(
+            cli_db.repos.messages.insert_message(
+                Message(
+                    channel_id=bare_chat,
+                    message_id=i + 1,
+                    date=base + timedelta(minutes=minute),
+                    text=f"тестовое сообщение номер {i + 1}",
+                    sender_id=(i % 2) + 1,
+                    sender_name="Аня" if i % 2 == 0 else "Борис",
+                )
+            )
+        )
+    path = _scenario_file(tmp_path, chat_id=bare_chat, delays=[400, 600])
+
+    violations, out = _run_impl(
+        lambda: seeding_cli.validate_impl(
+            "cfg", scenario_path=path, chat=-1001001900193, days=14, start_at=None
+        ),
+        cli_db,
+        capsys,
+    )
+    assert violations == []
+    assert "Scenario OK." in out
+
+
 def test_validate_impl_schema_error_exits(cli_db, capsys, tmp_path):
     _seed_chat(cli_db)
     path = _write_json(tmp_path, "scenario.json", {"chat_channel_id": CHAT_ID, "personas": [], "messages": 5})

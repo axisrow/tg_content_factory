@@ -606,6 +606,30 @@ class TestCLIChannelRefusals:
         assert "Added: 1, Skipped: 0, Failed: 1" in captured.out
         assert "1 of 2 dialog id(s) are not in this account's dialogs." in captured.err
 
+    def test_add_bulk_accepts_the_marked_dialog_id(
+        self, cli_env, pool_with_client, capsys
+    ):
+        """#2358: a dialog id in Telegram's marked ``-100<bare>`` spelling names the
+        dialog the cache keeps under the bare id; it used to be a SKIP/Failed."""
+        from tg_agent.cli.commands.channel import add_bulk_impl
+
+        pool_with_client.fetch_channel_meta = AsyncMock(return_value=None)
+        asyncio.run(
+            cli_env.repos.dialog_cache.replace_dialogs(
+                "+70001112233",
+                [{"channel_id": 1001900192, "title": "One", "username": None, "channel_type": "channel"}],
+            )
+        )
+        asyncio.run(add_bulk_impl("config.yaml", phone="+70001112233", dialog_ids="-1001001900192"))
+        captured = capsys.readouterr()
+        assert "Added: 1, Skipped: 0, Failed: 0" in captured.out
+        assert captured.err == ""
+        # The command closed the store it was given; reopen it to read the row back.
+        if cli_env._connection.db is None:
+            asyncio.run(cli_env.initialize())
+        stored = asyncio.run(cli_env.get_channels())
+        assert [ch.channel_id for ch in stored] == [1001900192]
+
     @pytest.mark.parametrize(
         ("task", "fragment"),
         [
