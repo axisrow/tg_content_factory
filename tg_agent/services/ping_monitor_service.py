@@ -21,8 +21,9 @@ from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 
 from tg_agent.database.repositories.ping_monitors import PingMonitorRepository
-from tg_agent.models import DialogMessage, PingMonitor
+from tg_agent.models import PingMonitor
 from tg_agent.services.telegram_actions import TelegramActionService
+from tg_agent.services.unconfirmed_send import landed_since
 from tg_agent.utils.datetime import normalize_utc
 from tg_agent.utils.errors import error_text
 
@@ -33,10 +34,9 @@ logger = logging.getLogger(__name__)
 _PROGRESSION_DAYS = [1, 7, 30]
 
 # Пинг, ушедший без подтверждённого id (#2063): вердикт даёт история. Одной
-# страницы хватает — диалог по определению затихший. Отметка попытки ставится
-# по нашим часам, а сообщение датирует сервер: запас покрывает расхождение.
+# страницы хватает — диалог по определению затихший. Сама сверка —
+# `landed_since` (`unconfirmed_send`), общая с черновиками ответов (#2377).
 _UNCONFIRMED_LOOKBACK = 50
-_UNCONFIRMED_CLOCK_SLACK_SEC = 60
 _UNCONFIRMED_NOTE = (
     "ping send unconfirmed: the answer carried no message id; "
     "the next check reads the history before any retry"
@@ -53,21 +53,6 @@ def _next_threshold_days(base_days: int, cycle_count: int) -> int:
         return base_days
     step = _PROGRESSION_DAYS[min(cycle_count - 1, len(_PROGRESSION_DAYS) - 1)]
     return step
-
-
-def _landed_nudge(messages: list[DialogMessage], since: datetime) -> datetime | None:
-    """Когда наша сторона писала в диалоге не раньше попытки ``since``.
-
-    ``None`` — не писала. Пинг без id считается ушедшим, если после попытки в
-    истории появилось моё сообщение: в затихшем 1:1 сразу после отправки пинга
-    писать с нашей стороны можем только мы. Текст не сверяется: Markdown пинга в
-    истории выглядит иначе, чем `nudge_text`.
-    """
-    floor = since - timedelta(seconds=_UNCONFIRMED_CLOCK_SLACK_SEC)
-    return max(
-        (normalize_utc(m.date) for m in messages if m.out and normalize_utc(m.date) >= floor),
-        default=None,
-    )
 
 
 class PingMonitorService:
@@ -138,7 +123,7 @@ class PingMonitorService:
         last = messages[-1] if messages else None
         if unconfirmed_since is not None:
             # Прошлый пинг ушёл без id: вердикт даёт только история (#2063).
-            landed = _landed_nudge(messages, unconfirmed_since)
+            landed = landed_since(messages, unconfirmed_since)
             if landed is not None:
                 # Ушёл: состояние «отправлен» по истории. Дальше — обычная
                 # проверка: она же увидит ответ контакта, пришедший уже после
@@ -146,13 +131,13 @@ class PingMonitorService:
                 await self._repo.update(
                     monitor_id,
                     cycle_count=monitor.cycle_count + 1,
-                    last_nudge_sent_at=landed,
+                    last_nudge_sent_at=normalize_utc(landed.date),
                     clear_nudge_unconfirmed=True,
                 )
                 monitor = monitor.model_copy(
                     update={
                         "cycle_count": monitor.cycle_count + 1,
-                        "last_nudge_sent_at": landed,
+                        "last_nudge_sent_at": normalize_utc(landed.date),
                     }
                 )
             else:

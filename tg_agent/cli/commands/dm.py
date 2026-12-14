@@ -115,6 +115,15 @@ async def decide_impl(
         draft = await db.repos.dm_reply_drafts.get(draft_id)
         if draft is None:
             cli_error(f"Черновик #{draft_id} не найден.")
+        if draft.status == "unconfirmed" and decision == "approved":
+            # Апрув не решает неподтверждённую отправку (#2377): в approved воркер
+            # отправил бы черновик вслепую. Состояние закрывают другие глаголы —
+            # они названы в причине, exit 1, а не exit 0 с «остался».
+            cli_error(
+                f"Черновик #{draft_id} отправлен без подтверждения (Telegram не вернул "
+                f"id сообщения) — апрув это состояние не меняет. Отправить после сверки "
+                f"чата: dm drafts send {draft_id}; закрыть без отправки: dm drafts reject {draft_id}."
+            )
         changed = await db.repos.dm_reply_drafts.decide(draft_id, decision)
         if changed:
             print(f"Черновик #{draft_id}: {draft.status} → {decision}.")
@@ -123,14 +132,18 @@ async def decide_impl(
             # владельца назад не переводится — двойная отправка исключена.
             print(
                 f"Черновик #{draft_id} остался в статусе '{draft.status}' "
-                f"(решения не применяются к sending/sent/unconfirmed)."
+                "(решения не применяются к sending/sent)."
             )
     finally:
         await db.close()
 
 
 async def send_impl(config_path: str, *, draft_id: int) -> None:
-    """Поставить отправку одобренного черновика в очередь воркера."""
+    """Поставить отправку одобренного черновика в очередь воркера.
+
+    Неподтверждённый черновик (#1981) ставится той же командой: воркер сначала
+    сверяет чат с историей (#2377) и отправляет ответ, только если его там нет.
+    """
     _, db = await runtime.init_db(config_path)
     try:
         draft = await db.repos.dm_reply_drafts.get(draft_id)
@@ -142,14 +155,8 @@ async def send_impl(config_path: str, *, draft_id: int) -> None:
                 f"(message_id={draft.sent_message_id}); повторная отправка исключена."
             )
             return
-        if draft.status == "unconfirmed":
-            # Отправка без подтверждённого id (#1981): ответ мог дойти —
-            # повторная отправка исключена, чат сверяет владелец.
-            cli_error(
-                f"Черновик #{draft_id} отправлен без подтверждения: Telegram не вернул "
-                "id сообщения. Проверь чат вручную — повторная отправка исключена."
-            )
-        if draft.status != "approved":
+        resend = draft.status == "unconfirmed"
+        if not resend and draft.status != "approved":
             cli_error(
                 f"Черновик #{draft_id} в статусе '{draft.status}' — "
                 "перед отправкой нужен апрув: dm drafts approve."
@@ -160,6 +167,17 @@ async def send_impl(config_path: str, *, draft_id: int) -> None:
             payload={"draft_id": draft_id, "phone": draft.phone},
             requested_by="cli:dm",
         )
+        if resend:
+            # Отправка без подтверждённого id (#1981): ответ мог дойти, и слепой
+            # повтор исключён — воркер сначала сверит чат с историей (#2377):
+            # найденный там ответ закроет черновик, а не уйдёт вторым.
+            print(
+                f"Черновик #{draft_id} отправлен без подтверждения (Telegram не вернул "
+                f"id сообщения): команда dm.send_reply #{command_id} поставлена в очередь — "
+                "воркер сверит чат с историей и отправит ответ, только если его там нет. "
+                "Статус: dm drafts list."
+            )
+            return
         print(
             f"Команда dm.send_reply #{command_id} поставлена в очередь воркера "
             f"(черновик #{draft_id}). Статус: dm drafts list."
@@ -345,7 +363,7 @@ def drafts_approve(
     ctx: typer.Context,
     draft_id: int = typer.Argument(..., metavar="id"),
 ) -> None:
-    """Approve a draft for sending (no-op once sending/sent/unconfirmed)."""
+    """Approve a draft for sending (no-op once sending/sent; an unconfirmed draft is refused)."""
     apply_startup(ctx)
     run_async(decide_impl(ctx.obj.config, draft_id=draft_id, decision="approved"))
 
@@ -355,7 +373,9 @@ def drafts_reject(
     ctx: typer.Context,
     draft_id: int = typer.Argument(..., metavar="id"),
 ) -> None:
-    """Reject a draft — it can never be claimed for sending; its queued send is cancelled."""
+    """Reject a draft — it can never be claimed for sending; its queued send is cancelled.
+
+    Closes a draft whose send Telegram left unconfirmed, too."""
     apply_startup(ctx)
     run_async(decide_impl(ctx.obj.config, draft_id=draft_id, decision="rejected"))
 
@@ -365,7 +385,9 @@ def drafts_send(
     ctx: typer.Context,
     draft_id: int = typer.Argument(..., metavar="id"),
 ) -> None:
-    """Queue an approved draft for the worker to send (never sends in-process)."""
+    """Queue an approved draft for the worker to send (never sends in-process).
+
+    An unconfirmed draft is checked against the chat first: what landed there is not sent again."""
     apply_startup(ctx)
     run_async(send_impl(ctx.obj.config, draft_id=draft_id))
 

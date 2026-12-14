@@ -5,7 +5,8 @@
     draft ──approve──▶ approved ──claim──▶ sending ──mark_sent──▶ sent
       │  ▲                │                   │    │
       │  └── re-decision ─┴──◀── release ─────┘    └─no message id─▶ unconfirmed
-      └─── reject ──▶ rejected
+      └─── reject ──▶ rejected                                      │ ── reject ──▶ rejected
+                                                                    └─ история показала ответ ──▶ sent
 
 (``release`` — только с ``sending``, и не затирает ``sent``.)
 
@@ -13,13 +14,17 @@
 атомарным ``UPDATE ... WHERE status = 'approved'`` и успех определяется
 ``rowcount == 1``, поэтому два конкурентных потребителя клеймят ровно один
 раз (паттерн ``claim_for_publish`` из #1036). Решения владельца
-(approve/reject) не трогают терминальные ``sending``/``sent``/``unconfirmed``
-— апрув после отправки — no-op, отклонённый черновик никогда не клеймится.
-Отклонение снимает и поставленную в очередь отправку (#2036): повторное
-одобрение само по себе её не возвращает — только новая команда ``send``.
+(approve/reject) не трогают ``sending``/``sent`` — апрув после отправки —
+no-op, отклонённый черновик никогда не клеймится. Отклонение снимает и
+поставленную в очередь отправку (#2036): повторное одобрение само по себе её
+не возвращает — только новая команда ``send``.
 ``unconfirmed`` (#1981): Telegram ответил на отправку без id сообщения — ответ
-мог дойти, поэтому черновик терминален, как ``sent``, но статус называет
-неподтверждённую доставку.
+мог дойти, поэтому слепой повтор исключён. Но у состояния есть глагол, который
+его закрывает (#2377): ``reject`` закрывает и такой черновик, а ``approve`` его
+не переоткрывает — в ``approved`` воркер отправил бы его без сверки чата.
+Сверку делает воркер перед повтором (``claim_unconfirmed_for_send`` /
+``confirm_landed``): ``updated_at`` такого черновика — штамп клейма, начало
+попытки, его и читает сверка.
 
 ``phone``/``chat_id`` копируются из входящего сообщения: журнальная строка
 ``incoming_dms`` живёт 24ч, а апрувнутый черновик может ждать отправки дольше.
@@ -154,11 +159,13 @@ class DmReplyDraftsRepository:
     ) -> bool:
         """Решение владельца: ``draft``/другое решение → ``decision``.
 
-        Идемпотентно: повтор того же решения и решение на терминальных
-        ``sending``/``sent``/``unconfirmed`` — no-op (гард в WHERE, атомарно с
-        записью), поэтому апрув после отправки не возвращает черновик в очередь
-        и не может вызвать повторную отправку, а переход ``rejected →
-        approved`` (владелец передумал) остаётся возможен. True — статус изменился.
+        Идемпотентно: повтор того же решения и решение на ``sending``/``sent``
+        — no-op (гард в WHERE, атомарно с записью), поэтому апрув после
+        отправки не возвращает черновик в очередь и не может вызвать повторную
+        отправку, а переход ``rejected → approved`` (владелец передумал)
+        остаётся возможен. ``unconfirmed`` закрывается отклонением — владелец,
+        посмотревший чат, закрывает черновик (#2377) — и не открывается апрувом:
+        в ``approved`` воркер отправил бы его без сверки чата. True — статус изменился.
 
         Отклонение аннулирует и поставленную отправку — ту же транзакцией:
         команда ``dm.send_reply`` черновика ждала бы в очереди своего часа, и
@@ -171,8 +178,10 @@ class DmReplyDraftsRepository:
         async with self._database.transaction() as conn:
             cur = await conn.execute(
                 "UPDATE dm_reply_drafts SET status = ?, updated_at = datetime('now') "
-                "WHERE id = ? AND status NOT IN ('sending', 'sent', 'unconfirmed') AND status != ?",
-                (decision, draft_id, decision),
+                "WHERE id = ? AND status NOT IN ('sending', 'sent') AND status != ? "
+                # Апрув не переоткрывает unconfirmed (#2377); reject закрывает его.
+                "AND (? = 'rejected' OR status != 'unconfirmed')",
+                (decision, draft_id, decision, decision),
             )
             if cur.rowcount and decision == "rejected":
                 # Та же транзакция: аннулированная отправка не переживает отклонение.
@@ -243,16 +252,55 @@ class DmReplyDraftsRepository:
     async def mark_unconfirmed(self, draft_id: int) -> bool:
         """Отправка без подтверждённого id: ``sending`` → ``unconfirmed`` (#1981).
 
-        Ответ мог дойти, поэтому повторная отправка исключена так же, как после
-        ``sent``; статус называет неподтверждённую доставку владельцу.
+        Ответ мог дойти, поэтому слепой повтор исключён; статус называет
+        неподтверждённую доставку владельцу. ``updated_at`` остаётся штампом
+        клейма — началом попытки по нашим часам: его читает сверка чата перед
+        повтором (#2377, ``landed_since``); штамп после ответа отставал бы от
+        медленной отправки.
         """
         assert self._database is not None, (
             "DmReplyDraftsRepository.mark_unconfirmed requires a Database reference"
         )
         cur = await self._database.execute_write(
-            "UPDATE dm_reply_drafts SET status = 'unconfirmed', updated_at = datetime('now') "
-            "WHERE id = ? AND status = 'sending'",
+            "UPDATE dm_reply_drafts SET status = 'unconfirmed' WHERE id = ? AND status = 'sending'",
             (draft_id,),
+        )
+        return bool(cur.rowcount)
+
+    async def claim_unconfirmed_for_send(self, draft_id: int) -> bool:
+        """Атомарно клеймить ``unconfirmed`` → ``sending``; True — клейм наш.
+
+        Тот же гард против двойной отправки, что ``claim_for_send`` (#1429), для
+        повтора, который владелец попросил у неподтверждённого черновика
+        (#2377): вызывает его только хендлер — прочитав историю чата и не найдя
+        в ней ответа, — поэтому два потребителя, прочитавшие одно и то же,
+        клеймят ровно один раз. ``updated_at`` — штамп новой попытки, то самое
+        начало, которое прочтёт следующая сверка.
+        """
+        assert self._database is not None, (
+            "DmReplyDraftsRepository.claim_unconfirmed_for_send requires a Database reference"
+        )
+        cur = await self._database.execute_write(
+            "UPDATE dm_reply_drafts SET status = 'sending', updated_at = datetime('now') "
+            "WHERE id = ? AND status = 'unconfirmed'",
+            (draft_id,),
+        )
+        return bool(cur.rowcount)
+
+    async def confirm_landed(self, draft_id: int, sent_message_id: int) -> bool:
+        """История показала ответ: ``unconfirmed`` → ``sent`` + id (#2377); True — применили.
+
+        Id — тот, что дала история чата: отправка не повторяется, а реестр
+        отправленных получает строку, которой отправка без id не оставила.
+        Гард ``status = 'unconfirmed'`` не затирает более позднее состояние.
+        """
+        assert self._database is not None, (
+            "DmReplyDraftsRepository.confirm_landed requires a Database reference"
+        )
+        cur = await self._database.execute_write(
+            "UPDATE dm_reply_drafts SET status = 'sent', sent_message_id = ?, "
+            "updated_at = datetime('now') WHERE id = ? AND status = 'unconfirmed'",
+            (sent_message_id, draft_id),
         )
         return bool(cur.rowcount)
 
