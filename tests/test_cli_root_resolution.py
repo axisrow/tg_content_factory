@@ -13,9 +13,9 @@ contract:
 * ``--root`` / ``TG_AGENT_ROOT`` names the project (DB, dotenv, relative
   paths all resolve there) from any cwd;
 * a deliberate ``--config`` still works from any cwd — and names an existing
-  file: an absent one is refused before anything is written (#2316), while a
-  root named without ``config.yaml`` (``--root`` / ``TG_AGENT_ROOT``) keeps the
-  defaults;
+  file: an absent one is refused before anything is written (#2316); a root
+  that holds no ``config.yaml`` is refused the same way, whichever way it was
+  named (#2420) — an explicit ``{}`` opts into the defaults;
 * ``~/.tg-agent`` is the default root only when it holds ``config.yaml``.
 
 Offline: two synthetic SQLite databases in tmp projects, no Telegram, no
@@ -268,20 +268,47 @@ class TestExplicitConfigAbsentFile:
 
 
 class TestRootWithoutConfigFile:
-    """The #2316 boundary: the refusal is for a path somebody named.
+    """A root that holds no ``config.yaml`` is refused (#2420).
 
-    ``--root`` / ``TG_AGENT_ROOT`` name a directory, never a config file. A
-    project that never had ``config.yaml`` keeps running on the defaults — the
-    tolerance the issue's Expected keeps for it.
+    Until #2420 ``--root`` / ``TG_AGENT_ROOT`` naming a directory without a
+    ``config.yaml`` ran on the defaults and created the default database under
+    it, exit 0 — the #2316 silent fallback through the other two ways of naming
+    a root. A project now carries a configuration file; an explicit ``{}`` opts
+    into the defaults. The refusal names the config path that was expected.
     """
 
-    def test_root_without_config_yaml_keeps_running_on_defaults(self, monkeypatch, tmp_path):
-        monkeypatch.setenv("TGCF_DISABLE_TEST_DB_FALLBACK", "1")  # the default DB, not the fixture
+    @pytest.mark.parametrize("via", ["flag", "env"])
+    def test_root_without_config_yaml_is_refused(self, monkeypatch, tmp_path, via):
+        monkeypatch.setenv("TGCF_DISABLE_TEST_DB_FALLBACK", "1")
         bare = tmp_path / "bare"
         bare.mkdir()
         neutral = tmp_path / "neutral"
         neutral.mkdir()
         monkeypatch.chdir(neutral)
+        monkeypatch.delenv(ROOT_ENV, raising=False)
+        argv = ["--root", str(bare)] if via == "flag" else []
+        if via == "env":
+            monkeypatch.setenv(ROOT_ENV, str(bare))
+
+        result = _invoke(*argv, "settings", "set", PROBE_KEY, "bare")
+
+        assert result.exit_code == 1
+        message = _message(result)
+        assert message == f"[CONFIG_NOT_FOUND]: {bare.resolve() / 'config.yaml'}: no config file there"
+        assert result.output == ""
+        assert list(bare.iterdir()) == []
+        assert not (neutral / "data").exists()
+
+    def test_root_with_an_explicit_empty_mapping_opts_into_the_defaults(self, monkeypatch, tmp_path):
+        """The migration the issue names: write ``{}`` and the project runs on the defaults."""
+        monkeypatch.setenv("TGCF_DISABLE_TEST_DB_FALLBACK", "1")
+        bare = tmp_path / "bare"
+        bare.mkdir()
+        (bare / "config.yaml").write_text("{}\n", encoding="utf-8")
+        neutral = tmp_path / "neutral"
+        neutral.mkdir()
+        monkeypatch.chdir(neutral)
+        monkeypatch.delenv(ROOT_ENV, raising=False)
 
         result = _invoke("--root", str(bare), "settings", "set", PROBE_KEY, "bare")
 
