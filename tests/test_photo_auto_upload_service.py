@@ -39,7 +39,7 @@ def _make_bundle():
     bundle.create_auto_job = AsyncMock(return_value=1)
     bundle.list_auto_jobs = AsyncMock(return_value=[])
     bundle.get_auto_job = AsyncMock(return_value=None)
-    bundle.raw_auto_job = AsyncMock(return_value=None)  # no stored row is re-checked on repair
+    bundle.photo_loader.raw_auto_job = AsyncMock(return_value=None)  # no stored row re-checked on repair
     bundle.update_auto_job = AsyncMock()
     bundle.delete_auto_job = AsyncMock()
     bundle.mark_auto_file_sent = AsyncMock()

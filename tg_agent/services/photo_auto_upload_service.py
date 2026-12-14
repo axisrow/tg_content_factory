@@ -171,7 +171,7 @@ class PhotoAutoUploadService:
         # the folder one created meanwhile, and both would post the same
         # files. The stored identity is checked itself, from the raw row; a
         # repair that pauses the job posts nothing and is refused by nothing.
-        stored = await self._bundle.raw_auto_job(job_id)
+        stored = await self._bundle.photo_loader.raw_auto_job(job_id)
         if stored is not None and is_active is not False:
             try:
                 await self._bundle.get_auto_job(job_id)
