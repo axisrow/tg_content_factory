@@ -8,10 +8,21 @@ import io
 from tg_agent.cli import runtime
 from tg_agent.cli.commands.common import cli_error
 from tg_agent.parsers import bare_channel_id
-from tg_agent.search.engine import DATE_BOUNDED_SEARCH_MODES, TELEGRAM_SEARCH_MODES, SearchEngine
-from tg_agent.services.embedding_service import EmbeddingService
+from tg_agent.search.engine import (
+    DATE_BOUNDED_SEARCH_MODES,
+    SEMANTIC_SEARCH_MODES,
+    TELEGRAM_SEARCH_MODES,
+    SearchEngine,
+)
+from tg_agent.services.embedding_service import EmbeddingProviderError, EmbeddingService, EmbeddingsNotConfiguredError
+from tg_agent.utils.errors import error_text
 from tg_agent.utils.json import safe_json_dumps
 from tg_agent.utils.text_safety import csv_safe_cell
+
+#: The two ways an embedding cannot be made — the provider cannot be built
+#: (nothing is sent), or the built provider failed the request. Neither is a
+#: crash: the reason on stderr, exit 1 (#2322).
+_EMBEDDING_REFUSALS = (EmbeddingsNotConfiguredError, EmbeddingProviderError)
 
 
 def _format_search_result_line(msg) -> str:
@@ -149,6 +160,20 @@ async def _run_search_query(
     )
 
 
+async def _require_embeddings_provider(db, config) -> EmbeddingService:
+    """The embedding service with its client built — the service a caller then uses.
+
+    "No embeddings provider" is the state of every project that never ran
+    ``settings semantic``: the client cannot be built, and building it sends
+    nothing. Asked first, so a mode that needs an embedding — a query to embed,
+    messages to index — is refused (``search_impl``'s arm) before an index is
+    reset and before anything is embedded or indexed (#2322).
+    """
+    service = EmbeddingService(db, config)
+    await service.require_provider()
+    return service
+
+
 async def search_impl(
     config_path: str,
     *,
@@ -227,9 +252,12 @@ async def search_impl(
 
     try:
         if index_now:
+            # Before --reset-index: a project with no provider keeps the index
+            # it already has (#2322).
+            embeddings = await _require_embeddings_provider(db, config)
             if reset_index:
                 await db.repos.messages.reset_embeddings_index()
-            indexed = await EmbeddingService(db, config).index_pending_messages()
+            indexed = await embeddings.index_pending_messages()
             print(f"Indexed {indexed} messages for semantic search.")
             return
 
@@ -237,6 +265,11 @@ async def search_impl(
         queries = [q for q in queries if q]
         if not queries:
             cli_error("Search query is required unless --index-now is used.")
+
+        # semantic/hybrid embed the query before they read the store: refused
+        # here while no provider can be built, before the engine is asked.
+        if mode in SEMANTIC_SEARCH_MODES:
+            await _require_embeddings_provider(db, config)
 
         engine = SearchEngine(db, pool, config=config)
 
@@ -276,6 +309,11 @@ async def search_impl(
         failed = sum(1 for envelope in envelopes if envelope["error"])
         if failed:
             cli_error(f"{failed} of {len(envelopes)} queries failed; see the error field of each envelope.")
+    except _EMBEDDING_REFUSALS as exc:
+        # No embeddings provider can be built — the state of every project that
+        # never ran `settings semantic` — or the built one failed the request it
+        # was asked: the reason on stderr, exit 1, never the SDK's traceback (#2322).
+        cli_error(error_text(exc))
     finally:
         if pool:
             await pool.disconnect_all()

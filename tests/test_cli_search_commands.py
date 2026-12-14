@@ -32,11 +32,19 @@ def _make_pool():
 # ---------------------------------------------------------------------------
 
 
+def _make_embedding_service(**methods) -> MagicMock:
+    """A configured embedding service: the provider check the command makes first passes (#2322)."""
+    service = MagicMock()
+    service.require_provider = AsyncMock()
+    for name, value in methods.items():
+        setattr(service, name, value)
+    return service
+
+
 def test_index_now(capsys):
     db = make_cli_db()
     config = make_cli_config()
-    mock_es = MagicMock()
-    mock_es.index_pending_messages = AsyncMock(return_value=42)
+    mock_es = _make_embedding_service(index_pending_messages=AsyncMock(return_value=42))
     with patch("tg_agent.cli.commands.search.runtime.init_db", AsyncMock(return_value=(config, db))), \
          patch("tg_agent.cli.commands.search.EmbeddingService", return_value=mock_es), \
          patch("asyncio.run", fake_asyncio_run):
@@ -47,8 +55,7 @@ def test_index_now(capsys):
 def test_index_now_with_reset(capsys):
     db = make_cli_db()
     config = make_cli_config()
-    mock_es = MagicMock()
-    mock_es.index_pending_messages = AsyncMock(return_value=10)
+    mock_es = _make_embedding_service(index_pending_messages=AsyncMock(return_value=10))
     with patch("tg_agent.cli.commands.search.runtime.init_db", AsyncMock(return_value=(config, db))), \
          patch("tg_agent.cli.commands.search.EmbeddingService", return_value=mock_es), \
          patch("asyncio.run", fake_asyncio_run):
@@ -247,6 +254,7 @@ def test_semantic_search(capsys):
     mock_engine = MagicMock()
     mock_engine.search_semantic = AsyncMock(return_value=result)
     with patch("tg_agent.cli.commands.search.runtime.init_db", AsyncMock(return_value=(config, db))), \
+         patch("tg_agent.cli.commands.search.EmbeddingService", return_value=_make_embedding_service()), \
          patch("tg_agent.cli.commands.search.SearchEngine", return_value=mock_engine), \
          patch("asyncio.run", fake_asyncio_run):
         run(_args(mode="semantic", min_length=10, max_length=500))
@@ -265,6 +273,7 @@ def test_hybrid_search(capsys):
     mock_engine = MagicMock()
     mock_engine.search_hybrid = AsyncMock(return_value=result)
     with patch("tg_agent.cli.commands.search.runtime.init_db", AsyncMock(return_value=(config, db))), \
+         patch("tg_agent.cli.commands.search.EmbeddingService", return_value=_make_embedding_service()), \
          patch("tg_agent.cli.commands.search.SearchEngine", return_value=mock_engine), \
          patch("asyncio.run", fake_asyncio_run):
         run(_args(mode="hybrid", fts=True, min_length=0, max_length=0))
