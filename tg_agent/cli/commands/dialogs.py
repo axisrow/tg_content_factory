@@ -1310,6 +1310,13 @@ class JoinStatusFormat(str, Enum):
     json = "json"
 
 
+class DraftListFormat(str, Enum):
+    """``dialogs draft-list --format`` choices (#2327)."""
+
+    text = "text"
+    json = "json"
+
+
 #: The keys of one ``dialogs join-status`` JSON item, in order.
 _JOIN_STATUS_FIELDS = (
     "at", "phone", "chat_id", "target", "username", "title", "event",
@@ -1987,7 +1994,9 @@ def dialogs_draft_save(
 def dialogs_draft_list(
     ctx: typer.Context,
     phone: str | None = typer.Option(None, "--phone", help="Account phone (default: primary account)"),
-    output_format: OutputFormat = typer.Option(OutputFormat.text, "--format", help="Output format (default: text)"),
+    output_format: DraftListFormat = typer.Option(
+        DraftListFormat.text, "--format", help="Output format (default: text)"
+    ),
 ) -> None:
     """List all drafts for the account (formatted drafts include message_html)."""
     _run_dialogs(ctx, "draft-list", phone=phone, format=output_format.value)
