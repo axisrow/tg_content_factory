@@ -957,7 +957,14 @@ cache warm-up, a connection failure — is also not a miss: exit 1 with
 `Error resolving entity: <the timeout/connection>`; a retry after recovery
 resolves the same id (#2236). `Entity '<identifier>' not found.` (exit 1)
 remains what a definitive miss prints: a name nobody holds or an entity this
-account cannot see. It is not proof that the identifier is wrong (#2150).
+account cannot see. It is not proof that the identifier is wrong (#2150). The
+log says the same thing in one line — an ordinary miss is not a failure and
+never logs a traceback (#2317). Every command that resolves through the pool
+answers the miss the same way: `ping create --username <a name nobody holds>`
+prints `Error: could not resolve: …`, and `channel refresh-types` takes a
+stored @username nobody holds as gone-by-name and classifies the row by its
+numeric id (`OK`, `DEACTIVATED` or `QUARANTINE`) instead of `SKIP … type still
+unknown` (#2317).
 `dialogs send` posts a message to a chat by identifier (links render without a
 Telegram web preview); `--parse-mode plain|md|html` picks the text markup — the
 default is `md`, Telethon's Markdown (`**bold**`, `` `code` ``, `__italic__`,

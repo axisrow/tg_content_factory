@@ -58,6 +58,7 @@ from tg_agent.telegram.backends import (
     TelegramTransportSession,
     adapt_transport_session,
 )
+from tg_agent.telegram.collector_resolve import _dead_username_code
 from tg_agent.telegram.collector_types import AllCollectionClientsFloodedError
 from tg_agent.telegram.dialog_snapshots import DialogSnapshotWriter
 from tg_agent.telegram.flood_scope import LOOKUP_FAMILIES
@@ -1336,6 +1337,13 @@ class DialogsMixin:
                     )
                 return None
             except (ChannelInvalidError, ValueError, TypeError) as e:
+                # A vacant name leaves Telethon's get_entity as a ValueError chained
+                # from UsernameNotOccupiedError: the typed arm above, in the shape it
+                # has live (#2317). The same definitive not-found, read off the cause.
+                username_code = _dead_username_code(e)
+                if username_code is not None:
+                    logger.warning("resolve_channel: username not found '%s': %s", identifier, e)
+                    return {**gone, "code": username_code} if gone else None
                 # A numeric peer that Telethon cannot resolve raises a plain
                 # ValueError("Could not find the input entity ...") / ChannelInvalidError.
                 # This confirms "gone" ONLY when the lookup ran on the OWNING account
@@ -1436,8 +1444,16 @@ class DialogsMixin:
             except HandledFloodWaitError as exc:
                 last_refusal = exc
                 continue
-            except (UsernameNotOccupiedError, UsernameInvalidError) as e:
-                logger.warning("resolve_any_entity: username not found '%s': %s", identifier, e)
+            except (UsernameNotOccupiedError, UsernameInvalidError, ValueError) as e:
+                # An entity Telethon cannot find — a definitive miss (#2150). Its
+                # get_entity answers with a plain ValueError, never the typed error: a
+                # name nobody holds leaves the client as `No user has "…" as username`,
+                # chained from UsernameNotOccupiedError (the typed errors stay in the
+                # arm for a transport that raises them itself), a name it cannot parse
+                # as `Cannot find any entity corresponding to …`, a numeric peer still
+                # unknown after the warm as `Could not find the input entity for …`.
+                # An ordinary miss is one line, never a traceback (#2317).
+                logger.warning("resolve_any_entity: could not resolve '%s': %s", identifier, error_text(e))
                 return None
             except TelegramRateLimitedError as exc:
                 logger.info(
