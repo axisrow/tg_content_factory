@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -367,6 +368,93 @@ class TestStartupSideEffects:
         with pytest.raises(ConfigError) as excinfo:
             runtime.validated_config("config.yaml")
         assert excinfo.value.identifier == "CONFIG_INVALID"
+
+
+# --------------------------------------------------------------------------- #
+# A command consumes the validated configuration — never a second permissive load (#2420)
+# --------------------------------------------------------------------------- #
+
+
+class TestNoSecondPermissiveLoad:
+    """The review finding on #2420: ``test-db build``, ``key status`` and
+    ``global status`` re-loaded the file permissively after the preflight. The
+    file emptied between the two, they ran on the defaults — the #2316 class.
+    Each must take the object the preflight validated, or refuse.
+    """
+
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            pytest.param(["key", "status"], id="key-status"),
+            pytest.param(["global", "status"], id="global-status"),
+            pytest.param(["test-db", "build"], id="test-db-build"),
+        ],
+    )
+    def test_a_file_emptied_after_the_preflight_is_still_the_validated_one(
+        self, monkeypatch, tmp_path, argv
+    ):
+        import tg_agent.cli.typer_commands  # noqa: F401  (attaches commands to ``app``)
+
+        # The pinned root carries a config naming a database and a key of its
+        # own, so a run on the defaults is visible: the default path differs
+        # and the key is lost. The conftest's env key would mask the latter.
+        (tmp_path / "config.yaml").write_text(
+            "database:\n  path: data/named.db\nsecurity:\n  session_encryption_key: from-the-file\n",
+            encoding="utf-8",
+        )
+        monkeypatch.delenv("SESSION_ENCRYPTION_KEY", raising=False)
+        monkeypatch.delenv("TGCF_DISABLE_TEST_DB_FALLBACK", raising=False)
+        strict = typer_app.load_cli_config
+
+        def validate_then_empty(path):
+            config = strict(path)
+            Path(path).write_text("", encoding="utf-8")  # the file goes away under the command
+            return config
+
+        monkeypatch.setattr(typer_app, "load_cli_config", validate_then_empty)
+        with (
+            patch.object(typer_app, "setup_logging"),
+            patch.object(typer_app, "ensure_data_dirs"),
+        ):
+            result = runner.invoke(app, argv)
+
+        # None of the three fell back to the defaults, and none answered a
+        # refusal for a file the preflight had already admitted: each reports
+        # what the validated configuration named.
+        assert "CONFIG_EMPTY" not in result.output
+        assert "tg_search" not in result.output
+        assert result.exit_code == 0, result.output
+        if argv[0] == "key":
+            # The key the file named is still the effective one.
+            assert "effective     : env/config" in result.output
+        else:
+            assert "named.db" in result.output
+
+    def test_a_command_reloading_after_the_marker_changed_is_strict_too(self, monkeypatch, tmp_path):
+        """``global enable|disable`` re-read with the marker changed: the reload is
+        strict (an emptied file is refused, not taken for the defaults), and it
+        refreshes the slot so a later ``init_db`` sees the reloaded object."""
+        from tg_agent.cli import runtime
+
+        monkeypatch.chdir(tmp_path)
+        config = tmp_path / "config.yaml"
+        config.write_text("database:\n  path: first.db\n", encoding="utf-8")
+        runtime.remember_validated(None, config)
+
+        first = runtime.reload_validated_config(config)
+        assert first.database.path == "first.db"
+        # The slot now holds the reloaded object: the next load is that one.
+        assert runtime.validated_config(config) is first
+
+        config.write_text("database:\n  path: second.db\n", encoding="utf-8")
+        second = runtime.reload_validated_config(config)
+        assert second.database.path == "second.db"
+        assert runtime.validated_config(config) is second
+
+        config.write_text("", encoding="utf-8")
+        with pytest.raises(ConfigError) as excinfo:
+            runtime.reload_validated_config(config)
+        assert excinfo.value.identifier == "CONFIG_EMPTY"
 
 
 # --------------------------------------------------------------------------- #
