@@ -67,6 +67,32 @@ def test_messages_read_text_format(cli_env, capsys):
     assert "reactions:" not in out
 
 
+def test_messages_read_store_accepts_the_marked_channel_id(cli_env, capsys):
+    """#2358: the store read resolves the marked ``-100<bare>`` spelling to the
+    row stored bare — the same channel ``channel add -100…`` stored a moment ago."""
+    _add_channel(cli_env, channel_id=1001900185, title="MarkedCh")
+    _add_message(cli_env, channel_id=1001900185, message_id=1, text="stored post")
+
+    from tg_agent.cli.commands.messages import run
+
+    run(_ns(
+        messages_action="read",
+        identifier="-1001001900185",
+        limit=50,
+        live=False,
+        phone=None,
+        query="",
+        date_from=None,
+        date_to=None,
+        topic_id=None,
+        offset_id=None,
+        output_format="text",
+    ))
+    captured = capsys.readouterr()
+    assert "stored post" in captured.out
+    assert captured.err == ""
+
+
 def test_messages_read_text_format_with_reactions(cli_env, capsys):
     _add_channel(cli_env, channel_id=100, title="MsgCh")
     _add_message(
