@@ -131,7 +131,14 @@ filter analyze | apply | reset | precheck | suspects | toggle | flag | purge | p
   When the stored numeric id is unknown to every account's entity cache (no granted account
   is a member), the refresh falls back to the channel's stored @username — resolving by name
   needs no membership — and writes only after the resolved id matches the stored channel; a
-  username reoccupied by a different channel is reported as skipped, leaving the row untouched.
+  username reoccupied by a different channel, or one nobody owns (vacant/invalid), is terminal:
+  the card is left as stored, the row gets the queue's terminal stamp (#1783) and the SKIP line
+  names the code (`stamped terminal (UsernameNotOccupiedError)`) — the row then shows in
+  `channel review-list --terminal`, and the bulk passes (`refresh-card --all`, `refresh-types`,
+  `refresh-meta --all`, `stats --all`) defer it for the defer window, printing
+  `Deferred (terminal stamps): N`. A `refresh-types` row that stays active after a dead
+  username (kept active by an operator, or an owner that cannot confirm the id) is stamped the
+  same way. A refused lookup (flood wait) is never a stamp.
   Bulk refresh waits and retries the same channel for local rate limits, circuit-breaker
   cooldowns (including 300s), and Telegram FloodWaits up to 60s; the pool tries other
   accounts first. If none can continue after a longer Telegram wait, the command exits 1
@@ -271,7 +278,8 @@ filter analyze | apply | reset | precheck | suspects | toggle | flag | purge | p
   ones without search-tagged messages that `candidates` skips.
 - `channel review-list [--terminal]` — channels quarantined for human review; with
   `--terminal`, channels stamped with a terminal username failure (#1783): dead or
-  reoccupied usernames the daily bulk enqueue defers (default 30 days, setting
+  reoccupied usernames the daily bulk enqueue and the channel bulk passes defer
+  (default 30 days, setting
   `collection_terminal_defer_days`). `!! reoccupied` marks `UsernameChannelIdMismatch`
   rows — the stored username now points at someone else's channel; fix the username
   (any verified meta write clears the stamp), deactivate via `channel review-confirm`,

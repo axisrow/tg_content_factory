@@ -1077,7 +1077,11 @@ class DialogsMixin:
         occupied/invalid) returns the sentinel ``{"gone": True}`` instead of None,
         so callers like ``channel refresh-types`` can deactivate the channel — while
         a *transient* failure (timeout / flood / no client) still returns None and
-        the channel is left active (audit #835/8).
+        the channel is left active (audit #835/8). The sentinel carries ``code``
+        — the name of Telegram's username error — when the lookup was a username
+        Telethon reported vacant or invalid; the code rides along a gone or
+        review sentinel answered by the ``numeric_fallback`` retry too, so a
+        caller that keeps the row active can stamp it terminal (#2363).
 
         ``numeric_fallback`` guards against deactivating a *live* channel whose stored
         @username merely went stale: a ``UsernameNotOccupiedError`` only proves the
@@ -1133,7 +1137,7 @@ class DialogsMixin:
             # quarantined for human review instead of silently deactivated or skipped
             # (#875 redesign).
             retry_owner = await self._owner_phone_for(numeric_fallback)
-            return await self._resolve_channel_once(
+            retry = await self._resolve_channel_once(
                 numeric_fallback,
                 signal_gone=signal_gone,
                 gone_phone=retry_owner,
@@ -1141,6 +1145,13 @@ class DialogsMixin:
                 channel_type=channel_type,
                 propagate_throttle=propagate_throttle,
             )
+            code = result.get("code")
+            if code and isinstance(retry, dict) and not retry.get("channel_id"):
+                # Gone or uncertain by the id as well: the name's own verdict
+                # rides along, so a caller that keeps the row active stamps it
+                # with the code (#2363).
+                return {**retry, "code": code}
+            return retry
         return result
 
     async def _owner_phone_for(self, identifier: str) -> str | None:
@@ -1181,6 +1192,7 @@ class DialogsMixin:
             if signal_gone and review_on_uncertain
             else None
         )
+
         # Normalize post links: https://t.me/channel/123 → https://t.me/channel
         identifier = normalize_post_link(identifier)
 
