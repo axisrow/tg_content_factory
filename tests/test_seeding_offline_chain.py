@@ -686,3 +686,85 @@ def test_startup_reconcile_rearms_a_schedule_its_dead_worker_left_running(stand)
     assert [(c["text"], c["reply_to"]) for c in _tick(stand, late)] == [(TEXTS[0], None)]
     assert _tick(stand, late + timedelta(seconds=95)) is None  # the planned 96 s gap, not a burst
     assert [c["text"] for c in _tick(stand, late + timedelta(seconds=96))] == [TEXTS[1]]
+
+
+def test_a_restart_between_two_overdue_sends_keeps_the_gap(stand):
+    """The review's restart (#2357): the pacing delay used to live only in the chain task's
+    run_after — a worker restart in the gap re-armed a duplicate SEED_DUE due immediately
+    (`covered_by=next_at` did not see the correctly delayed task), and a second pending task
+    bypassed the delay. The floor is persisted now: the reconcile arms on it, and a run
+    firing early claims and sends nothing."""
+    start = _next_utc(10)
+    planned = _planned(start)
+    thread_id = _approved(stand, start)
+    _ok(_schedule(stand, thread_id))
+    late = planned[7] + timedelta(minutes=1)  # the whole dialogue is overdue
+    assert [(c["text"], c["reply_to"]) for c in _tick(stand, late)] == [(TEXTS[0], None)]
+
+    floor = late + (planned[1] - planned[0])  # the paced gap the first run armed
+    assert [(t["status"], t["run_after"]) for t in _seed_due_tasks(stand)] == [
+        ("completed", planned[0].isoformat()), ("pending", floor.isoformat()),
+    ]
+
+    # The restart: a fresh service, the worker's startup reconcile. It must arm nothing new.
+    stuck = asyncio.run(SeedingPublisherService(stand.db, stand.transport).reconcile_on_startup())
+    assert stuck == 0
+    assert [(t["status"], t["run_after"]) for t in _seed_due_tasks(stand)] == [
+        ("completed", planned[0].isoformat()), ("pending", floor.isoformat()),
+    ]
+
+    # A run firing inside the gap — a duplicate task, or the dispatcher early — sends nothing
+    # and leaves the floor standing: the armed task owns the overdue tail.
+    early = SeedingPublisherService(stand.db, stand.transport)
+    assert asyncio.run(early.run_due(now=floor - timedelta(seconds=1))) == 0
+    assert len(stand.transport.calls) == 1
+    assert [(t["status"], t["run_after"]) for t in _seed_due_tasks(stand)] == [
+        ("completed", planned[0].isoformat()), ("pending", floor.isoformat()),
+    ]
+
+    # At the floor the catch-up continues with its planned gap, one replica per run.
+    assert [c["text"] for c in _tick(stand, floor + timedelta(seconds=1))] == [TEXTS[1]]
+    assert [(r.position, r.status.value) for r in _rows(stand, thread_id)][:2] == [
+        (1, "sent"), (2, "sent"),
+    ]
+
+
+def test_a_cancel_landing_after_the_sent_write_keeps_the_thread_scheduled(stand):
+    """The review's window (#2357): `scheduler task-cancel` landing after `_send_claimed`
+    committed SENT but before the thread went `active` — no replica is `sending` then, so the
+    release used to return the rest to `approved` under a thread that send was about to make
+    `active`, where no verb lifts them. Threads holding sent replicas keep their tail."""
+    start = _next_utc(10)
+    planned = _planned(start)
+    thread_id = _approved(stand, start)
+    _ok(_schedule(stand, thread_id))
+    (task,) = _seed_due_tasks(stand)
+    original_sync = SeedingPublisherService._sync_thread_status
+
+    async def _cancel_in_the_window(self, synced_thread_id):
+        async with stand.db.transaction() as conn:
+            ok = await stand.db.repos.tasks.cancel_collection_task(task["id"], conn=conn)
+            assert ok
+            released = await stand.db.repos.seeding.release_scheduled_without_task(conn=conn)
+        assert released == 0  # the thread holds a sent replica: its tail is not released
+        await original_sync(self, synced_thread_id)
+
+    with pytest.MonkeyPatch.context() as patcher:
+        patcher.setattr(SeedingPublisherService, "_sync_thread_status", _cancel_in_the_window)
+        assert [(c["text"], c["reply_to"]) for c in _tick(stand, planned[0] + timedelta(seconds=1))] == [
+            (TEXTS[0], None)
+        ]
+
+    assert [(r.position, r.status.value) for r in _rows(stand, thread_id)] == [
+        (1, "sent"), *((position, "scheduled") for position in range(2, 9)),
+    ]
+    thread = asyncio.run(stand.db.repos.seeding.get_thread(thread_id))
+    assert thread.status.value == "active"
+
+    # The dialogue continues: the run's own tail re-arms the next run on the planned gap.
+    assert [(t["status"], t["run_after"]) for t in _seed_due_tasks(stand) if t["status"] == "pending"] == [
+        ("pending", planned[1].isoformat()),
+    ]
+    assert [(c["text"], c["reply_to"]) for c in _tick(stand, planned[1] + timedelta(seconds=1))] == [
+        (TEXTS[1], 5001)
+    ]

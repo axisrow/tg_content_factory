@@ -68,6 +68,14 @@ CATCH_UP_MAX_GAP_SECONDS = 600
 #: границей параметра.
 _RUN_CLAIM_LIMIT = 50
 
+#: Персистентный пол отправки догона (#2357): setting держит самый ранний момент,
+#: когда хвост можно отправлять. Зазор пейсировки жил только в ``run_after``
+#: цепочечной задачи — рестарт воркера в зазоре ставил дубль «due now» мимо
+#: правильно отложенной задачи, и второй pending SEED_DUE обходил зазор. Пол
+#: переживает процесс: пишется вместе с отложенной задачей, читается в claim
+#: рана, reconcile вооружает на него же.
+SEND_FLOOR_SETTING = "seeding_send_not_before"
+
 _RESTART_ERROR_TEXT = (
     "воркер перезапущен во время отправки; исход RPC неизвестен — "
     "сверь чат вручную и перепланируй осознанно"
@@ -227,6 +235,15 @@ class SeedingPublisherService:
         после planned_at, не отправляет просроченный долг залпом.
         """
         now = now or datetime.now(timezone.utc)
+        # The persisted floor guards the claim (#2357): the pacing delay lives
+        # in a durable setting, not only in the chain task's run_after — a
+        # duplicate SEED_DUE a startup reconcile queued mid-gap, or any task
+        # firing early, claims and sends nothing. The task armed at the floor
+        # owns the overdue tail; if nothing covers it any more, re-arm it.
+        floor = await self._read_send_floor()
+        if floor is not None and now < floor:
+            await self._enqueue_next_run(dedup_active=True)
+            return 0
         sent = 0
         touched: set[int] = set()
         paced_by: SeedingMessage | None = None
@@ -345,22 +362,36 @@ class SeedingPublisherService:
         """
         next_at = await self._db.repos.seeding.earliest_scheduled_planned_at()
         if next_at is None:
+            await self._clear_send_floor()
             return None
         title = "Отправка посевных реплик (SEED_DUE)"
-        if dedup_active:
-            return await self._db.repos.tasks.create_generic_task_if_inactive(
-                CollectionTaskType.SEED_DUE,
-                title=title,
-                run_after=next_at,
-                covered_by=next_at,
-                pending_only=True,
-            )
+        now = now or datetime.now(timezone.utc)
         run_after = next_at
-        if paced_by is not None and now is not None and next_at <= now:
+        if paced_by is not None and next_at <= now:
             assert paced_by.planned_at is not None, "a claimed replica carries its planned_at"
             gap = (next_at - paced_by.planned_at).total_seconds()
             run_after = now + timedelta(
                 seconds=max(min(gap, CATCH_UP_MAX_GAP_SECONDS), CROSS_PERSONA_MIN_GAP_SECONDS)
+            )
+        # Пол переживает процесс (#2357): рестарт в зазоре не ставит дубль
+        # «due now» поверх правильно отложенной задачи — reconcile вооружает
+        # на тот же пол, и дедуп по покрытию видит отложенную задачу. Пока
+        # долг остаётся (armed позже плана), пол обновляется; когда хвоста
+        # больше нет, следующий момент — план, и пол снимается.
+        floor = await self._read_send_floor()
+        if floor is not None and floor > run_after:
+            run_after = floor
+        if run_after > next_at:
+            await self._write_send_floor(run_after)
+        else:
+            await self._clear_send_floor()
+        if dedup_active:
+            return await self._db.repos.tasks.create_generic_task_if_inactive(
+                CollectionTaskType.SEED_DUE,
+                title=title,
+                run_after=run_after,
+                covered_by=run_after,
+                pending_only=True,
             )
         return await self._db.repos.tasks.create_generic_task(
             CollectionTaskType.SEED_DUE,
@@ -368,6 +399,21 @@ class SeedingPublisherService:
             run_after=run_after,
             idempotency_key=f"seed_due_chain:{run_after.astimezone(timezone.utc).isoformat()}",
         )
+
+    async def _write_send_floor(self, when: datetime) -> None:
+        """Зафиксировать самый ранний момент отправки хвоста (persists, #2357)."""
+        await self._db.set_setting(SEND_FLOOR_SETTING, when.astimezone(timezone.utc).isoformat())
+
+    async def _clear_send_floor(self) -> None:
+        """Снять пол: долг разобран, следующий момент — плановый (persists, #2357)."""
+        await self._db.set_setting(SEND_FLOOR_SETTING, "")
+
+    async def _read_send_floor(self) -> datetime | None:
+        """Прочитать пол отправки; пусто/нет setting — пола нет."""
+        raw = await self._db.get_setting(SEND_FLOOR_SETTING)
+        if not raw:
+            return None
+        return datetime.fromisoformat(raw)
 
     async def reconcile_on_startup(self) -> int:
         """reconcile старта воркера (#1757): зависшие ``sending`` → ``failed``

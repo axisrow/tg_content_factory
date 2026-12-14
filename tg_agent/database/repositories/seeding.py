@@ -340,13 +340,15 @@ class SeedingRepository:
         (уже отправлял) остаётся ``scheduled`` — его перевзведёт reconcile
         старта воркера, а остановить его может лишь ``seeding cancel``. Активная
         (pending/running) задача другого треда заберёт due-реплики и перевзведёт
-        хвост — реплики остаются. Ни одна реплика не должна быть в отправке:
-        ``sending`` значит, что ран SEED_DUE в полёте, и его задача только что
-        отменена как ``running`` — её хвост перевзведёт остаток; возвращённый в
-        ``approved`` остаток хвост не нашёл бы, и тред, став ``active`` с
-        ``approved``, не поднялся бы ничем. ``conn`` — запись внутри транзакции
-        вызывающего (отмена задачи и возврат реплик одним блоком); без него —
-        автокоммитный ``execute_write``.
+        хвост — реплики остаются. Проверка «тред ещё ничего не отправлял и не
+        отправляет» — по треду: хвост не отпускается ни при ``sending`` реплике
+        (ран только что отменённой задачи в полёте), ни при ``sent`` — окно
+        между guarded-записью ``sent`` и переводом треда в ``active``: отмена,
+        влетевшая туда, отпускала остаток ``approved`` под тред, который эта
+        отправка вот-вот сделает ``active`` (#2357). Треды, которые ни sending,
+        ни sent не держат, освобождаются независимо от чужой отправки.
+        ``conn`` — запись внутри транзакции вызывающего (отмена задачи и возврат
+        реплик одним блоком); без него — автокоммитный ``execute_write``.
         """
         assert self._database is not None, (
             "SeedingRepository.release_scheduled_without_task requires a Database reference"
@@ -356,7 +358,11 @@ class SeedingRepository:
             "WHERE status = ? AND thread_id IN (SELECT id FROM seeding_threads WHERE status = ?) "
             "AND NOT EXISTS ("
             "    SELECT 1 FROM collection_tasks WHERE task_type = ? AND status IN (?, ?)"
-            ") AND NOT EXISTS (SELECT 1 FROM seeding_messages WHERE status = ?)"
+            ") AND NOT EXISTS ("
+            "    SELECT 1 FROM seeding_messages AS other"
+            "    WHERE other.thread_id = seeding_messages.thread_id"
+            "      AND other.status IN (?, ?)"
+            ")"
         )
         params = (
             SeedingMessageStatus.APPROVED.value,
@@ -367,6 +373,7 @@ class SeedingRepository:
             CollectionTaskStatus.PENDING.value,
             CollectionTaskStatus.RUNNING.value,
             SeedingMessageStatus.SENDING.value,
+            SeedingMessageStatus.SENT.value,
         )
         if conn is not None:
             cur = await conn.execute(sql, params)
