@@ -52,14 +52,6 @@ def _message(result) -> str:
     return str(result.exception) if result.exception is not None else result.output
 
 
-def _db_present(root: Path) -> bool:
-    """The skeleton's database file created by a command's startup, touched empty."""
-    db = root / "data" / "tg_search.db"
-    db.parent.mkdir(parents=True, exist_ok=True)
-    db.touch()  # pre-empt the #1770 fixture fallback: a real empty DB for startup
-    return True
-
-
 # --------------------------------------------------------------------------- #
 # The bug: init creates what the resolver demands
 # --------------------------------------------------------------------------- #
@@ -89,14 +81,19 @@ class TestInitCreatesDefaultRoot:
         home = Path(os.environ["HOME"])
         root = home / USER_ROOT
 
-        assert _invoke("init").exit_code == 0
-        _db_present(root)
+        created = _invoke("init")
+        assert created.exit_code == 0, created.output
+        # The configured database file exists from init itself: the #1770
+        # fixture fallback (data/test/tg_search_test.db) never fires, so the
+        # onboarding steps write into the real project DB.
+        assert "Database created" in created.output
         monkey_dir = tmp_path / "elsewhere"
         monkey_dir.mkdir()
         os.chdir(monkey_dir)  # the invocation cwd is never consulted (#1959)
 
         result = _invoke("account", "list")
         assert result.exit_code == 0, _message(result)
+        assert not (root / "data" / "test" / "tg_search_test.db").exists()
         # The resolver now answers the well-known root on its own.
         assert resolve_cli_root() == root.resolve()
 
@@ -180,6 +177,44 @@ class TestInitTargets:
         assert result.exit_code == 0, result.output
         assert (target / DEFAULT_CONFIG_NAME).is_file()
         assert not (Path(os.environ["HOME"]) / USER_ROOT / DEFAULT_CONFIG_NAME).exists()
+
+    def test_steps_carry_root_even_with_competing_default(self, tmp_path):
+        """A fresh process must land in the SAME project: the printed account
+        commands carry the selected --root, so a competing default root
+        (~/.tg-agent of another project) can never capture them."""
+        target = tmp_path / "proj"
+        competing = Path(os.environ["HOME"]) / USER_ROOT
+        competing.mkdir(parents=True)
+        (competing / DEFAULT_CONFIG_NAME).write_text(
+            "database:\n  path: competing.db\n", encoding="utf-8"
+        )
+
+        result = _invoke("--root", str(target), "init")
+
+        assert result.exit_code == 0, result.output
+        assert f"tg-agent --root {target} account add" in result.output
+        assert f"tg-agent --root {target} account verify-code" in result.output
+
+    def test_steps_carry_explicit_config(self, tmp_path):
+        named = tmp_path / "conf" / "prod.yaml"
+
+        result = _invoke("--config", str(named), "init")
+
+        assert result.exit_code == 0, result.output
+        assert f"tg-agent --config {named} account add" in result.output
+
+    def test_steps_name_session_key_not_api_flags(self, monkeypatch):
+        """With the conftest test key cleared, the steps must show how to set
+        SESSION_ENCRYPTION_KEY (#2438 review: send-code refuses without it)
+        and must not advertise --api-id/--api-hash (verify-code would not
+        inherit them from the pending login state)."""
+        monkeypatch.delenv("SESSION_ENCRYPTION_KEY", raising=False)
+
+        result = _invoke("init")
+
+        assert result.exit_code == 0, result.output
+        assert "SESSION_ENCRYPTION_KEY" in result.output
+        assert "--api-id" not in result.output
 
     def test_root_env_used_without_flag(self, monkeypatch, tmp_path):
         target = tmp_path / "env-proj"

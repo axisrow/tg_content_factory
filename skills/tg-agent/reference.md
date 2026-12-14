@@ -24,9 +24,13 @@ updates every N seconds after connection gaps, instead of relying on reconnect-t
 On a clean machine the resolver refusal carries the hint `tg-agent init`. `init` creates the
 default root it names: a skeleton `config.yaml` (loads as pure defaults; `${VAR}` placeholders
 are dropped while their env vars are empty) at `~/.tg-agent`, or at `--root`/`TG_AGENT_ROOT`,
-or the exact file a deliberate `--config` names. An existing config is never overwritten
-silently: `init` refuses, `--force` replaces it loudly. Onboarding after init:
-`account add --phone PHONE` → `account verify-code --phone PHONE --code CODE` → `account list`.
+or the exact file a deliberate `--config` names — plus the empty configured database file, so
+the #1770 test-DB fallback never captures a fresh project. An existing config is never
+overwritten silently: `init` refuses, `--force` replaces it loudly. The printed steps carry
+the selected `--root`/`--config` into every follow-up command. Onboarding after init:
+`export TG_API_ID=... TG_API_HASH=...` and `export SESSION_ENCRYPTION_KEY=...` (or `tg-agent key set`
+once — `account add` refuses without the key) → `account add --phone PHONE` →
+`account verify-code --phone PHONE --code CODE` → `account list`.
 
 Groups below mirror `tg-agent --help`. This file lists common commands and their notable
 flags; anything not listed — check `--help`.
