@@ -49,6 +49,11 @@ def _search_envelope(result) -> dict:
     attribution without a second lookup. A consumer with --limit N must see
     has_more/total (silent truncation = #1350 class) and error, not a bare []
     that reads as "nothing found".
+
+    A hit's ``id`` is the Telegram message id (#2320) — the value ``messages
+    read`` and the live outputs carry, the one ``dialogs delete-message``
+    takes — with ``message_id`` beside it; the store row's primary key is
+    ``row_id`` (``None`` for a hit the store did not keep).
     """
     return {
         "query": result.query,
@@ -58,7 +63,7 @@ def _search_envelope(result) -> dict:
         "flood_wait": (result.flood_wait.wait_seconds if result.flood_wait else None),
         "messages": [
             {
-                "id": msg.id,
+                "id": msg.message_id,
                 "channel_id": msg.channel_id,
                 "message_id": msg.message_id,
                 "date": msg.date,
@@ -67,6 +72,7 @@ def _search_envelope(result) -> dict:
                 "channel_title": msg.channel_title,
                 "views": msg.views,
                 "forwards": msg.forwards,
+                "row_id": msg.id,
             }
             for msg in result.messages
         ],
@@ -74,7 +80,11 @@ def _search_envelope(result) -> dict:
 
 
 def _print_search_result(result, fmt: str) -> None:
-    """Render a SearchResult as text (default), json, or csv."""
+    """Render a SearchResult as text (default), json, or csv.
+
+    In json and csv a hit's ``id`` is the Telegram message id and ``row_id``
+    the store key (#2320), as ``messages read`` prints them.
+    """
     if fmt == "json":
         print(safe_json_dumps(_search_envelope(result), indent=2))
         return
@@ -83,16 +93,17 @@ def _print_search_result(result, fmt: str) -> None:
         writer = csv.writer(buf)
         writer.writerow(
             ["id", "channel_id", "message_id", "date", "text",
-             "channel_username", "channel_title", "views", "forwards"]
+             "channel_username", "channel_title", "views", "forwards", "row_id"]
         )
         for msg in result.messages:
             writer.writerow([
-                msg.id, msg.channel_id, msg.message_id,
+                msg.message_id, msg.channel_id, msg.message_id,
                 str(msg.date) if msg.date else "",
                 csv_safe_cell(msg.text or ""),
                 csv_safe_cell(msg.channel_username or ""),
                 csv_safe_cell(msg.channel_title or ""),
                 msg.views, msg.forwards,
+                msg.id,
             ])
         print(buf.getvalue(), end="")
         return

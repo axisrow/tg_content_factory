@@ -585,7 +585,10 @@ search-query list | get | add | edit | delete | toggle | run | stats
   empty search (#1961).
   `export` gives an unknown `--channel-id` exit 1 before anything is queued
   or written; a known channel without messages keeps exit 0 and, with
-  `--output`, a valid empty export (#2018). `export json|csv|rss
+  `--output`, a valid empty export (#2018). In `export json|csv` a record's
+  `id` is the Telegram message id and `row_id` the store key (#2320) — the
+  contract of `messages read` and `search`, and the id `export telegram`
+  always wrote; it used to be the row primary key. `export json|csv|rss
   --channel-id` is a read of the channel it names: its stored posts are
   exported whatever its filter flag, as `messages read` answers it (#1917,
   #2375), and the id is taken bare or marked `-100…`; without `--channel-id`
@@ -932,7 +935,10 @@ search-query list | get | add | edit | delete | toggle | run | stats
   printer across all of Telegram" is best-effort: reliable for collected channels,
   indicative for the rest), and the Premium daily search quota still applies.
   `--format json|csv` renders the hits with `@username`/title attribution —
-  the AI digest workflow ([digest.md](digest.md)) is built on these. The JSON
+  the AI digest workflow ([digest.md](digest.md)) is built on these. A hit's
+  `id` is the Telegram message id in both formats, as in `messages read`
+  (#2320): `message_id` beside it, the store key in `row_id` (`null` for a hit
+  the store did not keep) — it used to be the row primary key. The JSON
   envelope carries `has_more`; a CSV page that `--limit` cut says so with one
   stderr line instead (`Warning: truncated at --limit N: …`, #2345).
 - **`--channel-id` scopes every mode that accepts it (#2374):** on the DB modes
