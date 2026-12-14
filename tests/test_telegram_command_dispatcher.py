@@ -12,7 +12,12 @@ from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from telethon.errors import ChatWriteForbiddenError, MessageIdInvalidError, MessageNotModifiedError
+from telethon.errors import (
+    ChatWriteForbiddenError,
+    MessageIdInvalidError,
+    MessageNotModifiedError,
+    UserNotParticipantError,
+)
 from telethon_floodgate import (
     FloodWaitInfo,
     HandledFloodWaitError,
@@ -20,6 +25,7 @@ from telethon_floodgate import (
     TelegramRpcDeferredError,
 )
 
+from tests.helpers import channel_member
 from tg_agent.database import Database, DatabaseBusyError
 from tg_agent.database.repositories import telegram_commands as commands_repo
 from tg_agent.models import (
@@ -352,6 +358,9 @@ def _client_mock():
     c.get_entity = AsyncMock(return_value="entity")
     # Writes resolve cache-first (#1831): the input entity is the entry.
     c.get_input_entity = AsyncMock(return_value="entity")
+    # A kick, a restriction or a demotion reads its target's standing first (#2325): an
+    # ordinary member, so the edit goes out as it did.
+    c.get_participant = AsyncMock(return_value=channel_member(42))
     return c
 
 
@@ -1979,6 +1988,20 @@ async def test_a_queued_export_marks_its_step_where_the_request_leaves():
     service.return_value.export_invite.assert_awaited_once_with(
         phone="+1", chat_id=-100, title=None, expire_date=None, usage_limit=None, before_send=hook
     )
+
+
+async def test_dialogs_kick_names_a_user_who_is_not_in_the_chat():
+    """#2325: the kick of a user who is not in the chat sends nothing, and the note rides in
+    the row's result the way #2116's does."""
+    pool = _mock_pool()
+    c = _client_mock()
+    c.get_participant = AsyncMock(side_effect=UserNotParticipantError(None))
+    c.kick_participant = AsyncMock()
+    pool.get_native_client_by_phone.return_value = (c, "+1")
+    d = _dispatcher(pool=pool)
+    r = await d._handle_dialogs_kick({"phone": "+1", "chat_id": -100, "user_id": 42})
+    assert r == {"phone": "+1", "detail": "is not a member of -100 — nothing to change"}
+    c.kick_participant.assert_not_awaited()
 
 
 async def test_dialogs_archive_unarchive():
@@ -3615,6 +3638,8 @@ async def test_dialogs_edit_admin_default_not_admin():
     pool = _mock_pool()
     c = _client_mock()
     c.edit_admin = AsyncMock()
+    # A demotion has an admin to demote (#2325).
+    c.get_participant = AsyncMock(return_value=channel_member(42, admin=True))
     pool.get_native_client_by_phone.return_value = (c, "+1")
     d = _dispatcher(pool=pool)
     await d._handle_dialogs_edit_admin({"phone": "+1", "chat_id": -100, "user_id": 42})
