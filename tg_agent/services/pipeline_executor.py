@@ -5,7 +5,13 @@ import logging
 from collections import defaultdict, deque
 from typing import Any
 
-from tg_agent.models import ContentPipeline, PipelineGraph, PipelineNode, PipelineNodeType
+from tg_agent.models import (
+    ContentPipeline,
+    PipelineGraph,
+    PipelineNode,
+    PipelineNodeType,
+    PipelinePublishMode,
+)
 from tg_agent.services.pipeline_nodes import NodeContext, get_handler
 from tg_agent.services.pipeline_result import get_action_counts, summarize_result
 
@@ -162,7 +168,13 @@ class PipelineExecutor:
             "generated_text": generated_text,
             "image_url": context.get_global("image_url"),
             "citations": citations,
-            "publish_mode": context.get_global("publish_mode", pipeline.publish_mode.value),
+            # An ai_detect node holds an AI-like (or unchecked) draft for a moderator.
+            "publish_mode": (
+                PipelinePublishMode.MODERATED.value
+                if context.get_global("ai_detection_hold", False)
+                else context.get_global("publish_mode", pipeline.publish_mode.value)
+            ),
+            "ai_detection": context.get_global("ai_detection"),
             "publish_reply": context.get_global("publish_reply", False),
             "reply_to_message_id": context.get_global("reply_to_message_id"),
             "action_counts": action_counts,

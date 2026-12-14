@@ -139,7 +139,7 @@ python -m tg_agent.main daemon status  # read-only daemon provenance check (up/d
 python -m tg_agent.main search-query list|get|add|edit|delete|toggle|run|stats
 python -m tg_agent.main pipeline list|show|add|dry-run-count|edit|delete|toggle|run|generate|generate-stream|runs|run-show|queue|moderation-list|moderation-view|publish|approve|reject|bulk-approve|bulk-reject|refinement-steps|export|import|templates|from-template|ai-edit|filter|node|edge|graph
 python -m tg_agent.main photo-loader dialogs|refresh|send|schedule-send|batch-create|batch-list|items|batch-cancel|auto-create|auto-list|auto-update|auto-toggle|auto-delete|run-due
-python -m tg_agent.main dialogs list|refresh|resolve|leave|join|topics|cache-clear|cache-status|sent-list|join-status|send|forward|edit-message|delete-message|create-channel|create-group|pin-message|react|unpin-message|download-media|transcribe|participants|edit-admin|edit-permissions|kick|broadcast-stats|archive|unarchive|mark-read|queue|queue status|queue cancel|queue clear-pending
+python -m tg_agent.main dialogs list|refresh|resolve|leave|join|topics|cache-clear|cache-status|sent-list|join-status|send|forward|edit-message|delete-message|create-channel|create-group|pin-message|react|unpin-message|download-media|transcribe|ocr|participants|edit-admin|edit-permissions|kick|broadcast-stats|archive|unarchive|mark-read|queue|queue status|queue cancel|queue clear-pending
 python -m tg_agent.main dialogs sent-list [--chat ID|@USERNAME] [--phone PHONE] [--source SRC] [--date-from DATE] [--date-to DATE] [--limit N] [--format table|json]   # sent-messages registry with t.me links (#2122); local store only
 python -m tg_agent.main dialogs join TARGET [--phone PHONE] [--yes] [--force] [--watch SEC]   # at most 2 joins per account in 24 h (#2154); then --watch seconds (default 50, 0 = off) of the chat and the account's standing there — the last line is the verdict (clean / challenge / restricted / kicked)
 python -m tg_agent.main dialogs join-status [--phone PHONE] [--limit N] [--format table|json] [--refresh]   # join journal: the latest event of each account x chat pair (#2154); local store only — --refresh re-checks each joined chat on Telegram
@@ -157,6 +157,8 @@ python -m tg_agent.main telegraph login --short-name "..."   # one-time: createA
 python -m tg_agent.main telegraph create --title "..." --file article.md [--author-name N] [--author-url U] [--format text|json]   # telegra.ph page from markdown (#1703)
 python -m tg_agent.main debug logs|memory|timing
 python -m tg_agent.main image generate|models|providers|generated
+python -m tg_agent.main assetfeed detect [TEXT] [--file F] [--run-id ID] [--format text|json]   # AssetFeed AI-text check (ASSETFEED_API_KEY)
+python -m tg_agent.main assetfeed ocr IMAGE... [--format text|json]   # AssetFeed OCR of local images or http(s) URLs; `dialogs ocr CHAT MSG` reads a message's image
 ```
 
 CLI command for Telegram dialogs management is `dialogs`.
@@ -191,6 +193,7 @@ Three layers: **CLI (native surface; web/TUI/agent-chat are legacy, optional)** 
 - **Photo publishing**: `PhotoAutoUploadService` / `PhotoPublishService` / `PhotoTaskService` — separate upload, schedule, publish tasks tracked in DB
 - **Agent tools**: `tg_agent/agent/tools/` — modular tool files (channels, search, pipelines, images, etc.); `_registry.py` provides `require_confirmation()` gate for destructive ops and `normalize_phone()`; `react_agent.py` is ReAct fallback when claude-agent-sdk is unavailable; `manager.py` orchestrates backend selection
 - **Agent tool permissions**: `TOOL_CATEGORIES` in `tg_agent/agent/tools/permissions.py` classifies every tool as read/write/delete; per-phone ACL overrides stored in DB setting `agent_tool_permissions` (JSON); `get_all_allowed_tools()` derives MCP-prefixed allow-list
+- **AssetFeed models** (`tg_agent/services/assetfeed_service.py`): one HTTP path (httpx, key `ASSETFEED_API_KEY`) for the AI detector (`assetfeed detect`, the `ai_detect` pipeline node), OCR (`assetfeed ocr`, `dialogs ocr`) and embeddings (`settings semantic --provider assetfeed` → `AssetFeedEmbeddings`, which sends `input_type=document` for stored messages and `query` for searches). The `ai_detect` node holds a draft for moderation (`ai_detection_hold` → the executor reports `publish_mode=moderated`) when its AI-written share is above `max_ai_fraction`, the check failed or the answer is not a valid score; the verdict is `metadata.ai_detection` of the run (`pipeline run-show` prints it). The verdict carries the checked text's `text_sha256`: when refinement or an A/B variant replaced that text, `ContentGenerationService._maybe_recheck_ai_detection` checks the final text again right before `_maybe_approve_auto_publish` (`rechecked=True`) — do not move AUTO approval ahead of it. Error text is key-free (redacted before truncation). Tests swap `assetfeed_service._transport` for an `httpx.MockTransport`
 - **S3 storage**: `tg_agent/services/s3_store.py` — optional S3-compatible backend for media (images); used by `ImageGenerationService` when S3 config is present
 
 ### Database access pattern

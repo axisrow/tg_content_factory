@@ -31,6 +31,14 @@ Z.AI endpoints
 - Do not use `https://api.z.ai/api/anthropic` or `/anthropic/v1` with the `zai` provider. That URL is the Anthropic-compatible proxy for tools such as Claude Code; configure the `anthropic` provider for that endpoint instead.
 - References: https://docs.z.ai/api-reference/introduction and https://docs.z.ai/devpack/tool/claude
 
+AssetFeed models
+
+- `ASSETFEED_API_KEY` — key for the AssetFeed models API (https://assetfeed.com/models; keys at https://assetfeed.com/api-keys). One key serves three uses:
+  - AI-text check: `assetfeed detect` and the `ai_detect` pipeline node, which holds drafts whose AI-written share is above `max_ai_fraction` for moderation.
+  - OCR: `assetfeed ocr` for image files and URLs, `dialogs ocr` for the image of a Telegram message.
+  - Embeddings for semantic search: `tg-agent settings semantic --provider assetfeed` (default model `assetfeed/assetfeed-embed-v1.3`, 768 dimensions; `--api-key` overrides the env var).
+- A text the detector cannot score is not charged. Pricing: https://assetfeed.com/pricing.
+
 Context7 & operator caution
 
 - A Context7 shim adapter exists (provider name "context7") but operator consent is required before routing production traffic to third-party MSPs. Prefer local or operator-controlled providers.

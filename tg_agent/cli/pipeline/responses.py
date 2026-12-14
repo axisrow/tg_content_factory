@@ -193,6 +193,10 @@ def render_pipeline_run_show(args: requests.PipelineRunShowCommand, run: Any) ->
     unconfirmed_targets = metadata.get("unconfirmed_targets") or []
     if unconfirmed_targets:
         print(f"unconfirmed_targets={','.join(unconfirmed_targets)}")
+    ai_detection = metadata.get("ai_detection")
+    if isinstance(ai_detection, dict) and ai_detection:
+        fields = ("status", "ai_fraction", "verdict", "words", "held", "max_ai_fraction", "rechecked")
+        print("ai_detection " + " ".join(f"{key}={ai_detection[key]}" for key in fields if key in ai_detection))
     node_errors = metadata.get("node_errors")
     if isinstance(node_errors, list) and node_errors:
         print(f"Ошибки нод: {len(node_errors)}")

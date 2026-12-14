@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import random
 import re
+from typing import Any
 
 from telethon_floodgate import TelegramRateLimitedError
 
+from tg_agent.services import assetfeed_service
 from tg_agent.services.pipeline_filters import filter_messages
 from tg_agent.services.pipeline_nodes.base import BaseNodeHandler, NodeContext
 from tg_agent.services.pipeline_result import increment_action_count
@@ -1193,4 +1196,97 @@ class AgentLoopHandler(BaseNodeHandler):
             "AgentLoop: completed in %d steps, %d chars generated",
             min(step + 1, max_steps),
             len(response_text or ""),
+        )
+
+
+AI_DETECTION_KEY = "ai_detection"
+AI_DETECTION_HOLD_KEY = "ai_detection_hold"
+DEFAULT_MAX_AI_FRACTION = 0.5
+
+
+def text_sha256(text: str) -> str:
+    """Fingerprint of the text a verdict belongs to (the verdict never stores the text)."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def parse_max_ai_fraction(raw: Any) -> float:
+    """``max_ai_fraction`` as a number from 0 to 1; anything else is a ``ValueError``."""
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        value = -1.0
+    if not 0.0 <= value <= 1.0:
+        raise ValueError(f"ai_detect: max_ai_fraction must be a number from 0 to 1, got {raw!r}")
+    return value
+
+
+async def assess_ai_draft(text: str, max_ai_fraction: float) -> tuple[dict[str, Any], bool, str | None]:
+    """Check ``text`` with the AssetFeed AI detector: ``(verdict, held, error)``.
+
+    Held: a scored share above ``max_ai_fraction``, a failed check, or an answer
+    that is neither a score nor a known unscorable status — only a text the
+    detector says it cannot score (under 50 words, unsupported language) passes
+    unchecked. The verdict carries ``text_sha256`` so a later change of the text
+    is noticed (``ContentGenerationService`` re-checks the final text).
+    """
+    record: dict[str, Any] = {"max_ai_fraction": max_ai_fraction, "text_sha256": text_sha256(text)}
+    try:
+        detection = await assetfeed_service.detect_ai_text(text)
+    except assetfeed_service.AssetFeedError as exc:
+        record.update(status="error", held=True)
+        return record, True, str(exc)
+    if detection.scored:
+        held = (detection.ai_fraction or 0.0) > max_ai_fraction
+    else:
+        held = not detection.unscorable
+    record.update(
+        status=detection.status,
+        ai_fraction=detection.ai_fraction,
+        verdict=detection.verdict,
+        words=detection.words,
+        held=held,
+    )
+    return record, held, None
+
+
+class AiDetectHandler(BaseNodeHandler):
+    """Score the generated text with the AssetFeed AI detector and hold an AI-written draft.
+
+    The verdict is written to ``ai_detection`` (it lands in the run metadata) and,
+    when the text's AI-written share is above ``max_ai_fraction``, the run is held
+    for moderation (``ai_detection_hold``): the executor reports the effective
+    publish mode as ``moderated``, so an AUTO pipeline does not publish it.
+    A check that failed, or an answer the node cannot read, holds the draft too —
+    an unchecked text is not published unseen; a text the detector cannot score
+    (under 50 words, unsupported language) is not held. No generated text —
+    nothing to check. A text changed after the node (a later refine node, a
+    refinement step, an A/B variant) is checked again before auto-approval.
+
+    Config keys:
+        max_ai_fraction (float): highest AI-written share (0–1) published without a
+            moderator (default 0.5).
+    """
+
+    async def execute(self, node_config: dict, context: NodeContext, services: dict) -> None:
+        node_id = _current_node_id(services, default="ai_detect")
+        max_ai_fraction = parse_max_ai_fraction(node_config.get("max_ai_fraction", DEFAULT_MAX_AI_FRACTION))
+
+        text = str(context.get_global("generated_text", "") or "")
+        if not text.strip():
+            logger.info("AiDetectHandler[%s]: no generated text to check", node_id)
+            return
+
+        record, held, error = await assess_ai_draft(text, max_ai_fraction)
+        if error is not None:
+            context.record_error(node_id=node_id, code="ai_detect_failed", detail=error)
+            logger.warning("AiDetectHandler[%s]: check failed, draft held for moderation: %s", node_id, error)
+        context.set_global(AI_DETECTION_KEY, record)
+        if held:
+            context.set_global(AI_DETECTION_HOLD_KEY, True)
+        logger.info(
+            "AiDetectHandler[%s]: status=%s ai_fraction=%s held=%s",
+            node_id,
+            record.get("status"),
+            record.get("ai_fraction"),
+            held,
         )

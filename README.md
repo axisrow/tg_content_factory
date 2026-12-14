@@ -99,6 +99,7 @@ If verification reports that two-step verification is enabled, repeat the verify
 - **Scheduled collection** — incremental fetching; runs in the background worker daemon
 - **Keyword monitoring** — plain text and regex, with Telegram bot notifications
 - **Content factory** — LLM pipelines: generate → moderate → publish, image generation included
+- **AssetFeed models (optional)** — AI-text detection that holds drafts scored as AI-written for moderation, OCR of images in messages, and AssetFeed embeddings for semantic search ([assetfeed.com/models](https://assetfeed.com/models)); needs `ASSETFEED_API_KEY`
 - **Built-in anti-spam filters** — deduplication, low-uniqueness detection, cross-channel spam, subscriber-ratio and non-Cyrillic filters
 - **Analytics** — top posts, trends, activity heatmaps, trending topics and emojis
 - **Security** — session encryption (Fernet + PBKDF2); the daemon's relay listens on 127.0.0.1 only, behind a random token in a file readable by the owner only
@@ -148,6 +149,7 @@ note, migration story, and rationale for de-emphasizing mandatory `sqlite-vec`.
 | `TG_API_ID` | Yes | Telegram API ID |
 | `TG_API_HASH` | Yes | Telegram API Hash |
 | `SESSION_ENCRYPTION_KEY` | Yes* | Key for encrypting Telegram session strings in DB; may instead live in the OS secret store (`tg-agent key set`) |
+| `ASSETFEED_API_KEY` | No | AssetFeed models: `assetfeed detect`/`ocr`, `dialogs ocr`, the `ai_detect` pipeline node and `settings semantic --provider assetfeed` |
 | `LLM_API_KEY` | No | Fallback API key (`llm` section) for semantic-search embeddings when `settings semantic --api-key` is not set |
 | `ANTHROPIC_API_KEY` | No | `claude-agent-sdk` backend of the content-pipeline agent |
 | `CLAUDE_CODE_OAUTH_TOKEN` | No | Claude Code auth token for the `claude-agent-sdk` backend (content-pipeline agent) |

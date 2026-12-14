@@ -758,6 +758,7 @@ class PipelineNodeType(StrEnum):
     CONDITION = "condition"
     SEARCH_QUERY_TRIGGER = "search_query_trigger"
     AGENT_LOOP = "agent_loop"
+    AI_DETECT = "ai_detect"
 
 
 class PipelineNode(BaseModel):

@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from dataclasses import dataclass
 
 from tg_agent.config import AppConfig
 from tg_agent.database import Database
 from tg_agent.database.bundles import SearchBundle
+from tg_agent.services import assetfeed_service
 from tg_agent.services.error_recovery_service import ErrorRecoveryService, for_embeddings
 from tg_agent.settings_utils import parse_int_setting
 
@@ -61,13 +63,21 @@ class EmbeddingService:
             or (self._config.llm.provider if self._config else "")
             or DEFAULT_EMBEDDINGS_PROVIDER
         ).strip()
-        model = (
-            await self._search.get_setting(EMBEDDINGS_MODEL_SETTING) or DEFAULT_EMBEDDINGS_MODEL
-        ).strip()
+        is_assetfeed = provider == assetfeed_service.EMBEDDINGS_PROVIDER
+        default_model = assetfeed_service.DEFAULT_EMBEDDINGS_MODEL if is_assetfeed else DEFAULT_EMBEDDINGS_MODEL
+        model = (await self._search.get_setting(EMBEDDINGS_MODEL_SETTING) or default_model).strip()
+        # The `llm` key belongs to the LLM provider, never to AssetFeed: its fallback
+        # is ASSETFEED_API_KEY.
+        fallback_key = (
+            os.environ.get(assetfeed_service.API_KEY_ENV, "")
+            if is_assetfeed
+            else (self._config.llm.api_key if self._config else "")
+        )
         api_key = (
             # The stored key is enc:v2-encrypted (#1597); legacy plaintext passes through.
             await self._search.settings.get_secret(EMBEDDINGS_API_KEY_SETTING)
-            or (self._config.llm.api_key if self._config else "")
+            or fallback_key
+            or ""
         ).strip()
         base_url = (await self._search.get_setting(EMBEDDINGS_BASE_URL_SETTING) or "").strip()
         batch_size = parse_int_setting(
@@ -94,6 +104,15 @@ class EmbeddingService:
         cache_key = (cfg.provider, cfg.model, cfg.api_key, cfg.base_url)
         if self._embeddings is not None and self._embeddings_key == cache_key:
             return self._embeddings
+        if cfg.provider == assetfeed_service.EMBEDDINGS_PROVIDER:
+            # Not a LangChain partner package: the model needs input_type (query vs document).
+            try:
+                embeddings = assetfeed_service.AssetFeedEmbeddings(api_key=cfg.api_key, model=cfg.model)
+            except assetfeed_service.AssetFeedError as exc:
+                raise RuntimeError(f"Failed to initialize embeddings: {exc}") from exc
+            self._embeddings = embeddings
+            self._embeddings_key = cache_key
+            return embeddings
         try:
             from langchain.embeddings import init_embeddings
         except ImportError as exc:

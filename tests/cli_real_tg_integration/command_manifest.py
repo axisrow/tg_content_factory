@@ -283,6 +283,10 @@ CLI_REAL_TG_MANUAL_OR_EXCLUDED_COMMANDS: dict[tuple[str, ...], str] = {
     ("channel", "tag", "set"): "local channel tag write",
     ("channel", "toggle"): "local channel state mutation",
     ("dialogs", "cache-clear"): "local dialog cache mutation",
+    ("dialogs", "ocr"): (
+        "downloads a message's image read-only and spends AssetFeed OCR credits; "
+        "covered by offline CLI tests with a fake Telegram service and HTTP transport"
+    ),
     ("dialogs", "transcribe"): (
         "downloads media and spends a third-party STT provider or a Premium RPC; "
         "covered by unit/integration tests with fakes, live provider calls are "
@@ -416,6 +420,14 @@ CLI_REAL_TG_MANUAL_OR_EXCLUDED_COMMANDS: dict[tuple[str, ...], str] = {
     ("style", "show"): "list-only local style spec view; file-only, no live Telegram (#1687)",
     ("test-db", "build"): (
         "local fixture DB assembly from committed seed files; no Telegram (#1770)"
+    ),
+    ("assetfeed", "detect"): (
+        "external AssetFeed AI-detector HTTP POST (spends credits) — no Telegram; "
+        "covered by offline CLI tests with a fake HTTP transport"
+    ),
+    ("assetfeed", "ocr"): (
+        "external AssetFeed OCR HTTP POST (spends credits) — no Telegram; "
+        "covered by offline CLI tests with a fake HTTP transport"
     ),
     ("telegraph", "create"): (
         "external telegra.ph HTTP POST — no Telegram; covered by offline "

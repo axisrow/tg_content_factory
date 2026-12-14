@@ -52,6 +52,7 @@ from tg_agent.cli.commands import worker as worker_cmd
 from tg_agent.cli.commands.account import account_app
 from tg_agent.cli.commands.agent import agent_app
 from tg_agent.cli.commands.analytics import analytics_app
+from tg_agent.cli.commands.assetfeed import assetfeed_app
 from tg_agent.cli.commands.channel import channel_app
 from tg_agent.cli.commands.collect import collect_app
 from tg_agent.cli.commands.common import (
@@ -494,6 +495,13 @@ app.add_typer(seeding_app, name="seeding")
 # --------------------------------------------------------------------------- #
 
 app.add_typer(telegraph_app, name="telegraph")
+
+
+# --------------------------------------------------------------------------- #
+# assetfeed → detect / ocr — AssetFeed models: AI-text detection and OCR
+# --------------------------------------------------------------------------- #
+
+app.add_typer(assetfeed_app, name="assetfeed")
 
 
 # --------------------------------------------------------------------------- #

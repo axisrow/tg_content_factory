@@ -5,6 +5,7 @@ from tg_agent.models import PipelineNodeType
 from tg_agent.services.pipeline_nodes.base import BaseNodeHandler, NodeContext
 from tg_agent.services.pipeline_nodes.handlers import (
     AgentLoopHandler,
+    AiDetectHandler,
     ConditionHandler,
     DelayHandler,
     DeleteMessageHandler,
@@ -41,6 +42,7 @@ HANDLER_REGISTRY: dict[PipelineNodeType, type[BaseNodeHandler]] = {
     PipelineNodeType.CONDITION: ConditionHandler,
     PipelineNodeType.SEARCH_QUERY_TRIGGER: SearchQueryTriggerHandler,
     PipelineNodeType.AGENT_LOOP: AgentLoopHandler,
+    PipelineNodeType.AI_DETECT: AiDetectHandler,
 }
 
 

@@ -5,9 +5,11 @@ import asyncio
 import csv
 import io
 import json
+import tempfile
 import time
 from collections.abc import Awaitable, Callable
 from enum import Enum
+from pathlib import Path
 
 import typer
 from telethon_floodgate import HandledFloodWaitError, TelegramRateLimitedError, is_blocking_flood_wait_until
@@ -29,6 +31,7 @@ from tg_agent.cli.commands.common import (
 )
 from tg_agent.models import DialogMessage, TelegramCommandStatus
 from tg_agent.parsers import bare_channel_id, marked_channel_id, parse_identifiers
+from tg_agent.services import assetfeed_service
 from tg_agent.services.account_service import resolve_default_phone
 from tg_agent.services.channel_service import ChannelService
 from tg_agent.services.chat_history_export import export_chat_history
@@ -757,6 +760,41 @@ async def _dialogs_download_media(args, db, pool) -> None:
         cli_error(f"Flood wait: {exc.info.detail}")
     except Exception as exc:
         cli_error(f"Error downloading media: {error_text(exc)}")
+
+
+async def _dialogs_ocr(args, db, pool) -> None:
+    # Refuse a missing key before any Telegram request is made.
+    try:
+        assetfeed_service.resolve_api_key()
+    except assetfeed_service.AssetFeedError as exc:
+        cli_error(f"Error: {error_text(exc)}")
+    phone = await _resolve_phone(db, pool, args)
+    if phone is None:
+        return
+    with tempfile.TemporaryDirectory(prefix="tg-agent-ocr-") as tmp_dir:
+        try:
+            result = await TelegramActionService(pool).download_media(
+                phone=phone,
+                chat_id=args.chat_id,
+                message_id=args.message_id,
+                output_dir=tmp_dir,
+                operation_prefix="cli_dialogs_ocr",
+            )
+        except TelegramActionClientUnavailableError:
+            cli_error(f"Client for {phone} unavailable.")
+        except TelegramActionMessageNotFoundError:
+            cli_error(f"Message #{args.message_id} not found.")
+        except TelegramActionNoMediaError:
+            cli_error("No media in this message.")
+        except HandledFloodWaitError as exc:
+            cli_error(f"Flood wait: {exc.info.detail}")
+        except Exception as exc:
+            cli_error(f"Error downloading media: {error_text(exc)}")
+        try:
+            text = await assetfeed_service.ocr_images([Path(result.path)])
+        except assetfeed_service.AssetFeedError as exc:
+            cli_error(f"Error: {error_text(exc)}")
+    print(text)
 
 
 async def _dialogs_transcribe(args, db, pool) -> None:
@@ -1603,6 +1641,7 @@ _DIALOGS_HANDLERS: dict[str, tuple[Callable[..., Awaitable[None]], bool]] = {
     "unpin-message": (_dialogs_unpin_message, False),
     "download-media": (_dialogs_download_media, False),
     "transcribe": (_dialogs_transcribe, False),
+    "ocr": (_dialogs_ocr, False),
     "read": (_dialogs_read, False),
     "export-history": (_dialogs_export_history, False),
     "archive-history": (_dialogs_archive_history, False),
@@ -2096,6 +2135,17 @@ def dialogs_transcribe(
 ) -> None:
     """Transcribe a voice note or video note into text (cached in the DB)."""
     _run_dialogs(ctx, "transcribe", chat_id=chat_id, message_id=message_id, engine=engine, phone=phone)
+
+
+@dialogs_app.command("ocr", context_settings=_NEG_ID_POSITIONAL)
+def dialogs_ocr(
+    ctx: typer.Context,
+    chat_id: str = typer.Argument(..., help="Chat ID or @username"),
+    message_id: int = typer.Argument(..., help="Message ID with the image"),
+    phone: str | None = typer.Option(None, "--phone", help="Account phone (default: primary account)"),
+) -> None:
+    """Read the text in a message's image with AssetFeed OCR (needs ASSETFEED_API_KEY)."""
+    _run_dialogs(ctx, "ocr", chat_id=chat_id, message_id=message_id, phone=phone)
 
 
 @dialogs_app.command("read", context_settings=_NEG_ID_POSITIONAL)

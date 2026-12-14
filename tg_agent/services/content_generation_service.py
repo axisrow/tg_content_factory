@@ -80,6 +80,9 @@ class ContentGenerationService:
         node_errors = result.get("node_errors")
         if isinstance(node_errors, list) and node_errors:
             metadata["node_errors"] = node_errors
+        ai_detection = result.get("ai_detection")
+        if isinstance(ai_detection, dict) and ai_detection:
+            metadata["ai_detection"] = ai_detection
         if dry_run:
             metadata["dry_run"] = True
         if result.get("publish_reply"):
@@ -192,6 +195,9 @@ class ContentGenerationService:
             dry_run=dry_run,
         )
         await self._maybe_score_generated_content(run_id, pipeline, generated_text)
+        effective_publish_mode = await self._maybe_recheck_ai_detection(
+            run_id, generated_text, metadata, effective_publish_mode
+        )
         await self._maybe_approve_auto_publish(run_id, effective_publish_mode, dry_run=dry_run)
         run = await self._get_generation_run_after_save(run_id)
         await self._maybe_notify_new_draft(
@@ -355,6 +361,53 @@ class ContentGenerationService:
                 quality.overall,
                 quality.issues,
             )
+
+    async def _maybe_recheck_ai_detection(
+        self,
+        run_id: int,
+        generated_text: str,
+        metadata: dict[str, Any],
+        effective_publish_mode: str,
+    ) -> str:
+        """Check the final text again when it is not the text an ``ai_detect`` node checked.
+
+        A refine node after the check, a refinement step or an A/B variant can replace
+        the checked text; the verdict then belongs to a text that is not published. The
+        final text is checked with the node's limit, the verdict replaced (``rechecked``)
+        and, when it holds the draft, the effective publish mode becomes ``moderated`` —
+        before the AUTO approval, which reads it. Returns the effective publish mode.
+        """
+        from tg_agent.services.pipeline_nodes.handlers import (
+            DEFAULT_MAX_AI_FRACTION,
+            assess_ai_draft,
+            parse_max_ai_fraction,
+            text_sha256,
+        )
+
+        record = metadata.get("ai_detection")
+        if not isinstance(record, dict) or not generated_text.strip():
+            return effective_publish_mode
+        if record.get("text_sha256") == text_sha256(generated_text):
+            return effective_publish_mode
+        try:
+            limit = parse_max_ai_fraction(record.get("max_ai_fraction", DEFAULT_MAX_AI_FRACTION))
+        except ValueError:
+            limit = DEFAULT_MAX_AI_FRACTION
+        new_record, held, error = await assess_ai_draft(generated_text, limit)
+        new_record["rechecked"] = True
+        update: dict[str, Any] = {"ai_detection": new_record}
+        if error is not None:
+            node_errors = metadata.get("node_errors")
+            update["node_errors"] = [
+                *(node_errors if isinstance(node_errors, list) else []),
+                {"node_id": "ai_detect", "code": "ai_detect_failed", "detail": error},
+            ]
+        if held:
+            effective_publish_mode = PipelinePublishMode.MODERATED.value
+            update["effective_publish_mode"] = effective_publish_mode
+        metadata.update(update)
+        await self._db.repos.generation_runs.set_metadata(run_id, update)
+        return effective_publish_mode
 
     async def _maybe_approve_auto_publish(
         self,

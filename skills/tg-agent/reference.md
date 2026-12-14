@@ -823,7 +823,7 @@ dialogs sent-list
 dialogs join-status [--refresh]
 dialogs read | export-history | send | forward | edit-message | edit-message-media | delete-message | react | pin-message | unpin-message
 dialogs draft-save | draft-list
-dialogs download-media | transcribe | mark-read | archive | unarchive
+dialogs download-media | transcribe | ocr | mark-read | archive | unarchive
 dialogs participants | edit-admin | edit-permissions | kick
 dialogs create-channel | create-group | leave | join | delete
 dialogs queue | queue status | queue cancel | queue clear-pending
@@ -943,6 +943,7 @@ text of a voice note / video note, cached in the DB (a repeat call costs nothing
 needs a Premium account, drops the last speech segment), `openai` (any OpenAI-compatible
 endpoint via TELEGRAM_TRANSCRIBE_OPENAI_URL), `whisper` (local faster-whisper). The printed
 text is a machine reading, not a verbatim quote.
+`dialogs ocr <chat> <message-id> [--phone P]` returns the text in the message's image (PNG, JPEG, WebP or GIF up to 15 MB) read by AssetFeed OCR. Needs `ASSETFEED_API_KEY` (checked before any Telegram request); the image is downloaded to a temporary directory and removed after the read. A message with no media or with media that is no image is exit 1 with the reason on stderr.
 `dialogs archive-history [--phone P] [--chat-id ID]` backfills the full personal-chat
 history (people, bots and Saved Messages, both directions) into the local `dm_messages`
 archive — no TTL, idempotent/resumable. Each run takes a FRESH dialog snapshot first
@@ -1153,6 +1154,20 @@ text or among its A/B variants, and `pipeline publish` refuses a stored one with
 `Run text is the default-provider placeholder, not generated content` (exit 1; a
 batch names the run): reject the run. A DAG without an LLM node needs no provider.
 
+An `ai_detect` node (place it after the LLM node; config `max_ai_fraction`, 0–1, default 0.5)
+scores the generated text with the AssetFeed AI detector (`ASSETFEED_API_KEY`). A draft whose
+AI-written share is above the limit is held for moderation: the run's effective publish mode is
+`moderated` even in an AUTO pipeline, so nothing is published without `pipeline approve`. A check
+that failed (no key, no credits, network) or an answer that is not a valid score holds the draft
+too, and a failure is listed among the node errors; a text the detector cannot score (under 50
+words, unsupported language) is not held. When a later step replaces the checked text — a refine
+node after the check, refinement steps, an A/B variant — the final text is checked again before
+the AUTO approval with the same limit (`rechecked=True`). The verdict is the run's
+`metadata.ai_detection` — `pipeline run-show` prints
+`ai_detection status=… ai_fraction=… verdict=… words=… held=… max_ai_fraction=… rechecked=…`.
+A variant picked by hand later (`pipeline select-variant`) is the operator's choice and is not
+checked again; `assetfeed detect --run-id N` checks a stored draft by hand.
+
 `pipeline approve | reject | bulk-approve | bulk-reject` are operator decisions
 (`moderation_origin='human'`, journaled in `decisions`): automation never overrides
 them — the AUTO pipeline and agent tools cannot re-approve a run the operator
@@ -1352,10 +1367,23 @@ telegraph create --title T --file f.md [--author-name A] [--author-url U] [--for
 # from --file or stdin — prints the page URL (--format json = full API
 # response). telegra.ph has no tables — lay them out as lists/paragraphs
 # yourself. Pair with `dialogs send` for title+link posts.
+assetfeed detect [TEXT] [--file F] [--run-id ID] [--format text|json]
+assetfeed ocr IMAGE... [--format text|json]
+# assetfeed: AssetFeed models (https://assetfeed.com/models), key ASSETFEED_API_KEY (.env of the
+# root is auto-loaded); no Telegram. `detect` scores a text of 50 to 30,000 words (20 languages) —
+# TEXT, --file, stdin, or --run-id = the generated text of a pipeline run — and prints
+# `ai_fraction=… unsure_fraction=… verdict=… words=…` (--format json adds per-segment scores).
+# A text the detector cannot score (too short, unsupported language) is exit 1 `Not scored: …`
+# and costs no credits. `ocr` reads up to 8 images per call: local PNG/JPEG/WebP/GIF files
+# (15 MB each, caller-relative paths) or http(s) URLs; prints the text.
 settings get | set | info | server-time | agent | filter-criteria | reactions | semantic   # agent: --backend auto|claude|deepagents, --prompt-template
 # settings: secret-looking keys (*_api_key, *_token, *_secret, session_secret_key) are
 # masked in get/set output; settings semantic --api-key and `set semantic_embeddings_api_key`
 # store the key encrypted (enc:v2) and are refused without SESSION_ENCRYPTION_KEY (#1597).
+# settings semantic --provider assetfeed: AssetFeed embeddings (default model
+# assetfeed/assetfeed-embed-v1.3, 768 dims); stored messages are embedded as documents and
+# search queries as queries. The key is --api-key or ASSETFEED_API_KEY (never the `llm` key).
+# Vectors of another provider do not mix: a provider with other dimensions needs a fresh index.
 # settings set: runtime keys reach the live worker too — collection_queue_paused
 # (true/1/yes/on → pause, false/0/no/off → resume) enqueues collection.pause/resume;
 # scheduler_autostart and scheduler_job_disabled:* take the same boolean spellings and
