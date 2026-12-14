@@ -144,12 +144,17 @@ class TriBool(str, Enum):
     false = "false"
 
 
-def apply_startup(ctx: typer.Context) -> None:
-    """Run CLI startup through ``typer_commands`` so existing patch paths still work."""
+def apply_startup(ctx: typer.Context, *, control: bool = False) -> None:
+    """Run CLI startup through ``typer_commands`` so existing patch paths still work.
+
+    ``control`` is for ``stop``, ``restart`` and ``daemon status`` alone: they
+    skip the strict configuration preflight (#2420) — stopping or inspecting a
+    daemon that already runs must not depend on a readable config file.
+    """
     from tg_agent.cli import typer_commands
 
     active = getattr(typer_commands, "apply_startup", _apply_startup)
-    active(ctx)
+    active(ctx, control=control)
 
 
 def caller_path(value: str) -> str:

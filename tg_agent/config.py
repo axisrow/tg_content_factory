@@ -11,6 +11,12 @@
 ([`ConfigError`][tg_agent.config.ConfigError]): файл не загружается. Файл,
 который нельзя прочитать или разобрать, который не является отображением
 секций, и `TG_PROXY`, которого рантайм не понимает, — тот же отказ (#2351).
+
+CLI строго относится к отсутствующему или пустому файлу (#2420): каждая
+команда валидирует конфигурацию один раз через
+[`load_cli_config`][tg_agent.config.load_cli_config] — нет файла
+(`CONFIG_NOT_FOUND`), файл без документа (`CONFIG_EMPTY`), неверный документ
+(`CONFIG_INVALID`) — до того как создана база, журнал или каталог данных.
 """
 
 from __future__ import annotations
@@ -45,7 +51,24 @@ class ConfigError(click.ClickException):
     `serve`, — уходит через `main()` одной строкой `Error: …` на stderr с exit 1,
     а не traceback. Не читают его так только `stop`, `restart` и
     `daemon status` — им нужны пути проекта, см. `load_control_config`.
+
+    `identifier` — стабильное слово отказа (#2420): `CONFIG_NOT_FOUND`,
+    `CONFIG_EMPTY` или `CONFIG_INVALID`. Строка на stderr —
+    `Error: [CONFIG_INVALID]: <файл>: <причина>` — так программа отличает
+    «конфигурации нет» от «конфигурация неверна» и от любого другого отказа.
     """
+
+    #: Стабильные идентификаторы отказа конфигурации (#2420).
+    NOT_FOUND = "CONFIG_NOT_FOUND"
+    EMPTY = "CONFIG_EMPTY"
+    INVALID = "CONFIG_INVALID"
+
+    def __init__(self, message: str, *, identifier: str = INVALID) -> None:
+        super().__init__(message)
+        self.identifier = identifier
+
+    def format_message(self) -> str:
+        return f"[{self.identifier}]: {self.message}"
 
 
 class TelegramConfig(BaseModel):
@@ -574,12 +597,36 @@ def _read_config_source(path: Path) -> dict:
     / pydantic `ValidationError` traceback. It is a refusal the way a missing
     root is: one line, with the file and what is wrong with it.
     """
+    raw, _explicit_null = _read_config_document(path)
+    if raw is None:
+        return {}
+    _require_mapping(path, raw)
+    return raw
+
+
+#: The YAML tag of a null node; a bare `---` and an explicit `null` wear it alike.
+_NULL_TAG = "tag:yaml.org,2002:null"
+
+
+def _read_config_document(path: Path) -> tuple[object, bool]:
+    """The YAML document `path` holds and whether it says `null` explicitly, or `ConfigError` (#2351).
+
+    The read and the parse alone: a file that cannot be read or parsed is
+    refused here with the file named, before anything is said about what it
+    holds. The document is `None` when the file holds none at all — empty,
+    whitespace-only, comment-only. `yaml.safe_load` answers `None` for an
+    explicit `null` too, and the CLI load tells the two apart (#2420): the
+    second element is `True` only for a node that spells null out (`null`,
+    `~`), which the node tree keeps and the loaded value loses.
+    """
     # Named absolute in what is said about the file: the CLI passes the bare
     # default name once it has chdir'ed into the project root (#1959).
     source = path.resolve()
     try:
         with open(path) as f:
-            raw = yaml.safe_load(f) or {}
+            node = yaml.compose(f)
+            f.seek(0)
+            document = yaml.safe_load(f)
     except OSError as exc:
         reason = exc.strerror or error_text(exc)
         raise ConfigError(f"Cannot read config file {source}: {reason}. The file was not loaded.") from exc
@@ -591,13 +638,22 @@ def _read_config_source(path: Path) -> dict:
         raise ConfigError(
             f"Invalid YAML in config file {source}: {yaml_error_text(exc)}. The file was not loaded."
         ) from exc
+    explicit_null = (
+        isinstance(node, yaml.ScalarNode)
+        and node.tag == _NULL_TAG
+        and bool(node.value)
+    )
+    return document, explicit_null
+
+
+def _require_mapping(path: Path, raw: object) -> None:
+    """Refuse a document that is no mapping of sections, naming what it holds instead."""
     if not isinstance(raw, dict):
         raise ConfigError(
-            f"{source}: invalid configuration — the file holds one {type(raw).__name__} value, "
+            f"{path.resolve()}: invalid configuration — the file holds one {type(raw).__name__} value, "
             "expected a mapping of sections (scheduler:, database:, web:, …). "
             "The file was not loaded."
         )
-    return raw
 
 
 def load_config(path: str | Path = "config.yaml", *, apply_marker: bool = True) -> AppConfig:
@@ -607,23 +663,41 @@ def load_config(path: str | Path = "config.yaml", *, apply_marker: bool = True) 
     loading; a value the configuration refuses raises `ConfigError` (#2353). A
     file that cannot be read, parsed or taken for a mapping of sections, and a
     `TG_PROXY` the runtime cannot use, raise it too (#2351).
+
+    Permissive on purpose for internal callers (the gateway's enrollment, the
+    control commands' path lookups, the tests): a file that is not there, or
+    one that holds no document, answers the defaults. The CLI does not go
+    through here — every command's configuration is validated once by
+    [`load_cli_config`][tg_agent.config.load_cli_config] in `apply_startup`,
+    and the one it validated is the one the command consumes (#2420).
     """
     path = Path(path)
     if not path.exists():
         config = AppConfig()
     else:
         raw = _read_config_source(path)
+        config = _assemble_config(path, raw)
 
-        # Named absolute in what is said about the file: the CLI passes the bare
-        # default name once it has chdir'ed into the project root (#1959).
-        source = path.resolve()
-        substituted = _walk_and_substitute(raw)
-        if isinstance(substituted, dict):
-            _warn_unknown_keys(source, substituted)
-        config = _validated_config(source, substituted)
+    _apply_environment(config)
+    if apply_marker:
+        apply_global_store(config)
+    return config
 
-    # Direct environment fallback for Telegram credentials keeps the app usable
-    # even when config.yaml omits placeholders or the file is absent.
+
+def _assemble_config(path: Path, raw: dict) -> AppConfig:
+    """The validated `AppConfig` of the mapping `raw` read from `path`."""
+    # Named absolute in what is said about the file: the CLI passes the bare
+    # default name once it has chdir'ed into the project root (#1959).
+    source = path.resolve()
+    substituted = _walk_and_substitute(raw)
+    if isinstance(substituted, dict):
+        _warn_unknown_keys(source, substituted)
+    return _validated_config(source, substituted)
+
+
+def _apply_environment(config: AppConfig) -> None:
+    """Direct environment fallback for Telegram credentials keeps the app usable
+    even when config.yaml omits placeholders or the file is absent."""
     if config.telegram.api_id == 0:
         env_api_id = os.environ.get("TG_API_ID", "").strip()
         if env_api_id.isdigit():
@@ -667,6 +741,56 @@ def load_config(path: str | Path = "config.yaml", *, apply_marker: bool = True) 
             "will stay disabled until it is corrected.",
             config.agent.fallback_model,
         )
+
+
+def load_cli_config(
+    path: str | Path = "config.yaml", *, apply_marker: bool = True
+) -> AppConfig:
+    """The configuration a CLI command runs on, or `ConfigError` (#2420).
+
+    Strict where [`load_config`][tg_agent.config.load_config] is permissive:
+    the CLI never retries with the defaults or another project. Three
+    refusals, each one line with the file and a stable identifier:
+
+    * `CONFIG_NOT_FOUND` — no file at `path`. Until #2420 `--root` /
+      `TG_AGENT_ROOT` naming a directory without `config.yaml` ran on the
+      defaults and created the default database under it, exit 0.
+    * `CONFIG_EMPTY` — the file holds no document: empty, whitespace-only,
+      comment-only, or a bare `---` marker. `yaml.safe_load` answers `None`,
+      which `or {}` took for an empty mapping.
+    * `CONFIG_INVALID` — everything else a file can get wrong: an explicit
+      `null`, a scalar or a list, malformed YAML, a file that cannot be read,
+      a value the schema refuses, a `TG_PROXY` the runtime cannot use.
+
+    A deliberately supplied `{}` is a valid mapping and opts into the defaults,
+    the environment-driven values included. The environment is read here, so
+    the `.env` of the selected root must already be loaded.
+    """
+    path = Path(path)
+    if not path.exists():
+        raise ConfigError(
+            f"{path.resolve()}: no config file there — a project needs a config.yaml "
+            "(an explicit `{}` opts into the defaults)",
+            identifier=ConfigError.NOT_FOUND,
+        )
+    raw, explicit_null = _read_config_document(path)
+    if raw is None and not explicit_null:
+        raise ConfigError(
+            f"{path.resolve()}: the file is empty (no configuration document) — write a "
+            "config.yaml, or an explicit `{}` to opt into the defaults",
+            identifier=ConfigError.EMPTY,
+        )
+    if not isinstance(raw, dict):
+        # An explicit `null` is a document that says nothing usable — not an
+        # empty mapping — and so is every scalar or sequence.
+        raise ConfigError(
+            f"{path.resolve()}: invalid configuration — the file holds "
+            f"{'null' if explicit_null else 'one ' + type(raw).__name__ + ' value'}, "
+            "expected a mapping of sections (scheduler:, database:, web:, …). "
+            "The file was not loaded."
+        )
+    config = _assemble_config(path, raw)
+    _apply_environment(config)
     if apply_marker:
         apply_global_store(config)
     return config

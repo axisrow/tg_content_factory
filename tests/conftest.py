@@ -48,9 +48,18 @@ def _pin_cli_root(tmp_path, monkeypatch):
     root-wide ``data/`` database between tests: the root is this test's
     ``tmp_path``, so every default-rooted invocation lands in test-private
     state. Resolution tests delenv to exercise the real fallbacks.
+
+    The pinned root carries an explicit ``{}`` ``config.yaml`` (#2420): a
+    project without a configuration file is refused before anything is
+    written, so a test that just wants a working project has one — the
+    deliberate opt-in into the defaults. Tests of the refusal itself name
+    their own root without the file.
     """
     monkeypatch.setenv("TG_AGENT_ROOT", str(tmp_path))
     monkeypatch.delenv("TG_CONFIG_PATH", raising=False)
+    config = tmp_path / "config.yaml"
+    if not config.exists():
+        config.write_text("{}\n", encoding="utf-8")
     yield
 
 

@@ -63,7 +63,7 @@ def test_serve_honours_global_config_option(tmp_path, monkeypatch):
     # startup chdirs to the project root, so the raw value would re-resolve there.
     # The named file must exist (#2316).
     monkeypatch.chdir(tmp_path)
-    (tmp_path / "prod.yaml").touch()
+    (tmp_path / "prod.yaml").write_text("{}\n", encoding="utf-8")  # a valid document (#2420)
     with (
         patch("tg_agent.cli.typer_commands.serve_cmd.serve_web") as mock_serve,
         patch("tg_agent.cli.typer_commands.serve_cmd._load_web_surface"),

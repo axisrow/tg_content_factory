@@ -654,15 +654,18 @@ def test_load_cli_config_of_a_missing_file_is_config_not_found(tmp_path):
         f"{path.resolve()}: no config file there — a project needs a config.yaml "
         "(an explicit `{}` opts into the defaults)"
     )
-    # The permissive loader keeps its shape.
-    assert load_config(path) == AppConfig()
+    # The permissive loader keeps its shape: the defaults, the environment's
+    # direct fallbacks included.
+    permissive = load_config(path)
+    assert permissive.database.path == AppConfig().database.path
+    assert permissive.web.port == AppConfig().web.port
 
 
 @pytest.mark.parametrize(
     "body",
     [
         pytest.param("", id="empty"),
-        pytest.param("   \n\n\t\n", id="whitespace"),
+        pytest.param("   \n\n   \n", id="whitespace"),
         pytest.param("# a comment\n# another\n", id="comments"),
         pytest.param("---\n", id="marker-only"),
     ],
@@ -679,7 +682,7 @@ def test_load_cli_config_refuses_a_file_that_holds_no_document(tmp_path, body):
     assert excinfo.value.identifier == "CONFIG_EMPTY"
     assert str(excinfo.value) == (
         f"{path.resolve()}: the file is empty (no configuration document) — write a "
-        "config.yaml, or an explicit `{{}}` to opt into the defaults"
+        "config.yaml, or an explicit `{}` to opt into the defaults"
     )
 
 
@@ -709,7 +712,7 @@ def test_load_cli_config_refuses_a_document_that_is_no_mapping_as_invalid(tmp_pa
         load_cli_config(path)
 
     assert excinfo.value.identifier == "CONFIG_INVALID"
-    assert str(excinfo.value).startswith(f"{path.resolve()}: ")
+    assert str(path.resolve()) in str(excinfo.value)
     assert reason in str(excinfo.value)
     assert "\n" not in str(excinfo.value)
 
@@ -722,7 +725,8 @@ def test_load_cli_config_accepts_an_explicit_empty_mapping(tmp_path, monkeypatch
 
     config = load_cli_config(path)
 
-    assert config == AppConfig()
+    defaults = load_config(tmp_path / "absent.yaml")  # the defaults, environment included
+    assert config == defaults
     assert config.database.path == "data/tg_search.db"
 
 
@@ -749,9 +753,16 @@ def test_config_error_renders_with_its_identifier():
     assert error.format_message() == "[CONFIG_INVALID]: something is wrong"
 
 
-def test_config_error_message_with_an_identifier_is_never_a_secret():
-    """The masking rule of #2353: a secret-looking value is not in the line."""
-    from tg_agent.config import _refusal
+def test_load_cli_config_never_shows_a_secret_looking_value(tmp_path):
+    """The masking rule of #2353 holds on the strict path: the identifier and the
+    key are named, the value is not."""
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text("web:\n  password: 12345678\n")
 
-    line = _refusal(Path("x.yaml"), [("security.session_encryption_key", "s3cret-value", "bad")])
-    assert "s3cret-value" not in line
+    with pytest.raises(ConfigError) as excinfo:
+        load_cli_config(config_file)
+
+    line = excinfo.value.format_message()
+    assert line.startswith("[CONFIG_INVALID]: ")
+    assert "web.password" in line
+    assert "12345678" not in line

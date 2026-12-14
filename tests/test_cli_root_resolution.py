@@ -36,8 +36,10 @@ from typer.testing import CliRunner
 import tg_agent.cli.typer_commands  # noqa: F401  (attaches commands to ``app``)
 from tests.helpers import run_cli_main
 from tg_agent.cli.typer_app import app
+from tg_agent.config import ConfigError
 from tg_agent.paths import (
     ROOT_ENV,
+    CliConfigNotFoundError,
     CliRootNotFoundError,
     resolve_cli_root,
 )
@@ -211,7 +213,9 @@ class TestExplicitConfigAbsentFile:
     ``--config <existing dir>/config.json`` — a mistyped path — made that
     directory the root, read and wrote the default database under it, and the
     command reported an empty project with exit 0: a problem answered as an
-    empty success (the #2240 shape). A file somebody named must be there.
+    empty success (the #2240 shape). A file somebody named must be there;
+    since #2420 the refusal is the configuration's own — ``CONFIG_NOT_FOUND``
+    naming the absolute path that was expected.
     """
 
     @pytest.mark.parametrize("command", [("account", "list"), ("channel", "list")])
@@ -226,10 +230,14 @@ class TestExplicitConfigAbsentFile:
 
         result = _invoke("--config", str(named), *command)
 
-        assert result.exit_code != 0
-        message = _message(result)
-        assert message.startswith("tg-agent root not found: --config")
-        assert str(named) in message
+        assert result.exit_code == 1
+        assert isinstance(result.exception, ConfigError)
+        assert result.exception.identifier == "CONFIG_NOT_FOUND"
+        message = result.exception.format_message()
+        assert message == (
+            f"[CONFIG_NOT_FOUND]: {named}: no config file there — tg-agent root not found: "
+            f"--config {named} does not exist — a deliberate --config names the config file to load"
+        )
         # No empty project was reported, and nothing was invented — no default
         # database under the named root, no data tree in the invocation cwd.
         assert result.output == ""
@@ -244,8 +252,11 @@ class TestExplicitConfigAbsentFile:
 
         result = _invoke("--config", "conf/prod.yaml", "settings", "set", PROBE_KEY, "x")
 
-        assert result.exit_code != 0
-        assert _message(result).startswith("tg-agent root not found: --config conf/prod.yaml")
+        assert result.exit_code == 1
+        assert isinstance(result.exception, ConfigError)
+        assert result.exception.identifier == "CONFIG_NOT_FOUND"
+        # The path named is the caller-relative one, resolved before the chdir.
+        assert str((proj / "conf" / "prod.yaml").resolve()) in result.exception.format_message()
         assert not (proj / "data").exists()
         assert not (proj / "conf" / "data").exists()
 
@@ -261,8 +272,12 @@ class TestExplicitConfigAbsentFile:
 
         result = _invoke("--config", str(proj), "settings", "set", PROBE_KEY, "x")
 
-        assert result.exit_code != 0
-        assert _message(result).startswith(f"tg-agent root not found: --config {proj} is not a file")
+        assert result.exit_code == 1
+        assert isinstance(result.exception, ConfigError)
+        assert result.exception.format_message() == (
+            f"[CONFIG_NOT_FOUND]: {proj}: no config file there — tg-agent root not found: "
+            f"--config {proj} is not a file — a deliberate --config names the config file to load"
+        )
         assert list(outer.iterdir()) == [proj]
         assert not (neutral / "data").exists()
 
@@ -293,8 +308,11 @@ class TestRootWithoutConfigFile:
         result = _invoke(*argv, "settings", "set", PROBE_KEY, "bare")
 
         assert result.exit_code == 1
-        message = _message(result)
-        assert message == f"[CONFIG_NOT_FOUND]: {bare.resolve() / 'config.yaml'}: no config file there"
+        assert isinstance(result.exception, ConfigError)
+        assert result.exception.format_message() == (
+            f"[CONFIG_NOT_FOUND]: {bare.resolve() / 'config.yaml'}: no config file there — "
+            "a project needs a config.yaml (an explicit `{}` opts into the defaults)"
+        )
         assert result.output == ""
         assert list(bare.iterdir()) == []
         assert not (neutral / "data").exists()
@@ -473,9 +491,11 @@ class TestResolveCliRoot:
             resolve_cli_root(config=str(tmp_path / "nope" / "config.yaml"))
 
     def test_explicit_config_naming_no_file_fails(self, tmp_path):
-        """#2316: the parent directory alone is not a root — the named file must exist."""
-        with pytest.raises(CliRootNotFoundError, match="does not exist"):
+        """#2316: the parent directory alone is not a root — the named file must exist.
+        Its own class (#2420): the CLI renders it as `CONFIG_NOT_FOUND`."""
+        with pytest.raises(CliConfigNotFoundError, match="does not exist") as excinfo:
             resolve_cli_root(config=str(tmp_path / "config.json"))
+        assert isinstance(excinfo.value, CliRootNotFoundError)
 
     def test_explicit_config_naming_a_directory_fails(self, tmp_path):
         """#2316: a directory is no config file; its parent never becomes the root."""

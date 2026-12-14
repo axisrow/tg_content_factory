@@ -8,7 +8,7 @@ into the wrong database. The contract this suite pins:
 * every project-selection source — explicit ``--config``, ``--root``,
   ``TG_AGENT_ROOT`` and the default home project — refuses a missing, empty
   (whitespace-only, comment-only), ``null``, scalar or non-mapping configuration
-  with exit 1, one ``Error [CONFIG_…]: <absolute path>`` line on stderr and
+  with exit 1, one ``Error: [CONFIG_…]: <absolute path>`` line on stderr and
   nothing on stdout; no database, data directory or log is created and a
   mutation command writes nothing;
 * a deliberately supplied ``{}`` mapping is valid and opts into the defaults;
@@ -43,7 +43,7 @@ PROBE_KEY = "probe2420.origin"
 #: ``(id, argv-prefix builder, config body or None for an absent file, identifier)``.
 _REFUSED_CONFIGS = [
     pytest.param("", "CONFIG_EMPTY", id="empty-file"),
-    pytest.param("   \n\n\t\n", "CONFIG_EMPTY", id="whitespace-only"),
+    pytest.param("   \n\n   \n", "CONFIG_EMPTY", id="whitespace-only"),
     pytest.param("# just a comment\n# another one\n", "CONFIG_EMPTY", id="comment-only"),
     pytest.param("---\n", "CONFIG_EMPTY", id="document-marker-only"),
     pytest.param("null\n", "CONFIG_INVALID", id="explicit-null"),
@@ -52,6 +52,7 @@ _REFUSED_CONFIGS = [
     pytest.param("0\n", "CONFIG_INVALID", id="zero"),
     pytest.param("- scheduler\n- database\n", "CONFIG_INVALID", id="list"),
     pytest.param("scheduler: [\n", "CONFIG_INVALID", id="malformed-yaml"),
+    pytest.param("\t\n", "CONFIG_INVALID", id="malformed-tab-line"),
     pytest.param("42\n", "CONFIG_INVALID", id="scalar-int"),
     pytest.param('"text"\n', "CONFIG_INVALID", id="scalar-string"),
     pytest.param(
@@ -117,6 +118,11 @@ def _setting(db: Path) -> str | None:
     return row[0] if row else None
 
 
+def _refusal(identifier: str, path: Path) -> str:
+    """The refusal line as Click renders it: ``Error: [<identifier>]: <absolute path>``."""
+    return f"Error: [{identifier}]: {path}"
+
+
 @pytest.fixture
 def sandbox(tmp_path: Path) -> dict[str, Path]:
     """An isolated home, a neutral invocation directory and a scratch project root."""
@@ -167,7 +173,7 @@ class TestEverySelectionSourceRefuses:
         assert done.stdout == ""
         assert "No channels found" not in done.stdout
         assert "Traceback" not in done.stderr
-        assert "Error [CONFIG_NOT_FOUND]: " + str(bare / "config.yaml") in done.stderr
+        assert _refusal("CONFIG_NOT_FOUND", bare / "config.yaml") in done.stderr
         assert list(bare.iterdir()) == []
         assert not (sandbox["invoke"] / "data").exists()
 
@@ -187,7 +193,7 @@ class TestEverySelectionSourceRefuses:
         assert done.stdout == ""
         assert "No channels found" not in done.stdout
         assert "Traceback" not in done.stderr
-        assert "Error [CONFIG_NOT_FOUND]: " + str(bare / "config.yaml") in done.stderr
+        assert _refusal("CONFIG_NOT_FOUND", bare / "config.yaml") in done.stderr
         assert list(bare.iterdir()) == []
         assert not (sandbox["invoke"] / "data").exists()
 
@@ -203,7 +209,7 @@ class TestEverySelectionSourceRefuses:
         assert done.stdout == ""
         assert "No channels found" not in done.stdout
         assert "Traceback" not in done.stderr
-        assert "Error [CONFIG_EMPTY]: " + str(store / "config.yaml") in done.stderr
+        assert _refusal("CONFIG_EMPTY", store / "config.yaml") in done.stderr
         assert [p.name for p in store.iterdir()] == ["config.yaml"]
         assert not (sandbox["invoke"] / "data").exists()
 
@@ -246,7 +252,12 @@ class TestExplicitConfigRefused:
         assert done.stdout == ""
         assert "No channels found" not in done.stdout + done.stderr
         assert "Traceback" not in done.stderr
-        assert f"Error [{identifier}]: {named}" in done.stderr
+        # The identifier and the absolute selected path are both on the one
+        # line (#2351's wording puts the verb first for a file it cannot read
+        # or parse; the path is named either way).
+        assert f"Error: [{identifier}]: " in done.stderr
+        assert str(named) in done.stderr
+        assert done.stderr.count("\n") == 1
         # Nothing invented in the project, nothing in the invocation directory.
         assert list(project.iterdir()) == [named]
         assert not (sandbox["invoke"] / "data").exists()
@@ -266,7 +277,7 @@ class TestExplicitConfigRefused:
 
         assert done.returncode == 1
         assert done.stdout == ""
-        assert "Error [CONFIG_EMPTY]: " + str(named) in done.stderr
+        assert _refusal("CONFIG_EMPTY", named) in done.stderr
         assert list(project.iterdir()) == [named]
         assert _setting(project / "data" / "tg_search.db") is None
         assert not (sandbox["invoke"] / "data").exists()
@@ -291,7 +302,7 @@ class TestExplicitConfigRefused:
         )
 
         assert done.returncode == 1
-        assert "Error [CONFIG_EMPTY]: " + str(named) in done.stderr
+        assert _refusal("CONFIG_EMPTY", named) in done.stderr
         assert _setting(neighbor_db) is None
         assert list(broken.iterdir()) == [named]
 
@@ -310,7 +321,7 @@ class TestExplicitConfigRefused:
         )
 
         assert done.returncode == 1
-        assert "Error [CONFIG_INVALID]: " + str(named) in done.stderr
+        assert _refusal("CONFIG_INVALID", named) in done.stderr
         assert db.read_bytes() == before
         assert sorted(p.name for p in project.iterdir()) == ["config.yaml", "existing.db"]
 
@@ -347,7 +358,7 @@ class TestExplicitConfigRefused:
         assert done.returncode == 1
         assert done.stdout == ""
         assert "Traceback" not in done.stderr
-        assert f"Error [CONFIG_INVALID]: {named}: Cannot read config file" in done.stderr
+        assert "Error: [CONFIG_INVALID]: Cannot read config file " + str(named) in done.stderr
         assert list(project.iterdir()) == [named]
 
 
@@ -511,7 +522,16 @@ class TestValidConfigurationsStillWork:
 
 @pytest.mark.integration
 class TestHelpAndVersionNeedNoConfig:
-    @pytest.mark.parametrize("argv", [["--help"], ["--version"], ["channel", "--help"], ["channel", "list", "--help"], ["settings", "--help"]])
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ["--help"],
+            ["--version"],
+            ["channel", "--help"],
+            ["channel", "list", "--help"],
+            ["settings", "--help"],
+        ],
+    )
     def test_help_and_version_work_without_a_config_and_write_nothing(self, sandbox, argv):
         home = sandbox["home"]
         before = _snapshot(sandbox["tmp"])
@@ -549,7 +569,14 @@ class TestHelpAndVersionNeedNoConfig:
 class TestControlCommandsStayUsable:
     """The way to stop or inspect a running daemon must not depend on a readable file."""
 
-    @pytest.mark.parametrize(("body", "identifier"), [("", "CONFIG_EMPTY"), ("null\n", "CONFIG_INVALID"), ("scheduler: [\n", "CONFIG_INVALID")])
+    @pytest.mark.parametrize(
+        ("body", "identifier"),
+        [
+            ("", "CONFIG_EMPTY"),
+            ("null\n", "CONFIG_INVALID"),
+            ("scheduler: [\n", "CONFIG_INVALID"),
+        ],
+    )
     def test_stop_and_daemon_status_answer_on_a_refused_config(self, sandbox, body, identifier):
         project = sandbox["tmp"] / "project-ctl"
         project.mkdir()
@@ -559,7 +586,7 @@ class TestControlCommandsStayUsable:
         status = _run_cli(["--root", str(project), "daemon", "status"], cwd=sandbox["invoke"], home=sandbox["home"])
 
         assert stopped.returncode == 0, stopped.stderr
-        assert f"Error [{identifier}]" not in stopped.stderr
+        assert _refusal(identifier, project / "config.yaml") not in stopped.stderr
         assert status.returncode == 0, status.stderr
         assert "daemon: down" in status.stdout
-        assert f"Error [{identifier}]" not in status.stderr
+        assert _refusal(identifier, project / "config.yaml") not in status.stderr

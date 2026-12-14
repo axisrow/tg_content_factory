@@ -113,7 +113,7 @@ class TestMainEntryPoint:
         must exist (#2316), so the test writes it.
         """
         monkeypatch.chdir(tmp_path)
-        (tmp_path / "prod.yaml").touch()
+        (tmp_path / "prod.yaml").write_text("{}\n", encoding="utf-8")  # a valid document (#2420)
         with (
             patch("tg_agent.cli.typer_commands.serve_cmd.serve_web") as mock_serve,
             patch("tg_agent.cli.typer_commands.serve_cmd._load_web_surface"),
@@ -256,7 +256,8 @@ class TestRefusedConfigLeavesAsOneErrorLine:
         assert code == 1
         assert out.out == ""
         assert out.err == (
-            f"Error: Cannot read config file {config}: Permission denied. The file was not loaded.\n"
+            f"Error: [CONFIG_INVALID]: Cannot read config file {config}: Permission denied. "
+            "The file was not loaded.\n"
         )
 
     def test_a_proxy_the_env_of_the_root_names(self, tmp_path, capsys, monkeypatch):
@@ -275,7 +276,9 @@ class TestRefusedConfigLeavesAsOneErrorLine:
         assert escaped is None, f"the entry point let {escaped!r} escape"
         assert code == 1
         assert out.out == ""
-        assert out.err == "Error: TG_PROXY: unsupported scheme 'ftp' (expected socks5:// or http://)\n"
+        assert out.err == (
+            "Error: [CONFIG_INVALID]: TG_PROXY: unsupported scheme 'ftp' (expected socks5:// or http://)\n"
+        )
 
 
 def test_main_is_module_entrypoint():
