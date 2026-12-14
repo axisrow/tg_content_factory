@@ -31,27 +31,51 @@ def _folder_key(folder_path: str) -> str:
     return str(Path(folder_path).resolve())
 
 
+#: The peer kinds the ``-100`` marker belongs to: their bare and marked ids
+#: are one chat, as the resolver reads them.
+_MARKED_CHANNEL_TYPES = frozenset({"channel", "supergroup", "gigagroup"})
+
+
+def _dialog_key(dialog_id: int, target_type: str | None) -> tuple[str, int]:
+    """The peer a job sends to, as its target type names it (#2367 review).
+
+    ``bare_channel_id`` drops the peer kind along with the marker, so a user
+    id and a channel's bare id — or a basic group's small negative id and a
+    user's positive one — bare-compare equal while naming different peers to
+    resolve and to post to. The comparison therefore carries the family: a
+    peer of the marked family — and a job whose target nobody recorded — is
+    told by its bare id (the marked and the bare id of one channel are one
+    chat); every other family — Saved Messages, a user, a bot, a basic group —
+    is its own, its id taken as it is.
+    """
+    if target_type is None or target_type in _MARKED_CHANNEL_TYPES:
+        return ("channel", bare_channel_id(dialog_id))
+    return (target_type, dialog_id)
+
+
 def _watching_job(
     jobs: Iterable[PhotoAutoUploadJob],
     phone: str,
     target_dialog_id: int,
     folder_path: str,
     *,
+    target_type: str | None = None,
     except_job_id: int | None = None,
 ) -> PhotoAutoUploadJob | None:
     """The job among ``jobs`` that already uploads ``folder_path`` to
     ``target_dialog_id`` from ``phone``; ``None`` when there is none.
 
-    The dialog is read with :func:`bare_channel_id` — the marked and the bare
-    id of one channel are one chat, as the resolver sees them — and the folder
-    by :func:`_folder_key`. A paused job counts: resumed, it posts what the
+    The dialog is read with :func:`_dialog_key` — the marked and the bare id
+    of one channel are one chat, as the resolver sees them, and two different
+    peer kinds under one number are not — and the folder by
+    :func:`_folder_key`. A paused job counts: resumed, it posts what the
     other job sent meanwhile, its own ledger knowing none of it."""
-    dialog = bare_channel_id(target_dialog_id)
+    dialog = _dialog_key(target_dialog_id, target_type)
     folder = _folder_key(folder_path)
     for job in jobs:
         if job.id == except_job_id or job.phone != phone:
             continue
-        if bare_channel_id(job.target_dialog_id) == dialog and _folder_key(job.folder_path) == folder:
+        if _dialog_key(job.target_dialog_id, job.target_type) == dialog and _folder_key(job.folder_path) == folder:
             return job
     return None
 
@@ -81,7 +105,9 @@ class PhotoAutoUploadService:
 
     async def create_job(self, job: PhotoAutoUploadJob) -> int:
         self._validate_folder(job.folder_path)
-        await self._refuse_watched_folder(job.phone, job.target_dialog_id, job.folder_path)
+        await self._refuse_watched_folder(
+            job.phone, job.target_dialog_id, job.folder_path, target_type=job.target_type
+        )
         return await self._bundle.create_auto_job(job)
 
     async def list_jobs(self, active_only: bool = False) -> list[PhotoAutoUploadJob]:
@@ -107,7 +133,11 @@ class PhotoAutoUploadService:
                 # The account and the dialog are the job's own: the folder is
                 # refused against the jobs that share them, itself left out.
                 await self._refuse_watched_folder(
-                    job.phone, job.target_dialog_id, folder_path, except_job_id=job_id
+                    job.phone,
+                    job.target_dialog_id,
+                    folder_path,
+                    target_type=job.target_type,
+                    except_job_id=job_id,
                 )
         await self._bundle.update_auto_job(
             job_id,
@@ -124,6 +154,7 @@ class PhotoAutoUploadService:
         target_dialog_id: int,
         folder_path: str,
         *,
+        target_type: str | None = None,
         except_job_id: int | None = None,
     ) -> None:
         """Refuse ``folder_path`` while another job of ``phone`` uploads it to
@@ -132,13 +163,16 @@ class PhotoAutoUploadService:
         The sent-file ledger is kept per job (``UNIQUE(job_id, file_path)``),
         so two jobs of one account on one folder and one dialog post every
         file of the folder twice — a re-run of ``auto-create``, or a job
-        registered twice, doubled every upload from then on. A job for another
-        folder, another dialog or another account is another job and passes."""
+        registered twice, doubled every upload from then on. The dialog is
+        compared as its peer family says it (:func:`_dialog_key`): a job for
+        another folder, another dialog, another peer kind or another account
+        is another job and passes."""
         twin = _watching_job(
             await self._bundle.list_auto_jobs(),
             phone,
             target_dialog_id,
             folder_path,
+            target_type=target_type,
             except_job_id=except_job_id,
         )
         if twin is None:

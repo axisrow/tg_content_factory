@@ -205,6 +205,76 @@ async def test_create_job_knows_the_dialog_under_both_ids(service, bundle, tmp_p
     bundle.create_auto_job.assert_not_awaited()
 
 
+#: A number two peers share: a user's id and a channel's bare id (#1453 shape).
+_SAME_NUMBER = 9000000107
+
+
+async def test_a_saved_messages_job_and_a_channel_job_are_two_jobs(service, bundle, tmp_path):
+    """#2367 review: ``bare_channel_id`` drops the peer kind as well as the
+    marker. A Saved Messages job for a user id and a job for a channel
+    explicitly resolved under the same number are two different peers — the
+    second job is not refused over the first."""
+    bundle.list_auto_jobs.return_value = [
+        _job_on(tmp_path, id=1, target_dialog_id=_SAME_NUMBER, target_type="saved")
+    ]
+
+    assert await service.create_job(
+        _job_on(tmp_path, id=None, target_dialog_id=_SAME_NUMBER, target_type="channel")
+    ) == 1
+
+    bundle.create_auto_job.assert_awaited_once()
+
+
+async def test_a_basic_group_job_is_its_own_peer(service, bundle, tmp_path):
+    """#2367 review: a basic group's small negative id bare-compares equal to a
+    user's positive one. The families are different peers; the second job is
+    not refused over the first."""
+    bundle.list_auto_jobs.return_value = [
+        _job_on(tmp_path, id=1, target_dialog_id=-107, target_type="group")
+    ]
+
+    assert await service.create_job(
+        _job_on(tmp_path, id=None, target_dialog_id=107, target_type="user")
+    ) == 1
+
+    bundle.create_auto_job.assert_awaited_once()
+
+
+async def test_a_channel_job_knows_its_marked_form(service, bundle, tmp_path):
+    """#2367 review: the family in the comparison keeps the equivalence the rule
+    is there for — a channel resolved under its bare id and one under the
+    marked ``-100…`` form are one chat, and the second job is refused."""
+    bundle.list_auto_jobs.return_value = [
+        _job_on(tmp_path, id=1, target_dialog_id=_SAME_NUMBER, target_type="channel")
+    ]
+
+    with pytest.raises(ValueError, match="Auto job #1 already watches folder"):
+        await service.create_job(
+            _job_on(tmp_path, id=None, target_dialog_id=-1009000000107, target_type="channel")
+        )
+
+    bundle.create_auto_job.assert_not_awaited()
+
+
+async def test_update_of_a_saved_job_ignores_a_channel_job_on_the_number(service, bundle, tmp_path):
+    """#2367 review: the same rule on the update path — moving a Saved Messages
+    job to a folder a channel job of the same number watches is allowed: they
+    post to different peers."""
+    mine, theirs = tmp_path / "mine", tmp_path / "theirs"
+    mine.mkdir()
+    theirs.mkdir()
+    bundle.get_auto_job.return_value = _job_on(
+        mine, id=2, target_dialog_id=_SAME_NUMBER, target_type="saved"
+    )
+    bundle.list_auto_jobs.return_value = [
+        _job_on(theirs, id=1, target_dialog_id=_SAME_NUMBER, target_type="channel")
+    ]
+
+    await service.update_job(2, folder_path=str(theirs))
+
+    bundle.update_auto_job.assert_awaited_once()
+
+
 @pytest.mark.parametrize("difference", ["folder", "dialog", "account"])
 async def test_create_job_accepts_a_job_that_is_another_one(service, bundle, tmp_path, difference):
     """Another folder, another dialog or another account is another job: it
