@@ -1125,6 +1125,14 @@ cache, where a bare channel id is told from a user id by nothing else.
 `--username` must resolve to a user or a bot: a channel or group is the same
 usage error. `--username` opens the pool, so the account must be connected there
 too.
+A check that fails is a reported failure, never a clean summary (#2365): without
+the daemon `run-due` counts it — `Checked 2 ping monitor(s): 1 ok, 1 failed.` —
+names each failed monitor with its reason on stderr (`Ping monitor #7 (phone P,
+dialog ID): <reason>`) and exits 1; a clean run keeps `Checked N ping
+monitor(s).` and exit 0. The reason stays on the monitor's row and `ping list`
+prints it in its `Error` column (`-` when the last check was clean). Under the
+daemon the PING_DUE task ends `failed` with the count and the reasons in its
+`error`, and the worker log carries the same line.
 
 ## content factory (LLM pipelines)
 
