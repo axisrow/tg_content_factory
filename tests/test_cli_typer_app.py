@@ -57,6 +57,13 @@ def _app_with_probe() -> typer.Typer:
     return probe_app
 
 
+def _project_with_config(tmp_path, monkeypatch, name: str) -> None:
+    """chdir into *tmp_path* holding a config file *name*: a deliberate relative
+    ``--config`` names an existing file next to the caller (#1959, #2316)."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / name).touch()
+
+
 # --------------------------------------------------------------------------- #
 # Global options: --version / --help / no-args
 # --------------------------------------------------------------------------- #
@@ -140,8 +147,9 @@ class TestGlobalOptions:
 
 
 class TestStartupSideEffects:
-    def test_config_exports_abspath_to_environ(self, monkeypatch):
+    def test_config_exports_abspath_to_environ(self, monkeypatch, tmp_path):
         """--config <path> + a command exports TG_CONFIG_PATH as an absolute path."""
+        _project_with_config(tmp_path, monkeypatch, "myconf.yaml")
         monkeypatch.delenv("TG_CONFIG_PATH", raising=False)
         # Keep the test hermetic: stub the FS/logging side effects so only the
         # TG_CONFIG_PATH export is under test.
@@ -190,8 +198,9 @@ class TestStartupSideEffects:
         assert os.environ["TG_AGENT_ROOT"] == str(root.resolve())
         assert os.environ["TG_CONFIG_PATH"] == str(root / DEFAULT_CONFIG)
 
-    def test_command_runs_startup_side_effects_in_order(self, monkeypatch):
+    def test_command_runs_startup_side_effects_in_order(self, monkeypatch, tmp_path):
         """A real subcommand triggers dotenv + logging + data-dirs (1:1 main())."""
+        _project_with_config(tmp_path, monkeypatch, "x.yaml")
         monkeypatch.delenv("TG_CONFIG_PATH", raising=False)
         with (
             patch.object(typer_app, "setup_logging") as mock_log,
@@ -235,8 +244,9 @@ class TestStartupSideEffects:
         # … and the process env was left untouched.
         assert "TG_CONFIG_PATH" not in os.environ
 
-    def test_apply_startup_is_idempotent(self, monkeypatch):
+    def test_apply_startup_is_idempotent(self, monkeypatch, tmp_path):
         """A second apply_startup in the same process is a no-op (CliState.started)."""
+        _project_with_config(tmp_path, monkeypatch, "once.yaml")
         monkeypatch.delenv("TG_CONFIG_PATH", raising=False)
         ctx = typer.Context(typer.main.get_command(app))
         ctx.obj = typer_app.CliState(config="once.yaml", config_explicit=True)
