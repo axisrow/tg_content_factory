@@ -1217,6 +1217,159 @@ async def test_edit_via_llm_pipeline_without_graph(svc, db, pipeline_id):
     assert result["ok"] is True
 
 
+@pytest.mark.anyio
+async def test_edit_via_llm_refuses_when_no_provider_is_registered(svc, db, caplog):
+    """#2331: without a registered LLM provider, edit_via_llm refuses via
+    resolve_provider_callable instead of calling the default stub."""
+    from tg_agent.services.provider_service import _NO_LLM_PROVIDER, RuntimeProviderRegistry
+
+    original_graph = PipelineGraph(
+        nodes=[
+            PipelineNode(
+                id="n1",
+                type=PipelineNodeType.LLM_GENERATE,
+                name="OriginalNode",
+                config={},
+                position={"x": 0, "y": 0},
+            )
+        ],
+        edges=[],
+    )
+    pid = await svc.add(
+        name="NoProviderEdit",
+        prompt_template="Summarize {source_messages}",
+        source_channel_ids=[1001],
+        target_refs=[PipelineTargetRef(phone="+100", dialog_id=77)],
+    )
+    await db.repos.content_pipelines.set_pipeline_json(pid, original_graph)
+    registry = RuntimeProviderRegistry(env={})
+
+    with (
+        caplog.at_level("WARNING", logger="tg_agent.services.pipeline_service"),
+        patch(
+            "tg_agent.services.provider_service.build_provider_service",
+            AsyncMock(return_value=registry),
+        ),
+    ):
+        result = await svc.edit_via_llm(pid, "make it shorter", db)
+
+    assert result == {"ok": False, "error": _NO_LLM_PROVIDER}
+    assert caplog.records == []
+    saved = await svc.get(pid)
+    assert saved is not None and saved.pipeline_json is not None
+    assert saved.pipeline_json.to_json() == original_graph.to_json()
+
+
+@pytest.mark.anyio
+async def test_edit_via_llm_refuses_unregistered_model(svc, db, caplog):
+    """#2331: a pipeline naming an unregistered llm_model is refused naming the
+    model and registered providers, leaving its graph untouched."""
+    from tg_agent.services.provider_service import RuntimeProviderRegistry
+
+    original_graph = PipelineGraph(
+        nodes=[
+            PipelineNode(
+                id="n1",
+                type=PipelineNodeType.LLM_GENERATE,
+                name="OriginalNode",
+                config={},
+                position={"x": 0, "y": 0},
+            )
+        ],
+        edges=[],
+    )
+    pid = await svc.add(
+        name="UnknownModelEdit",
+        prompt_template="Summarize {source_messages}",
+        source_channel_ids=[1001],
+        target_refs=[PipelineTargetRef(phone="+100", dialog_id=77)],
+        llm_model="not-a-registered-model",
+    )
+    await db.repos.content_pipelines.set_pipeline_json(pid, original_graph)
+    registry = RuntimeProviderRegistry(env={})
+
+    async def offline(prompt="", **kwargs):
+        raise AssertionError("registered provider for another model must not be called")
+
+    registry.register_provider("offline", offline)
+
+    with (
+        caplog.at_level("WARNING", logger="tg_agent.services.pipeline_service"),
+        patch(
+            "tg_agent.services.provider_service.build_provider_service",
+            AsyncMock(return_value=registry),
+        ),
+    ):
+        result = await svc.edit_via_llm(pid, "make it shorter", db)
+
+    assert result == {
+        "ok": False,
+        "error": "Model/provider 'not-a-registered-model' is not registered. Available providers: offline.",
+    }
+    assert caplog.records == []
+    saved = await svc.get(pid)
+    assert saved is not None and saved.pipeline_json is not None
+    assert saved.pipeline_json.to_json() == original_graph.to_json()
+
+
+@pytest.mark.anyio
+async def test_edit_via_llm_with_registered_provider_updates_graph(svc, db):
+    """#2331 control: a real registry with a registered provider edits and saves the graph."""
+    from tg_agent.services.provider_service import RuntimeProviderRegistry
+
+    original_graph = PipelineGraph(
+        nodes=[
+            PipelineNode(
+                id="n1",
+                type=PipelineNodeType.LLM_GENERATE,
+                name="OriginalNode",
+                config={},
+                position={"x": 0, "y": 0},
+            )
+        ],
+        edges=[],
+    )
+    pid = await svc.add(
+        name="RegisteredProviderEdit",
+        prompt_template="Summarize {source_messages}",
+        source_channel_ids=[1001],
+        target_refs=[PipelineTargetRef(phone="+100", dialog_id=77)],
+    )
+    await db.repos.content_pipelines.set_pipeline_json(pid, original_graph)
+    updated_payload = json.dumps(
+        {
+            "nodes": [
+                {
+                    "id": "n1",
+                    "type": "llm_generate",
+                    "name": "UpdatedNode",
+                    "config": {},
+                    "position": {"x": 0, "y": 0},
+                }
+            ],
+            "edges": [],
+        }
+    )
+    registry = RuntimeProviderRegistry(env={})
+
+    async def offline(prompt="", **kwargs):
+        return updated_payload
+
+    registry.register_provider("offline", offline)
+
+    with patch(
+        "tg_agent.services.provider_service.build_provider_service",
+        AsyncMock(return_value=registry),
+    ):
+        result = await svc.edit_via_llm(pid, "rename the node", db)
+
+    assert result["ok"] is True
+    assert result["pipeline_json"]["nodes"][0]["name"] == "UpdatedNode"
+    saved = await svc.get(pid)
+    assert saved is not None and saved.pipeline_json is not None
+    assert saved.pipeline_json.nodes[0].name == "UpdatedNode"
+
+
 # ---------------------------------------------------------------------------
 # _build_pipeline edge cases
 # ---------------------------------------------------------------------------
