@@ -48,6 +48,12 @@ class QualityScoringService:
 
     Uses rubric-based scoring to evaluate generated content before publication.
     Threshold can be configured per pipeline.
+
+    A lenient scorer (the default — the generation's quality gate) answers a
+    failed scoring, the registry's stub included, with its default 0.5. A strict
+    one (``strict=True``) is built by a caller that persists the answer — the A/B
+    auto-select (#2366): it resolves its provider like the other persisting
+    callers (#2292) and its refusal is not swallowed into that default.
     """
 
     def __init__(
@@ -57,11 +63,14 @@ class QualityScoringService:
         provider_service=None,
         config=None,
         error_recovery: ErrorRecoveryService | None = None,
+        *,
+        strict: bool = False,
     ):
         self._db = db
         self._default_threshold = default_threshold
         self._provider_service = provider_service
         self._config = config
+        self._strict = strict
         # Quality scoring is an idempotent LLM read — safe to retry on transient
         # provider failures (#1069). FATAL (401/quota) errors are not retried.
         self._error_recovery = error_recovery or for_llm()
@@ -79,6 +88,11 @@ class QualityScoringService:
 
         Returns:
             QualityScore with rubric scores and overall rating
+
+        Raises:
+            ValueError: a strict scorer has no provider behind *model* — none is
+                registered, or the name is not (the #2292 refusal). The default
+                score answers a lenient scorer alone (#2366).
         """
         _default_score = QualityScore(
             relevance=0.5,
@@ -96,7 +110,14 @@ class QualityScoringService:
 
         try:
             provider_service = self._provider_service or await build_provider_service(self._db, self._config)
-            provider_callable = provider_service.get_provider_callable(model)
+            # A strict scorer's answer is persisted (the A/B auto-select, #2366):
+            # for it the registry's stub is not a provider (#2292) — its echo is
+            # not JSON, and 0.5 recorded as quality picked variant 0.
+            provider_callable = (
+                provider_service.resolve_provider_callable(model)
+                if self._strict
+                else provider_service.get_provider_callable(model)
+            )
 
             prompt = f"{QUALITY_RUBRIC}\n\nКонтент для оценки:\n{text}"
 
@@ -127,6 +148,13 @@ class QualityScoringService:
                 issues=data.get("issues", []),
             )
 
+        except ValueError:
+            # A strict scorer's refusal leaves (#2366); a lenient one answers the
+            # failed scoring with the default, as it always did.
+            if self._strict:
+                raise
+            logger.exception("Quality scoring failed")
+            return _default_score
         except (OSError, asyncio.TimeoutError) as exc:
             logger.warning("Quality scoring unavailable: %s", exc)
             return _default_score
