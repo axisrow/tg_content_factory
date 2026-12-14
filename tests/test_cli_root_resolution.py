@@ -265,6 +265,35 @@ class TestExplicitConfigAbsentFile:
         assert list(outer.iterdir()) == [proj]
         assert not (neutral / "data").exists()
 
+    def test_empty_config_argument_is_refused_even_with_an_existing_root(self, monkeypatch, tmp_path):
+        """``--config ""`` is an explicit argument, not the absence of one (#2316).
+
+        Spelled falsy it slipped past the file check, the explicit-option path
+        resolved "" to the caller directory, and the refusal came late from
+        load_config opening a directory — after the startup tree was created.
+        With a valid --root the refusal must come first, from the resolver.
+        """
+        proj = tmp_path / "proj"
+        proj.mkdir()
+        neutral = tmp_path / "neutral"
+        neutral.mkdir()
+        monkeypatch.chdir(neutral)
+
+        result = _invoke("--config", "", "--root", str(proj), "settings", "set", PROBE_KEY, "x")
+
+        assert result.exit_code != 0
+        assert _message(result).startswith("tg-agent root not found: --config")
+        assert "is not a file" in _message(result)
+        assert result.output == ""
+        assert not (neutral / "data").exists()
+        assert not (proj / "data").exists()
+
+    def test_resolve_cli_root_empty_config_is_not_the_named_root(self, tmp_path):
+        """Unit seam: an empty config argument never falls through to --root."""
+        proj, _ = _make_project(tmp_path, "proj")
+        with pytest.raises(CliRootNotFoundError, match="is not a file"):
+            resolve_cli_root(config="", root=str(proj))
+
 
 class TestRootWithoutConfigFile:
     """The #2316 boundary: the refusal is for a path somebody named.

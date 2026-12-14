@@ -46,20 +46,26 @@ def resolve_cli_root(config: str | None = None, root: str | None = None) -> Path
     The returned path is absolute and exists (steps 1–2 verify the
     directory; step 1 also the config file; step 3 verifies the config file).
     """
-    if config:
+    if config is not None:
+        # An empty --config "" is an explicit argument too: spelled falsy it
+        # fell through to --root/defaults here, while the caller kept marking
+        # the option explicit and resolved "" to the caller directory as the
+        # config path — a directory load_config refused late, after startup
+        # directories were created (#2316).
         path = Path(config).expanduser()
         if not path.is_absolute():
             path = Path.cwd() / path
         parent = path.parent
+        shown = config if config else '""'
         if not parent.is_dir():
             raise CliRootNotFoundError(
-                f"tg-agent root not found: --config {config} points into a missing directory {parent}"
+                f"tg-agent root not found: --config {shown} points into a missing directory {parent}"
             )
         # The tolerance of a project that never had a config file belongs to
         # --root / TG_AGENT_ROOT alone: a path somebody typed names a file.
         if not path.is_file():
             raise CliRootNotFoundError(
-                f"tg-agent root not found: --config {config} "
+                f"tg-agent root not found: --config {shown} "
                 f"{'is not a file' if path.exists() else 'does not exist'} — a deliberate --config "
                 f"names the config file to load; a project without {DEFAULT_CONFIG_NAME} is named "
                 f"with --root/{ROOT_ENV}"
