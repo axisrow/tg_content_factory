@@ -145,6 +145,11 @@ def render_pipeline_publishing(runs: Any) -> None:
         # updated_at is the claim's last renewal (before each target), in UTC.
         since = run.updated_at.strftime("%Y-%m-%d %H:%M:%S") if run.updated_at else "—"
         line = f"run id={run.id} pipeline={run.pipeline_id} publishing since {since}"
+        claim = run.metadata.get("publish_claim") if isinstance(run.metadata, dict) else None
+        if not isinstance(claim, dict):
+            # A claim with no holder on record is never released by age (#2344):
+            # a send may have landed that nothing records — an operator reconciles it.
+            line += "; claim has no recorded holder — needs manual reconciliation"
         unaccounted = publish_send_unaccounted(run.metadata)
         if unaccounted is not None:
             # When this claim is released, the target is recorded as unconfirmed:

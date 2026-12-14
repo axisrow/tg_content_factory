@@ -292,18 +292,22 @@ class PublishService:
                 # Persist progress immediately after EACH delivery — never batched to a
                 # single end-of-loop write (issue #1116). A send to Telegram is
                 # irreversible and there is no transaction spanning send + DB write, so
-                # if this write fails the run goes FAILED and is retried. Recording the
-                # delivered target right now bounds the worst case to re-sending the one
-                # in-flight target on retry; a batched write would instead lose every
-                # target delivered in this attempt and duplicate them all. The write is
-                # deliberately NOT wrapped in try/except: a failed write means we can no
-                # longer remember what we delivered, so the raised exception must stop
-                # the loop rather than keep sending to targets we cannot track. It also
-                # takes back the mark of the send in flight (#2344).
+                # if this write fails the run cannot remember what was delivered. The
+                # write also takes back the mark of the send in flight (#2344), and a
+                # write that fails must not cost the mark: Telegram answered for this
+                # target, so the post is out — the exception stops the loop with the
+                # claim held and the send marked, and the release of such a claim
+                # quarantines the target as unconfirmed instead of leaving it to be
+                # re-sent on a retry.
                 delivered.add(key)
-                await self._db.repos.generation_runs.set_metadata(
-                    run.id, {"published_targets": sorted(delivered), "publish_in_flight": None}
-                )
+                try:
+                    await self._db.repos.generation_runs.set_metadata(
+                        run.id, {"published_targets": sorted(delivered), "publish_in_flight": None}
+                    )
+                except (asyncio.CancelledError, Exception) as exc:
+                    raise _PublishUncertaintyPersistenceError(
+                        f"Could not persist delivered target for {key}"
+                    ) from exc
 
             if all(r.success for r in results):
                 await self._db.repos.generation_runs.set_published_at(run.id)

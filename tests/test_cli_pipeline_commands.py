@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sqlite3
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -929,6 +930,68 @@ class TestPipelineModerationListPublishing:
         assert f"run id={run_id} pipeline={pid} publishing since" in out
         assert f"a send to {target} has no recorded outcome" in out
         assert "is kept" not in out
+
+    def test_names_a_claim_with_no_holder_on_record(self, tmp_path, cli_init_patch, capsys):
+        """A legacy guarded claim (no holder on the row) is kept and named for
+        reconciliation — it is never released by age (#2344)."""
+        db_path = _empty_db_path(tmp_path, "pipeline_publishing_legacy.db")
+        pid = _seed_minimal_pipeline(db_path)
+        run_id = _seed_generation_run(db_path, pid)
+        _claim_run_for_publish(db_path, run_id)
+        db = _open_db(db_path)
+        try:
+            asyncio.run(db.execute_write(
+                "UPDATE generation_runs SET metadata = json_remove(metadata, '$.publish_claim') WHERE id = ?",
+                (run_id,),
+            ))
+        finally:
+            _close_db(db)
+
+        _pipeline_cli_run(
+            db_path, cli_init_patch, _pipeline_ns("moderation-list", pipeline_id=None, limit=20, publishing=True)
+        )
+
+        out = capsys.readouterr().out
+        assert f"run id={run_id} pipeline={pid} publishing since" in out
+        assert "claim has no recorded holder" in out
+
+    def test_after_the_release_the_run_reads_in_the_moderation_queue_again(self, tmp_path, cli_init_patch, capsys):
+        """The post-sweep output, pinned: the released claim is in no `--publishing`
+        list and back in the moderation queue, its send quarantined as unconfirmed."""
+        target = "+79000000001:-1001900182"
+        db_path = _empty_db_path(tmp_path, "pipeline_publishing_released.db")
+        pid = _seed_minimal_pipeline(db_path)
+        run_id = _seed_generation_run(db_path, pid)
+        _claim_run_for_publish(db_path, run_id, in_flight=target)
+        db = _open_db(db_path)
+        try:
+            asyncio.run(db.repos.generation_runs.set_metadata(
+                run_id,
+                {"publish_claim": {"pid": os.getpid(), "start_identity": "0", "previous_status": "approved"}},
+            ))
+            asyncio.run(db.execute_write(
+                "UPDATE generation_runs SET updated_at = datetime('now', '-11 minutes') WHERE id = ?",
+                (run_id,),
+            ))
+            assert asyncio.run(db.repos.generation_runs.release_expired_publish_claims()) == 1
+        finally:
+            _close_db(db)
+
+        _pipeline_cli_run(
+            db_path, cli_init_patch, _pipeline_ns("moderation-list", pipeline_id=None, limit=20, publishing=True)
+        )
+        assert "No runs are publishing." in capsys.readouterr().out
+
+        _pipeline_cli_run(db_path, cli_init_patch, _pipeline_ns("moderation-list", pipeline_id=None, limit=20))
+        out = capsys.readouterr().out
+        assert "approved" in out  # the run reads in the moderation queue again
+        assert _read_run_moderation(db_path, run_id) == "approved"
+        db = _open_db(db_path)
+        try:
+            row = asyncio.run(db.repos.generation_runs.get(run_id))
+            assert row is not None and (row.metadata or {}).get("unconfirmed_targets") == [target]
+        finally:
+            _close_db(db)
 
     def test_names_only_the_pipeline_asked_for(self, tmp_path, cli_init_patch, capsys):
         db_path = _empty_db_path(tmp_path, "pipeline_publishing_pipeline.db")

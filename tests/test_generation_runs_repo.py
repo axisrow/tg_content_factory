@@ -597,7 +597,13 @@ async def test_a_publish_claim_remembers_a_republish_was_taken_from_published(db
 
 
 @pytest.mark.anyio
-async def test_reset_running_on_startup_recovers_expired_publish_claim(db):
+async def test_reset_running_on_startup_keeps_a_publishing_row_without_a_claim_on_record(db):
+    """A ``publishing`` row with no claim on record is not a lease this rule can judge (#2344).
+
+    A publisher of some earlier version may have been mid-send when it died; the
+    release cannot tell, so restoring approval would silently permit another
+    send. The row stays ``publishing`` for ``--publishing`` to name.
+    """
     repo = db.repos.generation_runs
     run_id = await repo.create_run(42, "prompt-template")
     await repo.set_moderation_status(run_id, "publishing")
@@ -606,10 +612,10 @@ async def test_reset_running_on_startup_recovers_expired_publish_claim(db):
         (run_id,),
     )
 
-    assert await repo.reset_running_on_startup() == 1
+    assert await repo.reset_running_on_startup() == 0
     run = await repo.get(run_id)
     assert run is not None
-    assert run.moderation_status == "approved"
+    assert run.moderation_status == "publishing"
 
 
 async def _age_publishing_row(db, run_id: int, minutes: int) -> None:
@@ -665,8 +671,14 @@ async def test_reset_running_on_startup_keeps_a_claim_held_by_a_live_publisher(d
 
 
 @pytest.mark.anyio
-async def test_reset_running_on_startup_releases_a_legacy_guarded_claim_by_age(db):
-    """A guarded row written before the holder existed goes by age alone (#2344)."""
+async def test_reset_running_on_startup_keeps_a_legacy_guarded_claim(db):
+    """A guarded row written before the holder existed is not released by age (#2344).
+
+    The old ``_PublishUncertaintyPersistenceError`` path left exactly such a
+    row: a send may have landed that nothing records, so restoring approval
+    would silently permit another send. The row stays ``publishing``, named by
+    ``--publishing``, for an operator to reconcile.
+    """
     repo = db.repos.generation_runs
     run_id = await repo.create_run(42, "prompt-template")
     await repo.set_moderation_status(run_id, "approved")
@@ -678,12 +690,12 @@ async def test_reset_running_on_startup_releases_a_legacy_guarded_claim_by_age(d
     )
     await _age_publishing_row(db, run_id, 11)
 
-    assert await repo.reset_running_on_startup() == 1
+    assert await repo.reset_running_on_startup() == 0
     run = await repo.get(run_id)
     assert run is not None
-    assert run.moderation_status == "approved"
-    assert "publish_claim" not in run.metadata
-    assert "publish_recovery_guard" not in run.metadata
+    assert run.moderation_status == "publishing"
+    assert run.metadata["publish_recovery_guard"] == 1
+    assert [item.id for item in await repo.list_publishing()] == [run_id]
 
 
 @pytest.mark.anyio
@@ -922,6 +934,27 @@ async def test_release_expired_publish_claims_keeps_a_live_holders_expired_claim
     assert run is not None
     assert run.moderation_status == "publishing"
     assert run.metadata["publish_claim"]["pid"] == os.getpid()
+
+
+@pytest.mark.anyio
+async def test_release_expired_publish_claims_keeps_a_claim_with_no_holder_on_record(db):
+    """The sweep's release needs a holder it can judge: a claim with none recorded —
+    a legacy guarded row — is kept for the operator, never released by age (#2344)."""
+    repo = db.repos.generation_runs
+    run_id = await repo.create_run(42, "legacy-guarded")
+    await repo.set_moderation_status(run_id, "approved")
+    assert await repo.claim_for_publish(run_id, "approved") is True
+    await db.execute_write(
+        "UPDATE generation_runs SET metadata = json_remove(metadata, '$.publish_claim') WHERE id = ?",
+        (run_id,),
+    )
+    await _age_publishing_row(db, run_id, 11)
+
+    assert await repo.release_expired_publish_claims() == 0
+    run = await repo.get(run_id)
+    assert run is not None
+    assert run.moderation_status == "publishing"
+    assert run.metadata["publish_recovery_guard"] == 1
 
 
 @pytest.mark.anyio

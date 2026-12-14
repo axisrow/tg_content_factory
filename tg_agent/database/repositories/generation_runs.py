@@ -645,8 +645,9 @@ class GenerationRunsRepository:
         # A claim is a lease, not an unconditional reset (#1383): a replacement
         # worker must not release a live publisher during an overlapping
         # rollout — and one whose publisher is gone must not stay publishing
-        # for ever (#2344): every claim sets the guard, so the guarded row is
-        # the only state a dead publisher leaves.
+        # for ever (#2344). A claim with no holder on record — a legacy guarded
+        # row — is kept: a send may have landed that nothing records, and the
+        # operator names it with ``moderation-list --publishing``.
         abandoned = await self.release_expired_publish_claims()
         return (cur.rowcount or 0) + abandoned
 
@@ -658,10 +659,14 @@ class GenerationRunsRepository:
         publisher may wait longer than the lease inside one target (a flood
         wait). So the claims past :data:`PUBLISH_CLAIM_LEASE_SECONDS` are read
         and each goes by its holder (``$.publish_claim``, the #2125 pair): a
-        process still running keeps its claim, a holder that is gone — or a
-        row from before the holder was written — is released to the status
-        the claim was taken from (:func:`_publish_claimed_from`). A send that
-        left with no recorded outcome is first written into
+        process still running keeps its claim, and a holder that is gone is
+        released to the status the claim was taken from
+        (:func:`_publish_claimed_from`). A claim with no holder on record — a
+        guarded row of the version before the holder was written — is not a
+        lease this rule can judge: a send may have landed that nothing records,
+        so it is kept, ``moderation-list --publishing`` names it, and an
+        operator reconciles it (#1383). For the claims that are released, a
+        send that left with no recorded outcome is first written into
         ``unconfirmed_targets`` (:func:`publish_send_unaccounted`), so the
         released run is never sent there twice (#1383) and the operator
         settles it with ``pipeline resolve-unconfirmed`` (#1261).
@@ -676,11 +681,14 @@ class GenerationRunsRepository:
             "AND updated_at < datetime('now', ?)",
             (f"-{PUBLISH_CLAIM_LEASE_SECONDS} seconds",),
         )
-        gone = [
-            row["id"]
-            for row in await cur.fetchall()
-            if not _publish_holder_alive(safe_json_loads(row["metadata"]))
-        ]
+        gone = []
+        for row in await cur.fetchall():
+            metadata = safe_json_loads(row["metadata"])
+            claim = metadata.get("publish_claim") if isinstance(metadata, dict) else None
+            if not isinstance(claim, dict):
+                continue  # no holder on record: kept, named by --publishing (#2344, #1383)
+            if not _publish_holder_alive(metadata):
+                gone.append(row["id"])
         if not gone:
             return 0
         released = 0
