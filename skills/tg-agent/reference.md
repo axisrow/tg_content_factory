@@ -96,12 +96,15 @@ filter analyze | apply | reset | precheck | suspects | toggle | flag | purge | p
 - A channel identifier is one rule across these commands (#2358): the pk, the Telegram
   channel id in either spelling — the bare id the store keeps and `channel list`
   prints (`1001900183`) or Telegram's marked `-1001001900183` — or `@username`. Every
-  local lookup takes both id forms: `channel delete|toggle|collect|stats|refresh-meta|
-  refresh-card`, `messages read` from the store, `collect --channel-id`,
-  `filter purge-messages --channel-id`, `channel add-bulk --dialog-ids` (the dialog
-  cache keeps the bare id), `export … --channel-id`, `analytics channel|channel-rate`,
-  `pipeline dry-run-count --source`. `channel add -100…` stores the bare id, so the
-  row is addressed the same way by all of them.
+  local lookup compares the row's id and the given one through `bare_channel_id` on
+  both sides, so an id names its row whichever spelling the row was stored under
+  (a small negative id from an older import by its own form as well): `channel
+  delete|toggle|collect|stats|refresh-meta|refresh-card`, `messages read` from the
+  store, `collect --channel-id`, `filter purge-messages --channel-id`, `channel
+  add-bulk --dialog-ids` (the dialog cache keeps the bare id), `export …
+  --channel-id`, `analytics channel|channel-rate`, `pipeline dry-run-count --source`.
+  `channel add -100…` stores the bare id, so the row is addressed the same way by
+  all of them; a "not found" refusal echoes the id as it was given.
 - `channel import FILE_OR_TEXT`: in a file, a line holding exactly one value is read as the
   text argument reads it — `@name`, `name` without `@`, a `t.me/` link, an id — and a `#`
   line is a comment. Any other line (a csv row, prose) and a spreadsheet are scanned for the

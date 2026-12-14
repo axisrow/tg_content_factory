@@ -196,6 +196,21 @@ def test_export_channel_id_accepts_the_marked_form(cli_env, capsys, action):
     assert "not found" not in captured.err
 
 
+def test_export_channel_id_finds_a_row_kept_under_its_own_negative_id(cli_env, capsys):
+    """#2358: a row an older import stored under a small negative id is still exported
+    by that spelling — both sides of the lookup go through ``bare_channel_id``."""
+    _add_channel(cli_env, channel_id=-100600, title="LegacyNeg")
+    _add_message(cli_env, channel_id=-100600, message_id=1, text="legacy row")
+
+    from tg_agent.cli.commands.export import run
+
+    run(_ns(export_action="json", limit=10, channel_id=-100600, output=None))
+
+    captured = capsys.readouterr()
+    assert [m["text"] for m in json.loads(captured.out)] == ["legacy row"]
+    assert captured.err == ""
+
+
 # ── the output mirrors the run that reported success (#2018) ───────────────
 
 

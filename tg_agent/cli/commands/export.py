@@ -21,8 +21,8 @@ from tg_agent.cli.commands.common import (
     cli_error,
     resolve_date_bounds,
     run_async,
+    stored_channel_id,
 )
-from tg_agent.parsers import bare_channel_id
 from tg_agent.utils.errors import error_text
 from tg_agent.utils.files import DirectoryHeldError, replace_files
 from tg_agent.utils.text_safety import csv_safe_cell, escape_xml_text
@@ -50,9 +50,12 @@ async def export_impl(
     _, db = await runtime.init_db(config_path)
     try:
         capped_limit = max(1, min(limit, 10000))
-        # The store keeps the bare id; ``--channel-id`` takes either spelling (#2358).
         if channel_id is not None:
-            channel_id = bare_channel_id(channel_id)
+            # Either spelling names the row; its own id is what the SQL matches
+            # (#2358). An unknown id stays as given, for the refusal below.
+            stored = await stored_channel_id(db, channel_id)
+            if stored is not None:
+                channel_id = stored
 
         page = await db.search_messages(
             channel_id=channel_id,
@@ -109,12 +112,13 @@ async def telegram_impl(
     try:
         if not channel_id:
             cli_error("Error: --channel-id is required for telegram export.")
-        # The store keeps the bare id; the option takes either spelling (#2358).
-        channel_id = int(bare_channel_id(channel_id))
+        # Either spelling names the row; the export runs by the row's own id (#2358).
         # #2018: an unknown channel is refused here, before a task is queued, so every
         # form of the command reports it the same way.
-        if await db.get_channel_by_channel_id(channel_id) is None:
+        stored = await stored_channel_id(db, int(channel_id))
+        if stored is None:
             cli_error(f"Error: channel {channel_id} not found.")
+        channel_id = stored
 
         if with_media:
             # Media download needs the live worker (owns the ClientPool); enqueue an

@@ -15,6 +15,7 @@ from tg_agent.cli.commands.common import (
     cli_error,
     resolve_date_bounds,
     run_async,
+    stored_channel_id,
 )
 from tg_agent.filters.authority import (
     DEFAULT_WINDOW_DAYS,
@@ -25,7 +26,6 @@ from tg_agent.filters.authority import (
 )
 from tg_agent.filters.criteria import USEFULNESS_SAMPLE_SIZE
 from tg_agent.filters.usefulness import TIER_ORDER, score_channel
-from tg_agent.parsers import bare_channel_id
 from tg_agent.utils.errors import error_text
 
 # --------------------------------------------------------------------------- #
@@ -307,12 +307,14 @@ async def channel_impl(config_path: str, *, channel_id: int, days: int) -> None:
         from tg_agent.services.channel_analytics_service import ChannelAnalyticsService
 
         svc = ChannelAnalyticsService(db)
-        # The store keeps the bare id; the argument takes either spelling (#2358).
-        channel_id = bare_channel_id(channel_id)
         # The report follows the row, not its title: a collected channel may carry
-        # none (#2041). A row the store does not know is the miss (#1951).
-        if await db.get_channel_by_channel_id(channel_id) is None:
+        # none (#2041). A row the store does not know is the miss (#1951). The
+        # argument names the row in either spelling, and the report reads by the
+        # row's own id (#2358).
+        stored = await stored_channel_id(db, channel_id)
+        if stored is None:
             cli_error(f"Channel {channel_id} not found")
+        channel_id = stored
         ov = await svc.get_channel_overview(channel_id, days=days)
         print(f"Channel: {ov.title or ov.username or channel_id}")
         print(f"Username: {ov.username or '-'}")
@@ -420,11 +422,12 @@ async def channel_rate_impl(
         from tg_agent.services.channel_analysis_service import ChannelAnalysisService
         from tg_agent.services.provider_service import build_provider_service
 
-        # The store keeps the bare id; the argument takes either spelling (#2358).
-        channel_id = bare_channel_id(channel_id)
-        # A channel the store does not know is a miss — not a channel without posts (#1951).
-        if await db.get_channel_by_channel_id(channel_id) is None:
+        # A channel the store does not know is a miss — not a channel without posts
+        # (#1951). The argument names the row in either spelling (#2358).
+        stored = await stored_channel_id(db, channel_id)
+        if stored is None:
             cli_error(f"Channel {channel_id} not found")
+        channel_id = stored
 
         # build_provider_service snapshots os.environ once and loads DB
         # providers; the registry no longer reads env itself (#1050).

@@ -15,11 +15,11 @@ from tg_agent.cli.commands.common import (
     cli_error,
     interrupted_collect_advice,
     run_async,
+    same_channel_id,
     stop_on_termination,
     stopped_collect_error,
 )
 from tg_agent.database.bundles import ChannelBundle
-from tg_agent.parsers import bare_channel_id
 from tg_agent.services.collection_service import CollectionService
 from tg_agent.services.join_watch import follow_join_request
 from tg_agent.services.task_enqueuer import TaskEnqueuer
@@ -78,16 +78,16 @@ async def collect_impl(
     no pool at all. Without a daemon this process collects itself.
     """
     config, db = await runtime.init_db(config_path)
-    # The store keeps the bare id; ``--channel-id`` takes either spelling (#2358).
-    if channel_id:
-        channel_id = bare_channel_id(channel_id)
     if worker_handoff.serve_is_running(config):
         # Live daemon owns the sessions — queue DB-only, never open a second
         # pool (#1569). Same refusals as the direct path below.
         try:
             if channel_id:
                 channels = await db.get_channels()
-                channel = next((ch for ch in channels if ch.channel_id == channel_id), None)
+                # Either spelling names the row, on both sides (#2358).
+                channel = next(
+                    (ch for ch in channels if same_channel_id(ch.channel_id, channel_id)), None
+                )
                 if channel is None and await report_pending_approval(db, str(channel_id)):
                     return
                 if channel is None:
@@ -121,7 +121,9 @@ async def collect_impl(
 
         if channel_id:
             channels = await db.get_channels()
-            channel = next((ch for ch in channels if ch.channel_id == channel_id), None)
+            channel = next(
+                    (ch for ch in channels if same_channel_id(ch.channel_id, channel_id)), None
+                )
             if channel is None and await report_pending_approval(db, str(channel_id)):
                 return
             if not channel:

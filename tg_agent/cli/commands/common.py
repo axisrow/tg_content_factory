@@ -12,7 +12,7 @@ import typer
 
 from tg_agent.cli.typer_app import apply_startup as _apply_startup
 from tg_agent.cli.typer_app import run_async as _run_async
-from tg_agent.parsers import bare_channel_id
+from tg_agent.parsers import bare_channel_id, marked_channel_id
 from tg_agent.services.telegram_command_service import TelegramCommandService
 from tg_agent.utils.datetime import parse_date_bound, parse_datetime_bound
 from tg_agent.utils.errors import error_text
@@ -424,20 +424,61 @@ def resolve_date_bounds(
     return first, second
 
 
+def same_channel_id(left: int, right: int) -> bool:
+    """``True`` when two channel ids name one channel (#2358).
+
+    The store keeps the bare id, a caller may hand in Telegram's marked
+    ``-100<bare>`` form, and an older row may sit under a small negative id.
+    Both numbers go through ``bare_channel_id`` — never a prefix stripped by
+    string — so every spelling finds its row and a negative id is still found
+    the way it was: ``-850`` and ``-850`` match, ``-1001001900183`` and
+    ``1001900183`` match, ``-850`` and ``850`` match.
+    """
+    return bare_channel_id(left) == bare_channel_id(right)
+
+
+def channel_id_keys(channel_id: int) -> list[int]:
+    """Every id a channel row may be stored under for *channel_id* (#2358).
+
+    The spellings ``same_channel_id`` equates with the given id, the given one
+    first so an exact match wins — the list a store lookup goes through when it
+    cannot compare in memory.
+    """
+    bare = bare_channel_id(channel_id)
+    keys = [channel_id]
+    for key in (bare, -bare, marked_channel_id(bare)):
+        if key not in keys and bare_channel_id(key) == bare:
+            keys.append(key)
+    return keys
+
+
+async def stored_channel_id(db, channel_id: int) -> int | None:
+    """The id the store keeps a channel row under, for a channel id in either
+    spelling (#2358); ``None`` when no row answers to any of them.
+
+    Reads by id through ``get_channel_by_channel_id`` — a row awaiting approval
+    is reached too (#1313). The caller goes on with the returned id, so the SQL
+    behind the lookup (``m.channel_id = ?``) sees the row's own spelling.
+    """
+    for key in channel_id_keys(channel_id):
+        if await db.get_channel_by_channel_id(key) is not None:
+            return key
+    return None
+
+
 def resolve_channel(channels: list, identifier: str):
     """The stored channel row an identifier names: pk, then channel id, then username.
 
-    A numeric identifier is a pk (``channels.id``, never marked) or a Telegram
-    channel id in either spelling — the bare id the store keeps or the marked
-    ``-100<bare>`` form Telegram prints (#2358): the pk is compared as written,
-    the channel id through ``bare_channel_id``.
+    A numeric identifier is a pk (``channels.id``, compared as written — a pk is
+    never marked) or a Telegram channel id in either spelling, compared through
+    :func:`same_channel_id` (#2358).
     """
     try:
         num = int(identifier)
         ch = next((c for c in channels if c.id == num), None)
         if ch:
             return ch
-        return next((c for c in channels if c.channel_id == bare_channel_id(num)), None)
+        return next((c for c in channels if same_channel_id(c.channel_id, num)), None)
     except ValueError:
         pass
 

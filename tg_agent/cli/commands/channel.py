@@ -1167,9 +1167,10 @@ async def add_bulk_impl(config_path: str, *, phone: str, dialog_ids: str) -> Non
         svc = ChannelService(db, pool, None)  # type: ignore[arg-type]
         dialogs_info = await svc.get_my_dialogs(phone)
         # The dialog cache keeps the bare id; a requested id may come in Telegram's
-        # marked ``-100<bare>`` spelling (#2358).
+        # marked ``-100<bare>`` spelling, and both are compared through
+        # ``bare_channel_id`` — the exact spelling is tried first (#2358).
         info_map = {d["channel_id"]: d for d in dialogs_info}
-        parsed_ids = [bare_channel_id(did) for did in parsed_ids]
+        bare_map = {bare_channel_id(d["channel_id"]): d for d in dialogs_info if d.get("channel_id")}
         existing = await db.get_channels()
         existing_ids = {ch.channel_id for ch in existing}
         added = skipped = failed = 0
@@ -1187,7 +1188,7 @@ async def add_bulk_impl(config_path: str, *, phone: str, dialog_ids: str) -> Non
             return channel_with_meta(channel, meta)
 
         for did in parsed_ids:
-            info = info_map.get(did)
+            info = info_map.get(did) or bare_map.get(bare_channel_id(did))
             if not info:
                 print(f"SKIP: {did} — not found in dialogs")
                 failed += 1
