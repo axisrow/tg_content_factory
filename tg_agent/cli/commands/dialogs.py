@@ -19,6 +19,7 @@ from tg_agent.cli.commands.common import (
     apply_startup,
     caller_path,
     cli_error,
+    marked_id_misses_cached_peer,
     parse_bool,
     positive_id,
     raise_connect_deferral,
@@ -130,17 +131,14 @@ def _print_dialog_results(result, *, verb: str) -> None:
 def _refuse_own_dialogs(dialog_ids: list[int], dialogs_info: list[dict]) -> None:
     """Refuse a leave list holding a channel this account created (#2341).
 
-    The dialog cache records ``is_own`` from ``entity.creator`` at the sweep. One
-    own channel refuses the whole request — a destructive dialog command never
+    The dialog cache records ``is_own`` from ``entity.creator`` at the sweep —
+    for a legacy basic ``group`` too, whose creator the pool still addresses as
+    a ``PeerChat`` and who can simply leave; the preflight is for the marked
+    peers the advice fits and leaves a basic group to the live path. One own
+    channel refuses the whole request — a destructive dialog command never
     runs half of a list (#1965) — before the prompt and before any request. The
     cache is not the last word (a leave clears it, a newer channel is not in it
     yet): the pool's ``leave_channels`` refuses by the live entity as well.
-
-    The preflight matches the pool's refusal set: a legacy ``group`` is a
-    ``PeerChat`` — its creator may leave, so an ``is_own`` row of that type
-    blocks nothing — and user-like rows carry no ``creator`` at all. Only a
-    channel-like cache match stops the list; an owned channel the cache misses
-    is refused by the pool alone, item by item, after the confirmation.
     """
     own = {
         bare_channel_id(dialog["channel_id"]): str(dialog.get("title") or dialog["channel_id"])
@@ -288,7 +286,6 @@ def _resolve_dialog_targets(
             # #2382-review call — the matched-row exclusion above is what the
             # campaign pinned.)
             ctype = "channel"
-        dialogs.append((channel_id, ctype))
         dialogs.append((channel_id, ctype))
         if cached is not None:
             titles[channel_id] = cached["title"]
