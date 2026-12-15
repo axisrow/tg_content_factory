@@ -19,6 +19,19 @@ unset = direct.
 `TG_CATCH_UP_INTERVAL=<seconds>` (min 30; unset/0 = off) makes the worker daemon re-poll missed
 updates every N seconds after connection gaps, instead of relying on reconnect-time catch-up.
 
+### First run (#2437)
+
+On a clean machine the resolver refusal carries the hint `tg-agent init`. `init` creates the
+default root it names: a skeleton `config.yaml` (loads as pure defaults; `${VAR}` placeholders
+are dropped while their env vars are empty) at `~/.tg-agent`, or at `--root`/`TG_AGENT_ROOT`,
+or the exact file a deliberate `--config` names — plus the empty configured database file, so
+the #1770 test-DB fallback never captures a fresh project. An existing config is never
+overwritten silently: `init` refuses, `--force` replaces it loudly. The printed steps carry
+the selected `--root`/`--config` into every follow-up command. Onboarding after init:
+`export TG_API_ID=... TG_API_HASH=...` and `export SESSION_ENCRYPTION_KEY=...` (or `tg-agent key set`
+once — `account add` refuses without the key) → `account add --phone PHONE` →
+`account verify-code --phone PHONE --code CODE` → `account list`.
+
 Groups below mirror `tg-agent --help`. This file lists common commands and their notable
 flags; anything not listed — check `--help`.
 
@@ -501,7 +514,11 @@ search-query list | get | add | edit | delete | toggle | run | stats
   empty search (#1961).
   `export` gives an unknown `--channel-id` exit 1 before anything is queued
   or written; a known channel without messages keeps exit 0 and, with
-  `--output`, a valid empty export (#2018). A run that exits 0 replaces the
+  `--output`, a valid empty export (#2018). `export json|csv|rss
+  --channel-id` is a read of the channel it names: its stored posts are
+  exported whatever its filter flag, as `messages read` answers it (#1917,
+  #2375), and the id is taken bare or marked `-100…`; without `--channel-id`
+  the export leaves filtered channels out. A run that exits 0 replaces the
   previous export in that file or directory — `result.json`,
   `export_manifest.json` and every `messages<N>.html` (#2019); media folders
   an earlier `--with-media` export downloaded there stay — and a failed write
@@ -558,7 +575,10 @@ search-query list | get | add | edit | delete | toggle | run | stats
   way (#1965). A destructive `dialogs
   leave|delete|forward|delete-message` request with one id that does not parse is
   refused whole before anything runs; per-dialog failures and the refusals of
-  `dm drafts` and `stop`/`restart` put their reason on stderr (#1965). A refused
+  `dm drafts` and `stop`/`restart` put their reason on stderr (#1965). `dialogs
+  leave` with a channel/supergroup this account created among the ids is refused
+  whole the same way (#2341): the creator does not leave — Telegram would take
+  the account out for good — transfer ownership first, or `dialogs delete`. A refused
   argument exits 1 the
   same way — a bad node spec, an invalid regex, an FTS5 query SQLite cannot
   parse (`search-query add|edit --fts`, e.g. `a AND` with no right side), a
@@ -787,6 +807,17 @@ search-query list | get | add | edit | delete | toggle | run | stats
   channel (a vacated name was re-claimed), the command reports the mismatch
   naming both ids and exits 1 — it searches and caches nothing from the other
   channel. Refresh the channel (`channel refresh-meta`) or fix the row, then retry.
+- **A batch keeps the account that resolved a closed channel (#2290):** with
+  `--mode channel --channel-id N` and several queries, a channel without a
+  username is searched through the account that resolved it for an earlier
+  query — the accounts are otherwise tried in turn, and a closed channel is
+  read by its members alone. A channel with a username is readable from any
+  account and keeps taking its turn. In a batch on a closed channel, every
+  query from the first one a member answers goes to that member; before, the
+  queries took their turn over every account, members and non-members alike.
+  A query that lands on a non-member still carries `error` in its envelope
+  (`Не удалось найти канал …`), the first query of a fresh run included — it
+  takes the account tried first (the primary).
 - **The Premium search pause outlives the process (#2053):** a FloodWait on
   `--mode telegram` is stored per account (family `premium_search`) and every
   later run honours it until the deadline, a restarted daemon and a new CLI
@@ -812,6 +843,7 @@ dialogs read | export-history | send | forward | edit-message | edit-message-med
 dialogs draft-save | draft-list
 dialogs download-media | transcribe | mark-read | archive | unarchive
 dialogs participants | edit-admin | edit-permissions | kick
+dialogs add-member | export-invite
 dialogs create-channel | create-group | leave | join | delete
 dialogs queue | queue status | queue cancel | queue clear-pending
 dialogs cache-clear | cache-status
@@ -831,6 +863,32 @@ own: it sets that flag beside any right it grants, so a post-only bot's record r
 read, is an error with exit 1 naming both sets: the recorded rights are in effect and nothing
 wider was sent. A bot that should only publish in a channel takes `--rights post_messages`,
 never the bare promote. `--rights` cannot go with `--no-admin`.
+`dialogs leave` never leaves a channel/supergroup this account created (#2341) —
+the creator cannot come back without an admin's invite. The dialog cache's
+`is_own` refuses the whole list before the prompt: exit 1, the reason on stderr,
+nothing on stdout, nothing sent. Where the cache does not know the channel (a
+stale cache, an id in another form) the pool reads `creator` off the live
+entity: the channel is `failed` in the table and no leave request is sent.
+Transfer ownership first, or `dialogs delete` when the channel should go; DMs,
+bots and groups the account merely joined are left.
+`dialogs add-member CHAT USER [--yes]` adds one user or bot to a basic group, a supergroup
+or a channel (the account needs the right to add members there); a chat that is none of them,
+or a member that is not a user, exits 1 with nothing sent. A member is named by a positive id
+or a username: a negative id names a chat and is refused. The command also exits 1 when Telegram
+lists the member among the invitees it could not add — its privacy settings may forbid adding
+it; an invite link reaches it. A basic group goes by its id as well. Both commands refuse an
+answer that is not what the id names — another chat cached under the same bare id, another
+account holding a username the id once had — and send nothing.
+`dialogs export-invite CHAT [--title T] [--expire-date ISO] [--usage-limit N]` exports a
+**new** invite link and prints `Invite link for CHAT: https://t.me/+…` (exit 0). Without the
+limits the link never expires and admits anyone; existing links are not read. A limit Telegram
+could not take — `--usage-limit` outside `1…2147483647`, an `--expire-date` that is not an ISO
+datetime, is in the past or past 2038 — is a usage error (exit 2) before anything is sent; a
+queued `dialogs.export_invite` is checked the same way and is never run again after an
+interruption that left its request out.
+A link is a credential to the chat: prefer `--usage-limit 1` and an expiry for a one-off.
+Both need a telethon-cli that lists `chats add-member` / `chats export-invite`; an older
+package is refused with nothing sent (#2301).
 `dialogs topics --channel-id <id>` reads forum topics live; rows served from
 the local store (live read empty or failed) are labeled `(stored)` in the
 output header, and a failed live read exits 1 with the reason on stderr even
@@ -1080,11 +1138,24 @@ Publisher half (#1757), each publish run gated on explicit owner consent:
   hours. There is NO scheduler automation: SEED_DUE is created only by `seeding schedule`, by the resume chain of an already
   approved schedule, or by worker-startup reconcile (stuck `sending` replicas
   fail with an error instead of re-sending — a restart mid-send never
-  duplicates; sent replicas are idempotent by `tg_message_id`).
+  duplicates; sent replicas are idempotent by `tg_message_id`). One SEED_DUE
+  run sends one replica and arms the next on the remaining `planned_at`; when
+  the run came back late (downtime, a restart), the next run is armed on the
+  planned gap — at least 20 s, at most 10 min — so an overdue schedule is never
+  sent as one burst (#2357). The startup reconcile counts pending tasks alone
+  as coverage: a SEED_DUE row the dead worker left `running` hides nothing.
 - `seeding cancel <thread-id>` — thread → `cancelled`, unsent messages →
-  `cancelled` (in-flight `sending`/already `sent` untouched).
+  `cancelled` (in-flight `sending`/already `sent` untouched); a pending SEED_DUE
+  task no scheduled replica waits for any more is cancelled in the same
+  transaction (`SEED_DUE-задач отменено: 1 (scheduled-реплик не осталось).`).
 - `seeding status <thread-id>` — message status counts, due-now count, next
-  planned send, whether a SEED_DUE task is active.
+  planned send, and this thread's SEED_DUE task (#2357): `SEED_DUE-задача:
+  активна — #<id> (<status>, run_after <utc>)` names the active task firing at
+  or before the thread's first planned send; `SEED_DUE-задача: нет — реплик
+  scheduled без задачи: N; старт воркера перевзведёт цепочку` says the
+  scheduled replicas have no task (only another thread's later task is active,
+  or the task was lost) and the next worker start re-arms the chain; a plain
+  `нет` — the thread has nothing scheduled.
 
 ## ping — friendly pings for dormant DM chats (#1415)
 
@@ -1193,7 +1264,16 @@ RUNNING collection at the collector's next check — and on a generic task such 
 CONTENT_GENERATE or PIPELINE_RUN it flips the row to `cancelled`, which the
 handler reads back once its generation returns, before any AUTO publication: the
 cancelled generation sends nothing and its AUTO draft is withdrawn, see content
-pipelines above (#2043, #2194, #2208); `clear-pending`
+pipelines above (#2043, #2194, #2208); on a SEED_DUE task the cancel, when no
+active SEED_DUE is left, returns the `scheduled` replicas of the seeding threads
+that have not sent yet to `approved` — the state `seeding schedule <thread>`
+accepts again — and prints `N seeding replicas returned to approved — seeding
+schedule <thread> arms them again`; what a thread that already sent (`active`)
+still has `scheduled` stays so and is named (`M scheduled replica(s) of active
+threads stay — the next worker start re-arms them`); while a replica is
+`sending` — the cancelled task's run is in flight — nothing is released and the
+command says so (`a seeding send is in flight: M scheduled replica(s) stay
+scheduled — the chain re-arms them`) (#2357); `clear-pending`
 also drains the worker's in-memory queue and flood-wait timers). Without a daemon
 the DB effect is immediate; the command executes on the next worker start.
 

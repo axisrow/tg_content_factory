@@ -66,7 +66,8 @@ def resolve_cli_root(config: str | None = None, root: str | None = None) -> Path
     raise CliRootNotFoundError(
         f"no tg-agent root: no --config, no --root/{ROOT_ENV}, and ~/{USER_ROOT}/{DEFAULT_CONFIG_NAME} "
         "is absent — the current directory is never used (#1959); set TG_AGENT_ROOT to the project "
-        f"root holding {DEFAULT_CONFIG_NAME}, or pass --config explicitly"
+        f"root holding {DEFAULT_CONFIG_NAME}, or pass --config explicitly; "
+        f"first run? create the default root with: tg-agent init (#2437)"
     )
 
 

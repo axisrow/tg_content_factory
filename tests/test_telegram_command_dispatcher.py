@@ -7,7 +7,7 @@ import logging
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -624,6 +624,35 @@ async def test_dialogs_leave():
     assert r["failed"] == 1
 
 
+async def test_dialogs_leave_own_channel_is_not_left():
+    """#2341: a queued leave of a channel this account created ends with the channel
+    counted as not left and no leave request — the pool's creator guard is the one
+    the queued command meets (the web form has no early refusal)."""
+    from tg_agent.telegram.client_pool import ClientPool
+
+    own_id = 1900000107
+    pool = _mock_pool()
+    client = MagicMock()
+    client.delete_dialog = AsyncMock()
+    pool.get_client_by_phone = AsyncMock(return_value=(client, "+79000000001"))
+    pool.release_client = AsyncMock()
+    pool._db = MagicMock()
+    pool._db.repos.dialog_cache.clear_dialogs = AsyncMock()
+    # The full entity the channel leave resolves carries ``creator``.
+    pool.resolve_entity_with_warm = AsyncMock(return_value=SimpleNamespace(id=own_id, creator=True))
+    pool.leave_channels = MethodType(ClientPool.leave_channels, pool)
+    d = _dispatcher(pool=pool)
+
+    r = await d._handle_dialogs_leave({
+        "phone": "+79000000001", "dialogs": [{"dialog_id": own_id, "title": "Own Channel"}],
+    })
+
+    assert r == {"left": 0, "failed": 1}
+    # The own channel's full entity was resolved; the leave itself never left.
+    pool.resolve_entity_with_warm.assert_awaited_once()
+    client.delete_dialog.assert_not_awaited()
+
+
 async def test_dialogs_delete():
     pool = _mock_pool()
     pool.delete_dialogs = AsyncMock(return_value={-100: True, -200: False})
@@ -714,7 +743,8 @@ async def test_dialogs_join_carries_the_watch_verdict():
     assert result["status"] == "joined"
     assert "challenge from @keeper_bot after 0 s" in result["detail"] and "the standing lied" in result["detail"]
     # The watch is on by default for the queue (50 s, #2187); a payload may turn it off.
-    assert svc_cls.return_value.join_dialog.await_args.kwargs["watch_sec"] == 50.0
+    awaited = svc_cls.return_value.join_dialog.await_args
+    assert awaited is not None and awaited.kwargs["watch_sec"] == 50.0
 
 
 async def test_dialogs_resolve():
@@ -1704,6 +1734,57 @@ async def test_dialogs_kick():
     d = _dispatcher(pool=pool)
     r = await d._handle_dialogs_kick({"phone": "+1", "chat_id": -100, "user_id": 42})
     assert r["phone"] == "+1"
+
+
+async def test_dialogs_membership_writes_pass_the_payload_to_the_service():
+    """``dialogs.add_member`` / ``dialogs.export_invite`` (#2301): the payload's fields as the
+    service takes them — the limits unconverted, for the service to judge — and the link it
+    exports comes back."""
+    d = _dispatcher()
+    with patch.object(dialogs_mixin, "TelegramActionService") as service:
+        service.return_value.add_member = AsyncMock(return_value=SimpleNamespace(phone="+1"))
+        service.return_value.export_invite = AsyncMock(
+            return_value=SimpleNamespace(phone="+1", link="https://t.me/+link")
+        )
+
+        added = await d._handle_dialogs_add_member({"phone": "+1", "chat_id": -100, "user_id": 42})
+        exported = await d._handle_dialogs_export_invite(
+            {"phone": "+1", "chat_id": -100, "title": "QA", "expire_date": "2026-12-20T12:00:00Z", "usage_limit": 5}
+        )
+        bare = await d._handle_dialogs_export_invite({"phone": "+1", "chat_id": -100, "title": ""})
+
+    assert added == {"phone": "+1"}
+    assert exported == {"phone": "+1", "link": "https://t.me/+link"}
+    assert bare == {"phone": "+1", "link": "https://t.me/+link"}
+    service.return_value.add_member.assert_awaited_once_with(phone="+1", chat_id=-100, user_id=42)
+    assert service.return_value.export_invite.await_count == 2
+    service.return_value.export_invite.assert_any_await(
+        phone="+1", chat_id=-100, title="QA", expire_date="2026-12-20T12:00:00Z", usage_limit=5,
+        before_send=None,
+    )
+    service.return_value.export_invite.assert_any_await(
+        phone="+1", chat_id=-100, title=None, expire_date=None, usage_limit=None, before_send=None
+    )
+
+
+async def test_a_queued_export_marks_its_step_where_the_request_leaves():
+    """On the step journal (#2141): the handler hands the service the hook that marks the
+    ``export_invite`` step, and a run that stopped after it left is not run again."""
+    d = _dispatcher()
+    steps = cast(Any, SimpleNamespace())
+    hook = AsyncMock()
+    with (
+        patch.object(dialogs_mixin, "TelegramActionService") as service,
+        patch.object(dialogs_mixin, "leaving", return_value=hook) as leaving,
+    ):
+        service.return_value.export_invite = AsyncMock(return_value=SimpleNamespace(phone="+1", link="l"))
+
+        await d._handle_dialogs_export_invite({"phone": "+1", "chat_id": -100}, steps)
+
+    leaving.assert_called_once_with(steps, "export_invite")
+    service.return_value.export_invite.assert_awaited_once_with(
+        phone="+1", chat_id=-100, title=None, expire_date=None, usage_limit=None, before_send=hook
+    )
 
 
 async def test_dialogs_archive_unarchive():

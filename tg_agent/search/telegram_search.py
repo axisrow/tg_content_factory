@@ -15,7 +15,7 @@ from tg_agent.search.persistence import SearchPersistence
 from tg_agent.search.transformers import TelegramMessageTransformer
 from tg_agent.telegram.backends import adapt_transport_session
 from tg_agent.telegram.client_pool import ClientPool, StatsClientAvailability
-from tg_agent.telegram.collector_resolve import _username_owner_mismatch
+from tg_agent.telegram.collector_resolve import _transient_miss, _username_owner_mismatch
 from tg_agent.telegram.flood_scope import OWN_DIALOGS_FAMILIES
 from tg_agent.utils.datetime import normalize_utc
 from tg_agent.utils.errors import error_text
@@ -35,6 +35,10 @@ class TelegramSearch:
     def __init__(self, pool: ClientPool | None, persistence: SearchPersistence):
         self._pool = pool
         self._persistence = persistence
+        # channel_id → the account that resolved it in this search. The lease
+        # pool hands consecutive picks to different accounts, and a closed
+        # channel is read by its members alone (#2290).
+        self._channel_phones: dict[int, str] = {}
 
     @staticmethod
     async def _collect_search_messages(
@@ -121,11 +125,12 @@ class TelegramSearch:
             await self._pool.release_client(phone)
 
     @asynccontextmanager
-    async def _acquire_search_client(self, query: str):
+    async def _acquire_search_client(self, query: str, *, prefer: str | None = None):
         """Yield an adapted (session, phone) for a live search, or an error SearchResult.
 
         Handles the shared prelude (no pool / no available client / transport
-        adaptation) and always releases the client on exit. Consumers must check
+        adaptation) and always releases the client on exit. ``prefer`` is the
+        account asked first while it is free (#2290). Consumers must check
         ``isinstance(acquired, SearchResult)`` to detect the error path before
         using the tuple.
         """
@@ -133,7 +138,7 @@ class TelegramSearch:
             yield self._error_result(query, "Нет подключённых Telegram-аккаунтов.")
             return
 
-        result = await self._pool.get_available_client()
+        result = await self._pool.get_available_client(prefer=prefer)
         if result is None:
             yield self._error_result(query, "Нет доступных Telegram-аккаунтов. Проверьте подключение.")
             return
@@ -630,8 +635,12 @@ class TelegramSearch:
     ) -> SearchResult:
         # Without a channel this reads the account's own dialogs — the scope of
         # search_my_chats, pinned to one account for the same reason (#2071).
-        acquire = self._acquire_own_account_client if channel_id is None else self._acquire_search_client
-        async with acquire(query) as acquired:
+        if channel_id is None:
+            acquired_client = self._acquire_own_account_client(query)
+        else:
+            # The account that resolved this channel before goes first (#2290).
+            acquired_client = self._acquire_search_client(query, prefer=self._channel_phones.get(channel_id))
+        async with acquired_client as acquired:
             if isinstance(acquired, SearchResult):
                 return acquired
             session, phone = acquired
@@ -654,7 +663,16 @@ class TelegramSearch:
                         )
                     except HandledFloodWaitError:
                         raise
-                    except Exception:
+                    except Exception as exc:
+                        if (
+                            isinstance(exc, (ValueError, TypeError))
+                            and not _transient_miss(exc)
+                            and self._channel_phones.get(channel_id) == phone
+                        ):
+                            # The account that read this channel before now misses it — its own
+                            # definitive miss, not another account's (#1245), a transient failure
+                            # or a refusal (#2150): forget it, the next query picks afresh.
+                            del self._channel_phones[channel_id]
                         logger.debug(
                             "PeerChannel(%s) not in cache, trying username fallback",
                             channel_id,
@@ -707,6 +725,13 @@ class TelegramSearch:
                                 f"Не удалось найти канал {channel_id} (нет username для fallback)",
                             )
 
+                    # A channel without a username is read by its members alone, so a later
+                    # query of it starts on this account — the pick would otherwise rotate
+                    # (#2290). One with a username is readable from any account and keeps
+                    # the pool's round robin.
+                    if not getattr(entity, "username", None):
+                        self._channel_phones[channel_id] = phone
+
                 messages, seen_channels = await run_with_flood_wait(
                     self._collect_search_messages(
                         session,
@@ -722,10 +747,11 @@ class TelegramSearch:
                     timeout=90.0,
                 )
 
+                has_more = limit > 0 and len(messages) >= limit
                 messages = await self._persistence.cache_messages_and_channels(
                     seen_channels, messages, query=query
                 )
-                return SearchResult(messages=messages, total=len(messages), query=query)
+                return SearchResult(messages=messages, total=len(messages), has_more=has_more, query=query)
             except HandledFloodWaitError as exc:
                 return self._error_result(query, exc.info.detail, flood_wait=exc.info)
             except Exception as exc:

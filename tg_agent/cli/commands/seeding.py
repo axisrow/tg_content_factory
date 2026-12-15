@@ -692,13 +692,26 @@ async def schedule_impl(config_path: str, *, thread_id: int, days: int) -> int:
 
 
 async def cancel_impl(config_path: str, *, thread_id: int) -> int:
-    """Отмена треда: тред → cancelled, не-отправленные реплики → cancelled."""
+    """Отмена треда: тред → cancelled, не-отправленные реплики → cancelled.
+
+    Последняя scheduled-реплика ушла — её SEED_DUE-задача осиротела (#2357):
+    отменяется той же транзакцией. Задача, которая ещё ждёт реплик другого
+    треда, остаётся.
+    """
     _, db = await runtime.init_db(config_path)
     try:
         thread = await db.repos.seeding.get_thread(thread_id)
         if thread is None:
             cli_error(f"Тред #{thread_id} не найден.")
-        cancelled_thread, cancelled_messages = await db.repos.seeding.cancel_thread(thread_id)
+        async with db.transaction() as conn:
+            cancelled_thread, cancelled_messages = await db.repos.seeding.cancel_thread(
+                thread_id, conn=conn
+            )
+            orphan_tasks = (
+                await db.repos.seeding.cancel_orphan_chain_task(conn=conn)
+                if cancelled_thread
+                else 0
+            )
     finally:
         await db.close()
     if not cancelled_thread:
@@ -707,11 +720,18 @@ async def cancel_impl(config_path: str, *, thread_id: int) -> int:
         )
     print(f"Тред #{thread_id} отменён; реплик отменено: {cancelled_messages}.")
     print("Реплики в 'sending'/'sent' не тронуты: полёт или уже свершившийся факт.")
+    if orphan_tasks:
+        print(f"SEED_DUE-задач отменено: {orphan_tasks} (scheduled-реплик не осталось).")
     return cancelled_messages
 
 
 async def status_impl(config_path: str, *, thread_id: int) -> None:
-    """Сводка публикатора по треду: статусы реплик, due/next, SEED_DUE-задача."""
+    """Сводка публикатора по треду: статусы реплик, due/next, SEED_DUE-задача.
+
+    Строка SEED_DUE говорит о задаче этого треда (#2357): активная, стреляющая
+    не позже его первой planned-отправки, — с id, статусом и сроком; чужая
+    более поздняя задача его не обслуживает, и тогда строка называет выход.
+    """
     _, db = await runtime.init_db(config_path)
     try:
         thread = await db.repos.seeding.get_thread(thread_id)
@@ -738,7 +758,20 @@ async def status_impl(config_path: str, *, thread_id: int) -> None:
             ),
             default=None,
         )
-        seed_task_active = await db.repos.tasks.has_active_task(CollectionTaskType.SEED_DUE)
+        seed_task_line = "нет"
+        if next_planned is not None:
+            covering = await db.repos.tasks.covering_task(
+                CollectionTaskType.SEED_DUE, covered_by=next_planned
+            )
+            if covering is not None:
+                when = covering.run_after or "-"
+                seed_task_line = f"активна — #{covering.id} ({covering.status.value}, run_after {when})"
+            else:
+                seed_task_line = (
+                    "нет — реплик scheduled без задачи: "
+                    f"{counts[SeedingMessageStatus.SCHEDULED.value]}; "
+                    "старт воркера перевзведёт цепочку"
+                )
     finally:
         await db.close()
     parts = ", ".join(f"{name}: {count}" for name, count in sorted(counts.items())) or "-"
@@ -746,7 +779,7 @@ async def status_impl(config_path: str, *, thread_id: int) -> None:
     print(f"  прогресс: {progress.sent}/{progress.total} sent, {progress.failed} failed")
     print(f"  статусы реплик: {parts}")
     print(f"  due сейчас: {due}; следующая отправка: {next_planned or '-'}")
-    print(f"  SEED_DUE-задача: {'активна' if seed_task_active else 'нет'}")
+    print(f"  SEED_DUE-задача: {seed_task_line}")
 
 
 @seeding_app.command("stats", context_settings=_NEG_ID_POSITIONAL)

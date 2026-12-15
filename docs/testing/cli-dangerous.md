@@ -153,8 +153,38 @@ python -m tg_agent.main dialogs kick \
   --yes
 ```
 
-**Rollback:** Re-invite the kicked user (add them back via Telegram client or
-via an invite link).
+**Rollback:** Re-invite the kicked user: `dialogs add-member` (below) or an invite link.
+
+---
+
+### Membership (`dialogs add-member` / `dialogs export-invite`)
+
+**Risk:** Adds a user or bot to a group or channel; creates an invite link that
+admits whoever holds it.  Neither has an automated test — they are covered
+offline against a fake sender (`tests/test_dialogs_membership_writes.py`, #2301).
+
+**Prerequisites:** A sandbox group or channel the test account created; a test
+bot, or a second test account to join by the link.
+
+**Steps:**
+
+```bash
+# Add a bot to a fresh group (a supergroup takes channels.inviteToChannel)
+python -m tg_agent.main dialogs add-member <GROUP_ID> @<TEST_BOT> \
+  --phone +1XXXXXXXXXX --yes
+
+# Verify: the bot is listed, and it sees the chat
+python -m tg_agent.main dialogs participants --phone +1XXXXXXXXXX <GROUP_ID>
+
+# Export a one-off link, then join with the second account
+python -m tg_agent.main dialogs export-invite <GROUP_ID> \
+  --phone +1XXXXXXXXXX --title "QA" --usage-limit 1 --expire-date 2030-01-01T00:00:00Z
+python -m tg_agent.main dialogs join https://t.me/<LINK> --phone +1<SECOND_ACCOUNT>
+```
+
+**Rollback:** Kick the member (`dialogs kick <GROUP_ID> @<TEST_BOT> --yes`).  A
+link ends by its own `--expire-date`; one exported without limits has to be
+revoked in the Telegram app.
 
 ---
 

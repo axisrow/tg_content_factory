@@ -27,7 +27,7 @@ from tg_agent.cli.commands.common import (
     run_async,
 )
 from tg_agent.database import Database
-from tg_agent.models import CollectionTaskType
+from tg_agent.models import CollectionTaskType, SeedingMessageStatus
 from tg_agent.services.runtime_diagnostics import evaluate_worker_heartbeat
 from tg_agent.services.telegram_command_service import TelegramCommandService
 from tg_agent.utils.datetime import parse_datetime
@@ -255,10 +255,34 @@ async def task_cancel_impl(config_path: str, *, task_id: int) -> None:
     The DB flip covers the PENDING case; the ``collection.cancel_task`` command
     makes the worker set the in-flight cancel event, so a RUNNING task stops at
     the collector's next check instead of finishing the whole channel.
+
+    A SEED_DUE task takes its schedule with it (#2357): the chain task is one
+    global row, and a thread whose task was cancelled stayed ``scheduled`` with
+    nothing to run it — the rails refuse a re-schedule of anything but
+    ``approved``. When no active SEED_DUE is left, the ``scheduled`` replicas of
+    the threads that have not sent yet return to ``approved`` in the same
+    transaction: the state ``seeding schedule`` accepts again. What an
+    ``active`` thread still has ``scheduled`` stays so — the next worker start
+    re-arms it — and the command says that too.
+
+    Nothing is released while a replica is ``sending``: the run of the task
+    just cancelled as RUNNING is in flight, and its own tail re-arms the rest
+    — the release would turn the rest ``approved`` under a thread that send
+    is about to make ``active``, where no verb lifts it.
     """
     _, db = await runtime.init_db(config_path)
     try:
-        ok = await db.repos.tasks.cancel_collection_task(task_id)
+        task = await db.repos.tasks.get_collection_task(task_id)
+        if task is None:
+            cli_error(f"Task {task_id} not found or already completed.")
+        released = kept = in_flight = 0
+        async with db.transaction() as conn:
+            ok = await db.repos.tasks.cancel_collection_task(task_id, conn=conn)
+            if ok and task.task_type is CollectionTaskType.SEED_DUE:
+                repo = db.repos.seeding
+                released = await repo.release_scheduled_without_task(conn=conn)
+                kept = await repo.count_by_status(SeedingMessageStatus.SCHEDULED, conn=conn)
+                in_flight = await repo.count_by_status(SeedingMessageStatus.SENDING, conn=conn)
         if not ok:
             cli_error(f"Task {task_id} not found or already completed.")
         command_id = await TelegramCommandService(db).enqueue(
@@ -269,6 +293,22 @@ async def task_cancel_impl(config_path: str, *, task_id: int) -> None:
         print(
             f"Task {task_id} cancelled (command #{command_id} interrupts a live run)."
         )
+        if released:
+            print(
+                f"{released} seeding replicas returned to approved — "
+                "seeding schedule <thread> arms them again."
+            )
+        if in_flight and kept:
+            print(
+                f"a seeding send is in flight: {kept} scheduled replica(s) stay scheduled — "
+                "the chain re-arms them (the next run, or the next worker start); "
+                "seeding cancel <thread> stops a thread."
+            )
+        elif kept:
+            print(
+                f"{kept} scheduled replica(s) of active threads stay — the next worker start "
+                "re-arms them (seeding cancel <thread> stops a thread)."
+            )
     finally:
         await db.close()
 

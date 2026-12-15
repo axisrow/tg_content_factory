@@ -1863,6 +1863,9 @@ async def test_leave_channels_dm_type(pool):
     client = AsyncMock()
     entity = SimpleNamespace()
     client.get_entity = AsyncMock(return_value=entity)
+    # A user has no ``creator``; the auto attribute of the AsyncMock would read as
+    # a channel this account created and be refused (#2341).
+    client.get_input_entity = AsyncMock(return_value=SimpleNamespace())
     client.delete_dialog = AsyncMock()
 
     pool.clients["+7001"] = TelegramTransportSession(client, disconnect_on_close=False)

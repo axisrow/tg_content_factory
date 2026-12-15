@@ -901,6 +901,53 @@ def test_status_impl_prints_summary(cli_db, capsys, tmp_path):
     assert "0/2 sent" in out
 
 
+def _schedule_and_read_task_id(cli_db, tmp_path, thread_id, capsys, base, start) -> int:
+    """Approve + schedule the thread; return the id of the SEED_DUE task its schedule armed."""
+    _approve(cli_db, tmp_path, thread_id, capsys, base, start=start)
+    _, out = _run_impl(
+        lambda: seeding_cli.schedule_impl("cfg", thread_id=thread_id, days=14), cli_db, capsys
+    )
+    return int(out.split("SEED_DUE-задача #")[1].split()[0])
+
+
+def test_status_impl_names_this_threads_task(cli_db, capsys, tmp_path):
+    """The SEED_DUE line names this thread's task — the active one firing at or before its first
+    planned send — with its id, status and run_after (#2357)."""
+    base = _seed_round_clock_chat(cli_db)
+    thread_id = _make_thread(cli_db)
+    first = _future_start()
+    task_id = _schedule_and_read_task_id(cli_db, tmp_path, thread_id, capsys, base, first)
+    _reopen(cli_db)
+    task = asyncio.run(cli_db.repos.tasks.get_collection_task(task_id))
+
+    _, out = _run_impl(
+        lambda: seeding_cli.status_impl("cfg", thread_id=thread_id), cli_db, capsys
+    )
+
+    assert (
+        f"SEED_DUE-задача: активна — #{task_id} (pending, run_after {task.run_after})" in out
+    )
+
+
+def test_status_impl_does_not_pass_another_threads_task_off_as_this_threads(cli_db, capsys, tmp_path):
+    """Only another thread's task is active, armed for a later time: it runs nothing of this
+    thread (#2357) — the line says so instead of `активна`, and names the worker-start way out."""
+    base = _seed_round_clock_chat(cli_db)
+    first = _future_start()
+    later = _make_thread(cli_db)
+    _schedule_and_read_task_id(cli_db, tmp_path, later, capsys, base, first + timedelta(hours=1))
+    own = _make_thread(cli_db)
+    own_task = _schedule_and_read_task_id(cli_db, tmp_path, own, capsys, base, first)
+    _reopen(cli_db)
+    # The persisted gap of #2244 by hand: this thread's task is gone, its replicas stay scheduled.
+    assert asyncio.run(cli_db.repos.tasks.cancel_collection_task(own_task))
+
+    _, out = _run_impl(lambda: seeding_cli.status_impl("cfg", thread_id=own), cli_db, capsys)
+
+    assert "scheduled: 2" in out
+    assert "SEED_DUE-задача: нет — реплик scheduled без задачи: 2; старт воркера перевзведёт цепочку" in out
+
+
 def test_status_impl_unknown_thread(cli_db, capsys):
     _seed_chat(cli_db)
 

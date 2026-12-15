@@ -12,6 +12,8 @@ python -m tg_agent.main dialogs refresh --phone +79001234567
 python -m tg_agent.main dialogs leave 123456 789012 --phone +79001234567 --yes
 ```
 
+`dialogs leave` не выходит из канала или супергруппы, которые создал этот аккаунт (#2341). Защита двухуровневая: если созданный канал найден в кэше диалогов, запрос отклоняется целиком до подтверждения и до любого обращения к Telegram (exit 1, причина на stderr); легаси-группа (`group`, PeerChat) блокировкой не считается — её создатель может выйти. Если кэш созданный канал пропустил, пуле-гард на живой сущности отклоняет только этот элемент — остальные диалоги списка всё равно уходят. Передайте права владельца или удалите канал командой `dialogs delete`.
+
 ## Сообщения
 
 ```bash
@@ -32,6 +34,8 @@ python -m tg_agent.main dialogs edit-admin @chat @user --title "Модерато
 python -m tg_agent.main dialogs edit-admin @chat @bot --rights post_messages --yes   # только публикация: остальные права выключаются, запись Telegram читается обратно
 python -m tg_agent.main dialogs edit-permissions @chat @user --until-date 2025-12-31 --yes
 python -m tg_agent.main dialogs kick @chat @user --yes
+python -m tg_agent.main dialogs add-member @chat @bot --yes   # добавить пользователя или бота в группу или канал
+python -m tg_agent.main dialogs export-invite @chat --title "QA" --usage-limit 1 --expire-date 2030-01-01T00:00:00Z   # новая инвайт-ссылка; без флагов — бессрочная и без лимита
 ```
 
 ## Медиа и статистика

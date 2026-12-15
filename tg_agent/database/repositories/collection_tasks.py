@@ -1024,6 +1024,7 @@ class CollectionTasksRepository:
         payload_filter_value: str | int | None = None,
         run_after: datetime | None = None,
         covered_by: datetime | None = None,
+        pending_only: bool = False,
     ) -> int | None:
         """Atomically enqueue a task unless an active (pending/running) one exists.
 
@@ -1041,6 +1042,10 @@ class CollectionTasksRepository:
         nothing and does not suppress the insert (#2244): the startup reconcile
         of the seeding chain arms the earliest persisted schedule even when a
         later SEED_DUE task is already pending.
+
+        ``pending_only`` counts pending rows alone as active: a ``running`` row
+        at a worker's start is the dead worker's — the dispatcher fails it right
+        after — and it covers nothing (#2357).
         """
         assert self._database is not None, (
             "CollectionTasksRepository.create_generic_task_if_inactive requires a Database reference"
@@ -1048,13 +1053,18 @@ class CollectionTasksRepository:
         tt = task_type
         task_type_value = tt.value if isinstance(tt, CollectionTaskType) else tt
         run_after_iso = run_after.astimezone(timezone.utc).isoformat() if run_after else None
+        active_statuses = (
+            [CollectionTaskStatus.PENDING.value]
+            if pending_only
+            else [CollectionTaskStatus.PENDING.value, CollectionTaskStatus.RUNNING.value]
+        )
         sql = (
             "INSERT INTO collection_tasks "
             "(channel_id, channel_title, channel_username, task_type, run_after, payload, parent_task_id, created_at) "
             "SELECT NULL, NULL, NULL, ?, ?, ?, NULL, ? "
             "WHERE NOT EXISTS ("
             "    SELECT 1 FROM collection_tasks "
-            "    WHERE task_type = ? AND status IN (?, ?)"
+            f"    WHERE task_type = ? AND status IN ({', '.join('?' for _ in active_statuses)})"
         )
         params: list[Any] = [
             task_type_value,
@@ -1062,8 +1072,7 @@ class CollectionTasksRepository:
             self._serialize_payload(payload),
             datetime.now(timezone.utc).isoformat(),
             task_type_value,
-            CollectionTaskStatus.PENDING.value,
-            CollectionTaskStatus.RUNNING.value,
+            *active_statuses,
         ]
         if covered_by is not None:
             sql += " AND (run_after IS NULL OR run_after <= ?)"
@@ -1251,11 +1260,49 @@ class CollectionTasksRepository:
         row = await cur.fetchone()
         return (row["cnt"] if row else 0) > 0
 
-    async def cancel_collection_task(self, task_id: int, note: str | None = None) -> bool:
+    async def covering_task(
+        self,
+        task_type: CollectionTaskType | str,
+        *,
+        covered_by: datetime,
+    ) -> CollectionTask | None:
+        """Активная (pending/running) задача типа, стреляющая не позже ``covered_by``; первая из них.
+
+        Такая задача обслужит потребность этого момента (``run_after IS NULL``
+        стреляет сейчас): due-работу заберёт, дозревший хвост перевзведёт своим
+        хвостом — правило покрытия ``create_generic_task_if_inactive`` (#2244).
+        Активная задача более позднего срока ничего не покрывает. Из нескольких
+        первой идёт стреляющая раньше; строка без срока (стреляет сейчас) —
+        раньше любой датированной: NULL в SQLite меньше любого значения.
+        """
+        tt = task_type
+        task_type_value = tt.value if isinstance(tt, CollectionTaskType) else tt
+        cur = await self._db.execute(
+            "SELECT * FROM collection_tasks "
+            "WHERE task_type = ? AND status IN (?, ?) AND (run_after IS NULL OR run_after <= ?) "
+            "ORDER BY run_after ASC, id ASC LIMIT 1",
+            (
+                task_type_value,
+                CollectionTaskStatus.PENDING.value,
+                CollectionTaskStatus.RUNNING.value,
+                covered_by.astimezone(timezone.utc).isoformat(),
+            ),
+        )
+        row = await cur.fetchone()
+        if row is None:
+            return None
+        return self._to_task(row)
+
+    async def cancel_collection_task(
+        self, task_id: int, note: str | None = None, *, conn: aiosqlite.Connection | None = None
+    ) -> bool:
         """Отменить активную (pending/running) задачу; вернуть ``True``, если что-то отменили.
 
         Терминальные задачи не трогаются (WHERE по статусу), поэтому ``False``
-        означает «нечего было отменять».
+        означает «нечего было отменять». ``conn`` — запись внутри открытой
+        транзакции вызывающего (``scheduler task-cancel`` отменяет SEED_DUE и
+        возвращает её реплики в approved одним блоком, #2357); без него —
+        автокоммитный ``execute_write``.
         """
         assert self._database is not None, (
             "CollectionTasksRepository.cancel_collection_task requires a Database reference"
@@ -1267,14 +1314,12 @@ class CollectionTasksRepository:
             sets.append("note = ?")
             params.append(note)
         params.append(task_id)
-        cur = await self._database.execute_write(
-            f"UPDATE collection_tasks SET {', '.join(sets)} " "WHERE id = ? AND status IN (?, ?)",
-            (
-                *params,
-                CollectionTaskStatus.PENDING.value,
-                CollectionTaskStatus.RUNNING.value,
-            ),
-        )
+        params.extend([CollectionTaskStatus.PENDING.value, CollectionTaskStatus.RUNNING.value])
+        sql = f"UPDATE collection_tasks SET {', '.join(sets)} WHERE id = ? AND status IN (?, ?)"
+        if conn is not None:
+            cur = await conn.execute(sql, tuple(params))
+        else:
+            cur = await self._database.execute_write(sql, tuple(params))
         return cur.rowcount > 0
 
     async def get_last_completed_collect_task(self) -> CollectionTask | None:

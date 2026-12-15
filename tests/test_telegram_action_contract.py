@@ -62,6 +62,8 @@ ENTRYPOINT_FORBIDDEN_ACTION_CALLS = {
     "edit_admin",
     "edit_permissions",
     "kick_participant",
+    "add_member",
+    "export_invite",
     "send_read_acknowledge",
     "edit_folder",
     "download_media",

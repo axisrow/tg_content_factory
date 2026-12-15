@@ -9,11 +9,24 @@ python -m tg_agent.main [--config CONFIG] <command> [subcommand] [options]
 ## worker / restart / stop / daemon status
 
 ```bash
+python -m tg_agent.main init [--force]   # первый запуск (#2437): скелет config.yaml в ~/.tg-agent (или --root/--config) + следующие шаги
 python -m tg_agent.main restart          # stop any previous daemon, then run the worker in this process
 python -m tg_agent.main worker           # same worker runtime without the stop-first step (tmux/systemd)
 python -m tg_agent.main stop [--force]   # stop the managed daemon (--force: operator provenance escape hatch)
 python -m tg_agent.main daemon status    # read-only: up/down, PID, PID file, store, executable
 ```
+
+`init` — путь первого запуска (#2437): резолвер #1959 отказывается изобретать
+state и требует готовый root, а `init` его создаёт. Цель — как в резолвере:
+явный `--config` (сам файл; его каталог становится root), затем
+`--root`/`TG_AGENT_ROOT`, затем `~/.tg-agent`. Заодно создаётся пустой файл
+настроенной базы — fallback тестовой БД #1770 не перехватывает новый проект.
+Существующий конфиг не перезаписывается молча: отказ, либо явный `--force`
+(с печатной пометкой). Напечатанные шаги переносят выбранный `--root`/`--config`
+в каждую следующую команду (включая `SESSION_ENCRYPTION_KEY` — без него
+`account add` отказывает до отправки кода). Любая другая команда при
+отсутствующем root по-прежнему отвечает exit 1 с причиной и хинтом
+«первый запуск? → tg-agent init» — machine-readable форма не менялась.
 
 The worker daemon runs scheduled collection, the queues and dispatchers under a
 managed PID file. While it runs it owns every account's Telegram connection and
@@ -215,7 +228,7 @@ python -m tg_agent.main scheduler clear-pending
 python -m tg_agent.main dialogs list [--phone PHONE]
 python -m tg_agent.main dialogs refresh [--phone PHONE]
 python -m tg_agent.main dialogs resolve IDENTIFIER [--phone PHONE]
-python -m tg_agent.main dialogs leave DIALOG_ID [DIALOG_ID ...] [--phone PHONE] [--yes]
+python -m tg_agent.main dialogs leave DIALOG_ID [DIALOG_ID ...] [--phone PHONE] [--yes]   # a channel/supergroup this account created is refused: a cache match stops the whole list before any request, a live match the pool misses refuses that item alone (a legacy group never blocks) (#2341)
 python -m tg_agent.main dialogs topics --channel-id ID [--phone PHONE]
 python -m tg_agent.main dialogs export-history CHAT_IDS --output FILE [--limit N] [--offset-date ISO] [--topic-id ID] [--no-resume] [--phone PHONE]   # live chat history to a JSON file that doubles as resume state; --topic-id takes one forum topic of each chat (#2284)
 python -m tg_agent.main dialogs cache-status
@@ -232,6 +245,8 @@ python -m tg_agent.main dialogs participants CHAT_ID [--phone PHONE] [--limit N]
 python -m tg_agent.main dialogs edit-admin CHAT_ID USER_ID [--phone PHONE] [--title TITLE] [--is-admin|--no-admin] [--rights RIGHT[,RIGHT ...]] [--yes]
 python -m tg_agent.main dialogs edit-permissions CHAT_ID USER_ID [--phone PHONE] [--until-date ISO_DATE] [--send-messages BOOL] [--send-media BOOL] [--yes]
 python -m tg_agent.main dialogs kick CHAT_ID USER_ID [--phone PHONE] [--yes]
+python -m tg_agent.main dialogs add-member CHAT USER [--phone PHONE] [--yes]
+python -m tg_agent.main dialogs export-invite CHAT [--phone PHONE] [--title TITLE] [--expire-date ISO_DATETIME] [--usage-limit N]
 python -m tg_agent.main dialogs broadcast-stats CHAT_ID [--phone PHONE]
 python -m tg_agent.main dialogs archive CHAT_ID [--phone PHONE]
 python -m tg_agent.main dialogs unarchive CHAT_ID [--phone PHONE]
@@ -249,6 +264,29 @@ rights Telegram recorded are read back and printed — the ten, and the flags be
 are on. `other` is Telegram's own: it sets that flag beside any right it grants, so a post-only
 bot's record reads `other, post_messages` and is a success. A record that differs from the
 request, or cannot be read, exits 1 and names both sets (#2282).
+
+`dialogs add-member` adds one user or bot to a basic group, a supergroup or a channel
+(`messages.addChatUser` / `channels.inviteToChannel`); the account needs the right to add
+members there, and the command asks for confirmation unless `--yes`. A chat that is none of
+them, or a member that is not a user, is refused with nothing sent. A member is named by a
+positive id or a username — a negative id names a chat. A basic group is accepted by its id even
+when the dialog cache holds no row for it. The command exits 1 when Telegram lists the member
+among the invitees it could not add: its privacy settings may forbid adding it, and an invite
+link reaches it. Neither command takes a lookup's answer on trust: Telegram's id ranges overlap
+and the account's dialog cache is read by the bare id, so a channel's marked `-100…` can answer
+a basic group cached under the same bare id, and a numeric id a username that moved to another
+account — an answer that is not what the id names is refused with nothing sent. `dialogs export-invite`
+exports a **new** invite link of a group or channel (`messages.exportChatInvite`) and prints
+`Invite link for CHAT: https://t.me/+…`: `--title` names the link, `--expire-date` (an ISO
+datetime; a naive one is UTC) is when it stops working, `--usage-limit` is how many accounts can
+join through it — without them the link never expires and admits anyone. Every run exports a
+new link; the links a chat already has are not read. A limit Telethon could not take is a usage
+error, exit 2: a usage limit that is not an integer in `1…2147483647`, or an end that is not an
+ISO datetime, is in the past or past 2038. A queued `dialogs.export_invite` command is checked
+the same way, and is not run again after an interruption that left its request out — a second
+run would be a second link.
+Both commands need a telethon-cli that lists `chats add-member` / `chats export-invite`; an
+older package is refused with nothing sent (#2301).
 
 ## notification
 
