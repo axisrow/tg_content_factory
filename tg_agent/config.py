@@ -579,7 +579,7 @@ def _read_config_source(path: Path) -> dict:
     source = path.resolve()
     try:
         with open(path) as f:
-            raw = yaml.safe_load(f) or {}
+            raw = yaml.safe_load(f)
     except OSError as exc:
         reason = exc.strerror or error_text(exc)
         raise ConfigError(f"Cannot read config file {source}: {reason}. The file was not loaded.") from exc
@@ -591,6 +591,8 @@ def _read_config_source(path: Path) -> dict:
         raise ConfigError(
             f"Invalid YAML in config file {source}: {yaml_error_text(exc)}. The file was not loaded."
         ) from exc
+    if raw is None:
+        raw = {}  # an absent document is the default configuration; a false/0/[] one is not (#2351)
     if not isinstance(raw, dict):
         raise ConfigError(
             f"{source}: invalid configuration — the file holds one {type(raw).__name__} value, "

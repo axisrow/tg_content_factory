@@ -886,7 +886,13 @@ class PhotoTaskService:
                     f"not {type(entry).__name__}"
                 )
             files = entry.get("files")
-            if files is not None and not isinstance(files, list):
+            if files is None:
+                if "files" in entry:
+                    raise ValueError(
+                        f"Manifest {path}: 'files' of entry #{number} must be a list of file paths, not null"
+                    )
+                continue  # no key at all: create_batch takes its default empty list
+            if not isinstance(files, list):
                 raise ValueError(
                     f"Manifest {path}: 'files' of entry #{number} must be a list of file paths, "
                     f"not {type(files).__name__}"

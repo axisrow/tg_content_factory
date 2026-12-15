@@ -568,6 +568,9 @@ def test_load_config_refuses_a_file_that_is_not_yaml(tmp_path):
         pytest.param("- a\n", "list", id="list"),
         pytest.param("42\n", "int", id="scalar"),
         pytest.param("just a string\n", "str", id="string"),
+        pytest.param("false\n", "bool", id="false-scalar"),
+        pytest.param("0\n", "int", id="zero-scalar"),
+        pytest.param("[]\n", "list", id="empty-list"),
     ],
 )
 def test_load_config_refuses_a_file_that_is_not_a_mapping(tmp_path, body, holds):
