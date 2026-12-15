@@ -63,6 +63,17 @@ class _TransactionWrites:
         yield self.connection
 
 
+_INSERT_MESSAGE_BATCH_SQL = """INSERT OR IGNORE INTO messages
+   (channel_id, message_id, sender_id, sender_name,
+    sender_first_name, sender_last_name, sender_username,
+    text, message_kind, media_type, service_action_raw,
+    service_action_semantic, service_action_payload_json, sender_kind,
+    topic_id, reactions_json, entities_json,
+    views, forwards, reply_count, date, detected_lang,
+    forward_from_channel_id, premium_search_query)
+   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"""
+
+
 class MessagesRepository(MessageEmbeddingsMixin, MessageSearchMixin, MessageAnalyticsMixin):
     """Вставка, поиск и аналитика сообщений (`messages` + сайдкары реакций/эмбеддингов)."""
 
@@ -287,8 +298,12 @@ class MessagesRepository(MessageEmbeddingsMixin, MessageSearchMixin, MessageAnal
 
         Дубликаты по ``UNIQUE(channel_id, message_id)`` пропускаются вставкой и
         затем обновляются (просмотры/реакции/язык). ``premium_search_query`` тегирует
-        строки, добытые Premium-поиском (для последующей очистки). Транзиентная
-        блокировка пробрасывается наружу, как и в :meth:`insert_message`.
+        строки, добытые Premium-поиском (для последующей очистки). Запись без
+        тега — коллекционная: вставка и снятие чужого тега с ключей батча идут
+        одной транзакцией, поэтому гонка с параллельным живым поиском
+        (#2415 review) не оставляет тег на собранном посте, как бы ни лёг
+        пре-фетч. Транзиентная блокировка пробрасывается наружу, как и в
+        :meth:`insert_message`.
         """
         assert self._database is not None, (
             "MessagesRepository.insert_messages_batch requires a Database reference"
@@ -342,18 +357,23 @@ class MessagesRepository(MessageEmbeddingsMixin, MessageSearchMixin, MessageAnal
         from tg_agent.database import DatabaseBusyError
 
         try:
-            cur = await self._database.executemany_write(
-                """INSERT OR IGNORE INTO messages
-                   (channel_id, message_id, sender_id, sender_name,
-                    sender_first_name, sender_last_name, sender_username,
-                    text, message_kind, media_type, service_action_raw,
-                    service_action_semantic, service_action_payload_json, sender_kind,
-                    topic_id, reactions_json, entities_json,
-                    views, forwards, reply_count, date, detected_lang,
-                    forward_from_channel_id, premium_search_query)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                data,
-            )
+            if premium_search_query is None:
+                # A collection write. The prefetch above can go stale against a
+                # concurrent live search (#2415 review): on another connection
+                # the search commits its tagged row between the prefetch and
+                # this write, INSERT OR IGNORE then skips the row, and the
+                # prefetch-driven refresh never sees the key — the row keeps
+                # the search tag and `--purge-cache` deletes a collected post.
+                # The insert and the tag clear share one transaction, so this
+                # write itself leaves no tag on its own posts whatever another
+                # connection wrote in the window; a purge either ran before it
+                # (the INSERT re-creates the row untagged) or waits for it (the
+                # tag is already NULL).
+                async with self._database.transaction() as conn:
+                    cur = await conn.executemany(_INSERT_MESSAGE_BATCH_SQL, data)
+                    await self._clear_batch_search_tags(conn, messages)
+            else:
+                cur = await self._database.executemany_write(_INSERT_MESSAGE_BATCH_SQL, data)
             count = cur.rowcount if cur.rowcount >= 0 else len(messages)
             # Дельты справочника — только по реально новым строкам: дубликат,
             # пропущенный INSERT OR IGNORE, не должен надувать счётчики.
@@ -444,6 +464,30 @@ class MessagesRepository(MessageEmbeddingsMixin, MessageSearchMixin, MessageAnal
             rows = await cur.fetchall()
             existing.update((row["channel_id"], row["message_id"]) for row in rows)
         return existing
+
+    async def _clear_batch_search_tags(
+        self, conn, messages: list[Message]
+    ) -> None:
+        """Clear the premium-search mark on this batch's rows inside the caller's transaction.
+
+        The `IS NOT NULL` guard makes this a no-op on every row the batch just
+        inserted (a collection write inserts untagged); it only fires on rows
+        that already carried a mark — the ones a concurrent live search wrote
+        between the caller's prefetch and its INSERT (#2415 review).
+        """
+        if not messages:
+            return
+        unique_keys = list({(m.channel_id, m.message_id) for m in messages})
+        chunk_size = 400
+        for start in range(0, len(unique_keys), chunk_size):
+            chunk = unique_keys[start : start + chunk_size]
+            predicates = " OR ".join("(channel_id = ? AND message_id = ?)" for _ in chunk)
+            params = [value for key in chunk for value in key]
+            await conn.execute(
+                f"UPDATE messages SET premium_search_query = NULL "
+                f"WHERE premium_search_query IS NOT NULL AND ({predicates})",
+                params,
+            )
 
     async def _refresh_existing_messages(
         self,

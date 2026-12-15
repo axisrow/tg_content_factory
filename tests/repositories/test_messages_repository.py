@@ -1031,6 +1031,60 @@ async def test_normal_collection_clears_stale_premium_tag(messages_repo):
     assert row is not None
 
 
+async def test_collection_write_clears_tag_a_concurrent_search_wrote_in_its_window(tmp_path):
+    """#2415 review: the prefetch can go stale against a concurrent live search.
+
+    Two connections on one file. The collection write prefetches existing keys
+    (sees nothing), a live search on the second connection commits its tagged
+    row inside that window, and only then the collection INSERT runs. INSERT
+    OR IGNORE skipped the row and the prefetch-driven refresh never saw the
+    key, so the row kept the search tag and `--purge-cache` deleted a
+    collected post. The collection write now clears the tag in the same
+    transaction as the insert, so the post survives the purge.
+    """
+    from tg_agent.database import Database
+
+    db_path = str(tmp_path / "race.db")
+    collection_db = Database(db_path, session_encryption_secret="test-session-encryption-key")
+    search_db = Database(db_path, session_encryption_secret="test-session-encryption-key")
+    try:
+        await collection_db.initialize()
+        await search_db.initialize()
+        collection_repo = MessagesRepository(collection_db.db, database=collection_db)
+        search_repo = MessagesRepository(search_db.db, database=search_db)
+
+        original_prefetch = collection_repo._existing_message_keys
+
+        async def prefetch_then_concurrent_search(messages):
+            keys = await original_prefetch(messages)
+            # The live search lands between the prefetch and the INSERT.
+            await search_repo.insert_messages_batch(
+                [make_message(21, 1, "search hit")], premium_search_query="тест"
+            )
+            return keys
+
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(
+                collection_repo, "_existing_message_keys", prefetch_then_concurrent_search
+            )
+            inserted = await collection_repo.insert_messages_batch(
+                [make_message(21, 1, "collected by worker")]
+            )
+
+        assert inserted == 0  # the row already existed; the conflict de-tagged it
+        assert await _premium_tag(collection_repo, 21, 1) is None
+        # The collected post survives the purge that removes the search's hits.
+        assert await search_repo.delete_premium_search_results("тест") == 0
+        cur = await collection_repo._db.execute(
+            "SELECT text FROM messages WHERE channel_id = ? AND message_id = ?",
+            (21, 1),
+        )
+        assert (await cur.fetchone())[0] == "search hit"
+    finally:
+        await search_db.close()
+        await collection_db.close()
+
+
 async def test_delete_premium_search_results_removes_only_tagged(messages_repo):
     """Cleanup deletes only rows tagged with the query, leaving everything else."""
     await messages_repo.insert_message(make_message(13, 1, "user data with тест inside"))
@@ -1153,24 +1207,40 @@ async def test_insert_messages_batch_reactions_survive_neighbor_without_reaction
 
 async def test_insert_messages_batch_generic_failure_returns_zero(messages_repo, monkeypatch):
     """Сбой вставки (не DatabaseBusyError) возвращает 0 — вызывающий не видит ложный успех."""
+    import contextlib
 
-    async def boom(sql, data):
-        raise ValueError("disk on fire")
+    @contextlib.asynccontextmanager
+    async def boom_transaction():
+        class BoomConn:
+            async def executemany(self, sql, data):
+                raise ValueError("disk on fire")
 
-    monkeypatch.setattr(messages_repo._database, "executemany_write", boom)
+        yield BoomConn()
+
+    monkeypatch.setattr(messages_repo._database, "transaction", boom_transaction)
     result = await messages_repo.insert_messages_batch([make_message(1, 300)])
     assert result == 0
 
 
 async def test_insert_messages_batch_negative_rowcount_falls_back_to_batch_len(messages_repo, monkeypatch):
     """rowcount < 0 от драйвера заменяется на len(messages), а не возвращается как -1."""
-
+    import contextlib
     from types import SimpleNamespace
 
-    async def fake_executemany_write(sql, data):
-        return SimpleNamespace(rowcount=-1)
+    @contextlib.asynccontextmanager
+    async def negative_rowcount_transaction():
+        cursor = SimpleNamespace(rowcount=-1)
 
-    monkeypatch.setattr(messages_repo._database, "executemany_write", fake_executemany_write)
+        class FakeConn:
+            async def executemany(self, sql, data):
+                return cursor
+
+            async def execute(self, sql, params=()):
+                return None
+
+        yield FakeConn()
+
+    monkeypatch.setattr(messages_repo._database, "transaction", negative_rowcount_transaction)
     result = await messages_repo.insert_messages_batch(
         [make_message(1, 400), make_message(1, 401)]
     )
