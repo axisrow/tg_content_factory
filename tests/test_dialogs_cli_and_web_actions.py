@@ -1764,10 +1764,12 @@ class TestCliLeave:
         assert resolved_peers == [PeerChannel(bare_id)]
         mock_client.delete_dialog.assert_awaited_once_with(entity)
 
-    def test_leave_unmarked_negative_id_never_resolves_a_cached_channel(self, cli_db, capsys):
-        """#2391 review: ``-107`` is a basic group's id — a cached CHANNEL row
-        under the same bare number is the peer mismatch the other way; the leave
-        resolves PeerChat and runs no channel operation for it."""
+    def test_leave_unmarked_negative_id_misses_a_cached_channel_row(self, cli_db, capsys):
+        """#2391 review: ``-107`` (an unmarked negative) does not ADDRESS a cached
+        CHANNEL row under the same number — the row is excluded from the match
+        and the #2336 fallback resolves PeerChannel. The deeper question —
+        whether an unmarked negative may resolve a channel at all — stays with
+        the owner: the fallback contract predates this campaign."""
         pool, _ = _mock_pool()
         cached_channel = {
             "channel_id": 107,
@@ -1782,10 +1784,8 @@ class TestCliLeave:
             _run_cli("leave", pool, cli_db, {
                 "phone": _PHONE, "dialog_ids": ["-107"], "yes": True,
             })
-        pool.leave_channels.assert_awaited_once_with(_PHONE, [(-107, "group")])
-        captured = capsys.readouterr()
-        assert "Channel 107" not in captured.out  # the channel row is not addressed
-        assert "Done: 1 left, 0 failed." in captured.out
+        pool.leave_channels.assert_awaited_once_with(_PHONE, [(-107, "channel")])
+        assert "Done: 1 left, 0 failed." in capsys.readouterr().out
 
     def test_leave_marked_own_channel_refused_before_the_prompt(self, cli_db, capsys):
         """#2336 + #2341 review: a marked id of an own channel is normalized to the

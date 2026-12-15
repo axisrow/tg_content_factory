@@ -290,11 +290,12 @@ def _resolve_dialog_targets(
         if cached is not None and marked_id_misses_cached_peer(channel_id, ctype):
             cached, ctype = None, None
         if ctype is None:
-            # An id the cache does not vouch for resolves by its own family: an
-            # unmarked negative id is a basic group's PeerChat; a marked
-            # ``-100…`` id and any positive id are a channel — never a guessed
-            # ``"dm"``.
-            ctype = "group" if channel_id < 0 and bare == abs(channel_id) else "channel"
+            # The #2336 fallback stands: an id the cache does not hold resolves
+            # a channel → PeerChannel, never a guessed ``"dm"``. (Whether an
+            # unmarked negative id may resolve a channel at all is the owner's
+            # #2382-review call — the matched-row exclusion above is what the
+            # campaign pinned.)
+            ctype = "channel"
         dialogs.append((channel_id, ctype))
         if cached is not None:
             titles[channel_id] = cached["title"]
