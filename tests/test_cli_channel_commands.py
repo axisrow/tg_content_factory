@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import json
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -593,3 +594,66 @@ class TestChannelReject:
                 await fresh.close()
 
         asyncio.run(check())
+
+
+# ---------------------------------------------------------------------------
+# #2360 — `channel probe --json` answers the id of what it probed
+# ---------------------------------------------------------------------------
+
+PROBE_CHANNEL_ID = 1900000107
+
+
+async def _one_post():
+    yield SimpleNamespace(text="post", views=5, fwd_from=None, entities=None)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("identifier", "channel_id"),
+    [
+        ("@probechannel", PROBE_CHANNEL_ID),
+        ("-1001900000107", PROBE_CHANNEL_ID),
+        (str(PROBE_CHANNEL_ID), PROBE_CHANNEL_ID),
+    ],
+    ids=["username", "marked-id", "bare-id"],
+)
+async def test_channel_probe_json_answers_the_resolved_channel_id(identifier, channel_id, capsys):
+    """#2360: `--json` carries `channel_id` — the resolved entity's id, the stored
+    channel id form `channel list` prints — beside `identifier` as typed, so a
+    probe by username names an id the next command can use."""
+    from telethon.tl.types import Channel, ChatPhotoEmpty
+
+    from tg_agent.cli import runtime
+    from tg_agent.cli.commands.channel import probe_impl
+    from tg_agent.config import AppConfig
+
+    entity = Channel(
+        id=PROBE_CHANNEL_ID, title="Probed", username="probechannel", photo=ChatPhotoEmpty(),
+        date=datetime(2025, 1, 1, tzinfo=timezone.utc),
+    )
+    client = MagicMock()
+    client.iter_messages = MagicMock(return_value=_one_post())
+    pool = MagicMock()
+    pool.clients = {"+79000000001": object()}
+    pool.get_native_client_by_phone = AsyncMock(return_value=(client, "+79000000001"))
+    pool.resolve_entity_with_warm = AsyncMock(return_value=entity)
+    pool.disconnect_all = AsyncMock()
+    db = MagicMock()
+    db.get_account_summaries = AsyncMock(return_value=[])
+    db.get_setting = AsyncMock(return_value=None)
+    db.close = AsyncMock()
+    full = SimpleNamespace(full_chat=SimpleNamespace(participants_count=321))
+
+    with patch.object(runtime, "init_db", AsyncMock(return_value=(AppConfig(), db))), \
+         patch.object(runtime, "init_pool", AsyncMock(return_value=(None, pool))), \
+         patch(
+             "tg_agent.cli.commands.channel.adapt_transport_session",
+             return_value=SimpleNamespace(fetch_full_channel=AsyncMock(return_value=full)),
+         ):
+        await probe_impl("unused.yaml", identifier=identifier, limit=5, as_json=True)
+
+    document = json.loads(capsys.readouterr().out)
+    assert list(document)[:3] == ["identifier", "channel_id", "title"]
+    assert document["identifier"] == identifier
+    assert document["channel_id"] == channel_id
+    assert document["participants_count"] == 321

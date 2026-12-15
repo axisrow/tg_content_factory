@@ -96,6 +96,9 @@ def parse_export_offset_date(raw: str | None) -> datetime | None:
 
 
 def _message_record(msg: DialogMessage) -> dict:
+    """One exported message; ``grouped_id`` — the album it belongs to, ``None``
+    for a single post — is the last field (#2343), so the photos of an album
+    are told apart from single photos in the file."""
     return {
         "id": msg.id,
         "dialog_id": msg.dialog_id,
@@ -107,6 +110,7 @@ def _message_record(msg: DialogMessage) -> dict:
         "media_type": msg.media_type,
         "reply_to_id": msg.reply_to_id,
         "is_forward": msg.is_forward,
+        "grouped_id": msg.grouped_id,
     }
 
 

@@ -143,7 +143,10 @@ filter analyze | apply | reset | precheck | suspects | toggle | flag | purge | p
   sample of the last N posts, WITHOUT adding the channel: flags use the analyzer's own
   thresholds (engagement vs subscribers, forwards share, auto-feed, uniqueness,
   language, suspicious username). DB-history metrics (cross-channel spam) are listed
-  as not checked. Read-only live read.
+  as not checked. Read-only live read. `--json` also answers `channel_id` — the
+  resolved entity's id, the stored channel id form `channel list` prints — beside
+  `identifier` as it was typed, so a probe by username names an id the next command
+  takes (#2360).
 - `channel collect <channel-id-or-username>` — incremental collection for one channel; the
   identifier argument is required (there is no interactive selection). One-off; exit when
   done. With a live daemon the channel is queued to the daemon's collection queue.
@@ -336,6 +339,23 @@ search-query list | get | add | edit | delete | toggle | run | stats
   `--query`, `--date-from` and `--date-to` filter the DB read alone: with
   `--live` they are refused by name — the option on stderr, exit 1, no Telegram
   request (#2252); a live read is a window of history, unfiltered.
+- **`id` is the Telegram message id in every mode (#2320):** the store JSON
+  (a bare list) and CSV of `messages read` put the Telegram message id in `id`
+  — the same value the live envelope and the text `#N` carry, and the one
+  `dialogs edit-message` / `dialogs delete-message` / `--reply-to` /
+  `--after-id` take — with `message_id` beside it; the store row's primary key
+  is `row_id` (CSV: its own column, right before the sender block). The text
+  output is unchanged.
+- **The store output names a post's media (#2361):** the store JSON carries
+  `media_type` — the stored media class, `photo`, `video`, `video_note`,
+  `voice`, `audio`, `gif`, `sticker`, `document`, `web_page` (a link preview,
+  not an attachment), `location`, `poll` … — as the last key, `null` for a
+  text post; the CSV has the column right before `row_id`; the text output
+  marks it on the preview line as `[media: photo]` — after a caption, alone
+  for a photo without one, the live text mode's marker. A photo post and a
+  text post no longer render alike. The store keeps no album id (`grouped_id`)
+  and no `reply_to` for a collected message, so neither is a field here (the
+  live envelope below carries both, #2343).
 - **Store rows name the author (#1914):** JSON and CSV carry `sender_id`,
   `sender_name`, `sender_username`, `sender_kind`; JSON also has `sender`
   (`@username` or name — the live envelope's shape); text prints
@@ -347,11 +367,28 @@ search-query list | get | add | edit | delete | toggle | run | stats
   mutually exclusive, and `--after-id` works only with `--live`). The JSON
   envelope `{"messages": [...], "newest_id": N, "has_more": bool}` is the
   integration loop: read → process → repeat with `--after-id <newest_id>`.
+  The envelope names the chat it read (#2360), by an empty read too:
+  `dialog_id` is the marked id — `-100…` for channels and supergroups, a user
+  id for private chats, the form `dialogs export-history` and `messages wait
+  --json` use — and `dialog_type` / `dialog_title` come from the account's
+  dialog cache (`dialogs list`'s vocabulary: `channel`, `supergroup`, `dm`,
+  `bot`, `saved` …), else from the resolved peer (`channel`, `group`, `dm`;
+  `null` title), so a channel, Saved Messages and a bot chat no longer answer
+  one shape.
   Each record carries `id`, `out` (own message), `addressed` (to the account:
   always in private chats unless own; in groups a @mention of the account or a
   reply to its message), `date` (ISO-8601), `sender` (`@username`/name/chat
   title or null), `reply_to` (the id of the message this one answers, or null
-  for a top-level message — #1938), `text`. Empty result = a clean empty
+  for a top-level message — #1938), `text`, then — last — `media_type` and
+  `grouped_id` (#2343): the live JSON says what the live text says about a
+  message's media, so a photo without a caption is no longer a record with
+  `"text": null` and nothing else. `media_type` is the store's vocabulary —
+  `photo`, `video`, `voice`, `document`, `web_page` (a link preview) … — the
+  same key the store output of this command carries (#2361), read off the
+  live message by the same classifier the collector stores; `null` for a text
+  post. (The text mode keeps its own marker, `[media: MessageMediaPhoto]`.)
+  `grouped_id` is the album the message belongs to — the same value on every
+  message of an album, `null` for a single post. Empty result = a clean empty
   envelope, not an error.
   Composes with `dialogs send` (`… message_id=N via PHONE`): pass the sent id
   as `--after-id` to capture exactly the reply window. A delivery the registry
@@ -513,7 +550,12 @@ search-query list | get | add | edit | delete | toggle | run | stats
   empty search (#1961).
   `export` gives an unknown `--channel-id` exit 1 before anything is queued
   or written; a known channel without messages keeps exit 0 and, with
-  `--output`, a valid empty export (#2018). A run that exits 0 replaces the
+  `--output`, a valid empty export (#2018). In `export json|csv` a record's
+  `id` is the Telegram message id and `row_id` the store key (#2320) — the
+  contract of `messages read` and `search`, and the id `export telegram`
+  always wrote; it used to be the row primary key. `media_type` is the last
+  field/column — the stored media class (`photo`, `video`, `document` …),
+  `null` / an empty cell for a text post (#2361). A run that exits 0 replaces the
   previous export in that file or directory — `result.json`,
   `export_manifest.json` and every `messages<N>.html` (#2019); media folders
   an earlier `--with-media` export downloaded there stay — and a failed write
@@ -756,7 +798,13 @@ search-query list | get | add | edit | delete | toggle | run | stats
   printer across all of Telegram" is best-effort: reliable for collected channels,
   indicative for the rest), and the Premium daily search quota still applies.
   `--format json|csv` renders the hits with `@username`/title attribution —
-  the AI digest workflow ([digest.md](digest.md)) is built on these.
+  the AI digest workflow ([digest.md](digest.md)) is built on these. A hit's
+  `id` is the Telegram message id in both formats, as in `messages read`
+  (#2320): `message_id` beside it, the store key in `row_id` (`null` for a hit
+  the store did not keep) — it used to be the row primary key. `media_type` is
+  the last field/column — the media class (`photo`, `video`, `document` …),
+  `null` / an empty cell for a text post (#2361); a Premium-search hit carries
+  the class read off the live message.
 - **Batch mode (#1668):** 2+ positional queries — `search "нейросети" "LLM" "OpenAI" …`
   — run every keyword against the same shared filters in ONE call and print a
   single JSON object `{"queries": [<envelope>, ...]}`; each envelope carries the
@@ -915,7 +963,22 @@ copy of the message — a fresh forum reply carries its topic once the chat's ne
 has stored it, until then its link names the chat and the message alone.
 `dialogs read` supports history reads with limits. A page that filled `--limit` is reported as
 `Read: N messages`; `Total:` appears only when the page came back short (the whole history), and
-`dialogs participants` labels a full page the same way (#1923). `dialogs list` prints the cached
+`dialogs participants` labels a full page the same way (#1923). `--format json` is a bare
+list and `--format csv` a table whose every row names the chat it was read from
+(#2360): `dialog_id` (the marked id — the `chat_id` of `dialogs sent-list`, the
+key of `dialogs export-history`), `dialog_type` and `dialog_title` (from the
+account's dialog cache, else the resolved peer; `null` when nothing names it)
+come last, after the existing fields in their order; the CSV also gains the
+`reply_to_id` the JSON branch emits. `grouped_id` comes last of all (#2343): the
+album a message belongs to — the same value on every message of an album,
+`null` / an empty cell for a single post — so the photos of an album are told
+apart from unrelated single photos. The text output is unchanged. One chat has
+two id spellings in the CLI's output, both deliberate: `channel_id` is the bare
+stored channel id (`channel list`, `messages read`, `channel probe --json`);
+`dialog_id` / `chat_id` is the marked id — `-(10^12 + channel_id)` for channels
+and supergroups, a user id for private chats, `-<chat id>` for basic groups
+(`dialogs read`, `messages read --live --format json`, `dialogs sent-list`,
+`dialogs export-history`, `messages wait --json`). `dialogs list` prints the cached
 dialog snapshot and its date; an account with no cached dialogs is an error (exit 1) that names
 `dialogs refresh --phone …` (#1923). `channel list-for-import` reads the same cache across every
 account and answers an unbuilt cache the same way — exit 1 with the reason on stderr, `[]` on
@@ -925,7 +988,9 @@ stdout for `--json`; the cache is built per account (`dialogs refresh --phone �
 `dialogs export-history <chat_ids> --output FILE [--limit N] [--offset-date ISO] [--topic-id ID] [--no-resume] [--phone P]`
 exports live chat history to a structured JSON file ({"chats": {...}} keyed by dialog id),
 read-only: walks newest→oldest in pages of up to 100 messages through the established read
-path. `--limit` bounds messages per chat (default: full history) and sizes each history
+path; each record's last field is `grouped_id` (#2343) — the album its message belongs to,
+`null` for a single post — as in `dialogs read`, so an album is not exported as unrelated
+single photos. `--limit` bounds messages per chat (default: full history) and sizes each history
 request to what it still lacks; `--offset-date` keeps only messages before an ISO date; the
 output file doubles as resume state — a re-run skips already-exported chats (disable with
 `--no-resume`) without a request when they are given by numeric id, and a write the disk

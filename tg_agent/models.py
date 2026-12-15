@@ -242,6 +242,9 @@ class DialogMessage(BaseModel):
     media_type: str | None = None
     reply_to_id: int | None = None
     is_forward: bool = False
+    # The album the message belongs to (#2343): Telegram's ``grouped_id``, the
+    # same value on every message of an album; None for a single post.
+    grouped_id: int | None = None
 
 
 class MessagesResult(BaseModel):
@@ -250,6 +253,11 @@ class MessagesResult(BaseModel):
     phone: str
     dialog_id: int
     messages: list[DialogMessage] = Field(default_factory=list)
+    # What the read can say about the chat beside its marked id (#2360): the
+    # dialog cache's channel_type (or the resolved peer's class) and its title;
+    # None when nothing at hand names it.
+    dialog_type: str | None = None
+    dialog_title: str | None = None
 
 
 class CollectionTaskStatus(StrEnum):

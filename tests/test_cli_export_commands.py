@@ -33,6 +33,7 @@ def _make_msg(**overrides):
     msg.text = "Hello world"
     msg.views = 100
     msg.forwards = 5
+    msg.media_type = None  # a text post; the exporter reads the stored class (#2361)
     for k, v in overrides.items():
         setattr(msg, k, v)
     return msg
