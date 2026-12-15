@@ -143,12 +143,16 @@ def _refuse_own_dialogs(dialog_ids: list[int], dialogs_info: list[dict]) -> None
     is refused by the pool alone, item by item, after the confirmation.
     """
     own = {
-        dialog["channel_id"]: str(dialog.get("title") or dialog["channel_id"])
+        bare_channel_id(dialog["channel_id"]): str(dialog.get("title") or dialog["channel_id"])
         for dialog in dialogs_info
         if dialog.get("is_own")
         and dialog.get("channel_type") not in ("group", "dm", "bot", "saved")
     }
-    named = [f"{channel_id} {own[channel_id]}" for channel_id in dialog_ids if channel_id in own]
+    named = [
+        f"{channel_id} {own[bare]}"
+        for channel_id, bare in ((channel_id, bare_channel_id(channel_id)) for channel_id in dialog_ids)
+        if bare in own
+    ]
     if not named:
         return
     it_them = "it" if len(named) == 1 else "them"
