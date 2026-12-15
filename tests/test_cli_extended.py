@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 # Pre-import pydantic.root_model to prevent lazy-import conflict
@@ -12,6 +13,7 @@ import pytest
 import typer
 from telethon_floodgate import FloodWaitInfo
 
+from tests.helpers import telethon_miss, vacant_username_miss
 from tg_agent.config import AppConfig
 from tg_agent.models import Channel, ChannelStats, CollectionTaskStatus, StatsAllTaskPayload
 
@@ -485,6 +487,71 @@ class TestCLIChannelExtended:
         assert channel is not None
         assert channel.is_active is True
         assert channel.channel_type is None
+
+    @pytest.mark.parametrize("numeric_live", [True, False], ids=["live-by-its-id", "gone-by-its-id"])
+    def test_refresh_types_stale_username_is_classified_not_skipped(
+        self, cli_env_with_mock_pool, capsys, numeric_live
+    ):
+        """#2317: a row whose stored @username belongs to nobody printed `SKIP … type
+        still unknown`. Telethon reports the vacated name as a ValueError, the typed arm
+        never matched, and without the gone sentinel the #858 numeric fallback never
+        ran. With the real resolver behind the CLI the row is classified: live by its
+        id (`OK`), or deactivated once the owning account confirms the id is gone."""
+        from tg_agent.telegram.client_pool import ClientPool
+
+        db, _mock_pool = cli_env_with_mock_pool
+        asyncio.run(
+            db.add_channel(
+                Channel(channel_id=1900000131, title="T1", username="nobody_2317", is_active=True)
+            )
+        )
+
+        live = SimpleNamespace(id=1900000131, title="T1", broadcast=True, megagroup=False,
+                               gigagroup=False, forum=False, monoforum=False, scam=False,
+                               fake=False, restricted=False)
+
+        async def resolve_entity_with_warm(_session, _phone, peer, **_kwargs):
+            if isinstance(peer, str):
+                raise vacant_username_miss("nobody_2317")
+            if numeric_live:
+                return live
+            raise telethon_miss(
+                "Could not find the input entity for PeerChannel(channel_id=1900000131)."
+            )
+
+        session = MagicMock()
+        pool = ClientPool(MagicMock(api_id=1, api_hash="hash", proxy=None), MagicMock())
+        pool.clients = {"+79000000001": session}
+        pool.get_available_client = AsyncMock(return_value=(session, "+79000000001"))
+        pool.get_client_by_phone = AsyncMock(return_value=(session, "+79000000001"))
+        pool.release_client = AsyncMock()
+        pool.remember_channel_phone = AsyncMock()
+        pool._owner_phone_for = AsyncMock(return_value="+79000000001")
+        pool.resolve_entity_with_warm = AsyncMock(  # type: ignore[method-assign]
+            side_effect=resolve_entity_with_warm
+        )
+        pool.disconnect_all = AsyncMock()
+
+        async def fake_init_pool(config, db_, **_kwargs):
+            from tg_shared.auth import TelegramAuth
+
+            return TelegramAuth(0, ""), pool
+
+        from tg_agent.cli.commands.channel import run
+
+        with patch("tg_agent.cli.commands.channel.runtime.init_pool", side_effect=fake_init_pool):
+            run(_ns(channel_action="refresh-types"))
+
+        out = capsys.readouterr().out
+        assert "SKIP: T1" not in out
+        _ensure_db_open(db)
+        ch = asyncio.run(db.get_channel_by_channel_id(1900000131))
+        if numeric_live:
+            assert "OK: T1 → channel" in out
+            assert ch.is_active is True
+        else:
+            assert "DEACTIVATED: T1 (@nobody_2317) — not found" in out
+            assert ch.is_active is False
 
     def test_collect_success(self, cli_env_with_mock_pool, capsys):
         db, pool = cli_env_with_mock_pool

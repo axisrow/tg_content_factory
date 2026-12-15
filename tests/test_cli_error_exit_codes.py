@@ -30,7 +30,7 @@ from telethon_floodgate import (
     TelegramRpcDeferredError,
 )
 
-from tests.helpers import cli_add_channel
+from tests.helpers import cli_add_channel, telethon_miss, vacant_username_miss
 from tg_agent.cli.commands import (
     account,
     agent,
@@ -255,6 +255,19 @@ def _dlg_args(**kw) -> argparse.Namespace:
     return argparse.Namespace(**kw)
 
 
+def _dlg_pool_resolving(miss: BaseException):
+    """A real pool whose resolver answers `miss` for the pinned phone: the arm
+    `dialogs resolve` reads is the pool's own (`resolve_any_entity`)."""
+    from tg_agent.telegram.client_pool import ClientPool
+
+    pool = ClientPool(MagicMock(api_id=1, api_hash="hash", proxy=None), MagicMock())
+    pool.clients = {PHONE: object()}
+    pool.get_client_by_phone = AsyncMock(return_value=(MagicMock(), PHONE))
+    pool.release_client = AsyncMock()
+    pool.resolve_entity_with_warm = AsyncMock(side_effect=miss)  # type: ignore[method-assign]
+    return pool
+
+
 class TestDialogsExitCodes:
     @pytest.mark.parametrize(
         ("clients", "phone", "fragment"),
@@ -309,6 +322,29 @@ class TestDialogsExitCodes:
         with pytest.raises(typer.Exit) as excinfo:
             asyncio.run(_dialogs_resolve(_dlg_args(identifier="@dlg"), MagicMock(), pool))
         _assert_exit(excinfo, capsys, "Entity '@dlg' not found")
+
+    @pytest.mark.parametrize(
+        ("identifier", "miss"),
+        [
+            ("@nobody_2317", vacant_username_miss("nobody_2317")),
+            ("9000000123", telethon_miss("Could not find the input entity for PeerUser(user_id=9000000123).")),
+        ],
+        ids=["vacant-name", "numeric-id"],
+    )
+    def test_resolve_entity_a_telethon_miss_is_one_line_without_a_traceback(self, identifier, miss, capsys, caplog):
+        """#2317: a miss Telethon reports as a plain ValueError — a name nobody holds,
+        a numeric id no account knows — is the definitive miss: the one `not found`
+        line on stderr, exit 1, and the log names it in one line, never a traceback."""
+        from tg_agent.cli.commands.dialogs import _dialogs_resolve
+
+        pool = _dlg_pool_resolving(miss)
+        with caplog.at_level("WARNING", logger="tg_agent.telegram.pool_dialogs"), pytest.raises(typer.Exit) as excinfo:
+            asyncio.run(_dialogs_resolve(_dlg_args(identifier=identifier), MagicMock(), pool))
+        assert excinfo.value.exit_code == 1
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert captured.err == f"Entity '{identifier}' not found.\n"
+        assert "Traceback" not in captured.err + caplog.text
 
     @pytest.mark.parametrize(
         ("refusal", "family"),
