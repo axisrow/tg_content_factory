@@ -30,6 +30,7 @@ from tg_agent.services.telegram_actions import (
 )
 from tg_agent.telegram.backends import TelegramTransportSession
 from tg_agent.telegram.client_pool import ClientPool
+from tg_agent.telegram.dialog_removal import OWN_CHANNEL_REASON
 from tg_shared.auth import TelegramAuth
 
 # ---------------------------------------------------------------------------
@@ -1797,8 +1798,11 @@ class TestCliLeave:
         assert resolved_peers == [PeerChannel(_OWN_ID)]
         mock_client.delete_dialog.assert_not_awaited()
         captured = capsys.readouterr()
-        assert f"{marked_own}: failed" in captured.out
-        assert f"1 of 1 dialog(s) failed: {marked_own}" in captured.err
+        # #2337: the creator refusal is its own outcome — not the word ``failed``.
+        own_line = f"not left: {OWN_CHANNEL_REASON}"
+        assert f"{marked_own}: {own_line}" in captured.out.splitlines()[0]
+        assert "Done: 0 left, 0 failed." in captured.out
+        assert captured.err.strip() == f"1 of 1 dialog(s) not left: {marked_own} ({own_line})"
 
     def test_leave_deferred_by_the_local_gate_prints_the_deadline(self, cli_db, capsys, caplog):
         """#2337: the issue's own steps — the gate's window closed, the leave is

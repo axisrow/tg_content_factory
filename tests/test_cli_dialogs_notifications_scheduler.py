@@ -296,7 +296,7 @@ class TestMyTelegramCommand:
         assert excinfo.value.exit_code == 1
         captured = capsys.readouterr()
         assert "Done: 1 left, 1 failed." in captured.out
-        assert "1 of 2 dialog(s) failed: -100222" in captured.err
+        assert "1 of 2 dialog(s) not left: -100222 (failed: failed)" in captured.err
 
     def test_leave_aborted_on_no_confirmation(self, cli_env_with_pool, capsys):
         """Test dialogs leave aborts when user answers 'n' to confirmation."""

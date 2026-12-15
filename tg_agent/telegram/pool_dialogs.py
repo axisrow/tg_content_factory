@@ -60,6 +60,16 @@ from tg_agent.telegram.backends import (
 )
 from tg_agent.telegram.collector_resolve import _dead_username_code, _transient_miss
 from tg_agent.telegram.collector_types import AllCollectionClientsFloodedError
+from tg_agent.telegram.dialog_removal import (
+    DONE,
+    FAILED,
+    OWN_CHANNEL,
+    OWN_CHANNEL_REASON,
+    REFUSED,
+    DialogRemoval,
+    RemovalOutcomes,
+    classify_removal_failure,
+)
 from tg_agent.telegram.dialog_snapshots import DialogSnapshotWriter
 from tg_agent.telegram.flood_scope import LOOKUP_FAMILIES
 from tg_agent.telegram.utils import marked_peer_id, normalize_utc
@@ -272,8 +282,32 @@ class _OwnChannelLeaveError(Exception):
     """A leave step found that this account created the channel (#2341).
 
     Raised inside ``leave_channels`` before ``remove_dialog``: nothing was sent.
-    The loop's own arm turns it into a ``False`` outcome and one warning.
+    The loop's own arm turns it into the ``own_channel`` outcome (#2337).
     """
+
+
+#: No client could be taken for the account — it is disconnecting, in use or
+#: flood-waited — so nothing was tried for any dialog of the list.
+_NO_CLIENT_REASON = "no available client for the account"
+
+
+def _log_removal(method: str, cid: int, removal: DialogRemoval) -> None:
+    """One line per dialog a removal did not finish, in the outcome's own word.
+
+    Called from the ``except`` arm that classified it. An outcome the vocabulary
+    names carries its whole reason in ``reason``: the line is that reason, and
+    never a traceback — a deferral with its deadline is an answer, not an
+    exception to read a stack for (#2337). Only ``failed``, an error nothing
+    classifies, keeps the stack: it is the one outcome a trace explains.
+    """
+    if removal.status == DONE:
+        return
+    if removal.status == FAILED:
+        logger.warning("%s: failed for %d: %s", method, cid, removal.reason, exc_info=True)
+    elif removal.status == REFUSED:
+        logger.warning("%s: refused for %d: %s", method, cid, removal.reason)
+    else:  # a deferral or a miss: the reason is the whole line
+        logger.warning("%s: %d %s", method, cid, removal.reason)
 
 
 class DialogsMixin:
@@ -2080,7 +2114,7 @@ class DialogsMixin:
             await snapshot.flush_remaining()
             await self.release_client(acquired_phone)
 
-    async def leave_channels(self, phone: str, dialogs: list[tuple[int, str]]) -> dict[int, bool]:
+    async def leave_channels(self, phone: str, dialogs: list[tuple[int, str]]) -> RemovalOutcomes:
         """Leave/unsubscribe from a list of dialogs for the given account.
 
         dialogs: list of (channel_id, channel_type) where channel_type comes from
@@ -2090,27 +2124,36 @@ class DialogsMixin:
         cold StringSession entity cache on a cache miss — #1176) and the whole
         leave step runs under ``run_with_flood_wait_retry``: a transient flood
         (≤60s) is awaited and retried in place. A *blocking* flood is no longer a
-        ``break`` — the current dialog is marked failed/deferred and the loop keeps
+        ``break`` — the current dialog is marked deferred and the loop keeps
         going so the remaining dialogs still get a chance (#1176).
 
         The creator of a channel/supergroup does not leave it (#2341): Telegram
         would take the account out for good. A ``PeerChannel`` is resolved to its
         full entity — one ``channels.getChannels`` where the session store knows
         the peer — and ``creator`` is read off it before ``remove_dialog``: the
-        outcome is ``False`` and no leave request is sent. DMs, bots, Saved
+        outcome is ``own_channel`` and no leave request is sent. DMs, bots, Saved
         Messages and legacy groups keep the cached InputPeer of #1842, which
         costs no request (a user has no ``creator``).
 
         Marked ``-100<bare>`` channel/supergroup ids are normalised with
         ``bare_channel_id`` when building peers, while ``outcomes`` stays keyed
         by the id as passed (#2336).
+
+        Returns the booleans — ``True`` for a dialog that was left — carrying
+        each dialog's typed outcome (``RemovalOutcomes``, #2337): a request a
+        local guard held back is ``deferred_by_gate`` with its deadline, never
+        ``failed``; a chat the account is not in is ``not_a_member`` and an id
+        that names nothing ``not_found``.
         """
         result = await self.get_client_by_phone(phone)
         if not result:
-            return {cid: False for cid, _ in dialogs}
+            outcomes = RemovalOutcomes()
+            for cid, _ in dialogs:
+                outcomes.record(cid, DialogRemoval(False, FAILED, _NO_CLIENT_REASON))
+            return outcomes
         session, phone = result
         session = adapt_transport_session(session, disconnect_on_close=False, phone=phone, pool=self)
-        outcomes: dict[int, bool] = {}
+        outcomes = RemovalOutcomes()
         try:
             for cid, ctype in dialogs:
                 try:
@@ -2149,33 +2192,37 @@ class DialogsMixin:
                         pool=self,
                         logger_=logger,
                     )
-                    outcomes[cid] = True
+                    outcomes.record(cid, DialogRemoval(True, DONE))
                     await asyncio.sleep(0.3)
                 except _OwnChannelLeaveError:
                     # This account created the channel (#2341): nothing was sent,
                     # and the loop goes on with the remaining dialogs.
+                    removal = DialogRemoval(False, OWN_CHANNEL, OWN_CHANNEL_REASON)
                     logger.warning(
                         "leave_channels: %d is a channel this account created — not left; "
                         "transfer ownership or delete it",
                         cid,
                     )
-                    outcomes[cid] = False
-                except HandledFloodWaitError:
+                    outcomes.record(cid, removal)
+                except HandledFloodWaitError as exc:
                     # Blocking flood (>60s) — defer THIS dialog, keep going (#1176).
-                    logger.warning(
-                        "leave_channels: blocking flood on %d, deferring", cid
-                    )
-                    outcomes[cid] = False
-                except Exception as e:
-                    logger.warning("leave_channels: failed for %d: %s", cid, error_text(e), exc_info=True)
-                    outcomes[cid] = False
+                    removal = classify_removal_failure(exc)
+                    _log_removal("leave_channels", cid, removal)
+                    outcomes.record(cid, removal)
+                except Exception as exc:
+                    # A request a local guard held back is a deferral with its
+                    # deadline, a chat the account is not in a miss — neither is
+                    # a failure (#2337); the vocabulary names what this is.
+                    removal = classify_removal_failure(exc)
+                    _log_removal("leave_channels", cid, removal)
+                    outcomes.record(cid, removal)
         finally:
             await self.release_client(phone)
         self.invalidate_dialogs_cache(phone)
         await self._db.repos.dialog_cache.clear_dialogs(phone)
         return outcomes
 
-    async def delete_dialogs(self, phone: str, dialogs: list[tuple[int, str]]) -> dict[int, bool]:
+    async def delete_dialogs(self, phone: str, dialogs: list[tuple[int, str]]) -> RemovalOutcomes:
         """Fully delete a list of dialogs for the given account.
 
         Unlike ``leave_channels`` (which only drops the dialog from the account's
@@ -2192,13 +2239,21 @@ class DialogsMixin:
         ``get_dialogs_for_phone``. Marked ``-100<bare>`` channel/supergroup ids
         are normalised with ``bare_channel_id`` when building peers, while
         ``outcomes`` stays keyed by the id as passed (#2336).
+
+        Returns the booleans — ``True`` for a dialog that was deleted — with
+        each dialog's typed outcome, classified as ``leave_channels`` does
+        (#2337): a request a local guard held back is ``deferred_by_gate`` with
+        its deadline, never ``failed``.
         """
         result = await self.get_client_by_phone(phone)
         if not result:
-            return {cid: False for cid, _ in dialogs}
+            outcomes = RemovalOutcomes()
+            for cid, _ in dialogs:
+                outcomes.record(cid, DialogRemoval(False, FAILED, _NO_CLIENT_REASON))
+            return outcomes
         session, phone = result
         session = adapt_transport_session(session, disconnect_on_close=False, phone=phone, pool=self)
-        outcomes: dict[int, bool] = {}
+        outcomes = RemovalOutcomes()
         try:
             for cid, ctype in dialogs:
                 try:
@@ -2240,17 +2295,20 @@ class DialogsMixin:
                         pool=self,
                         logger_=logger,
                     )
-                    outcomes[cid] = True
+                    outcomes.record(cid, DialogRemoval(True, DONE))
                     await asyncio.sleep(0.3)
-                except HandledFloodWaitError:
+                except HandledFloodWaitError as exc:
                     # Blocking flood (>60s) — defer THIS dialog, keep going (#1176).
-                    logger.warning(
-                        "delete_dialogs: blocking flood on %d, deferring", cid
-                    )
-                    outcomes[cid] = False
-                except Exception as e:
-                    logger.warning("delete_dialogs: failed for %d: %s", cid, error_text(e), exc_info=True)
-                    outcomes[cid] = False
+                    removal = classify_removal_failure(exc)
+                    _log_removal("delete_dialogs", cid, removal)
+                    outcomes.record(cid, removal)
+                except Exception as exc:
+                    # A request a local guard held back is a deferral with its
+                    # deadline, a chat the account is not in a miss — neither is
+                    # a failure (#2337); the vocabulary names what this is.
+                    removal = classify_removal_failure(exc)
+                    _log_removal("delete_dialogs", cid, removal)
+                    outcomes.record(cid, removal)
         finally:
             await self.release_client(phone)
         self.invalidate_dialogs_cache(phone)

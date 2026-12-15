@@ -27,6 +27,7 @@ from tg_agent.services.telegram_actions import (
     TelegramActionClientUnavailableError,
     TelegramActionService,
 )
+from tg_agent.telegram.dialog_removal import DONE, DialogRemoval
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +56,25 @@ def _resolve_tool_dialog_types(ids: list[int], my_dialogs: list[dict]) -> list[t
             ctype = "channel"
         resolved.append((cid, ctype))
     return resolved
+
+
+def _not_done_lines(result, verb: str) -> str:
+    """A line per dialog a leave/delete did not do, in its own word (#2337).
+
+    A request the local gate held back is a deferral with its deadline — not a
+    failure to retry at once — and a chat the account is not in, or an id that
+    names nothing, is a miss with nothing to retry: the agent reads what became
+    of each dialog instead of a bare count. The words are the CLI table's.
+    """
+    outcomes = getattr(result, "outcomes", None)
+    if not isinstance(outcomes, dict):
+        return ""
+    lines = [
+        f"\n{channel_id}: {removal.line(verb)}"
+        for channel_id, removal in outcomes.items()
+        if isinstance(removal, DialogRemoval) and removal.status != DONE
+    ]
+    return "".join(lines)
 
 
 # Permission metadata for this module's tools (#245). Single source of
@@ -268,6 +288,7 @@ def register(db, client_pool, embedding_service, **kwargs):
             )
             return _text_response(
                 f"Выход завершён: {result.success_count}/{len(result.results)} диалогов покинуты."
+                + _not_done_lines(result, "left")
             )
         except Exception as e:
             return _text_response(f"Ошибка выхода из диалогов: {e}")
@@ -320,6 +341,7 @@ def register(db, client_pool, embedding_service, **kwargs):
             )
             return _text_response(
                 f"Удаление завершено: {result.success_count}/{len(result.results)} диалогов удалены."
+                + _not_done_lines(result, "deleted")
             )
         except Exception as e:
             return _text_response(f"Ошибка удаления диалогов: {e}")
