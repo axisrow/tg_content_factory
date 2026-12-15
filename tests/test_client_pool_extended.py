@@ -1,5 +1,6 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -386,6 +387,9 @@ async def test_leave_channels_flood(mock_db, mock_auth):
     client = MagicMock()
     client.is_connected = MagicMock(return_value=True)
     client.get_input_entity = AsyncMock(return_value=MagicMock())
+    # A channel leave resolves the full entity and reads ``creator`` off it (#2341):
+    # this account is a plain member of both dialogs.
+    client.get_entity = AsyncMock(return_value=SimpleNamespace(creator=False))
     delete_calls = {"n": 0}
 
     async def _delete_dialog(entity):

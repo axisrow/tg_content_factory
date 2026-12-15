@@ -267,6 +267,14 @@ async def cached_input_peer(session: object, peer: object) -> object | None:
     return cached if getattr(cached, "SUBCLASS_OF_ID", None) == 0xC91C90B6 else None
 
 
+class _OwnChannelLeaveError(Exception):
+    """A leave step found that this account created the channel (#2341).
+
+    Raised inside ``leave_channels`` before ``remove_dialog``: nothing was sent.
+    The loop's own arm turns it into a ``False`` outcome and one warning.
+    """
+
+
 class DialogsMixin:
     """Dialog cache, entity resolution, channel↔phone routing, dialog fetch.
 
@@ -2051,6 +2059,14 @@ class DialogsMixin:
         (≤60s) is awaited and retried in place. A *blocking* flood is no longer a
         ``break`` — the current dialog is marked failed/deferred and the loop keeps
         going so the remaining dialogs still get a chance (#1176).
+
+        The creator of a channel/supergroup does not leave it (#2341): Telegram
+        would take the account out for good. A ``PeerChannel`` is resolved to its
+        full entity — one ``channels.getChannels`` where the session store knows
+        the peer — and ``creator`` is read off it before ``remove_dialog``: the
+        outcome is ``False`` and no leave request is sent. DMs, bots, Saved
+        Messages and legacy groups keep the cached InputPeer of #1842, which
+        costs no request (a user has no ``creator``).
         """
         result = await self.get_client_by_phone(phone)
         if not result:
@@ -2063,22 +2079,28 @@ class DialogsMixin:
                 try:
                     if ctype in ("dm", "bot", "saved"):
                         peer = PeerUser(cid)
+                        full_entity = False
                     elif ctype == "group":
                         # Legacy small groups are PeerChat, not PeerChannel.
                         peer = PeerChat(abs(cid))
+                        full_entity = False
                     else:
                         peer = PeerChannel(abs(cid))
+                        full_entity = True
 
                     async def _remove_dialog(
-                        peer: object = peer, cid: int = cid
+                        peer: object = peer, cid: int = cid, full_entity: bool = full_entity
                     ) -> None:
                         entity = await self.resolve_entity_with_warm(
                             session,
                             phone,
                             peer,
                             operation=f"leave_channels:{cid}",
-                            use_input_entity=True,
+                            # Only a channel entity carries ``creator`` (#2341).
+                            use_input_entity=not full_entity,
                         )
+                        if getattr(entity, "creator", False):
+                            raise _OwnChannelLeaveError
                         await session.remove_dialog(entity)
 
                     await run_with_flood_wait_retry(
@@ -2090,6 +2112,15 @@ class DialogsMixin:
                     )
                     outcomes[cid] = True
                     await asyncio.sleep(0.3)
+                except _OwnChannelLeaveError:
+                    # This account created the channel (#2341): nothing was sent,
+                    # and the loop goes on with the remaining dialogs.
+                    logger.warning(
+                        "leave_channels: %d is a channel this account created — not left; "
+                        "transfer ownership or delete it",
+                        cid,
+                    )
+                    outcomes[cid] = False
                 except HandledFloodWaitError:
                     # Blocking flood (>60s) — defer THIS dialog, keep going (#1176).
                     logger.warning(
@@ -2109,8 +2140,9 @@ class DialogsMixin:
         """Fully delete a list of dialogs for the given account.
 
         Unlike ``leave_channels`` (which only drops the dialog from the account's
-        list — a no-op for the *owner* of a channel/supergroup, the entity keeps
-        existing), this deletes whatever Telethon allows for each type:
+        list — and sends nothing for the *creator* of a channel/supergroup, who is
+        refused before the leave request, #2341), this deletes whatever Telethon
+        allows for each type:
 
         * channel/supergroup/gigagroup/forum → ``channels.DeleteChannelRequest``
           (full destruction; only the creator may do this)

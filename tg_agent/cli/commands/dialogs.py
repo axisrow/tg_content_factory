@@ -105,6 +105,37 @@ def _print_dialog_results(result, *, verb: str) -> None:
         )
 
 
+def _refuse_own_dialogs(dialog_ids: list[int], dialogs_info: list[dict]) -> None:
+    """Refuse a leave list holding a channel this account created (#2341).
+
+    The dialog cache records ``is_own`` from ``entity.creator`` at the sweep. One
+    own channel refuses the whole request — a destructive dialog command never
+    runs half of a list (#1965) — before the prompt and before any request. The
+    cache is not the last word (a leave clears it, a newer channel is not in it
+    yet): the pool's ``leave_channels`` refuses by the live entity as well.
+
+    The preflight matches the pool's refusal set: a legacy ``group`` is a
+    ``PeerChat`` — its creator may leave, so an ``is_own`` row of that type
+    blocks nothing — and user-like rows carry no ``creator`` at all. Only a
+    channel-like cache match stops the list; an owned channel the cache misses
+    is refused by the pool alone, item by item, after the confirmation.
+    """
+    own = {
+        dialog["channel_id"]: str(dialog.get("title") or dialog["channel_id"])
+        for dialog in dialogs_info
+        if dialog.get("is_own")
+        and dialog.get("channel_type") not in ("group", "dm", "bot", "saved")
+    }
+    named = [f"{channel_id} {own[channel_id]}" for channel_id in dialog_ids if channel_id in own]
+    if not named:
+        return
+    it_them = "it" if len(named) == 1 else "them"
+    cli_error(
+        f"{', '.join(named)}: this account created {it_them} — the creator does not leave. "
+        f"Transfer ownership first, or delete {it_them} with `dialogs delete`. Nothing was done."
+    )
+
+
 def _confirm_or_abort(args, *lines: str) -> bool:
     """Show a confirmation preview and read a [y/N] answer unless ``--yes``.
 
@@ -208,6 +239,9 @@ async def _dialogs_leave(args, db, pool, *, channel_service_cls) -> None:
     dialogs_info = await svc.get_my_dialogs(phone)
     type_map = {dialog["channel_id"]: dialog["channel_type"] for dialog in dialogs_info}
     title_map = {dialog["channel_id"]: dialog["title"] for dialog in dialogs_info}
+    # The creator of a channel does not leave it (#2341): refused whole, before
+    # the prompt and before any request.
+    _refuse_own_dialogs(dialog_ids, dialogs_info)
 
     # Unknown ids (not in the dialog cache) fall back to "channel" -> PeerChannel,
     # not a guessed "dm" -> PeerUser. Channel ids here are bare-positive, so guessing

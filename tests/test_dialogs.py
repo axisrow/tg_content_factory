@@ -129,10 +129,13 @@ async def test_leave_channels_success():
     mock_client = MagicMock()
     mock_client.delete_dialog = AsyncMock()
     received_peers = []
+    full_entity_flags = []
 
     async def _resolve(session, phone, peer, *, operation, use_input_entity):
         received_peers.append(peer)
-        return MagicMock()
+        full_entity_flags.append(not use_input_entity)
+        # A plain member: the leave guard reads ``creator`` off the resolved entity (#2341).
+        return SimpleNamespace(creator=False)
 
     pool.resolve_entity_with_warm = _resolve
     pool.get_client_by_phone = AsyncMock(return_value=(mock_client, "+1234567890"))
@@ -151,6 +154,9 @@ async def test_leave_channels_success():
     assert received_peers[0].channel_id == 100111
     assert isinstance(received_peers[1], PeerUser)
     assert received_peers[1].user_id == 999
+    # #2341: the channel peer is resolved to its FULL entity (``creator`` is read
+    # off it); a dm keeps the cached InputPeer, which costs no request.
+    assert full_entity_flags == [True, False]
     pool.invalidate_dialogs_cache.assert_called_once_with("+1234567890")
     pool._db.repos.dialog_cache.clear_dialogs.assert_awaited_once_with("+1234567890")
 
@@ -173,7 +179,7 @@ async def test_leave_channels_partial_failure():
 
     mock_client.delete_dialog = _delete_dialog
 
-    pool.resolve_entity_with_warm = AsyncMock(return_value=MagicMock())
+    pool.resolve_entity_with_warm = AsyncMock(return_value=SimpleNamespace(creator=False))
     pool.get_client_by_phone = AsyncMock(return_value=(mock_client, "+1234567890"))
     pool.release_client = AsyncMock()
     pool._db = MagicMock()
@@ -211,7 +217,7 @@ async def test_leave_channels_transient_flood_retries():
             err = FloodWaitError(request=None)
             err.seconds = 5
             raise err
-        return MagicMock()
+        return SimpleNamespace(creator=False)
 
     pool.resolve_entity_with_warm = _resolve
     pool.get_client_by_phone = AsyncMock(return_value=(mock_client, "+1234567890"))
@@ -237,7 +243,7 @@ async def test_leave_channels_transient_flood_retries():
 
 @pytest.mark.anyio
 async def test_leave_channels_cold_resolve_warms_then_succeeds():
-    """Cold resolve (ValueError on 1st resolve_input_entity) → warm_dialog_cache
+    """Cold resolve (ValueError on the 1st ``get_entity``) → warm_dialog_cache
     invoked → resolve passes on the 2nd attempt → element True. #1176.
 
     Exercises the REAL resolve_entity_with_warm (wired onto the pool) so the
@@ -258,13 +264,14 @@ async def test_leave_channels_cold_resolve_warms_then_succeeds():
     mock_client = MagicMock()
     resolve_calls = {"n": 0}
 
-    async def _get_input_entity(peer):
+    async def _get_entity(peer):
         resolve_calls["n"] += 1
         if resolve_calls["n"] == 1:
             raise ValueError("cold entity cache miss")
-        return SimpleNamespace(id=100111)
+        # The full entity a channel leave reads ``creator`` off (#2341).
+        return SimpleNamespace(id=100111, creator=False)
 
-    mock_client.get_input_entity = _get_input_entity
+    mock_client.get_entity = _get_entity
     mock_client.get_dialogs = AsyncMock(return_value=[])  # warm_dialog_cache
     mock_client.delete_dialog = AsyncMock()
 
@@ -302,7 +309,7 @@ async def test_leave_channels_blocking_flood_defers_and_continues():
             err = FloodWaitError(request=None)
             err.seconds = 3600  # blocking (>60s)
             raise err
-        return MagicMock()  # 2nd dialog resolves fine
+        return SimpleNamespace(creator=False)  # 2nd dialog resolves fine
 
     pool.resolve_entity_with_warm = _resolve
     pool.get_client_by_phone = AsyncMock(return_value=(mock_client, "+1234567890"))
@@ -320,6 +327,94 @@ async def test_leave_channels_blocking_flood_defers_and_continues():
     pool.report_flood.assert_awaited_once_with("+1234567890", 3600)
     # 2nd dialog's removal happened despite the 1st's blocking flood (no break).
     assert mock_client.delete_dialog.await_count == 1
+
+
+# Synthetic ids of the #2341 guard tests (rule #1453): the dialog cache keeps a
+# channel's bare id, which is what `dialogs leave` hands the pool.
+_OWN_BARE = 1900000107
+_MEMBER_BARE = 1900000108
+_GUARD_PHONE = "+79000000001"
+
+
+def _channel_entity(bare_id: int, *, title: str, creator: bool, megagroup: bool = False):
+    """A full ``Channel`` the way ``channels.getChannels`` answers it — the entity a
+    channel leave resolves, and the only dialog entity that carries ``creator``."""
+    from telethon.tl.types import Channel, ChatPhotoEmpty
+
+    return Channel(
+        id=bare_id,
+        title=title,
+        photo=ChatPhotoEmpty(),
+        date=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        access_hash=7,
+        broadcast=not megagroup,
+        megagroup=megagroup,
+        creator=creator,
+    )
+
+
+def _creator_guard_pool(entities: dict[int, object]):
+    """A ``leave_channels`` pool double: the resolve answers ``entities`` by bare id
+    and records ``(peer, use_input_entity)`` of every resolve."""
+    from tg_agent.telegram.client_pool import ClientPool
+
+    pool = MagicMock(spec=ClientPool)
+    mock_client = MagicMock()
+    mock_client.delete_dialog = AsyncMock()
+    resolved: list[tuple[object, bool]] = []
+
+    async def _resolve(session, phone, peer, *, operation, use_input_entity):
+        resolved.append((peer, use_input_entity))
+        return entities[peer.channel_id]
+
+    pool.resolve_entity_with_warm = _resolve
+    pool.get_client_by_phone = AsyncMock(return_value=(mock_client, _GUARD_PHONE))
+    pool.release_client = AsyncMock()
+    pool._db = MagicMock()
+    pool._db.repos.dialog_cache.clear_dialogs = AsyncMock()
+    pool.invalidate_dialogs_cache = MagicMock()
+    return pool, mock_client, resolved
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("ctype", "megagroup"), [("channel", False), ("supergroup", True)])
+async def test_leave_channels_creator_is_not_left(ctype, megagroup, caplog):
+    """#2341: a channel/supergroup this account created is not left.
+
+    The peer is resolved to its FULL entity and ``creator`` is read off it before
+    ``remove_dialog``: no leave request is sent for it, the outcome is ``False`` and
+    one warning names the reason — and the loop goes on, so a supergroup where the
+    account is only a member is left like any other.
+    """
+    from telethon.tl.types import PeerChannel
+
+    from tg_agent.telegram.client_pool import ClientPool
+
+    own = _channel_entity(_OWN_BARE, title="Own channel", creator=True, megagroup=megagroup)
+    member = _channel_entity(_MEMBER_BARE, title="Member supergroup", creator=False, megagroup=True)
+    pool, mock_client, resolved = _creator_guard_pool({_OWN_BARE: own, _MEMBER_BARE: member})
+
+    with (
+        patch("tg_agent.telegram.pool_dialogs.asyncio.sleep", AsyncMock()),
+        caplog.at_level("WARNING", logger="tg_agent.telegram.pool_dialogs"),
+    ):
+        result = await ClientPool.leave_channels(
+            pool, _GUARD_PHONE, [(_OWN_BARE, ctype), (_MEMBER_BARE, "supergroup")]
+        )
+
+    assert result == {_OWN_BARE: False, _MEMBER_BARE: True}
+    # One leave request, for the member supergroup alone: the own channel sent none.
+    mock_client.delete_dialog.assert_awaited_once_with(member)
+    # Both channel peers were resolved to a full entity — that is where ``creator`` is.
+    assert [isinstance(peer, PeerChannel) for peer, _ in resolved] == [True, True]
+    assert [use_input_entity for _, use_input_entity in resolved] == [False, False]
+    assert [record.getMessage() for record in caplog.records if "this account created" in record.getMessage()] == [
+        f"leave_channels: {_OWN_BARE} is a channel this account created — not left; "
+        "transfer ownership or delete it"
+    ]
+    # The refusal is its own outcome, not the generic failure that logs a traceback.
+    assert not [record.getMessage() for record in caplog.records if "failed for" in record.getMessage()]
+    pool.release_client.assert_awaited_once_with(_GUARD_PHONE)
 
 
 @pytest.mark.anyio
@@ -564,7 +659,7 @@ async def test_removal_failure_without_a_message_names_the_class(method, cid, ct
     pool = MagicMock(spec=ClientPool)
     mock_client = MagicMock()
     mock_client.delete_dialog = AsyncMock(side_effect=RuntimeError())
-    pool.resolve_entity_with_warm = AsyncMock(return_value=MagicMock())
+    pool.resolve_entity_with_warm = AsyncMock(return_value=SimpleNamespace(creator=False))
     pool.get_client_by_phone = AsyncMock(return_value=(mock_client, "+1234567890"))
     pool.release_client = AsyncMock()
     pool._db = MagicMock()

@@ -570,7 +570,10 @@ search-query list | get | add | edit | delete | toggle | run | stats
   way (#1965). A destructive `dialogs
   leave|delete|forward|delete-message` request with one id that does not parse is
   refused whole before anything runs; per-dialog failures and the refusals of
-  `dm drafts` and `stop`/`restart` put their reason on stderr (#1965). A refused
+  `dm drafts` and `stop`/`restart` put their reason on stderr (#1965). `dialogs
+  leave` with a channel/supergroup this account created among the ids is refused
+  whole the same way (#2341): the creator does not leave — Telegram would take
+  the account out for good — transfer ownership first, or `dialogs delete`. A refused
   argument exits 1 the
   same way — a bad node spec, an invalid regex, an FTS5 query SQLite cannot
   parse (`search-query add|edit --fts`, e.g. `a AND` with no right side), a
@@ -844,6 +847,14 @@ own: it sets that flag beside any right it grants, so a post-only bot's record r
 read, is an error with exit 1 naming both sets: the recorded rights are in effect and nothing
 wider was sent. A bot that should only publish in a channel takes `--rights post_messages`,
 never the bare promote. `--rights` cannot go with `--no-admin`.
+`dialogs leave` never leaves a channel/supergroup this account created (#2341) —
+the creator cannot come back without an admin's invite. The dialog cache's
+`is_own` refuses the whole list before the prompt: exit 1, the reason on stderr,
+nothing on stdout, nothing sent. Where the cache does not know the channel (a
+stale cache, an id in another form) the pool reads `creator` off the live
+entity: the channel is `failed` in the table and no leave request is sent.
+Transfer ownership first, or `dialogs delete` when the channel should go; DMs,
+bots and groups the account merely joined are left.
 `dialogs topics --channel-id <id>` reads forum topics live; rows served from
 the local store (live read empty or failed) are labeled `(stored)` in the
 output header, and a failed live read exits 1 with the reason on stderr even
