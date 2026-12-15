@@ -2842,3 +2842,224 @@ def test_pipeline_run_with_an_unregistered_model_exits_1_and_leaves_a_failed_run
         None,
         {"error": reason},
     )
+
+
+def _seed_ai_edit_pipeline(db_path: str, *, llm_model: str | None = None) -> tuple[int, str]:
+    """Create a pipeline with an initial graph on synthetic identifiers (#1453)."""
+    original_graph = PipelineGraph(
+        nodes=[
+            PipelineNode(
+                id="n1",
+                type=PipelineNodeType.LLM_GENERATE,
+                name="OriginalNode",
+                config={},
+                position={"x": 0, "y": 0},
+            )
+        ],
+        edges=[],
+    )
+    db = Database(db_path, session_encryption_secret="test-session-encryption-key")
+    asyncio.run(db.initialize())
+    try:
+        asyncio.run(db.add_account(Account(phone="+79000000001", session_string="sess")))
+        asyncio.run(db.add_channel(Channel(channel_id=1900000107, title="Synthetic Source")))
+        asyncio.run(
+            db.repos.dialog_cache.replace_dialogs(
+                "+79000000001",
+                [
+                    {
+                        "channel_id": 2000000001,
+                        "title": "Synthetic Target",
+                        "username": "synthetic_target",
+                        "channel_type": "channel",
+                    }
+                ],
+            )
+        )
+        pipeline_id = asyncio.run(
+            db.repos.content_pipelines.add(
+                pipeline=ContentPipeline(
+                    name="AiEditPipeline",
+                    prompt_template="Summarize {source_messages}",
+                    llm_model=llm_model,
+                    publish_mode="moderated",
+                    pipeline_json=original_graph,
+                ),
+                source_channel_ids=[1900000107],
+                targets=[
+                    PipelineTarget(
+                        pipeline_id=0,
+                        phone="+79000000001",
+                        dialog_id=2000000001,
+                        title="Synthetic Target",
+                        dialog_type="channel",
+                    )
+                ],
+            )
+        )
+    finally:
+        asyncio.run(db.close())
+    return pipeline_id, original_graph.to_json()
+
+
+def test_pipeline_ai_edit_without_provider_refuses_cleanly(tmp_path, cli_init_patch, caplog):
+    """#2331: `pipeline ai-edit` with no registered provider refuses on stderr
+    (exit 1, empty stdout, no traceback warning) and leaves the pipeline unchanged."""
+    from typer.testing import CliRunner
+
+    import tg_agent.cli.typer_commands  # noqa: F401
+    from tg_agent.cli.typer_app import app
+    from tg_agent.services.provider_service import _NO_LLM_PROVIDER, RuntimeProviderRegistry
+
+    db_path = str(tmp_path / "cli_ai_edit_no_provider.db")
+    pipeline_id, original_json = _seed_ai_edit_pipeline(db_path)
+    registry = RuntimeProviderRegistry(env={})
+
+    cmd_db = Database(db_path, session_encryption_secret="test-session-encryption-key")
+    asyncio.run(cmd_db.initialize())
+    try:
+        with (
+            caplog.at_level("WARNING", logger="tg_agent.services.pipeline_service"),
+            cli_init_patch(cmd_db, *_PIPELINE_INIT_DB_TARGETS),
+            patch(
+                "tg_agent.services.provider_service.build_provider_service",
+                AsyncMock(return_value=registry),
+            ),
+        ):
+            result = CliRunner().invoke(app, ["pipeline", "ai-edit", str(pipeline_id), "make it shorter"])
+    finally:
+        asyncio.run(cmd_db.close())
+
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    assert result.stderr.splitlines() == [_NO_LLM_PROVIDER]
+    assert caplog.records == []
+
+    verify_db = Database(db_path, session_encryption_secret="test-session-encryption-key")
+    asyncio.run(verify_db.initialize())
+    try:
+        pipeline = asyncio.run(verify_db.repos.content_pipelines.get_by_id(pipeline_id))
+        runs = asyncio.run(verify_db.repos.generation_runs.list_by_pipeline(pipeline_id, limit=10))
+    finally:
+        asyncio.run(verify_db.close())
+    assert pipeline is not None and pipeline.pipeline_json is not None
+    assert pipeline.pipeline_json.to_json() == original_json
+    assert runs == []
+
+
+def test_pipeline_ai_edit_with_unregistered_model_refuses_cleanly(tmp_path, cli_init_patch, caplog):
+    """#2331: `pipeline ai-edit` on a pipeline whose llm_model nothing serves
+    refuses naming the model and registered providers, leaving the pipeline untouched."""
+    from typer.testing import CliRunner
+
+    import tg_agent.cli.typer_commands  # noqa: F401
+    from tg_agent.cli.typer_app import app
+    from tg_agent.services.provider_service import RuntimeProviderRegistry
+
+    db_path = str(tmp_path / "cli_ai_edit_unregistered_model.db")
+    pipeline_id, original_json = _seed_ai_edit_pipeline(db_path, llm_model="not-a-registered-model")
+    registry = RuntimeProviderRegistry(env={})
+
+    async def offline(prompt="", **kwargs):
+        raise AssertionError("registered provider for another model must not be called")
+
+    registry.register_provider("offline", offline)
+
+    cmd_db = Database(db_path, session_encryption_secret="test-session-encryption-key")
+    asyncio.run(cmd_db.initialize())
+    try:
+        with (
+            caplog.at_level("WARNING", logger="tg_agent.services.pipeline_service"),
+            cli_init_patch(cmd_db, *_PIPELINE_INIT_DB_TARGETS),
+            patch(
+                "tg_agent.services.provider_service.build_provider_service",
+                AsyncMock(return_value=registry),
+            ),
+        ):
+            result = CliRunner().invoke(app, ["pipeline", "ai-edit", str(pipeline_id), "make it shorter"])
+    finally:
+        asyncio.run(cmd_db.close())
+
+    expected = "Model/provider 'not-a-registered-model' is not registered. Available providers: offline."
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    # The registry's own "falling back to stub default" warning is pre-existing and
+    # shared with every strict caller; the reason is the last line and the edit's
+    # failure log with its traceback is gone.
+    assert result.stderr.splitlines()[-1] == expected
+    assert "Traceback" not in result.stderr
+    assert [r.getMessage() for r in caplog.records if r.name == "tg_agent.services.pipeline_service"] == []
+
+    verify_db = Database(db_path, session_encryption_secret="test-session-encryption-key")
+    asyncio.run(verify_db.initialize())
+    try:
+        pipeline = asyncio.run(verify_db.repos.content_pipelines.get_by_id(pipeline_id))
+        runs = asyncio.run(verify_db.repos.generation_runs.list_by_pipeline(pipeline_id, limit=10))
+    finally:
+        asyncio.run(verify_db.close())
+    assert pipeline is not None and pipeline.pipeline_json is not None
+    assert pipeline.pipeline_json.to_json() == original_json
+    assert runs == []
+
+
+def test_pipeline_ai_edit_with_registered_provider_updates_pipeline(tmp_path, cli_init_patch):
+    """#2331 control: `pipeline ai-edit` with a registered fake provider persists
+    the updated graph and prints the success output."""
+    import json
+
+    from typer.testing import CliRunner
+
+    import tg_agent.cli.typer_commands  # noqa: F401
+    from tg_agent.cli.typer_app import app
+    from tg_agent.services.provider_service import RuntimeProviderRegistry
+
+    db_path = str(tmp_path / "cli_ai_edit_success.db")
+    pipeline_id, _ = _seed_ai_edit_pipeline(db_path)
+    updated_payload = json.dumps(
+        {
+            "nodes": [
+                {
+                    "id": "n1",
+                    "type": "llm_generate",
+                    "name": "UpdatedNode",
+                    "config": {},
+                    "position": {"x": 0, "y": 0},
+                }
+            ],
+            "edges": [],
+        }
+    )
+    registry = RuntimeProviderRegistry(env={})
+
+    async def offline(prompt="", **kwargs):
+        return updated_payload
+
+    registry.register_provider("offline", offline)
+
+    cmd_db = Database(db_path, session_encryption_secret="test-session-encryption-key")
+    asyncio.run(cmd_db.initialize())
+    try:
+        with (
+            cli_init_patch(cmd_db, *_PIPELINE_INIT_DB_TARGETS),
+            patch(
+                "tg_agent.services.provider_service.build_provider_service",
+                AsyncMock(return_value=registry),
+            ),
+        ):
+            result = CliRunner().invoke(app, ["pipeline", "ai-edit", str(pipeline_id), "rename node", "--show"])
+    finally:
+        asyncio.run(cmd_db.close())
+
+    assert result.exit_code == 0, result.output
+    assert result.stderr == ""
+    assert "Pipeline JSON updated successfully." in result.stdout
+    assert "UpdatedNode" in result.stdout
+
+    verify_db = Database(db_path, session_encryption_secret="test-session-encryption-key")
+    asyncio.run(verify_db.initialize())
+    try:
+        pipeline = asyncio.run(verify_db.repos.content_pipelines.get_by_id(pipeline_id))
+    finally:
+        asyncio.run(verify_db.close())
+    assert pipeline is not None and pipeline.pipeline_json is not None
+    assert pipeline.pipeline_json.nodes[0].name == "UpdatedNode"
