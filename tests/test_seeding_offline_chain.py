@@ -28,8 +28,9 @@ from tg_agent.cli.commands import seeding as seeding_cli
 from tg_agent.cli.typer_app import app
 from tg_agent.config import load_config
 from tg_agent.database import Database
-from tg_agent.models import Channel, CollectionTaskStatus, Message, SeedingMessage, SeedingThread
+from tg_agent.models import Account, Channel, CollectionTaskStatus, Message, SeedingMessage, SeedingThread
 from tg_agent.services.seeding_publisher import SeedingPublisherService
+from tg_agent.services.telegram_actions import TelegramActionClientUnavailableError
 
 #: Integration by declaration: the stand is a real file-backed SQLite behind the real config load and
 #: the production CLI, and the heuristics look at each test's own fixtures and body — not into the fixture.
@@ -106,8 +107,14 @@ def stand(tmp_path, monkeypatch):
 
 
 async def _load_synthetic_chat(db: Database) -> None:
-    """The stand-in for a collection: the fixture history goes in through the repository."""
+    """The stand-in for a collection and for the project's accounts: the fixture history goes in
+    through the repository, and the personas' placeholder numbers become the project's three
+    accounts — the rows the pool connects and the publisher sends from (#2339)."""
     await db.initialize()
+    for phone in PHONES.values():
+        await db.repos.accounts.add_account(
+            Account(phone=phone, session_string="synthetic-no-session")
+        )
     await db.repos.channels.add_channel(
         Channel(channel_id=BARE_CHAT_ID, title="СИНТЕТИЧЕСКИЙ чат (вымышленные участники)", channel_type="supergroup")
     )
@@ -406,10 +413,17 @@ def test_approve_of_a_thread_without_a_scenario_is_refused_before_the_write(stan
     assert _thread_status(stand, thread_id) == "scheduled"
 
 
-def _approved_rows_past_the_composer(stand, replicas: list[tuple], *, chat: int = BARE_CHAT_ID) -> int:
-    """An approved thread whose ``(persona, text, planned_at)`` rows went straight to the store — the
-    only way a set the composer refuses can reach the schedule rails."""
-    thread = SeedingThread(chat_channel_id=chat, personas={persona: PHONES[persona] for persona, _, _ in replicas})
+def _rows_past_the_composer(
+    stand, replicas: list[tuple], *, chat: int = BARE_CHAT_ID, phones: dict[str, str] | None = None
+) -> int:
+    """A thread whose ``(persona, text, planned_at)`` rows went straight to the store — the
+    only way a set the composer refuses can reach the schedule rails. ``phones`` gives a persona
+    a number other than the fixture's: one nobody mapped to an account of the project (#2339)."""
+    phones = phones or {}
+    thread = SeedingThread(
+        chat_channel_id=chat,
+        personas={persona: phones.get(persona, PHONES[persona]) for persona, _, _ in replicas},
+    )
 
     async def _write() -> int:
         thread_id = await stand.db.repos.seeding.create_thread(thread)
@@ -417,15 +431,20 @@ def _approved_rows_past_the_composer(stand, replicas: list[tuple], *, chat: int 
             thread_id,
             [
                 SeedingMessage(
-                    thread_id=thread_id, position=position, account_phone=PHONES[persona], persona_name=persona,
-                    text=text, planned_at=planned_at,
+                    thread_id=thread_id, position=position, account_phone=phones.get(persona, PHONES[persona]),
+                    persona_name=persona, text=text, planned_at=planned_at,
                 )
                 for position, (persona, text, planned_at) in enumerate(replicas, start=1)
             ],
         )
         return thread_id
 
-    thread_id = asyncio.run(_write())
+    return asyncio.run(_write())
+
+
+def _approved_rows_past_the_composer(stand, replicas: list[tuple], **kwargs) -> int:
+    """The same thread, approved through the command: what stands at the schedule rails."""
+    thread_id = _rows_past_the_composer(stand, replicas, **kwargs)
     _ok(_cli(stand, "seeding", "approve", str(thread_id)))
     return thread_id
 
@@ -460,6 +479,96 @@ def test_schedule_rails_refuse_the_whole_scheduling(stand):
     assert "не зарегистрирован в channels" in _refused(_schedule(stand, unregistered))
     assert _seed_due_tasks(stand) == []  # none of it was put on the schedule
     assert stand.transport.calls == []
+
+
+# --------------------------------------------------------------------------- #
+# A persona's account must be an account of the project (#2339)
+# --------------------------------------------------------------------------- #
+
+#: A persona the owner has not mapped to a real seeding account yet — the shape the composer's
+#: personas have before that mapping.
+UNMAPPED_PHONE = "+79000000009"
+UNMAPPED_LINE = f"аккаунт {UNMAPPED_PHONE} (Мота) — не аккаунт этого проекта"
+
+
+def _personas_file(stand, name: str, *personas: tuple[str, str]) -> str:
+    (stand.caller / name).write_text(
+        json.dumps([{"name": who, "account_phone": phone} for who, phone in personas], ensure_ascii=False),
+        encoding="utf-8",
+    )
+    return name
+
+
+def test_a_persona_account_that_is_no_account_of_the_project_is_refused_before_any_write(stand):
+    """The issue's steps and its comment (#2339): the personas name a number that is not an account
+    of the project. Every step used to pass — the thread, the replicas, approve, schedule with its
+    SEED_DUE task — and the worker failed each replica at its time with `client unavailable`. The
+    number is refused where it is first written, with the project's accounts named."""
+    project = ", ".join(sorted(PHONES.values()))
+
+    unmapped = _personas_file(stand, "unmapped.json", ("Шурш", PHONES["Шурш"]), ("Мота", UNMAPPED_PHONE))
+
+    refused = _refused(_cli(stand, "seeding", "thread-create", "--chat", CHAT, "--personas", unmapped))
+
+    assert UNMAPPED_LINE in refused
+    assert f"аккаунты проекта: {project}" in refused
+    assert "No seeding threads." in _ok(_cli(stand, "seeding", "list"))
+
+    # The comment's variant: the project's own account, spelled without the plus.
+    bare = _personas_file(
+        stand, "bare.json", ("Шурш", PHONES["Шурш"]), ("Мота", PHONES["Мота"].lstrip("+"))
+    )
+
+    refused = _refused(_cli(stand, "seeding", "thread-create", "--chat", CHAT, "--personas", bare))
+
+    assert f"аккаунт {PHONES['Мота'].lstrip('+')} (Мота) — не аккаунт этого проекта" in refused
+    assert f"в проекте есть {PHONES['Мота']}" in refused
+    assert "No seeding threads." in _ok(_cli(stand, "seeding", "list"))
+
+    # A thread recorded before the check: the owner's YES and the schedule refuse it the same way.
+    recorded = _rows_past_the_composer(
+        stand, [("Мота", TEXTS[0], _next_utc(10))], phones={"Мота": UNMAPPED_PHONE}
+    )
+
+    assert UNMAPPED_LINE in _refused(_cli(stand, "seeding", "approve", str(recorded)))
+    assert _thread_status(stand, recorded) == "draft"
+    asyncio.run(stand.db.repos.seeding.approve_thread(recorded))  # past the approve gate
+    refused = _refused(_schedule(stand, recorded))
+
+    assert "Scenario INVALID" in refused and UNMAPPED_LINE in refused
+    assert f"аккаунты проекта: {project}" in refused
+    assert [r.status.value for r in _rows(stand, recorded)] == ["approved"]
+    assert _seed_due_tasks(stand) == []  # nothing is armed for a number that cannot send
+    assert stand.transport.calls == []
+
+
+def test_a_thread_armed_before_the_check_fails_its_replica_naming_the_account(stand, monkeypatch):
+    """What the issue saw at the planned time (#2339), for a thread armed before these gates
+    existed: the worker's run fails the replica, and the stored reason — shown by `seeding show` —
+    names the account that was missing instead of the bare `client unavailable`."""
+
+    async def no_client(**kwargs):
+        raise TelegramActionClientUnavailableError("client unavailable")
+
+    monkeypatch.setattr(stand.transport, "send_message", no_client)
+    start = _next_utc(10)
+    recorded = _rows_past_the_composer(
+        stand, [("Мота", TEXTS[0], start)], phones={"Мота": UNMAPPED_PHONE}
+    )
+    asyncio.run(stand.db.repos.seeding.approve_thread(recorded))
+    asyncio.run(stand.db.repos.seeding.schedule_thread_messages(recorded))
+
+    sent = asyncio.run(
+        SeedingPublisherService(stand.db, stand.transport).run_due(now=start + timedelta(seconds=1))
+    )
+
+    assert sent == 0
+    (row,) = _rows(stand, recorded)
+    assert (row.status.value, row.error_text) == ("failed", f"{UNMAPPED_LINE} (client unavailable)")
+    status = _ok(_cli(stand, "seeding", "status", str(recorded)))
+    assert "status=failed" in status and "0/1 sent, 1 failed" in status
+    shown = _ok(_cli(stand, "seeding", "show", str(recorded)))
+    assert f"{UNMAPPED_LINE} (client unavailable)" in shown
 
 
 def test_the_dialogue_goes_out_when_due_in_order_with_its_reply_chain(stand):
