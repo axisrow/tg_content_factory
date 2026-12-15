@@ -926,8 +926,7 @@ def test_a_cancel_landing_after_the_sent_write_keeps_the_thread_scheduled(stand)
     assert [(r.position, r.status.value) for r in _rows(stand, thread_id)] == [
         (1, "sent"), *((position, "scheduled") for position in range(2, 9)),
     ]
-    thread = asyncio.run(stand.db.repos.seeding.get_thread(thread_id))
-    assert thread.status.value == "active"
+    assert _thread_status(stand, thread_id) == "active"
 
     # The dialogue continues: the run's own tail re-arms the next run on the planned gap.
     assert [(t["status"], t["run_after"]) for t in _seed_due_tasks(stand) if t["status"] == "pending"] == [
