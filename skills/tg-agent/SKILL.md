@@ -20,9 +20,9 @@ tg-agent --version
 - If missing: `pip install tg-agent`, then the user must provide Telegram API credentials
   (`TG_API_ID`, `TG_API_HASH` from my.telegram.org) in `.env` at the project root — the CLI
   never takes the project from the working directory (#1959): name the root via
-  `--root`/`TG_AGENT_ROOT` (a fresh project: create the directory, export the variable, put
-  `.env` there), or `~/.tg-agent` is used once it holds `config.yaml`; without a root every
-  command exits 1 with a one-line cause.
+  `--root`/`TG_AGENT_ROOT` (a fresh project: create the directory, put a `config.yaml` there —
+  `{}` is enough — export the variable, put `.env` there), or `~/.tg-agent` is used once it
+  holds `config.yaml`; without a root every command exits 1 with a one-line cause.
   Set a private `SESSION_ENCRYPTION_KEY` there before adding/importing accounts; retain it
   to decrypt stored sessions. Generate one with `python -c "import secrets; print(secrets.token_urlsafe(32))"`.
   The key is required for account writes; sessions are never stored in plaintext.
@@ -44,11 +44,42 @@ tg-agent --version
   enable|disable --shared`; the `Shared` column) — the account is usable while both are on.
 - `.env` is picked up from the project root, which the CLI resolves deterministically and
   never from the current directory (#1959): a deliberate `--config` makes its directory the
-  root; otherwise `--root`/`TG_AGENT_ROOT` names it; otherwise `~/.tg-agent` when configured.
-  Without a root the command fails with a one-line cause instead of inventing state.
+  root — it must name an existing file; otherwise `--root`/`TG_AGENT_ROOT` names it; otherwise
+  `~/.tg-agent` when configured. Without a root the command fails with a one-line cause
+  instead of inventing state.
+- Every project needs a `config.yaml`, whichever way the root is named (#2420). A missing
+  file, an empty / whitespace-only / comment-only one, an explicit `null`, a scalar or a list,
+  malformed YAML, an unreadable file or a value the configuration refuses exit 1 from every
+  command of that root — `worker`, `serve` and `settings set` included — with one line on
+  stderr and a stable identifier: `Error: [CONFIG_NOT_FOUND]: <abs path>: no config file
+  there …`, `Error: [CONFIG_EMPTY]: <abs path>: the file is empty …`, `Error: [CONFIG_INVALID]:
+  <abs path>: <reason>`. Nothing is created (no database, no `data/`, no log) and no defaults
+  or neighbouring project are tried — an empty result with exit 0 now always means a valid
+  project. A project that never had a config file keeps working once it holds one: write
+  `{}` to opt into the defaults (environment-driven values included), or a real config.
+  `--help` (root and subcommand) and `--version` need no configuration.
+- `config.yaml` is read from the same root. A key or section nothing reads is ignored with one
+  WARNING on stderr naming the key and the file — the value you meant is not applied (a typo
+  such as `colect_interval_minutes`). A value the configuration refuses —
+  `scheduler.collect_interval_minutes` below 1 — exits 1 from every command that loads it, the
+  worker and `serve` included: `Error: [CONFIG_INVALID]: <file>: invalid configuration —
+  scheduler.collect_interval_minutes = -5: …` (#2353). So does a file that cannot be read
+  or parsed, that is not a mapping of sections, and a `TG_PROXY` of an unsupported scheme
+  in `.env` — one `Error: [CONFIG_INVALID]: …` line naming the file or the variable (#2351);
+  a root the process cannot write into fails every command of that root the same way — fix
+  the file or the root, do not retry. `stop`, `restart` (its stop half) and
+  `daemon status` keep working on such a file: the refusal is logged as a warning and the
+  daemon is looked up beside the `database.path` the file still names — the default one
+  when the file cannot be read or parsed (#2420 keeps that: they are control commands, not
+  work against the project's database). Boolean switches set with `settings set` (`auto_delete_filtered`,
+  `auto_delete_on_collect`, `translation_auto_on_collect`, `agent_dev_mode_enabled`, beside
+  the pause gate and the scheduler keys) take true/false, yes/no, 1/0, on/off and are stored
+  as `1`/`0`; any other spelling exits 1.
 - If Telegram connections time out (MTProto IPs blocked on this network), set
   `TG_PROXY=socks5://user:pass@host:port` (no-auth `socks5://host:port`, or
-  `http://host:port`) in `.env`. Unset/empty = direct connection.
+  `http://host:port`) in `.env`. Unset/empty = direct connection. Another scheme
+  (`ftp://`) is refused — `Error: TG_PROXY: unsupported scheme 'ftp' (expected
+  socks5:// or http://)`, exit 1, in every command of the root (#2351).
 
 ## How to run commands
 

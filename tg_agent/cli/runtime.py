@@ -9,7 +9,7 @@ from pathlib import Path
 import click
 
 from tg_agent.cli import worker_handoff
-from tg_agent.config import load_config, resolve_session_encryption_secret
+from tg_agent.config import AppConfig, load_cli_config, resolve_session_encryption_secret
 from tg_agent.database import Database
 from tg_agent.paths import data_root
 from tg_agent.settings_utils import parse_int_setting
@@ -175,7 +175,10 @@ def _install_daemon_waker(config) -> None:
 
 
 async def init_db(config_path: str):
-    config = load_config(config_path)
+    # The configuration `apply_startup` validated for this very path (#2420) —
+    # the strict object the command was admitted on, never a second permissive
+    # load; a caller outside `apply_startup` gets the same strict answer here.
+    config = validated_config(config_path)
     _install_daemon_waker(config)
     # #1770: absent real DB -> fixture test DB + "test mode is on" warning
     # (TGCF_DISABLE_TEST_DB_FALLBACK=1 restores the previous behavior).
@@ -188,6 +191,55 @@ async def init_db(config_path: str):
     )
     await db.initialize()
     return config, db
+
+
+# The last configuration `apply_startup` validated, with the path it came from
+# (#2420). One CLI process is one command; the `*_impl` bodies receive the
+# config path and not the Click context, so the validated object is kept here
+# for `init_db` to take. `None` after a control command or a reset.
+_validated: tuple[AppConfig, str] | None = None
+
+
+def remember_validated(config: AppConfig | None, config_path: str | Path) -> None:
+    """Keep the configuration ``apply_startup`` just validated, or drop it for a control command."""
+    global _validated
+    _validated = None if config is None else (config, str(Path(config_path).resolve()))
+
+
+def validated_config(config_path: str) -> AppConfig:
+    """The configuration ``apply_startup`` validated for *config_path* (#2420).
+
+    The command consumes the object the preflight validated — never a second,
+    permissive load of the same file that could disagree with it (an empty
+    file the permissive loader takes for the defaults, an unknown key warned
+    twice). A caller that did not go through ``apply_startup`` — a test's
+    ``*_impl`` call, an in-process consumer — gets the same strict answer for
+    the path, so no path into the database runs on a configuration the CLI
+    would refuse.
+    """
+    path = Path(config_path).expanduser()
+    if not path.is_absolute():
+        path = Path.cwd() / path
+    resolved = str(path.resolve())
+    if _validated is not None and _validated[1] == resolved:
+        return _validated[0]
+    return load_cli_config(config_path)
+
+
+def reload_validated_config(config_path: str) -> AppConfig:
+    """The configuration re-read strictly from *config_path*, the slot refreshed (#2420).
+
+    For the few commands that change what the configuration depends on under
+    themselves — `global enable` / `global disable` write or remove the
+    gateway marker, which decides `database.path` — and then report the
+    result. The re-read is the strict load, never `load_config`: a file that
+    vanished or was emptied since the preflight is refused, not taken for the
+    defaults. The slot takes the new object, so a later `init_db` of the same
+    command sees the marker's effect and not the stale preflight object.
+    """
+    config = load_cli_config(config_path)
+    remember_validated(config, config_path)
+    return config
 
 
 async def refresh_gateway_catalog(config, db) -> list[dict] | None:

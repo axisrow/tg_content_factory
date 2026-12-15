@@ -47,7 +47,7 @@ def test_serve_no_password():
     from tg_agent.cli.commands.serve import run
     cfg = make_app_config()
     cfg.web.password = ""
-    with patch("tg_agent.cli.commands.serve.load_config", return_value=cfg):
+    with patch("tg_agent.cli.commands.serve.validated_config", return_value=cfg):
         with pytest.raises(SystemExit):
             run(_args(web_pass=None))
 
@@ -55,7 +55,7 @@ def test_serve_no_password():
 def test_serve_register_fails():
     from tg_agent.cli.commands.serve import run
     cfg = make_app_config()
-    with patch("tg_agent.cli.commands.serve.load_config", return_value=cfg), \
+    with patch("tg_agent.cli.commands.serve.validated_config", return_value=cfg), \
          patch_serve_create_app(return_value=MagicMock()), \
          patch("tg_agent.cli.commands.serve.register_current_process", side_effect=RuntimeError("already running")):
         with pytest.raises(SystemExit):
@@ -66,7 +66,7 @@ def test_serve_starts_server():
     from tg_agent.cli.commands.serve import run
     cfg = make_app_config()
     app = MagicMock()
-    with patch("tg_agent.cli.commands.serve.load_config", return_value=cfg), \
+    with patch("tg_agent.cli.commands.serve.validated_config", return_value=cfg), \
          patch_serve_create_app(return_value=app), \
          patch("tg_agent.cli.commands.serve.register_current_process"), \
          patch("uvicorn.run") as mock_uv, \
@@ -81,7 +81,7 @@ def test_serve_no_worker_disables_embedded_worker():
     from tg_agent.cli.commands.serve import run
     cfg = make_app_config()
     app = MagicMock()
-    with patch("tg_agent.cli.commands.serve.load_config", return_value=cfg), \
+    with patch("tg_agent.cli.commands.serve.validated_config", return_value=cfg), \
          patch_serve_create_app(return_value=app), \
          patch("tg_agent.cli.commands.serve.register_current_process"), \
          patch("uvicorn.run"), \
@@ -95,7 +95,7 @@ def test_serve_no_worker_disables_embedded_worker():
 def test_serve_with_web_pass_override():
     from tg_agent.cli.commands.serve import run
     cfg = make_app_config()
-    with patch("tg_agent.cli.commands.serve.load_config", return_value=cfg), \
+    with patch("tg_agent.cli.commands.serve.validated_config", return_value=cfg), \
          patch_serve_create_app(return_value=MagicMock()), \
          patch("tg_agent.cli.commands.serve.register_current_process"), \
          patch("uvicorn.run"), \
@@ -115,7 +115,7 @@ def test_serve_non_loopback_with_weak_password_exits():
     cfg = make_app_config()
     cfg.web.host = "0.0.0.0"
     cfg.web.password = "changeme"
-    with patch("tg_agent.cli.commands.serve.load_config", return_value=cfg), \
+    with patch("tg_agent.cli.commands.serve.validated_config", return_value=cfg), \
          patch_serve_create_app() as mock_create_app, \
          patch("uvicorn.run") as mock_uv:
         with pytest.raises(SystemExit):
@@ -131,7 +131,7 @@ def test_serve_loopback_with_weak_password_still_starts():
     cfg.web.host = "127.0.0.1"
     cfg.web.password = "changeme"
     app = MagicMock()
-    with patch("tg_agent.cli.commands.serve.load_config", return_value=cfg), \
+    with patch("tg_agent.cli.commands.serve.validated_config", return_value=cfg), \
          patch_serve_create_app(return_value=app), \
          patch("tg_agent.cli.commands.serve.register_current_process"), \
          patch("uvicorn.run") as mock_uv, \
@@ -152,7 +152,7 @@ def test_serve_non_loopback_with_short_password_exits():
     cfg = make_app_config()
     cfg.web.host = "0.0.0.0"
     cfg.web.password = "1234567"  # 7 chars — below the minimum, not in the denylist
-    with patch("tg_agent.cli.commands.serve.load_config", return_value=cfg), \
+    with patch("tg_agent.cli.commands.serve.validated_config", return_value=cfg), \
          patch_serve_create_app() as mock_create_app, \
          patch("uvicorn.run") as mock_uv:
         with pytest.raises(SystemExit):
@@ -173,7 +173,7 @@ def test_serve_non_loopback_with_low_entropy_password_exits(weak_password):
     cfg = make_app_config()
     cfg.web.host = "0.0.0.0"
     cfg.web.password = weak_password
-    with patch("tg_agent.cli.commands.serve.load_config", return_value=cfg), \
+    with patch("tg_agent.cli.commands.serve.validated_config", return_value=cfg), \
          patch_serve_create_app() as mock_create_app, \
          patch("uvicorn.run") as mock_uv:
         with pytest.raises(SystemExit):
@@ -189,7 +189,7 @@ def test_serve_non_loopback_rejects_short_or_partial_sequences(weak_password):
     cfg = make_app_config()
     cfg.web.host = "0.0.0.0"
     cfg.web.password = weak_password
-    with patch("tg_agent.cli.commands.serve.load_config", return_value=cfg), \
+    with patch("tg_agent.cli.commands.serve.validated_config", return_value=cfg), \
          patch_serve_create_app() as mock_create_app, \
          patch("uvicorn.run") as mock_uv:
         with pytest.raises(SystemExit):
@@ -205,7 +205,7 @@ def test_serve_non_loopback_with_strong_password_starts_with_warning(caplog):
     cfg.web.host = "0.0.0.0"
     cfg.web.password = "a-strong-unique-password"
     app = MagicMock()
-    with patch("tg_agent.cli.commands.serve.load_config", return_value=cfg), \
+    with patch("tg_agent.cli.commands.serve.validated_config", return_value=cfg), \
          patch_serve_create_app(return_value=app), \
          patch("tg_agent.cli.commands.serve.register_current_process"), \
          patch("uvicorn.run") as mock_uv, \
@@ -222,7 +222,7 @@ def test_worker_starts_runtime():
     from tg_agent.cli.commands.worker import run
 
     cfg = make_app_config()
-    with patch("tg_agent.cli.commands.worker.load_config", return_value=cfg), \
+    with patch("tg_agent.cli.commands.worker.validated_config", return_value=cfg), \
          patch("tg_agent.cli.commands.worker.register_current_process"), \
          patch("tg_agent.runtime.worker.run_worker") as mock_run_worker, \
          patch("tg_agent.cli.commands.worker.unregister_current_process") as mock_unreg:
@@ -237,7 +237,7 @@ def test_worker_registers_pid_and_survives_keyboard_interrupt():
     from tg_agent.cli.commands.worker import run
 
     cfg = make_app_config()
-    with patch("tg_agent.cli.commands.worker.load_config", return_value=cfg), \
+    with patch("tg_agent.cli.commands.worker.validated_config", return_value=cfg), \
          patch("tg_agent.cli.commands.worker.pid_file_path", return_value="/tmp/test.pid"), \
          patch("tg_agent.cli.commands.worker.register_current_process") as mock_reg, \
          patch("tg_agent.runtime.worker.run_worker", side_effect=KeyboardInterrupt), \
@@ -252,11 +252,31 @@ def test_worker_register_failure_exits():
     from tg_agent.cli.commands.worker import run
 
     cfg = make_app_config()
-    with patch("tg_agent.cli.commands.worker.load_config", return_value=cfg), \
+    with patch("tg_agent.cli.commands.worker.validated_config", return_value=cfg), \
          patch("tg_agent.cli.commands.worker.register_current_process",
                side_effect=RuntimeError("already running")):
         with pytest.raises(SystemExit):
             run(_args())
+
+
+def test_worker_refuses_a_config_the_loader_refuses(tmp_path):
+    """The worker loads the same config as every command (#2353): an interval below
+    one minute never reaches the runtime that clamped it to a pass every minute."""
+    from tg_agent.cli.commands.worker import serve_worker
+    from tg_agent.config import ConfigError
+
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text("scheduler:\n  collect_interval_minutes: -5\n")
+    with (
+        patch("tg_agent.runtime.worker.run_worker") as mock_run_worker,
+        patch("tg_agent.cli.commands.worker.register_current_process") as mock_reg,
+        pytest.raises(ConfigError) as excinfo,
+    ):
+        serve_worker(str(config_file))
+
+    mock_reg.assert_not_called()
+    mock_run_worker.assert_not_called()
+    assert "scheduler.collect_interval_minutes = -5" in str(excinfo.value)
 
 
 # ---------------------------------------------------------------------------
@@ -335,16 +355,18 @@ def test_serve_without_tg_webui_exits_with_install_hint(caplog):
 
     from tg_agent.cli.commands.serve import run
 
-    load_config = MagicMock()
+    # The seam `serve` loads its configuration through (#2420): it must not be
+    # reached — the install hint comes before any configuration is read.
+    load = MagicMock()
     with hide_packages("tg_webui"), \
-         patch("tg_agent.cli.commands.serve.load_config", load_config), \
+         patch("tg_agent.cli.commands.serve.validated_config", load), \
          patch("uvicorn.run") as mock_uv, \
          pytest.raises(SystemExit) as exc_info:
         run(_args(web_pass=None))
 
     assert exc_info.value.code == 1
     assert "pip install tg-webui" in caplog.text
-    load_config.assert_not_called()
+    load.assert_not_called()
     mock_uv.assert_not_called()
 
 
@@ -358,9 +380,9 @@ def test_serve_propagates_broken_import_inside_installed_tg_webui():
 
     # The package is "installed" (a stand-in), but importing its app module fails.
     with patch.dict(sys.modules, {"tg_webui": ModuleType("tg_webui"), "tg_webui.app": None}), \
-         patch("tg_agent.cli.commands.serve.load_config") as load_config, \
+         patch("tg_agent.cli.commands.serve.validated_config") as load, \
          pytest.raises(ModuleNotFoundError) as exc_info:
         run(_args(web_pass=None))
 
     assert exc_info.value.name == "tg_webui.app"
-    load_config.assert_not_called()
+    load.assert_not_called()

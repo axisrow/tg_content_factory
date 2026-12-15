@@ -777,12 +777,19 @@ def run(args: argparse.Namespace) -> None:
 
 messages_app = typer.Typer(no_args_is_help=True, help="Read messages from DB or live Telegram")
 
+#: The largest ``--limit`` a stored read answers (#2351): the search probes one
+#: row past its page (``LIMIT limit + 1``) and SQLite keeps an ``INTEGER`` in 64
+#: bits, so a bigger value left the command in an ``OverflowError``.
+MAX_READ_LIMIT = 2**63 - 2
+
 
 @messages_app.command("read", context_settings=_NEG_ID_POSITIONAL)
 def messages_read(
     ctx: typer.Context,
     identifier: str = typer.Argument(..., help="Channel pk, channel_id, @username, or dialog ID"),
-    limit: int = typer.Option(50, "--limit", help="Max messages (default: 50)"),
+    limit: int = typer.Option(
+        50, "--limit", min=1, max=MAX_READ_LIMIT, help="Max messages (default: 50)"
+    ),
     live: bool = typer.Option(False, "--live", help="Read from Telegram instead of DB"),
     phone: str | None = typer.Option(
         None, "--phone", help="Account phone for --live (default: primary account)"

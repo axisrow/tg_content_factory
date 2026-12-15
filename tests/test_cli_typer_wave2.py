@@ -25,6 +25,7 @@ from unittest.mock import MagicMock, patch
 
 from typer.testing import CliRunner
 
+from tests.helpers import plain_terminal_text
 from tg_agent.cli.typer_app import app
 
 runner = CliRunner()
@@ -55,6 +56,29 @@ def test_debug_logs_limit():
         result = runner.invoke(app, ["debug", "logs", "--limit", "5"])
     assert result.exit_code == 0
     mock_impl.assert_called_once_with("config.yaml", limit=5)
+
+
+def test_debug_logs_rejects_a_limit_out_of_range():
+    """#2351: ``--limit -1`` reached ``deque(f, maxlen=-1)`` and one larger than a
+    ``deque`` holds overflowed — a traceback either way. ``--limit`` is 1 or more,
+    up to what a ``deque`` takes: a usage error before the body runs. The runner
+    is given CI's condition (colour forced, width 80), so the message is read
+    through ``plain_terminal_text``."""
+    mock_impl = MagicMock()
+    with (
+        patch("tg_agent.cli.typer_commands.debug_cmd.logs_impl", mock_impl),
+        patch("tg_agent.cli.typer_commands.run_async") as mock_run_async,
+    ):
+        for value in ("-1", "0", str(2**64)):
+            result = runner.invoke(
+                app, ["debug", "logs", "--limit", value], env={"GITHUB_ACTIONS": "true"}
+            )
+            assert result.exit_code == 2, f"--limit {value}: {result.exit_code}"
+            shown = plain_terminal_text(result.output)
+            assert "Invalid value for" in shown, shown
+            assert "--limit" in shown, shown
+        mock_run_async.assert_not_called()
+    mock_impl.assert_not_called()
 
 
 def test_debug_memory_delegates():
@@ -585,8 +609,12 @@ def test_notification_set_account_phone():
 # --------------------------------------------------------------------------- #
 
 
-def test_global_config_threads_into_group():
+def test_global_config_threads_into_group(tmp_path, monkeypatch):
     mock_impl = MagicMock()
+    # The named file must exist (#2316) and hold a valid document (#2420): an
+    # explicit `{}` is written next to the caller.
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "prod.yaml").write_text("{}\n", encoding="utf-8")
     with (
         patch("tg_agent.cli.typer_commands.debug_cmd.timing_impl", mock_impl),
         patch("tg_agent.cli.typer_commands.run_async"),

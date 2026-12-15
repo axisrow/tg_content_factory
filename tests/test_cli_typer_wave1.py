@@ -25,6 +25,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from typer.testing import CliRunner
 
+from tests.helpers import plain_terminal_text
 from tg_agent.cli.typer_app import app
 
 runner = CliRunner()
@@ -57,9 +58,12 @@ def test_serve_threads_web_pass_and_no_worker():
     mock_serve.assert_called_once_with("config.yaml", web_pass="s3cret", no_worker=True)
 
 
-def test_serve_honours_global_config_option():
+def test_serve_honours_global_config_option(tmp_path, monkeypatch):
     # A deliberate relative --config threads its resolved absolute form (#1959):
     # startup chdirs to the project root, so the raw value would re-resolve there.
+    # The named file must exist (#2316).
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "prod.yaml").write_text("{}\n", encoding="utf-8")  # a valid document (#2420)
     with (
         patch("tg_agent.cli.typer_commands.serve_cmd.serve_web") as mock_serve,
         patch("tg_agent.cli.typer_commands.serve_cmd._load_web_surface"),
@@ -382,6 +386,44 @@ def test_messages_read_defaults():
         reaction_users_limit=20,
         output_format="text",
     )
+
+
+def test_messages_read_rejects_a_limit_out_of_range():
+    """#2351: ``--limit 100000000000000000000`` reached SQLite as a bound integer —
+    ``OverflowError: Python int too large to convert to SQLite INTEGER``.
+    ``--limit`` is 1 or more, up to what a stored page takes; 0 and a negative one
+    (SQLite reads a negative LIMIT as no limit at all) are refused the same way:
+    a usage error before the body runs. The runner is given CI's condition
+    (colour forced, width 80), so the message is read through
+    ``plain_terminal_text``."""
+    mock_impl = MagicMock()
+    with (
+        patch("tg_agent.cli.typer_commands.messages_cmd.messages_read_impl", mock_impl),
+        patch("tg_agent.cli.typer_commands.run_async") as mock_run_async,
+    ):
+        for value in ("-1", "0", str(2**64)):
+            result = runner.invoke(
+                app, ["messages", "read", "100", "--limit", value], env={"GITHUB_ACTIONS": "true"}
+            )
+            assert result.exit_code == 2, f"--limit {value}: {result.exit_code}"
+            shown = plain_terminal_text(result.output)
+            assert "Invalid value for" in shown, shown
+            assert "--limit" in shown, shown
+        mock_run_async.assert_not_called()
+    mock_impl.assert_not_called()
+
+
+def test_messages_read_takes_a_large_limit():
+    """The bound is what the store refuses alone: a window of a million rows still
+    reaches the body."""
+    mock_impl = MagicMock()
+    with (
+        patch("tg_agent.cli.typer_commands.messages_cmd.messages_read_impl", mock_impl),
+        patch("tg_agent.cli.typer_commands.run_async"),
+    ):
+        result = runner.invoke(app, ["messages", "read", "100", "--limit", "1000000"])
+    assert result.exit_code == 0
+    assert mock_impl.call_args.kwargs["limit"] == 1000000
 
 
 def test_messages_read_format_json():

@@ -206,6 +206,33 @@ async def thread_delete_impl(config_path: str, *, thread_id: int) -> None:
         await db.close()
 
 
+TUI_INSTALL_HINT = (
+    "Интерактивный TUI — опциональный пакет tg-tui, он не установлен "
+    "(pip install tg-tui). "
+    "Однократный режим работает без него: передайте prompt (-p)."
+)
+
+
+def require_interactive_tui():
+    """The ``tg_tui`` TUI app class, or the install hint and exit 1 when the package is absent.
+
+    The check precedes the configuration preflight of #2420 — the `serve`
+    contract of #1959: an optional surface's install hint comes before the
+    root resolution, no matter where the command runs and whether the project
+    holds a config.yaml. Behind the preflight a core-only install on a root
+    without a configuration answered `CONFIG_NOT_FOUND` instead of the hint.
+    A broken import inside an installed package keeps its real error.
+    """
+    try:
+        from tg_tui.app import AgentTuiApp
+    except ModuleNotFoundError as exc:
+        if exc.name != "tg_tui":
+            raise
+        print(TUI_INSTALL_HINT, file=sys.stderr)
+        sys.exit(1)
+    return AgentTuiApp
+
+
 async def chat_impl(
     config_path: str,
     *,
@@ -218,19 +245,10 @@ async def chat_impl(
 
     if not prompt:
         # The interactive TUI is an optional package (#1720 wave 2); check it
-        # before opening the DB, pool and agent manager.
-        try:
-            from tg_tui.app import AgentTuiApp
-        except ModuleNotFoundError as exc:
-            if exc.name != "tg_tui":
-                raise
-            print(
-                "Интерактивный TUI — опциональный пакет tg-tui, он не установлен "
-                "(pip install tg-tui). "
-                "Однократный режим работает без него: передайте prompt (-p).",
-                file=sys.stderr,
-            )
-            sys.exit(1)
+        # before opening the DB, pool and agent manager. The Typer command
+        # already asked for it ahead of `apply_startup`; a direct caller of
+        # the body gets the same answer here.
+        tui_app = require_interactive_tui()
 
     # chat streams to stdout; move log noise to a file so it doesn't interleave.
     removed_log_handler = runtime.redirect_logging_to_file()
@@ -309,7 +327,7 @@ async def chat_impl(
                 await db.save_agent_message(resolved_thread_id, "assistant", full_text)
         else:
             # Interactive TUI mode
-            app = AgentTuiApp(db=db, config=config, agent_manager=mgr)
+            app = tui_app(db=db, config=config, agent_manager=mgr)
             await app.run_async()
     finally:
         if mgr is not None:
@@ -562,6 +580,11 @@ def agent_chat(
     model: str | None = typer.Option(None, "--model", help="Model name"),
 ) -> None:
     """Interactive TUI chat or one-shot message (with -p)."""
+    # The optional-package check precedes the root resolution and the
+    # configuration preflight (#1959, #2420): a core-only install gets the
+    # install hint, exit 1, no matter what root it runs on.
+    if prompt is None:
+        require_interactive_tui()
     apply_startup(ctx)
     run_async(chat_impl(ctx.obj.config, prompt=prompt, thread_id=thread_id, model=model))
 

@@ -25,6 +25,15 @@ class CliRootNotFoundError(RuntimeError):
     """
 
 
+class CliConfigNotFoundError(CliRootNotFoundError):
+    """A deliberate ``--config`` names no existing file (#2316, #2420).
+
+    Its own class so the CLI renders it as the configuration refusal it is —
+    ``CONFIG_NOT_FOUND`` naming the path that was expected — and not as a
+    root that is missing: the root is there, the file somebody typed is not.
+    """
+
+
 def resolve_cli_root(config: str | None = None, root: str | None = None) -> Path:
     """Deterministic project root for a CLI process (#1959).
 
@@ -32,15 +41,21 @@ def resolve_cli_root(config: str | None = None, root: str | None = None) -> Path
 
     1. A deliberate ``--config <path>``: its parent directory is the root
        (the ``.env`` already loads from there; relative ``database.path`` /
-       ``session_cache_dir`` now resolve there too).
-    2. ``--root`` / ``TG_AGENT_ROOT``: the named directory is the root.
+       ``session_cache_dir`` now resolve there too). The named file must
+       exist: a path somebody typed is an override, and an absent one is a
+       mistyped path, not a project without a config file (#2316) —
+       :class:`CliConfigNotFoundError`.
+    2. ``--root`` / ``TG_AGENT_ROOT``: the named directory is the root. The
+       configuration preflight of the CLI then requires ``config.yaml`` there
+       (#2420): a directory without one is refused before anything is written,
+       an explicit ``{}`` in it opts into the defaults.
     3. The well-known user root ``~/.tg-agent`` — but only when it actually
        holds ``config.yaml`` (an established project); a bare account-store
        directory must not silently become an empty database.
     4. Otherwise: :class:`CliRootNotFoundError` — fail fast, write nothing.
 
     The returned path is absolute and exists (steps 1–2 verify the
-    directory; step 3 verifies the config file).
+    directory; step 1 also the config file; step 3 verifies the config file).
     """
     if config:
         path = Path(config).expanduser()
@@ -50,6 +65,14 @@ def resolve_cli_root(config: str | None = None, root: str | None = None) -> Path
         if not parent.is_dir():
             raise CliRootNotFoundError(
                 f"tg-agent root not found: --config {config} points into a missing directory {parent}"
+            )
+        # The tolerance of a project that never had a config file is gone
+        # (#2420): a path somebody typed names a file, and so does --root.
+        if not path.is_file():
+            raise CliConfigNotFoundError(
+                f"tg-agent root not found: --config {config} "
+                f"{'is not a file' if path.exists() else 'does not exist'} — a deliberate --config "
+                f"names the config file to load"
             )
         return parent.resolve()
     named = (root or "").strip() or os.environ.get(ROOT_ENV, "").strip()

@@ -171,7 +171,11 @@ debug_app = typer.Typer(no_args_is_help=True, help="Diagnostic tools")
 @debug_app.command("logs")
 def debug_logs(
     ctx: typer.Context,
-    limit: int = typer.Option(50, "--limit", help="Number of log lines (default: 50)"),
+    # 1 or more, up to what a ``deque`` holds in its ``maxlen``: -1 and a value
+    # too large for it were a traceback (#2351).
+    limit: int = typer.Option(
+        50, "--limit", min=1, max=sys.maxsize, help="Number of log lines (default: 50)"
+    ),
 ) -> None:
     """Show recent log entries."""
     apply_startup(ctx)

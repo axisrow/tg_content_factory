@@ -16,7 +16,7 @@ from tg_agent.cli.process_control import (
     pid_file_candidates,
     pid_file_path,
 )
-from tg_agent.config import load_config
+from tg_agent.config import load_control_config
 from tg_agent.utils.errors import error_text
 
 
@@ -24,7 +24,7 @@ def status_impl(config_path: str) -> None:
     # Module-attribute access: test fakes patch process_control members in place.
     from tg_agent.cli import process_control as control
 
-    current = pid_file_path(load_config(config_path))
+    current = pid_file_path(load_control_config(config_path))
     live = False
     for candidate in pid_file_candidates(config_path):
         label = "current store" if candidate == current else "previous store"
@@ -61,7 +61,9 @@ daemon_app = typer.Typer(no_args_is_help=True, help="Managed daemon status (read
 @daemon_app.command("status")
 def daemon_status(ctx: typer.Context) -> None:
     """Report whether this project's daemon is running, with provenance (read-only)."""
-    apply_startup(ctx)
+    # A control command (#2420): inspecting a daemon that already runs must
+    # not depend on a readable config file.
+    apply_startup(ctx, control=True)
     try:
         status_impl(ctx.obj.config)
     except ProcessControlError as exc:

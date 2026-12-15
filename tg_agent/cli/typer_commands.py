@@ -225,14 +225,18 @@ def stop(
     ),
 ) -> None:
     """Stop the managed daemon (worker or legacy serve) started by this app."""
-    apply_startup(ctx)
+    # A control command (#2420): the way to stop a daemon that already runs
+    # must not depend on a readable config file.
+    apply_startup(ctx, control=True)
     server_control_cmd.stop_web(ctx.obj.config, force=force)
 
 
 @app.command()
 def restart(ctx: typer.Context) -> None:
     """Restart the managed daemon: stop, then run the worker (no web panel)."""
-    apply_startup(ctx)
+    # The stop half is a control command; the worker half loads the file
+    # strictly on its own (#2420) and refuses a broken one.
+    apply_startup(ctx, control=True)
     server_control_cmd.restart_web(ctx.obj.config)
 
 

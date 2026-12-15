@@ -66,6 +66,26 @@ async def get_impl(config_path: str, *, key: str | None = None) -> None:
         await db.close()
 
 
+# DB settings the runtime reads as ``== "1"``: ``settings set`` stores them in that
+# spelling alone (#2050, #2353). A raw ``true``/``yes`` was accepted and ``settings
+# get`` showed it, but the reader never saw it: the pause was lifted, the
+# auto-delete and translation switches silently stayed off.
+BOOLEAN_SETTINGS = frozenset({
+    "collection_queue_paused",
+    "scheduler_autostart",
+    "auto_delete_filtered",
+    "auto_delete_on_collect",
+    "translation_auto_on_collect",
+    "agent_dev_mode_enabled",
+})
+_JOB_DISABLED_PREFIX = "scheduler_job_disabled:"
+
+
+def _is_boolean_setting(key: str) -> bool:
+    """A key the runtime reads as ``== "1"``: the fixed switches and the job toggles."""
+    return key in BOOLEAN_SETTINGS or key.startswith(_JOB_DISABLED_PREFIX)
+
+
 async def set_impl(config_path: str, *, key: str, value: str) -> None:
     """Set a single setting key to a value.
 
@@ -76,10 +96,13 @@ async def set_impl(config_path: str, *, key: str, value: str) -> None:
     intervals). Mirrors the web settings routes, which enqueue
     ``scheduler.reconcile`` after every scheduler mutation.
 
-    Boolean runtime keys (pause gate, autostart, job-disabled flags) are
-    canonicalized to "1"/"0" — the worker reads them as ``== "1"``, so a raw
-    "true"/"yes" would otherwise be a silent no-op. A value outside the
-    recognized spellings is refused before anything is written: read as
+    Boolean settings are canonicalized to "1"/"0" — the runtime reads them as
+    ``== "1"``, so a raw "true"/"yes" would otherwise be a silent no-op: the
+    pause gate, autostart and the job-disabled flags, and the switches a pass
+    or a run reads off the DB (``auto_delete_filtered``,
+    ``auto_delete_on_collect``, ``translation_auto_on_collect``,
+    ``agent_dev_mode_enabled`` — #2353, the shape of #2050). A value outside
+    the recognized spellings is refused before anything is written: read as
     ``false``, a typo lifted the pause (#2050).
 
     The interval keys keep the 1–1440 range of ``scheduler set-interval``: a
@@ -88,7 +111,7 @@ async def set_impl(config_path: str, *, key: str, value: str) -> None:
     """
     paused_key = "collection_queue_paused"
     followup: str | None = None
-    if key == paused_key or key == "scheduler_autostart" or key.startswith("scheduler_job_disabled:"):
+    if _is_boolean_setting(key):
         parsed = parse_bool(value.strip())
         if parsed is None:
             cli_error(
@@ -98,7 +121,7 @@ async def set_impl(config_path: str, *, key: str, value: str) -> None:
         value = "1" if parsed else "0"
         if key == paused_key:
             followup = "collection.pause" if value == "1" else "collection.resume"
-        else:
+        elif key == "scheduler_autostart" or key.startswith(_JOB_DISABLED_PREFIX):
             followup = "scheduler.reconcile"
     elif key in {"collect_interval_minutes", "warm_dialogs_interval_minutes"}:
         try:
@@ -122,7 +145,7 @@ async def set_impl(config_path: str, *, key: str, value: str) -> None:
                 await db.repos.settings.set_secret(key, value)
             except RuntimeError as exc:
                 cli_error(f"ERROR: {error_text(exc)}")
-        elif key.startswith("scheduler_job_disabled:"):
+        elif key.startswith(_JOB_DISABLED_PREFIX):
             # A job toggle is the operator's decision: journal it so startup
             # canonicalization never re-enables it as legacy state (#1315).
             await db.repos.settings.record_setting_decision(key, value, origin="human", actor="cli")

@@ -12,7 +12,10 @@ contract:
   fails with a one-line cause and writes nothing;
 * ``--root`` / ``TG_AGENT_ROOT`` names the project (DB, dotenv, relative
   paths all resolve there) from any cwd;
-* a deliberate ``--config`` still works from any cwd;
+* a deliberate ``--config`` still works from any cwd — and names an existing
+  file: an absent one is refused before anything is written (#2316); a root
+  that holds no ``config.yaml`` is refused the same way, whichever way it was
+  named (#2420) — an explicit ``{}`` opts into the defaults;
 * ``~/.tg-agent`` is the default root only when it holds ``config.yaml``.
 
 Offline: two synthetic SQLite databases in tmp projects, no Telegram, no
@@ -31,9 +34,12 @@ import pytest
 from typer.testing import CliRunner
 
 import tg_agent.cli.typer_commands  # noqa: F401  (attaches commands to ``app``)
+from tests.helpers import run_cli_main
 from tg_agent.cli.typer_app import app
+from tg_agent.config import ConfigError
 from tg_agent.paths import (
     ROOT_ENV,
+    CliConfigNotFoundError,
     CliRootNotFoundError,
     resolve_cli_root,
 )
@@ -197,6 +203,139 @@ class TestOverrides:
 
 
 # --------------------------------------------------------------------------- #
+# A deliberate --config names an existing file (#2316)
+# --------------------------------------------------------------------------- #
+
+
+class TestExplicitConfigAbsentFile:
+    """The resolver verified the parent directory only.
+
+    ``--config <existing dir>/config.json`` — a mistyped path — made that
+    directory the root, read and wrote the default database under it, and the
+    command reported an empty project with exit 0: a problem answered as an
+    empty success (the #2240 shape). A file somebody named must be there;
+    since #2420 the refusal is the configuration's own — ``CONFIG_NOT_FOUND``
+    naming the absolute path that was expected.
+    """
+
+    @pytest.mark.parametrize("command", [("account", "list"), ("channel", "list")])
+    def test_absent_file_refuses_before_anything_is_created(self, monkeypatch, tmp_path, command):
+        """The issue's steps, both commands it was reproduced with."""
+        qa_root = tmp_path / "qa-root"  # an existing directory that holds no config file
+        qa_root.mkdir()
+        neutral = tmp_path / "neutral"
+        neutral.mkdir()
+        monkeypatch.chdir(neutral)
+        named = qa_root / "config.json"
+
+        result = _invoke("--config", str(named), *command)
+
+        assert result.exit_code == 1
+        assert isinstance(result.exception, ConfigError)
+        assert result.exception.identifier == "CONFIG_NOT_FOUND"
+        message = result.exception.format_message()
+        assert message == (
+            f"[CONFIG_NOT_FOUND]: {named}: no config file there — tg-agent root not found: "
+            f"--config {named} does not exist — a deliberate --config names the config file to load"
+        )
+        # No empty project was reported, and nothing was invented — no default
+        # database under the named root, no data tree in the invocation cwd.
+        assert result.output == ""
+        assert list(qa_root.iterdir()) == []
+        assert not (neutral / "data").exists()
+
+    def test_relative_absent_file_is_refused_from_its_own_directory(self, monkeypatch, tmp_path):
+        """``--config conf/prod.yaml`` (#2202's shape) with the file missing."""
+        proj = tmp_path / "proj"
+        (proj / "conf").mkdir(parents=True)
+        monkeypatch.chdir(proj)
+
+        result = _invoke("--config", "conf/prod.yaml", "settings", "set", PROBE_KEY, "x")
+
+        assert result.exit_code == 1
+        assert isinstance(result.exception, ConfigError)
+        assert result.exception.identifier == "CONFIG_NOT_FOUND"
+        # The path named is the caller-relative one, resolved before the chdir.
+        assert str((proj / "conf" / "prod.yaml").resolve()) in result.exception.format_message()
+        assert not (proj / "data").exists()
+        assert not (proj / "conf" / "data").exists()
+
+    def test_directory_named_by_config_is_refused(self, monkeypatch, tmp_path):
+        """``--config <dir>`` names no file: the directory's parent never becomes
+        the root — a refusal, not a crash after the root was taken."""
+        outer = tmp_path / "outer"
+        proj = outer / "proj"
+        proj.mkdir(parents=True)
+        neutral = tmp_path / "neutral"
+        neutral.mkdir()
+        monkeypatch.chdir(neutral)
+
+        result = _invoke("--config", str(proj), "settings", "set", PROBE_KEY, "x")
+
+        assert result.exit_code == 1
+        assert isinstance(result.exception, ConfigError)
+        assert result.exception.format_message() == (
+            f"[CONFIG_NOT_FOUND]: {proj}: no config file there — tg-agent root not found: "
+            f"--config {proj} is not a file — a deliberate --config names the config file to load"
+        )
+        assert list(outer.iterdir()) == [proj]
+        assert not (neutral / "data").exists()
+
+
+class TestRootWithoutConfigFile:
+    """A root that holds no ``config.yaml`` is refused (#2420).
+
+    Until #2420 ``--root`` / ``TG_AGENT_ROOT`` naming a directory without a
+    ``config.yaml`` ran on the defaults and created the default database under
+    it, exit 0 — the #2316 silent fallback through the other two ways of naming
+    a root. A project now carries a configuration file; an explicit ``{}`` opts
+    into the defaults. The refusal names the config path that was expected.
+    """
+
+    @pytest.mark.parametrize("via", ["flag", "env"])
+    def test_root_without_config_yaml_is_refused(self, monkeypatch, tmp_path, via):
+        monkeypatch.setenv("TGCF_DISABLE_TEST_DB_FALLBACK", "1")
+        bare = tmp_path / "bare"
+        bare.mkdir()
+        neutral = tmp_path / "neutral"
+        neutral.mkdir()
+        monkeypatch.chdir(neutral)
+        monkeypatch.delenv(ROOT_ENV, raising=False)
+        argv = ["--root", str(bare)] if via == "flag" else []
+        if via == "env":
+            monkeypatch.setenv(ROOT_ENV, str(bare))
+
+        result = _invoke(*argv, "settings", "set", PROBE_KEY, "bare")
+
+        assert result.exit_code == 1
+        assert isinstance(result.exception, ConfigError)
+        assert result.exception.format_message() == (
+            f"[CONFIG_NOT_FOUND]: {bare.resolve() / 'config.yaml'}: no config file there — "
+            "a project needs a config.yaml (an explicit `{}` opts into the defaults)"
+        )
+        assert result.output == ""
+        assert list(bare.iterdir()) == []
+        assert not (neutral / "data").exists()
+
+    def test_root_with_an_explicit_empty_mapping_opts_into_the_defaults(self, monkeypatch, tmp_path):
+        """The migration the issue names: write ``{}`` and the project runs on the defaults."""
+        monkeypatch.setenv("TGCF_DISABLE_TEST_DB_FALLBACK", "1")
+        bare = tmp_path / "bare"
+        bare.mkdir()
+        (bare / "config.yaml").write_text("{}\n", encoding="utf-8")
+        neutral = tmp_path / "neutral"
+        neutral.mkdir()
+        monkeypatch.chdir(neutral)
+        monkeypatch.delenv(ROOT_ENV, raising=False)
+
+        result = _invoke("--root", str(bare), "settings", "set", PROBE_KEY, "bare")
+
+        assert result.exit_code == 0, result.output
+        assert _setting(bare / "data" / "tg_search.db") == "bare"
+        assert not (neutral / "data").exists()
+
+
+# --------------------------------------------------------------------------- #
 # User-supplied file paths stay caller-relative across the chdir (#1959 review)
 # --------------------------------------------------------------------------- #
 
@@ -351,6 +490,18 @@ class TestResolveCliRoot:
         with pytest.raises(CliRootNotFoundError, match="missing directory"):
             resolve_cli_root(config=str(tmp_path / "nope" / "config.yaml"))
 
+    def test_explicit_config_naming_no_file_fails(self, tmp_path):
+        """#2316: the parent directory alone is not a root — the named file must exist.
+        Its own class (#2420): the CLI renders it as `CONFIG_NOT_FOUND`."""
+        with pytest.raises(CliConfigNotFoundError, match="does not exist") as excinfo:
+            resolve_cli_root(config=str(tmp_path / "config.json"))
+        assert isinstance(excinfo.value, CliRootNotFoundError)
+
+    def test_explicit_config_naming_a_directory_fails(self, tmp_path):
+        """#2316: a directory is no config file; its parent never becomes the root."""
+        with pytest.raises(CliRootNotFoundError, match="is not a file"):
+            resolve_cli_root(config=str(tmp_path))
+
     def test_named_root_must_exist(self, tmp_path):
         with pytest.raises(CliRootNotFoundError, match="does not exist"):
             resolve_cli_root(root=str(tmp_path / "absent"))
@@ -386,3 +537,38 @@ class TestResolveCliRoot:
         assert not (Path(os.environ["HOME"]) / ".tg-agent").exists()
         with pytest.raises(CliRootNotFoundError, match="no tg-agent root"):
             resolve_cli_root()
+
+
+# --------------------------------------------------------------------------- #
+# A root the process cannot write into: one line, exit 1
+# --------------------------------------------------------------------------- #
+
+
+# The real entry point and startup on a real project directory; the level is
+# said here because the body names no token the level heuristic knows.
+@pytest.mark.integration
+class TestUnusableRootFails:
+    def test_read_only_root_fails_with_one_line_and_writes_nothing(self, tmp_path, capsys, monkeypatch):
+        """#2351: ``--root`` naming a directory the process cannot write into ended
+        in ``PermissionError: [Errno 13] Permission denied: 'data'``."""
+        # As in production the log file and ``data/`` belong to the root; the
+        # root conftest's shared data directory would leave the root writable.
+        monkeypatch.delenv("TG_AGENT_DATA_DIR", raising=False)
+        project, _ = _make_project(tmp_path, "proj_ro")
+        project.chmod(0o555)
+        if os.access(project, os.W_OK):
+            project.chmod(0o755)
+            pytest.skip("this user writes into a read-only directory (root)")
+        try:
+            code, escaped = run_cli_main(["--root", str(project), "channel", "list"])
+        finally:
+            project.chmod(0o755)
+
+        out = capsys.readouterr()
+        assert escaped is None, f"the entry point let {escaped!r} escape"
+        assert code == 1
+        assert out.out == ""
+        assert out.err.count("\n") == 1
+        assert out.err.startswith(f"Error: cannot set up tg-agent root {project}: ")
+        assert "Permission denied" in out.err
+        assert not (project / "data").exists()

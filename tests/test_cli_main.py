@@ -21,6 +21,7 @@ from unittest.mock import patch
 import pytest
 from telethon_floodgate import FloodWaitInfo, HandledFloodWaitError, TelegramRpcDeferredError
 
+from tests.helpers import run_cli_main
 from tg_agent.cli.main import main
 
 
@@ -103,13 +104,16 @@ class TestMainEntryPoint:
         assert code == 0
         mock_serve.assert_called_once_with("config.yaml", web_pass=None, no_worker=False)
 
-    def test_global_config_option_threads_to_body(self):
+    def test_global_config_option_threads_to_body(self, tmp_path, monkeypatch):
         """The global ``--config`` reaches the command body (argparse parity).
 
         A deliberate relative path threads its resolved absolute form (#1959):
         the startup chdirs into the project root, so the raw value would
-        re-resolve against the root and silently load defaults.
+        re-resolve against the root and silently load defaults. The named file
+        must exist (#2316), so the test writes it.
         """
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "prod.yaml").write_text("{}\n", encoding="utf-8")  # a valid document (#2420)
         with (
             patch("tg_agent.cli.typer_commands.serve_cmd.serve_web") as mock_serve,
             patch("tg_agent.cli.typer_commands.serve_cmd._load_web_surface"),
@@ -119,6 +123,26 @@ class TestMainEntryPoint:
         mock_serve.assert_called_once_with(
             os.path.abspath("prod.yaml"), web_pass=None, no_worker=False
         )
+
+    def test_config_naming_an_absent_file_is_a_refusal_on_stderr(self, tmp_path, monkeypatch, capsys):
+        """#2316: a deliberate ``--config`` naming no existing file is rendered
+        like the missing-directory refusal — ``Error: …`` on stderr, exit 1,
+        nothing on stdout — and no directory or database is created for it.
+        """
+        monkeypatch.setenv("TGCF_DISABLE_TEST_DB_FALLBACK", "1")  # a refusal must not reach the DB
+        qa_root = tmp_path / "qa-root"
+        qa_root.mkdir()
+        named = qa_root / "config.json"
+
+        code = _run_main(["--config", str(named), "channel", "list"])
+
+        assert code == 1
+        out = capsys.readouterr()
+        assert out.out == ""
+        assert out.err.startswith("Error: ")
+        assert str(named) in out.err
+        assert "Traceback" not in out.err
+        assert list(qa_root.iterdir()) == []
 
     @pytest.mark.parametrize(
         ("refusal", "line"),
@@ -164,6 +188,97 @@ class TestMainEntryPoint:
         out = capsys.readouterr()
         assert line in out.err
         assert "Traceback" not in out.err + out.out
+
+
+# The real entry point and startup on a real project directory: nothing in
+# these bodies names a token the level heuristic knows, so the level is said.
+@pytest.mark.integration
+class TestRefusedConfigLeavesAsOneErrorLine:
+    """#2351: a configuration that cannot be loaded is refused the way a missing
+    root is — one ``Error:`` line on stderr naming the file, exit 1, nothing on
+    stdout — never a traceback."""
+
+    @pytest.mark.parametrize(
+        ("name", "body", "phrase"),
+        [
+            pytest.param("broken.yaml", "scheduler: [\n", "Invalid YAML in config file", id="not-yaml"),
+            pytest.param("list.yaml", "- a\n", "the file holds one list value", id="list"),
+            pytest.param("scalar.yaml", "42\n", "the file holds one int value", id="scalar"),
+        ],
+    )
+    def test_a_config_file_that_cannot_be_loaded(self, tmp_path, capsys, name, body, phrase):
+        """The issue's table: a YAML syntax error, a file holding a list, a file
+        holding a scalar. Each ended in a ParserError / ValidationError."""
+        config = tmp_path / name
+        config.write_text(body, encoding="utf-8")
+
+        code, escaped = run_cli_main(["--config", str(config), "channel", "list"])
+
+        out = capsys.readouterr()
+        assert escaped is None, f"the entry point let {escaped!r} escape"
+        assert code == 1
+        assert out.out == ""
+        assert out.err.count("\n") == 1
+        assert out.err.startswith("Error: ")
+        assert phrase in out.err
+        assert str(config) in out.err
+        assert out.err.endswith("The file was not loaded.\n")
+
+    def test_a_config_that_is_a_directory(self, tmp_path, capsys):
+        """`--config <a directory>` ended in IsADirectoryError. Pinned by the
+        contract alone: whichever gate refuses it first names it its own way."""
+        directory = tmp_path / "conf.d"
+        directory.mkdir()
+
+        code, escaped = run_cli_main(["--config", str(directory), "channel", "list"])
+
+        out = capsys.readouterr()
+        assert escaped is None, f"the entry point let {escaped!r} escape"
+        assert code == 1
+        assert out.out == ""
+        assert out.err.count("\n") == 1
+        assert out.err.startswith("Error: ")
+
+    def test_a_config_without_read_permission(self, tmp_path, capsys):
+        config = tmp_path / "unreadable.yaml"
+        config.write_text("web:\n  port: 8080\n", encoding="utf-8")
+        config.chmod(0o000)
+        if os.access(config, os.R_OK):
+            config.chmod(0o600)
+            pytest.skip("this user reads a file without read permission (root)")
+        try:
+            code, escaped = run_cli_main(["--config", str(config), "channel", "list"])
+        finally:
+            config.chmod(0o600)
+
+        out = capsys.readouterr()
+        assert escaped is None, f"the entry point let {escaped!r} escape"
+        assert code == 1
+        assert out.out == ""
+        assert out.err == (
+            f"Error: [CONFIG_INVALID]: Cannot read config file {config}: Permission denied. "
+            "The file was not loaded.\n"
+        )
+
+    def test_a_proxy_the_env_of_the_root_names(self, tmp_path, capsys, monkeypatch):
+        """`.env` of the root sets `TG_PROXY=ftp://…`: every command of that root
+        ended in `ValueError: TG_PROXY: unsupported scheme 'ftp'`."""
+        monkeypatch.delenv("TG_PROXY", raising=False)  # undone to what it was
+        (tmp_path / ".env").write_text("TG_PROXY=ftp://203.0.113.7:21\n", encoding="utf-8")
+        try:
+            code, escaped = run_cli_main(["--root", str(tmp_path), "channel", "list"])
+        finally:
+            # The startup put the file's value into the process environment; it
+            # goes without a record, so the undo above is the one that stands.
+            os.environ.pop("TG_PROXY", None)
+
+        out = capsys.readouterr()
+        assert escaped is None, f"the entry point let {escaped!r} escape"
+        assert code == 1
+        assert out.out == ""
+        assert out.err == (
+            "Error: [CONFIG_INVALID]: TG_PROXY: unsupported scheme 'ftp' (expected socks5:// or http://)\n"
+        )
 
 
 def test_main_is_module_entrypoint():
