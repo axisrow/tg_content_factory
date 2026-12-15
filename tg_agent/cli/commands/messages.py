@@ -40,7 +40,7 @@ from tg_agent.telegram.reactions import (
     normalize_reaction_users_limit,
     parse_reactions_json,
 )
-from tg_agent.telegram.utils import chat_id_and_type, marked_peer_id
+from tg_agent.telegram.utils import DialogKind, chat_id_and_type, describe_dialog, marked_peer_id
 from tg_agent.utils.errors import error_text
 from tg_agent.utils.text_safety import csv_safe_cell
 
@@ -70,11 +70,27 @@ def _sender_label(msg: Message) -> str:
 
 
 def _print_messages(messages: list[Message], fmt: str, total: int, has_more: bool = False) -> None:
+    """Store output of ``messages read``: a bare JSON list, CSV, or text.
+
+    ``id`` is the Telegram message id in every mode (#2320) — the value the
+    live envelope and the text ``#N`` carry, the one ``dialogs edit-message``
+    / ``delete-message`` / ``--reply-to`` / ``--after-id`` take — with
+    ``message_id`` beside it; the store row's primary key is ``row_id``. In
+    the CSV it sits before the sender block, so every column #1914 pinned
+    keeps its position.
+
+    ``media_type`` (#2361) is the stored media class — ``photo``, ``video``,
+    ``document`` … ; ``None`` for a text post — so a photo post and a text
+    post no longer render alike: the last JSON key, the CSV column before
+    ``row_id`` (the sender block stays last), and in the text output a
+    ``[media: <type>]`` marker on the preview line — the live text mode's
+    marker — so a photo without a caption is not an empty post.
+    """
     if fmt == "json":
         items = []
         for msg in messages:
             items.append({
-                "id": msg.id,
+                "id": msg.message_id,
                 "channel_id": msg.channel_id,
                 "message_id": msg.message_id,
                 "date": str(msg.date) if msg.date else None,
@@ -84,11 +100,13 @@ def _print_messages(messages: list[Message], fmt: str, total: int, has_more: boo
                 "views": msg.views,
                 "forwards": msg.forwards,
                 "reactions": parse_reactions_json(msg.reactions_json),
+                "row_id": msg.id,
                 "sender": _sender_ref(msg),
                 "sender_id": msg.sender_id,
                 "sender_name": msg.sender_name,
                 "sender_username": msg.sender_username,
                 "sender_kind": msg.sender_kind,
+                "media_type": msg.media_type,
             })
         print(json.dumps(items, ensure_ascii=False, indent=2))
     elif fmt == "csv":
@@ -97,17 +115,19 @@ def _print_messages(messages: list[Message], fmt: str, total: int, has_more: boo
         writer.writerow(
             ["id", "channel_id", "message_id", "date", "text",
              "topic_id", "topic_title", "views", "forwards", "reactions",
-             "sender_id", "sender_name", "sender_username", "sender_kind"]
+             "media_type", "row_id", "sender_id", "sender_name", "sender_username", "sender_kind"]
         )
         for msg in messages:
             writer.writerow([
-                msg.id, msg.channel_id, msg.message_id,
+                msg.message_id, msg.channel_id, msg.message_id,
                 str(msg.date) if msg.date else "",
                 csv_safe_cell(msg.text or ""),
                 msg.topic_id,
                 csv_safe_cell(msg.topic_title or ""),
                 msg.views, msg.forwards,
                 format_reactions_json(msg.reactions_json),
+                msg.media_type or "",
+                msg.id,
                 msg.sender_id,
                 csv_safe_cell(msg.sender_name or ""),
                 csv_safe_cell(msg.sender_username or ""),
@@ -124,6 +144,8 @@ def _print_messages(messages: list[Message], fmt: str, total: int, has_more: boo
             preview = text[:200].replace("\n", " ")
             if len(text) > 200:
                 preview += "..."
+            if msg.media_type:
+                preview = f"{preview} [media: {msg.media_type}]".strip()
             reactions = format_reactions_json(msg.reactions_json)
             fields = [f"#{msg.message_id}{_sender_label(msg)}"]
             if msg.topic_id is not None:
@@ -199,11 +221,24 @@ def _live_reply_to(msg) -> int | None:
     return getattr(reply_to, "reply_to_msg_id", None)
 
 
-def _print_live_json(collected: list, *, has_more: bool, chat_type: str) -> None:
-    """Live JSON envelope (#1872): records + the forward cursor.
+async def _live_read_dialog(pool, phone: str, entity) -> tuple[int, DialogKind]:
+    """The chat a live read addressed (#2360): its marked id — the form
+    `dialogs export-history` and `messages wait --json` use — with the type
+    and title at hand (:func:`describe_dialog`)."""
+    dialog_id = marked_peer_id(entity)
+    return dialog_id, await describe_dialog(pool, phone, entity, dialog_id)
+
+
+def _print_live_json(
+    collected: list, *, has_more: bool, chat_type: str, dialog_id: int, dialog: DialogKind
+) -> None:
+    """Live JSON envelope (#1872): records + the forward cursor + the chat.
 
     ``newest_id`` is the next ``--after-id`` for the loop read → process →
-    repeat; ``has_more`` says the page was truncated at ``--limit``.
+    repeat; ``has_more`` says the page was truncated at ``--limit``. The
+    envelope names the chat it read (#2360): ``dialog_id`` is its marked id,
+    ``dialog_type`` and ``dialog_title`` what is at hand — a channel, Saved
+    Messages and a bot chat no longer answer one shape.
     """
     items = []
     for msg in sorted(collected, key=lambda m: m.id):
@@ -230,6 +265,9 @@ def _print_live_json(collected: list, *, has_more: bool, chat_type: str) -> None
         "messages": items,
         "newest_id": items[-1]["id"] if items else None,
         "has_more": has_more,
+        "dialog_id": dialog_id,
+        "dialog_type": dialog.dialog_type,
+        "dialog_title": dialog.title,
     }, ensure_ascii=False, indent=2))
 
 
@@ -401,11 +439,13 @@ async def messages_read_impl(
                 has_more = len(collected) > limit
                 collected = collected[:limit]
                 if output_format == "json":
+                    # The envelope names the chat it read (#2360), by an empty read too.
+                    dialog_id, dialog = await _live_read_dialog(pool, phone, entity)
                     _, live_chat_type = chat_id_and_type(entity)
-                    if not collected:
-                        _print_live_json([], has_more=False, chat_type=live_chat_type)
-                    else:
-                        _print_live_json(collected, has_more=has_more, chat_type=live_chat_type)
+                    _print_live_json(
+                        collected, has_more=has_more and bool(collected),
+                        chat_type=live_chat_type, dialog_id=dialog_id, dialog=dialog,
+                    )
                     return
                 if not collected:
                     print("No messages found.")

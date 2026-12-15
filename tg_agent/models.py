@@ -250,6 +250,11 @@ class MessagesResult(BaseModel):
     phone: str
     dialog_id: int
     messages: list[DialogMessage] = Field(default_factory=list)
+    # What the read can say about the chat beside its marked id (#2360): the
+    # dialog cache's channel_type (or the resolved peer's class) and its title;
+    # None when nothing at hand names it.
+    dialog_type: str | None = None
+    dialog_title: str | None = None
 
 
 class CollectionTaskStatus(StrEnum):

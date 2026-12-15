@@ -24,10 +24,12 @@ NOW = __import__("datetime").datetime(
 pytestmark = pytest.mark.aiosqlite_serial
 
 
-def _add_message(db, channel_id=100, message_id=1, text="hello"):
+def _add_message(db, channel_id=100, message_id=1, text="hello", media_type=None):
     __import__("asyncio").run(
         db.insert_message(
-            Message(channel_id=channel_id, message_id=message_id, text=text, date=NOW)
+            Message(
+                channel_id=channel_id, message_id=message_id, text=text, date=NOW, media_type=media_type
+            )
         )
     )
 
@@ -185,7 +187,7 @@ def _is_empty_export(action: str, text: str) -> bool:
         return json.loads(text) == []
     if action == "csv":
         return list(csv.reader(io.StringIO(text))) == [
-            ["id", "channel_id", "message_id", "date", "text", "views", "forwards"]
+            ["id", "channel_id", "message_id", "date", "text", "views", "forwards", "row_id", "media_type"]
         ]
     return "<item>" not in text and ET.fromstring(text).tag == "rss"
 
@@ -314,3 +316,91 @@ def test_telegram_export_into_a_held_directory_exits_1_and_keeps_previous_tree(
     assert excinfo.value.exit_code == 1
     assert f"Error: another export is still writing into {out_dir}; gave up after 0.1 s" in capsys.readouterr().err
     assert {p.name: p.read_bytes() for p in out_dir.iterdir()} == previous
+
+
+# ── `id` is the Telegram message id in the flat exports too (#2320) ─────────
+
+
+IDS_POST_ID = 5001
+
+
+def _store_key(db, message_id: int) -> int:
+    """The primary key of the row ``message_id`` is stored under."""
+    rows = asyncio.run(db.repos.messages.get_messages_by_channel_message_ids([(100, message_id)]))
+    assert len(rows) == 1
+    return rows[0].id
+
+
+def test_export_json_id_is_the_telegram_message_id(cli_env, capsys):
+    """#2320: `export json` writes the Telegram message id in `id` — the value
+    `export telegram` and `messages read` carry — with `message_id` beside it
+    and the store key in `row_id`; it used to be the row primary key."""
+    _add_channel(cli_env, channel_id=100)
+    _add_message(cli_env, channel_id=100, message_id=IDS_POST_ID, text="exported post")
+    key = _store_key(cli_env, IDS_POST_ID)
+    assert key != IDS_POST_ID  # the fixture keeps the two id spaces apart
+
+    _export("json")
+
+    record = json.loads(capsys.readouterr().out)[0]
+    assert record["id"] == IDS_POST_ID
+    assert record["message_id"] == IDS_POST_ID
+    assert record["row_id"] == key
+
+
+def test_export_csv_id_is_the_telegram_message_id(cli_env, capsys):
+    """#2320: `export csv` writes the Telegram message id in its `id` column; the
+    store key has a `row_id` column of its own."""
+    _add_channel(cli_env, channel_id=100)
+    _add_message(cli_env, channel_id=100, message_id=IDS_POST_ID, text="exported post")
+    key = _store_key(cli_env, IDS_POST_ID)
+
+    _export("csv")
+
+    row = next(csv.DictReader(io.StringIO(capsys.readouterr().out)))
+    assert row["id"] == str(IDS_POST_ID)
+    assert row["message_id"] == str(IDS_POST_ID)
+    assert row["row_id"] == str(key)
+
+
+# ---------------------------------------------------------------------------
+# issue #2361: the stored media_type reaches the export — a photo post and a
+# text post no longer render alike.
+# ---------------------------------------------------------------------------
+
+MEDIA_POST_ID = 5002
+
+
+def _seed_photo_and_text_post(db) -> None:
+    """A photo post without a caption beside a text post."""
+    _add_message(db, channel_id=100, message_id=MEDIA_POST_ID, text="", media_type="photo")
+    _add_message(db, channel_id=100, message_id=2, text="text post")
+
+
+def test_export_json_record_carries_the_stored_media_type(cli_env, capsys):
+    """#2361: a record's `media_type` is the stored value — `photo` for a photo
+    post, `null` for a text post — appended after the existing fields."""
+    _add_channel(cli_env, channel_id=100)
+    _seed_photo_and_text_post(cli_env)
+
+    _export("json")
+
+    records = {r["message_id"]: r for r in json.loads(capsys.readouterr().out)}
+    assert records[MEDIA_POST_ID]["media_type"] == "photo"
+    assert records[2]["media_type"] is None
+    assert list(records[MEDIA_POST_ID])[-1] == "media_type"  # additive: last key
+
+
+def test_export_csv_has_a_media_type_column(cli_env, capsys):
+    """#2361: the CSV header carries `media_type`, appended last; a photo post's
+    cell is `photo`, a text post's is empty."""
+    _add_channel(cli_env, channel_id=100)
+    _seed_photo_and_text_post(cli_env)
+
+    _export("csv")
+
+    out = capsys.readouterr().out
+    assert out.splitlines()[0].split(",")[-1] == "media_type"
+    rows = {r["message_id"]: r for r in csv.DictReader(io.StringIO(out))}
+    assert rows[str(MEDIA_POST_ID)]["media_type"] == "photo"
+    assert rows["2"]["media_type"] == ""
