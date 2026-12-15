@@ -232,6 +232,36 @@ async def _dialogs_resolve(args, db, pool) -> None:
         print(f"Username: @{entity['username']}")
 
 
+def _resolve_dialog_targets(
+    dialog_ids: list[int], dialogs_info: list[dict]
+) -> tuple[list[tuple[int, str]], dict[int, str]]:
+    """Pair each requested dialog id with its cached type and title (#2336).
+
+    ``dialog_cache`` stores bare-positive ids while callers may pass Telegram's
+    marked ``-100…`` form. Lookups normalise via ``bare_channel_id``, keeping
+    the id as typed for the preview and per-dialog outcomes. Unknown ids fall
+    back to ``"channel"`` → ``PeerChannel``, never a guessed ``"dm"``.
+    """
+    by_bare = {bare_channel_id(dialog["channel_id"]): dialog for dialog in dialogs_info}
+    dialogs: list[tuple[int, str]] = []
+    titles: dict[int, str] = {}
+    for channel_id in dialog_ids:
+        bare = bare_channel_id(channel_id)
+        cached = by_bare.get(bare)
+        ctype = cached["channel_type"] if cached else "channel"
+        # User ids are always positive; a marked ``-100…`` id is always a
+        # channel/supergroup — never a cached DM/bot/Saved Messages or a legacy
+        # group sharing the same bare number.
+        if channel_id < 0 and (
+            ctype in ("dm", "bot", "saved") or (bare != abs(channel_id) and ctype == "group")
+        ):
+            cached, ctype = None, "channel"
+        dialogs.append((channel_id, ctype))
+        if cached is not None:
+            titles[channel_id] = cached["title"]
+    return dialogs, titles
+
+
 async def _dialogs_leave(args, db, pool, *, channel_service_cls) -> None:
     phone = await _resolve_phone(db, pool, args)
     if phone is None:
@@ -241,20 +271,11 @@ async def _dialogs_leave(args, db, pool, *, channel_service_cls) -> None:
 
     svc = channel_service_cls(db, pool, None)  # type: ignore[arg-type]
     dialogs_info = await svc.get_my_dialogs(phone)
-    type_map = {dialog["channel_id"]: dialog["channel_type"] for dialog in dialogs_info}
-    title_map = {dialog["channel_id"]: dialog["title"] for dialog in dialogs_info}
     # The creator of a channel does not leave it (#2341): refused whole, before
     # the prompt and before any request.
     _refuse_own_dialogs(dialog_ids, dialogs_info)
 
-    # Unknown ids (not in the dialog cache) fall back to "channel" -> PeerChannel,
-    # not a guessed "dm" -> PeerUser. Channel ids here are bare-positive, so guessing
-    # an unknown positive id as "dm" would target the wrong peer (parity with the
-    # agent leave_dialogs tool).
-    dialogs = [
-        (channel_id, type_map.get(channel_id, "channel"))
-        for channel_id in dialog_ids
-    ]
+    dialogs, title_map = _resolve_dialog_targets(dialog_ids, dialogs_info)
 
     if not args.yes:
         print(f"About to leave {len(dialogs)} dialog(s):")
@@ -280,15 +301,7 @@ async def _dialogs_delete(args, db, pool, *, channel_service_cls) -> None:
 
     svc = channel_service_cls(db, pool, None)  # type: ignore[arg-type]
     dialogs_info = await svc.get_my_dialogs(phone)
-    type_map = {dialog["channel_id"]: dialog["channel_type"] for dialog in dialogs_info}
-    title_map = {dialog["channel_id"]: dialog["title"] for dialog in dialogs_info}
-
-    # Unknown ids fall back to "channel" -> PeerChannel (parity with leave / the
-    # agent delete_dialogs tool).
-    dialogs = [
-        (channel_id, type_map.get(channel_id, "channel"))
-        for channel_id in dialog_ids
-    ]
+    dialogs, title_map = _resolve_dialog_targets(dialog_ids, dialogs_info)
 
     if not args.yes:
         print(f"About to PERMANENTLY DELETE {len(dialogs)} dialog(s):")

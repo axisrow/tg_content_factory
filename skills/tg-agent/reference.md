@@ -1017,7 +1017,9 @@ nothing on stdout, nothing sent. Where the cache does not know the channel (a
 stale cache, an id in another form) the pool reads `creator` off the live
 entity: the channel is `failed` in the table and no leave request is sent.
 Transfer ownership first, or `dialogs delete` when the channel should go; DMs,
-bots and groups the account merely joined are left.
+bots and groups the account merely joined are left. Both `dialogs leave` and
+`dialogs delete` accept either a bare positive id or Telegram's marked `-100…`
+channel/supergroup form (as `dialogs join-status` prints) (#2336).
 `dialogs add-member CHAT USER [--yes]` adds one user or bot to a basic group, a supergroup
 or a channel (the account needs the right to add members there); a chat that is none of them,
 or a member that is not a user, exits 1 with nothing sent. A member is named by a positive id

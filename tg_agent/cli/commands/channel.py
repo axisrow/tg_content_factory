@@ -32,7 +32,7 @@ from tg_agent.cli.commands.common import (
 from tg_agent.collection_queue import TERMINAL_CODE_MISMATCH, TERMINAL_USERNAME_CODES
 from tg_agent.filters.probe import ProbeMessage, probe_channel_snapshots
 from tg_agent.models import Channel, CollectionTaskStatus, StatsAllTaskPayload
-from tg_agent.parsers import deduplicate_identifiers, parse_file, parse_identifiers
+from tg_agent.parsers import bare_channel_id, deduplicate_identifiers, parse_file, parse_identifiers
 from tg_agent.services.account_service import resolve_default_phone
 from tg_agent.services.channel_onboarding import (
     channel_from_resolved_info,
@@ -1248,7 +1248,9 @@ async def add_bulk_impl(config_path: str, *, phone: str, dialog_ids: str) -> Non
             return channel_with_meta(channel, meta)
 
         for did in parsed_ids:
-            info = info_map.get(did)
+            # The dialog cache keeps bare-positive ids: a marked ``-100<bare>`` id
+            # (the form `dialogs join-status` prints) finds its row too (#2336).
+            info = info_map.get(bare_channel_id(did))
             if not info:
                 print(f"SKIP: {did} — not found in dialogs")
                 failed += 1
