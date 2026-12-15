@@ -552,6 +552,14 @@ search-query list | get | add | edit | delete | toggle | run | stats
   and exits 1 (parser usage errors exit 2); **stdout stays for results**.
   Empty-but-valid results ("No messages found.") are not failures — they print
   normally and exit 0. Branch on the exit code, not on parsing stdout text.
+  **A count below its bound is a usage error too (#2369):** `--limit 0` and
+  `--limit -1` (likewise `--days 0`, and `--offset -1` — `--offset` starts at 0)
+  exit 2 with nothing on stdout wherever the option counts rows, messages or
+  days — never an empty answer (`No messages found.`, `Read: 0 messages`,
+  `{"total": 0, "has_more": true, "messages": []}`), never a cut one (`-1` read
+  as unlimited) and never a 0 silently raised to 1. Outside the rule:
+  `pipeline run|generate-stream --limit` (the source window of a generation)
+  and the legacy `agent messages|context --limit`.
   `image generate` exits 1 — no provider configured, an empty prompt or a failed
   generation, with the reason on stderr; `image models` refuses an unknown
   provider by name and exits 1 with the reason when the catalog could not be

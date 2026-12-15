@@ -30,6 +30,7 @@ from tg_agent.cli.commands.common import (
     apply_startup,
     caller_path,
     cli_error,
+    positive_count,
     raise_connect_deferral,
     require_account_phone,
     require_connected_phone,
@@ -425,6 +426,8 @@ async def batch_list_impl(config_path: str) -> None:
 
 async def items_impl(config_path: str, *, batch_id: int | None = None, limit: int = 100) -> None:
     """List photo batch items."""
+    limit = positive_count(limit, "--limit")
+
     async def _body(s: _Services) -> None:
         if batch_id is not None:
             items = await s.bundle.list_items_for_batch(batch_id, limit=limit)
@@ -842,7 +845,7 @@ def photo_loader_publish(
 def photo_loader_items(
     ctx: typer.Context,
     batch_id: int | None = typer.Option(None, "--batch-id", help="Filter by batch id"),
-    limit: int = typer.Option(100, "--limit", help="Max items to show"),
+    limit: int = typer.Option(100, "--limit", min=1, help="Max items to show"),
 ) -> None:
     """List photo batch items."""
     apply_startup(ctx)

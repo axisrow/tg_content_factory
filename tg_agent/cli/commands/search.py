@@ -6,7 +6,7 @@ import csv
 import io
 
 from tg_agent.cli import runtime
-from tg_agent.cli.commands.common import cli_error, warn_truncated_page
+from tg_agent.cli.commands.common import cli_error, positive_count, warn_truncated_page
 from tg_agent.parsers import bare_channel_id
 from tg_agent.search.engine import (
     DATE_BOUNDED_SEARCH_MODES,
@@ -210,6 +210,7 @@ async def search_impl(
     """
     if mode == "tg":  # SearchMode.tg alias (#1753) — normalize before any dispatch
         mode = "telegram"
+    limit = positive_count(limit, "--limit")
     if channel_id is not None:
         if channel_id == 0:
             # An id of 0 names no peer: left in, it fell through the

@@ -23,6 +23,7 @@ from tg_agent.cli.commands.common import (
     cli_error,
     interrupted_collect_advice,
     marked_id_misses_cached_peer,
+    positive_count,
     raise_connect_deferral,
     requested_ids,
     resolve_channel,
@@ -1356,6 +1357,7 @@ async def candidates_impl(
     limit is applied (#1753): without it, fresh one-post candidates get pushed
     out of ``--limit`` by old high-volume channels.
     """
+    limit = positive_count(limit, "--limit")
     _, db = await runtime.init_db(config_path)
     try:
         rows = await db.execute_fetchall(
@@ -1444,6 +1446,7 @@ async def probe_impl(
     (``tg_agent/filters/probe.py``). Metrics that need collected history
     (cross-channel spam, subscriber/message ratio) are reported as not checked.
     """
+    limit = positive_count(limit, "--limit")
     config, db = await runtime.init_db(config_path)
     pool = None
     try:
@@ -2153,7 +2156,7 @@ def channel_list_for_import(
 def channel_candidates(
     ctx: typer.Context,
     as_json: bool = typer.Option(False, "--json", help="Output as JSON instead of a table"),
-    limit: int = typer.Option(50, "--limit", help="Max candidates to show"),
+    limit: int = typer.Option(50, "--limit", min=1, help="Max candidates to show"),
     query: str = typer.Option(
         "", "--query", help="Case-insensitive substring filter on title/username (applied before --limit)"
     ),
@@ -2168,7 +2171,7 @@ def channel_probe(
     ctx: typer.Context,
     identifier: str = typer.Argument(..., help="Channel @username, t.me link, or numeric ID"),
     limit: int = typer.Option(
-        300, "--limit", help="How many recent posts to sample (default: 300)"
+        300, "--limit", min=1, help="How many recent posts to sample (default: 300)"
     ),
     as_json: bool = typer.Option(False, "--json", help="Output as JSON"),
 ) -> None:

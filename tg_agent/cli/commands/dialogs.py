@@ -24,6 +24,7 @@ from tg_agent.cli.commands.common import (
     cli_error,
     marked_id_misses_cached_peer,
     parse_bool,
+    positive_count,
     positive_id,
     raise_connect_deferral,
     requested_ids,
@@ -1713,7 +1714,9 @@ async def _dialogs_queue(args, db, pool) -> None:
             f"failed: {summary.get(TelegramCommandStatus.FAILED, 0)} | "
             f"cancelled: {summary.get(TelegramCommandStatus.CANCELLED, 0)}"
         )
-        limit = max(1, min(int(args.limit or 20), 100))
+        # A count below 1 was refused before anything was opened (#2369); the top
+        # of the range (100) stays where it was.
+        limit = min(int(args.limit or 20), 100)
         commands = await service.list(
             command_type=args.command_type or None,
             phone=args.phone or None,
@@ -1771,6 +1774,10 @@ _PERMISSION_BOOL_FIELDS = frozenset({"send_messages", "send_media"})
 # DB-only views: never worth a Telegram connection. ``join-status`` is one of them
 # without ``--refresh``; the refresh re-checks the chats on Telegram.
 _POOL_FREE_ACTIONS = frozenset({"queue", "cache-status", "sent-list", "join-status"})
+# Actions whose ``--limit`` is a count (``queue status`` too — asked in ``_dispatch``,
+# where the queue action is known): below 1 is a usage error on the argparse path as
+# well (#2369).
+_LIMIT_COUNT_ACTIONS = frozenset({"read", "participants", "export-history"})
 
 
 # action -> (handler, needs_channel_service_cls). Depth-2 `queue` dispatches on
@@ -1833,6 +1840,12 @@ async def _dispatch(
     via ``run_async``, by the Typer command bodies in ``typer_commands.py`` —
     so the two entry points execute byte-identical logic.
     """
+    if args.dialogs_action in _LIMIT_COUNT_ACTIONS or (
+        args.dialogs_action == "queue" and args.queue_action == "status"
+    ):
+        # The Typer options refuse a count below 1 while parsing; a Namespace
+        # reaches the body directly, so the body asks the same question (#2369).
+        positive_count(args.limit, "--limit")
     if args.dialogs_action == "edit-permissions":
         for field in _PERMISSION_BOOL_FIELDS:
             _parse_permission_bool(getattr(args, field, None), "--" + field.replace("_", "-"))
@@ -2309,7 +2322,7 @@ def dialogs_read(
     ctx: typer.Context,
     chat_id: str = typer.Argument(..., help="Chat ID or @username"),
     phone: str | None = typer.Option(None, "--phone", help="Account phone (default: primary account)"),
-    limit: int = typer.Option(50, "--limit", help="Max messages to fetch (default: 50)"),
+    limit: int = typer.Option(50, "--limit", min=1, help="Max messages to fetch (default: 50)"),
     offset_id: int = typer.Option(0, "--offset-id", help="Fetch messages older than this message ID"),
     output_format: OutputFormat = typer.Option(OutputFormat.text, "--format", help="Output format (default: text)"),
 ) -> None:
@@ -2349,7 +2362,7 @@ def dialogs_export_history(
     chat_ids: str = typer.Argument(..., help="Chat ID(s)/@username/t.me link — several separated by comma"),
     output: str = typer.Option(..., "--output", "-o", help="Output JSON file path"),
     phone: str | None = typer.Option(None, "--phone", help="Account phone (default: primary account)"),
-    limit: int | None = typer.Option(None, "--limit", help="Max messages per chat (default: full history)"),
+    limit: int | None = typer.Option(None, "--limit", min=1, help="Max messages per chat (default: full history)"),
     offset_date: str | None = typer.Option(
         None, "--offset-date", help="Only messages before this ISO date (YYYY-MM-DD[THH:MM:SS])"
     ),
@@ -2387,7 +2400,7 @@ def dialogs_participants(
     ctx: typer.Context,
     chat_id: str = typer.Argument(..., help="Chat ID or @username"),
     phone: str | None = typer.Option(None, "--phone", help="Account phone (default: primary account)"),
-    limit: int = typer.Option(200, "--limit", help="Max participants to fetch (default: 200)"),
+    limit: int = typer.Option(200, "--limit", min=1, help="Max participants to fetch (default: 200)"),
     search: str = typer.Option("", "--search", help="Search query to filter participants"),
 ) -> None:
     """List participants of a channel/group."""
@@ -2555,7 +2568,7 @@ def dialogs_queue_status(
     ctx: typer.Context,
     command_type: str | None = typer.Option(None, "--command-type", help="Filter by command type, e.g. dialogs.react"),
     phone: str | None = typer.Option(None, "--phone", help="Filter by account phone"),
-    limit: int = typer.Option(20, "--limit", help="Recent entries to show (1-100)"),
+    limit: int = typer.Option(20, "--limit", min=1, help="Recent entries to show (1-100)"),
 ) -> None:
     """Show pending/running queue status."""
     _run_dialogs_queue(ctx, "status", command_type=command_type, phone=phone, limit=limit)

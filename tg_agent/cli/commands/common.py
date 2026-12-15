@@ -546,6 +546,24 @@ def requested_ids(values, *, cast, what: str) -> list[int]:
     return ids
 
 
+_Count = TypeVar("_Count", int, None)
+
+
+def positive_count(value: _Count, option: str) -> _Count:
+    """A count below 1 is a usage error on every entry point (#2369): exit 2, as ``min=1`` on the option.
+
+    ``typer.Option(default, ..., min=1)`` refuses the value while the command
+    line is parsed — before anything is opened. The ``*_impl`` bodies are also
+    reached through the argparse ``run(args)`` adapters and by direct callers,
+    so they ask the same question here, first thing — before the store or a
+    pool is opened — and the bodies that used to raise a 0 to 1 (``max(1, …)``)
+    refuse it instead. ``None`` — an option not given — passes.
+    """
+    if value is not None and value < 1:
+        raise typer.BadParameter("Input should be greater than or equal to 1", param_hint=option)
+    return value
+
+
 def resolve_date_bounds(
     date_from: str | None, date_to: str | None
 ) -> tuple[str | None, str | None]:

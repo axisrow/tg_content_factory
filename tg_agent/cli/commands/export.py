@@ -19,6 +19,7 @@ from tg_agent.cli.commands.common import (
     apply_startup,
     caller_path,
     cli_error,
+    positive_count,
     resolve_date_bounds,
     run_async,
     warn_truncated_page,
@@ -52,6 +53,7 @@ async def export_impl(
     output: str | None = None,
 ) -> None:
     """Export messages from the local DB as ``fmt`` (json/csv/rss)."""
+    capped_limit = min(positive_count(limit, "--limit"), 10000)
     _, db = await runtime.init_db(config_path)
     try:
         include_filtered = False
@@ -139,6 +141,7 @@ async def telegram_impl(
     """Export a channel in Telegram-Desktop-compatible JSON/HTML tree form."""
     from tg_agent.services.export_service import run_offline_export
 
+    limit = positive_count(limit, "--limit")
     _, db = await runtime.init_db(config_path)
     try:
         if not channel_id:
@@ -405,7 +408,7 @@ def _export_flat(
 def export_json(
     ctx: typer.Context,
     channel_id: int | None = typer.Option(None, "--channel-id", help="Filter by channel ID"),
-    limit: int = typer.Option(200, "--limit", help="Max messages (default: 200; at most 10000)"),
+    limit: int = typer.Option(200, "--limit", min=1, help="Max messages (default: 200; at most 10000)"),
     output: str | None = typer.Option(None, "--output", "-o", help="Output file (default: stdout)"),
 ) -> None:
     """Export as JSON."""
@@ -416,7 +419,7 @@ def export_json(
 def export_csv(
     ctx: typer.Context,
     channel_id: int | None = typer.Option(None, "--channel-id", help="Filter by channel ID"),
-    limit: int = typer.Option(200, "--limit", help="Max messages (default: 200; at most 10000)"),
+    limit: int = typer.Option(200, "--limit", min=1, help="Max messages (default: 200; at most 10000)"),
     output: str | None = typer.Option(None, "--output", "-o", help="Output file (default: stdout)"),
 ) -> None:
     """Export as CSV."""
@@ -427,7 +430,7 @@ def export_csv(
 def export_rss(
     ctx: typer.Context,
     channel_id: int | None = typer.Option(None, "--channel-id", help="Filter by channel ID"),
-    limit: int = typer.Option(200, "--limit", help="Max messages (default: 200; at most 10000)"),
+    limit: int = typer.Option(200, "--limit", min=1, help="Max messages (default: 200; at most 10000)"),
     output: str | None = typer.Option(None, "--output", "-o", help="Output file (default: stdout)"),
 ) -> None:
     """Export as RSS."""
@@ -450,7 +453,7 @@ def export_telegram(
     ),
     date_from: str | None = typer.Option(None, "--date-from", help="Start date YYYY-MM-DD"),
     date_to: str | None = typer.Option(None, "--date-to", help="End date YYYY-MM-DD"),
-    limit: int = typer.Option(5000, "--limit", help="Max messages (default: 5000)"),
+    limit: int = typer.Option(5000, "--limit", min=1, help="Max messages (default: 5000)"),
     output: str | None = typer.Option(
         None, "--output", "-o",
         help="Output directory (default: data/exports/ChatExport_<date>_<channel>)",

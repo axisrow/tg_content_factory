@@ -15,8 +15,10 @@ from __future__ import annotations
 import asyncio
 import importlib
 import json
+import os
 import re
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -122,6 +124,9 @@ def _invoke(cli_env, argv, *, pool=None):
     call of a test. A live command finds *pool* — or, without one, a pool that
     is never built: the control run of a live row then ends on that refusal.
     """
+    # A relative file option means "next to the caller" — the test's own directory
+    # here, never the repository (the root conftest puts the cwd back afterwards).
+    os.chdir(Path(cli_env._db_path).parent)
     if pool is None:
         init_pool = AsyncMock(side_effect=RuntimeError(_NO_POOL))
     else:
@@ -387,7 +392,8 @@ def test_positive_count_passes_what_is_at_least_one_and_refuses_the_rest():
     for value in (0, -1, -20):
         with pytest.raises(typer.BadParameter) as refused:
             positive_count(value, "--limit")
-        assert refused.value.format_message().startswith("Invalid value for '--limit'")
+        # The same sentence ``min=1`` draws on the Typer side.
+        assert refused.value.format_message() == "Invalid value for --limit: Input should be greater than or equal to 1"
 
 
 # --------------------------------------------------------------------------- #

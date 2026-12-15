@@ -74,7 +74,10 @@ tg-agent <group> <command> [args]
 ```
 
 Use `tg-agent <group> --help` and `tg-agent <group> <command> --help` liberally — flags are
-not repeated here. Many commands support `--format json` for parseable output.
+not repeated here. Many commands support `--format json` for parseable output. Count options
+take 1 or more: `--limit 0` / `--limit -1` (and `--days 0`; `--offset` starts at 0) is a usage
+error — exit 2, nothing on stdout (#2369) — never an empty or a cut answer (the exceptions are
+in [reference.md](reference.md)).
 
 Task → group (details in [reference.md](reference.md)):
 
