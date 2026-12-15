@@ -1041,7 +1041,12 @@ text of a voice note / video note, cached in the DB (a repeat call costs nothing
 `groq` (default, needs GROQ_API_KEY — sends audio to a third party), `telegram` (native,
 needs a Premium account, drops the last speech segment), `openai` (any OpenAI-compatible
 endpoint via TELEGRAM_TRANSCRIBE_OPENAI_URL), `whisper` (local faster-whisper). The printed
-text is a machine reading, not a verbatim quote.
+text is a machine reading, not a verbatim quote. Exit 0 means a transcript was printed and is
+the only answer that is not a failure: a message with no voice or video note, an engine that
+is unknown or not configured (no GROQ_API_KEY, no TELEGRAM_TRANSCRIBE_OPENAI_URL,
+faster-whisper not installed), no Premium account for `telegram`, or a transcript Telegram
+still holds as pending exits 1 with the reason on stderr and nothing on stdout (#2334) —
+branch on the exit code, never on empty text.
 `dialogs archive-history [--phone P] [--chat-id ID]` backfills the full personal-chat
 history (people, bots and Saved Messages, both directions) into the local `dm_messages`
 archive — no TTL, idempotent/resumable. Each run takes a FRESH dialog snapshot first
@@ -1065,7 +1070,8 @@ knowingly, in a quiet window, on a non-primary account first. Local DB write, no
 Telegram send.
 `dialogs download-media` writes to `--output-dir` (default: the directory the command is launched from, #1959); the agent
 tool (which carries no directory by contract) lands files in the runtime data root (`./data/downloads`, overridable via `TG_AGENT_DATA_DIR`) — never inside the
-installed package (#1595).
+installed package (#1595). Exit 0 prints `Downloaded: <path>`; a message that is missing or
+carries no media exits 1 with the reason on stderr (#2334).
 `dialogs edit-message-media <chat> <message-id> <file> [--text CAPTION] [--parse-mode md|html|plain]`
 replaces the media attachment of a sent message without reposting (views/reactions stay).
 Omit `--text` to keep the current caption and its formatting; `--text ""` clears the caption.
