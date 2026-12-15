@@ -371,7 +371,7 @@ def split_ids(values) -> list[str]:
 
 
 def marked_id_misses_cached_peer(dialog_id: int, channel_type: str | None) -> bool:
-    """Whether a marked ``-100…`` id's bare-number cache match is another peer (#2336).
+    """Whether a negative id's bare-number cache match is another peer (#2336, #2391 review).
 
     User ids are always positive; a marked id is always a channel/supergroup. A
     cached row that is a DM, a bot, Saved Messages — or a legacy basic group,
@@ -379,14 +379,18 @@ def marked_id_misses_cached_peer(dialog_id: int, channel_type: str | None) -> bo
     different peer: the marked id names a channel the cache does not hold, and
     importing or addressing that row would save another peer under it. A
     negative id that is not marked (a basic group's own ``-<n>``) names its
-    group and is its own peer.
+    group — so a cached CHANNEL row under the same number is the mismatch the
+    other way (#2391 review): ``-107`` is a ``PeerChat`` id, never the
+    ``PeerChannel(107)`` a channel-shaped cache row would resolve to.
     """
     if dialog_id >= 0:
         return False
     bare = bare_channel_id(dialog_id)
     if channel_type in ("dm", "bot", "saved"):
         return True
-    return bare != abs(dialog_id) and channel_type == "group"
+    if bare != abs(dialog_id):  # the marked form names a channel
+        return channel_type == "group"
+    return channel_type != "group"  # an unmarked negative is a basic group's id
 
 
 def positive_id(raw: str) -> int:

@@ -270,14 +270,22 @@ def _resolve_dialog_targets(
     for channel_id in dialog_ids:
         bare = bare_channel_id(channel_id)
         cached = by_bare.get(bare)
-        ctype = cached["channel_type"] if cached else "channel"
-        # User ids are always positive; a marked ``-100…`` id is always a
-        # channel/supergroup — never a cached DM/bot/Saved Messages or a legacy
-        # group sharing the same bare number.
-        if channel_id < 0 and (
-            ctype in ("dm", "bot", "saved") or (bare != abs(channel_id) and ctype == "group")
-        ):
-            cached, ctype = None, "channel"
+        ctype = cached["channel_type"] if cached else None
+        # A negative id whose bare number carries a different peer family is a
+        # miss (#2336, #2391 review): the marked ``-100…`` form is a channel —
+        # never a cached DM/bot/Saved Messages or a legacy group under the same
+        # number; an unmarked ``-<n>`` is a basic group's id — never a cached
+        # channel under it.
+        if cached is not None and marked_id_misses_cached_peer(channel_id, ctype):
+            cached, ctype = None, None
+        if ctype is None:
+            # The #2336 fallback stands: an id the cache does not hold resolves
+            # a channel → PeerChannel, never a guessed ``"dm"``. (Whether an
+            # unmarked negative id may resolve a channel at all is the owner's
+            # #2382-review call — the matched-row exclusion above is what the
+            # campaign pinned.)
+            ctype = "channel"
+        dialogs.append((channel_id, ctype))
         dialogs.append((channel_id, ctype))
         if cached is not None:
             titles[channel_id] = cached["title"]

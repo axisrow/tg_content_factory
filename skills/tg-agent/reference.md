@@ -576,8 +576,10 @@ search-query list | get | add | edit | delete | toggle | run | stats
   refused whole before anything runs; per-dialog failures and the refusals of
   `dm drafts` and `stop`/`restart` put their reason on stderr (#1965). `dialogs
   leave` with a channel/supergroup this account created among the ids is refused
-  whole the same way (#2341): the creator does not leave — Telegram would take
-  the account out for good — transfer ownership first, or `dialogs delete`. A refused
+  whole the same way (#2341) — when the dialog cache carries it: a cache match
+  is what stops the entire list before the prompt, while a live match the cache
+  missed is refused by that item alone and the other dialogs of the list still
+  go out (a legacy basic group never blocks — its creator may leave). A refused
   argument exits 1 the
   same way — a bad node spec, an invalid regex, an FTS5 query SQLite cannot
   parse (`search-query add|edit --fts`, e.g. `a AND` with no right side), a
@@ -866,7 +868,9 @@ bots and groups the account merely joined are left, and a legacy basic group
 the account created is a plain chat to the pool — its creator leaves it, the
 preflight does not stop on it (#2337 review). Both `dialogs leave` and
 `dialogs delete` accept either a bare positive id or Telegram's marked `-100…`
-channel/supergroup form (as `dialogs join-status` prints) (#2336).
+channel/supergroup form (as `dialogs join-status` prints) (#2336) — both
+spellings are normalized to the bare key before every check, so the own-channel
+preflight judges them identically.
 `dialogs leave` and `dialogs delete` report each dialog by what became of it
 (#2337) — read the table and the exit code, never the word `failed` alone:
 
