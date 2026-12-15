@@ -57,9 +57,12 @@ def test_serve_threads_web_pass_and_no_worker():
     mock_serve.assert_called_once_with("config.yaml", web_pass="s3cret", no_worker=True)
 
 
-def test_serve_honours_global_config_option():
+def test_serve_honours_global_config_option(tmp_path, monkeypatch):
     # A deliberate relative --config threads its resolved absolute form (#1959):
     # startup chdirs to the project root, so the raw value would re-resolve there.
+    # The named file must exist (#2316).
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "prod.yaml").touch()
     with (
         patch("tg_agent.cli.typer_commands.serve_cmd.serve_web") as mock_serve,
         patch("tg_agent.cli.typer_commands.serve_cmd._load_web_surface"),

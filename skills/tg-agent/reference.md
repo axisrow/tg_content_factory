@@ -3,9 +3,12 @@
 Global form: `tg-agent [--config CONFIG] [--root DIR] <group> <command> [args]`.
 Every group and command has `--help`. Where a `--format text|json|csv` flag exists, prefer
 `json` when you need to parse output. The project root is resolved deterministically (#1959),
-never from the current directory: a deliberate `--config` makes its directory the root;
-otherwise `--root` / `TG_AGENT_ROOT` names it; otherwise `~/.tg-agent` when it holds
-`config.yaml`; otherwise the command fails with a one-line cause and writes nothing. From the
+never from the current directory: a deliberate `--config` makes its directory the root — it
+must name an existing file, an absent one is refused (`Error: tg-agent root not found:
+--config …`, exit 1, nothing written; a project without `config.yaml` is named with
+`--root`/`TG_AGENT_ROOT`); otherwise `--root` / `TG_AGENT_ROOT` names it; otherwise
+`~/.tg-agent` when it holds `config.yaml`; otherwise the command fails with a one-line cause
+and writes nothing. From the
 root come `config.yaml`, `.env`, the database, `data/` and the PID files — the same target no
 matter which directory the command was launched from. User-supplied file paths
 (`--files`, `--file`, `--manifest`, `--output/-o`, `--output-dir`, `--session-file`,

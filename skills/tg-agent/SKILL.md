@@ -44,7 +44,10 @@ tg-agent --version
   enable|disable --shared`; the `Shared` column) — the account is usable while both are on.
 - `.env` is picked up from the project root, which the CLI resolves deterministically and
   never from the current directory (#1959): a deliberate `--config` makes its directory the
-  root; otherwise `--root`/`TG_AGENT_ROOT` names it; otherwise `~/.tg-agent` when configured.
+  root — it must name an existing file, an absent one is refused with `Error: …`, exit 1 and
+  nothing created (#2316; a project that has no `config.yaml` is named with
+  `--root`/`TG_AGENT_ROOT` and runs on the defaults); otherwise `--root`/`TG_AGENT_ROOT`
+  names it; otherwise `~/.tg-agent` when configured.
   Without a root the command fails with a one-line cause instead of inventing state.
 - If Telegram connections time out (MTProto IPs blocked on this network), set
   `TG_PROXY=socks5://user:pass@host:port` (no-auth `socks5://host:port`, or
