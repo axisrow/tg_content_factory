@@ -57,6 +57,8 @@ def _resolve_tool_dialog_types(ids: list[int], my_dialogs: list[dict]) -> list[t
         # fallback stands: an id the cache does not hold resolves a channel.
         if ctype is not None and marked_id_misses_cached_peer(cid, ctype):
             ctype = "channel"
+        if ctype is None:
+            ctype = "channel"
         resolved.append((cid, ctype))
     return resolved
 
