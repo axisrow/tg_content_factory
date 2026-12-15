@@ -1052,6 +1052,39 @@ class TestPipelineDeleteRW:
         assert _count_pipelines(db_path) == 1
         assert _read_run_moderation(db_path, run_id) == "publishing"
 
+    def test_delete_is_refused_while_a_run_is_generating(self, tmp_path, cli_init_patch, capsys):
+        """#2350 review: a run whose LLM call is in flight hands its rowid to the next
+        run on reuse, and the stale save of the interrupted call would overwrite a
+        foreign run. Nothing is deleted; the delete works once the run is terminal."""
+        db_path = _empty_db_path(tmp_path, "pipeline_delete_generating.db")
+        pid = _seed_minimal_pipeline(db_path)
+        run_id = _seed_generation_run(db_path, pid)
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.execute("UPDATE generation_runs SET status = 'running' WHERE id = ?", (run_id,))
+            conn.commit()
+        finally:
+            conn.close()
+
+        with pytest.raises(typer.Exit) as excinfo:
+            _pipeline_cli_run(db_path, cli_init_patch, _pipeline_ns("delete", id=pid))
+        captured = capsys.readouterr()
+
+        assert excinfo.value.exit_code == 1
+        assert f"Pipeline id={pid} has run id={run_id} still generating" in captured.err
+        assert "Deleted" not in captured.out
+        assert _count_pipelines(db_path) == 1
+
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.execute("UPDATE generation_runs SET status = 'completed' WHERE id = ?", (run_id,))
+            conn.commit()
+        finally:
+            conn.close()
+        _pipeline_cli_run(db_path, cli_init_patch, _pipeline_ns("delete", id=pid))
+        assert f"Deleted pipeline id={pid}" in capsys.readouterr().out
+        assert _count_pipelines(db_path) == 0
+
 
 class TestPipelineApproveRW:
     def test_approve_marks_run_approved(self, tmp_path, cli_init_patch, capsys):

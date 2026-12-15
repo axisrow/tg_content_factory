@@ -798,6 +798,24 @@ class GenerationRunsRepository:
         cur = await self._db.execute("SELECT 1 FROM content_pipelines WHERE id = ?", (run.pipeline_id,))
         return await cur.fetchone() is None
 
+    async def generating_run_id(self, pipeline_id: int, *, conn: aiosqlite.Connection) -> int | None:
+        """A run of the pipeline a generation still owns (#2350 review): ``running`` —
+        the call was claimed and its LLM answer has not come back yet.
+
+        Runs on the caller's transaction connection. The delete refuses it: removed
+        under the call, the run's rowid lands in the next run that table hands out,
+        and the stale save_result/set_status of the interrupted call would overwrite
+        a foreign run. A ``pending`` run is not owned yet — it has no call, and the
+        delete cancels the task that would start one.
+        """
+        cur = await conn.execute(
+            "SELECT id FROM generation_runs WHERE pipeline_id = ? AND status = 'running' "
+            "ORDER BY id LIMIT 1",
+            (pipeline_id,),
+        )
+        row = await cur.fetchone()
+        return int(row["id"]) if row else None
+
     async def publishing_run_id(self, pipeline_id: int, *, conn: aiosqlite.Connection) -> int | None:
         """A run of the pipeline claimed for publishing right now, the oldest first (#2350).
 
