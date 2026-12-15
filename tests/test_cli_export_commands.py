@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timezone
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -180,7 +181,23 @@ def test_run_with_channel_filter(capsys):
     db = make_cli_db()
     msgs = [_make_msg()]
     db.search_messages = AsyncMock(return_value=_page(msgs))
+    db.get_channel_by_channel_id = AsyncMock(return_value=MagicMock())
     with patch("tg_agent.cli.commands.export.runtime.init_db", AsyncMock(return_value=(MagicMock(), db))), \
          patch("asyncio.run", fake_asyncio_run):
         run(_args(export_action="json", channel_id=100))
-    db.search_messages.assert_called_once_with(channel_id=100, limit=100)
+    db.search_messages.assert_called_once_with(channel_id=100, limit=100, include_filtered=True)
+
+
+def test_run_with_an_unknown_channel_refuses_before_reading(capsys, tmp_path):
+    """#2375: an id that names no stored channel is refused before anything is read or written."""
+    db = make_cli_db()
+    db.search_messages = AsyncMock(return_value=_page([_make_msg()]))
+    outfile = str(tmp_path / "out.json")
+    with patch("tg_agent.cli.commands.export.runtime.init_db", AsyncMock(return_value=(MagicMock(), db))), \
+         patch("asyncio.run", fake_asyncio_run), \
+         pytest.raises(typer.Exit) as excinfo:
+        run(_args(export_action="json", channel_id=999, output=outfile))
+    assert excinfo.value.exit_code == 1
+    assert "channel 999 not found" in capsys.readouterr().err
+    db.search_messages.assert_not_called()
+    assert not Path(outfile).exists()

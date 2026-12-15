@@ -513,7 +513,11 @@ search-query list | get | add | edit | delete | toggle | run | stats
   empty search (#1961).
   `export` gives an unknown `--channel-id` exit 1 before anything is queued
   or written; a known channel without messages keeps exit 0 and, with
-  `--output`, a valid empty export (#2018). A run that exits 0 replaces the
+  `--output`, a valid empty export (#2018). `export json|csv|rss
+  --channel-id` is a read of the channel it names: its stored posts are
+  exported whatever its filter flag, as `messages read` answers it (#1917,
+  #2375), and the id is taken bare or marked `-100…`; without `--channel-id`
+  the export leaves filtered channels out. A run that exits 0 replaces the
   previous export in that file or directory — `result.json`,
   `export_manifest.json` and every `messages<N>.html` (#2019); media folders
   an earlier `--with-media` export downloaded there stay — and a failed write
