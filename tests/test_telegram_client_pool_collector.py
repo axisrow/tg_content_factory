@@ -1613,7 +1613,11 @@ async def test_remove_client_disconnect_timeout_marks_client_removed(pool, monke
     pool._in_use.add("+7001")
     pool._dialogs_fetched.add("+7001")
 
-    await asyncio.wait_for(pool.remove_client("+7001"), timeout=0.1)
+    # The inner disconnect timeout (10 ms) carries the test; this wrapper is the
+    # belt against an endless hang only — a loaded CI runner can stall the event
+    # loop past a 0.1 s wrapper (shard flake), and 2 s says the same thing
+    # without racing the scheduler.
+    await asyncio.wait_for(pool.remove_client("+7001"), timeout=2.0)
 
     client.disconnect.assert_awaited_once()
     assert "+7001" not in pool.clients
