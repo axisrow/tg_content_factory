@@ -894,6 +894,10 @@ class TestSchedulerTaskCancel:
 
         db = MagicMock()
         db.repos = MagicMock()
+        # The cancel reads the row first: its type decides whether a schedule is released (#2357).
+        db.repos.tasks.get_collection_task = AsyncMock(
+            return_value=MagicMock(task_type="channel_collect")
+        )
         db.repos.tasks.cancel_collection_task = AsyncMock(return_value=True)
         db.repos.telegram_commands.find_active_by_type = AsyncMock(return_value=None)
         db.repos.telegram_commands.create_command = AsyncMock(return_value=7)
@@ -917,6 +921,9 @@ class TestSchedulerTaskCancel:
 
         db = MagicMock()
         db.repos = MagicMock()
+        db.repos.tasks.get_collection_task = AsyncMock(
+            return_value=MagicMock(task_type="channel_collect")
+        )
         db.repos.tasks.cancel_collection_task = AsyncMock(return_value=False)
         db.close = AsyncMock()
 

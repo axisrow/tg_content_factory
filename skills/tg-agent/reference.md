@@ -1104,11 +1104,24 @@ Publisher half (#1757), each publish run gated on explicit owner consent:
   hours. There is NO scheduler automation: SEED_DUE is created only by `seeding schedule`, by the resume chain of an already
   approved schedule, or by worker-startup reconcile (stuck `sending` replicas
   fail with an error instead of re-sending — a restart mid-send never
-  duplicates; sent replicas are idempotent by `tg_message_id`).
+  duplicates; sent replicas are idempotent by `tg_message_id`). One SEED_DUE
+  run sends one replica and arms the next on the remaining `planned_at`; when
+  the run came back late (downtime, a restart), the next run is armed on the
+  planned gap — at least 20 s, at most 10 min — so an overdue schedule is never
+  sent as one burst (#2357). The startup reconcile counts pending tasks alone
+  as coverage: a SEED_DUE row the dead worker left `running` hides nothing.
 - `seeding cancel <thread-id>` — thread → `cancelled`, unsent messages →
-  `cancelled` (in-flight `sending`/already `sent` untouched).
+  `cancelled` (in-flight `sending`/already `sent` untouched); a pending SEED_DUE
+  task no scheduled replica waits for any more is cancelled in the same
+  transaction (`SEED_DUE-задач отменено: 1 (scheduled-реплик не осталось).`).
 - `seeding status <thread-id>` — message status counts, due-now count, next
-  planned send, whether a SEED_DUE task is active.
+  planned send, and this thread's SEED_DUE task (#2357): `SEED_DUE-задача:
+  активна — #<id> (<status>, run_after <utc>)` names the active task firing at
+  or before the thread's first planned send; `SEED_DUE-задача: нет — реплик
+  scheduled без задачи: N; старт воркера перевзведёт цепочку` says the
+  scheduled replicas have no task (only another thread's later task is active,
+  or the task was lost) and the next worker start re-arms the chain; a plain
+  `нет` — the thread has nothing scheduled.
 
 ## ping — friendly pings for dormant DM chats (#1415)
 
@@ -1217,7 +1230,16 @@ RUNNING collection at the collector's next check — and on a generic task such 
 CONTENT_GENERATE or PIPELINE_RUN it flips the row to `cancelled`, which the
 handler reads back once its generation returns, before any AUTO publication: the
 cancelled generation sends nothing and its AUTO draft is withdrawn, see content
-pipelines above (#2043, #2194, #2208); `clear-pending`
+pipelines above (#2043, #2194, #2208); on a SEED_DUE task the cancel, when no
+active SEED_DUE is left, returns the `scheduled` replicas of the seeding threads
+that have not sent yet to `approved` — the state `seeding schedule <thread>`
+accepts again — and prints `N seeding replicas returned to approved — seeding
+schedule <thread> arms them again`; what a thread that already sent (`active`)
+still has `scheduled` stays so and is named (`M scheduled replica(s) of active
+threads stay — the next worker start re-arms them`); while a replica is
+`sending` — the cancelled task's run is in flight — nothing is released and the
+command says so (`a seeding send is in flight: M scheduled replica(s) stay
+scheduled — the chain re-arms them`) (#2357); `clear-pending`
 also drains the worker's in-memory queue and flood-wait timers). Without a daemon
 the DB effect is immediate; the command executes on the next worker start.
 
