@@ -26,7 +26,7 @@ from telethon_floodgate import TelegramRateLimitedError, TelegramRpcDeferredErro
 from tests.helpers import wait_until
 from tg_agent.collection_queue import GATE_RATE_LIMIT_RETRY_BUFFER_SEC, CollectionQueue
 from tg_agent.database import Database
-from tg_agent.models import Channel, CollectionTaskStatus
+from tg_agent.models import Channel, CollectionTaskStatus, StatsAllTaskPayload
 from tg_agent.telegram import relay
 from tg_agent.telegram.collector import (
     CollectionStreamIdleError,
@@ -923,6 +923,69 @@ async def test_clear_pending_tasks_clears_known_task_ids(tmp_path):
 
         assert deleted == 1
         assert queue._known_task_ids == set()
+    finally:
+        if queue is not None:
+            await queue.shutdown()
+        await db.close()
+
+
+@pytest.mark.anyio
+async def test_clear_pending_with_ids_spares_a_task_enqueued_after_the_command(tmp_path):
+    """#2349: a clear-pending the worker gets to late touches the rows the command saw.
+
+    The worker was down for ``collect`` → ``scheduler clear-pending`` → ``collect``
+    again. SQLite hands a deleted row's id to the next insert, so one of the new
+    tasks carries an id the command names. The scoped clear deletes no row, drops
+    from memory what carries its ids, and leaves the rest of the queue alone.
+    """
+    db = Database(str(tmp_path / "queue.db"))
+    await db.initialize()
+    queue: CollectionQueue | None = None
+    try:
+        for channel_id in (-1001, -1002, -1003, -1004):
+            await _seed_channel(db, channel_id)
+        first_ids = [await _create_pending_task(db, -1001), await _create_pending_task(db, -1002)]
+        # scheduler clear-pending while the worker is down: it lists, then deletes.
+        assert await db.repos.tasks.delete_pending_channel_tasks() == len(first_ids)
+
+        # The worker starts on the rows written after the command. Pulled one at a
+        # time, so the test can tell the delayed-requeue timers apart.
+        later = datetime.now(timezone.utc) + timedelta(hours=1)
+        stats_id = await db.create_stats_task(StatsAllTaskPayload(channel_ids=[-1001]))
+        queue = _make_queue(_FakeCollector(), db)
+        queue._ensure_worker = lambda: None
+        reused_deferred_id = await db.repos.tasks.create_collection_task(-1003, "t", run_after=later)
+        assert await queue.requeue_startup_tasks() == 1
+        reused_timer = next(iter(queue._delayed_requeues))
+        fresh_queued_id = await _create_pending_task(db, -1004)
+        fresh_deferred_id = await db.repos.tasks.create_collection_task(-1001, "t", run_after=later)
+        assert await queue._ingest_pending_tasks() == 2
+        fresh_timer = next(task for task in queue._delayed_requeues if task is not reused_timer)
+        # The premise of the fix: the ids the command names are rows' ids again.
+        assert (stats_id, reused_deferred_id) == (first_ids[0], first_ids[1])
+        assert fresh_queued_id not in first_ids and fresh_deferred_id not in first_ids
+        assert queue._known_task_ids == {reused_deferred_id, fresh_queued_id, fresh_deferred_id}
+
+        deleted = await queue.clear_pending_tasks(task_ids=first_ids)
+
+        assert deleted == 0
+        for task_id in (stats_id, reused_deferred_id, fresh_queued_id, fresh_deferred_id):
+            row = await db.repos.tasks.get_collection_task(task_id)
+            assert row is not None and row.status == CollectionTaskStatus.PENDING, task_id
+        # Memory: an id the command names goes even where its row is a new task's;
+        # a task outside the scope keeps its queued item and its timer.
+        assert queue._queue.qsize() == 1
+        item = queue._queue.get_nowait()
+        queue._queue.task_done()
+        queue._queue.put_nowait(item)
+        assert item[0] == fresh_queued_id
+        assert queue._known_task_ids == {fresh_queued_id, fresh_deferred_id}
+        await wait_until(lambda: reused_timer.done())
+        assert reused_timer.cancelled()
+        assert not fresh_timer.done()
+        # A dropped id whose row is still PENDING is the DB pull's again.
+        assert await queue._ingest_pending_tasks() == 1
+        assert queue._known_task_ids == {reused_deferred_id, fresh_queued_id, fresh_deferred_id}
     finally:
         if queue is not None:
             await queue.shutdown()

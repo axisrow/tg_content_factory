@@ -1109,6 +1109,8 @@ class TestClearPendingTasksTool:
     @pytest.mark.anyio
     async def test_clears_tasks_and_enqueues_worker_drain(self, mock_db):
         mock_db.repos = MagicMock()
+        # #2349: the command names the rows the tool deleted — the worker's scope.
+        mock_db.repos.tasks.list_pending_ids = AsyncMock(return_value=[41, 42])
         mock_db.repos.tasks.delete_pending_channel_tasks = AsyncMock(return_value=5)
         _enable_command_queue(mock_db, command_id=78)
         handlers = _get_tool_handlers(mock_db)
@@ -1117,6 +1119,7 @@ class TestClearPendingTasksTool:
         assert "78" in _text(result)
         cmd = mock_db.repos.telegram_commands.create_command.await_args.args[0]
         assert cmd.command_type == "collection.clear_pending"
+        assert cmd.payload == {"task_ids": [41, 42]}
 
 
 # ---------------------------------------------------------------------------

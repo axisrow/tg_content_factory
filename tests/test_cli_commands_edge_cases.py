@@ -948,6 +948,7 @@ class TestSchedulerClearPending:
 
         db = MagicMock()
         db.repos = MagicMock()
+        db.repos.tasks.list_pending_ids = AsyncMock(return_value=[1, 2, 3, 4, 5])
         db.repos.tasks.delete_pending_channel_tasks = AsyncMock(return_value=5)
         db.repos.telegram_commands.find_active_by_type = AsyncMock(return_value=None)
         db.repos.telegram_commands.create_command = AsyncMock(return_value=8)

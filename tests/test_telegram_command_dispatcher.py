@@ -586,6 +586,68 @@ async def test_collection_clear_pending_without_queue_deletes_rows():
     db.repos.tasks.delete_pending_channel_tasks.assert_awaited_once()
 
 
+async def test_collection_clear_pending_passes_the_task_ids():
+    # #2349: the command's task_ids — the rows its issuer deleted — are the drain's scope.
+    q = MagicMock()
+    q.clear_pending_tasks = AsyncMock(return_value=0)
+    d = _dispatcher(collection_queue=q)
+    r = await d._handle_collection_clear_pending({"task_ids": [7, 8]})
+    assert r == {"deleted": 0}
+    q.clear_pending_tasks.assert_awaited_once_with(task_ids=[7, 8])
+
+
+async def test_collection_clear_pending_with_ids_without_queue_deletes_no_row():
+    # #2349: the issuer deleted the rows the command names; a worker without a
+    # queue has nothing to add — and a row that took a deleted id is not its own.
+    db = _mock_db()
+    db.repos.tasks = MagicMock()
+    db.repos.tasks.delete_pending_channel_tasks = AsyncMock(return_value=3)
+    d = _dispatcher(db=db)
+    r = await d._handle_collection_clear_pending({"task_ids": [7]})
+    assert r == {"deleted": 0}
+    db.repos.tasks.delete_pending_channel_tasks.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_collection_clear_pending_with_ids_spares_row_enqueued_after_the_command(tmp_path):
+    """#2349: a command that fires after a new task was enqueued deletes none of it.
+
+    The worker was down for ``scheduler clear-pending``: the command deleted its
+    rows and waited. ``collect`` ran again before the worker started, and SQLite
+    handed a deleted row's id to the new task. The late command used to wipe
+    everything pending — that new task included.
+    """
+    from tg_agent.collection_queue import CollectionQueue
+    from tg_agent.models import Channel, CollectionTaskStatus
+
+    db = Database(str(tmp_path / "clear_late.db"), session_encryption_secret="test-session-encryption-key")
+    await db.initialize()
+    queue = None
+    try:
+        await db.add_channel(
+            Channel(channel_id=-100171, title="Collected Later", username="collected_later")
+        )
+        first_id = await db.repos.tasks.create_collection_task(-100171, "first collect")
+        seen = [first_id]  # what scheduler clear-pending listed and deleted
+        assert await db.repos.tasks.delete_pending_channel_tasks() == 1
+        later_id = await db.repos.tasks.create_collection_task(-100171, "collect again")
+        assert later_id == first_id  # the id the command names is the new task's
+
+        queue = CollectionQueue(MagicMock(), db)
+        queue._ensure_worker = lambda: None
+        assert await queue.requeue_startup_tasks() == 1
+        d = _dispatcher(collection_queue=queue)
+        r = await d._handle_collection_clear_pending({"task_ids": seen})
+
+        assert r == {"deleted": 0}
+        later = await db.repos.tasks.get_collection_task(later_id)
+        assert later is not None and later.status == CollectionTaskStatus.PENDING
+    finally:
+        if queue is not None:
+            await queue.shutdown()
+        await db.close()
+
+
 async def test_dialogs_refresh():
     db = _mock_db()
     pool = _mock_pool()

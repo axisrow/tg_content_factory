@@ -855,6 +855,35 @@ async def test_delete_pending_channel_tasks_only_removes_pending_channel_collect
     assert (await collection_tasks_repo.get_collection_task(stats_id)).task_type == CollectionTaskType.STATS_ALL
 
 
+# list_pending_ids / count_active_by_type — the scope of `scheduler clear-pending` (#2349)
+
+
+async def test_list_pending_ids_lists_pending_channel_collect_in_id_order(collection_tasks_repo):
+    """#2349: the ids the command deletes and names — pending channel_collect rows alone."""
+    first_id = await collection_tasks_repo.create_collection_task(1900000101, "Pending 1")
+    second_id = await collection_tasks_repo.create_collection_task(1900000102, "Pending 2")
+    running_id = await collection_tasks_repo.create_collection_task(1900000103, "Running")
+    await collection_tasks_repo.update_collection_task(running_id, CollectionTaskStatus.RUNNING)
+    await collection_tasks_repo.create_stats_task(StatsAllTaskPayload(channel_ids=[1900000101]))
+
+    assert await collection_tasks_repo.list_pending_ids() == [first_id, second_id]
+
+
+async def test_count_active_by_type_counts_pending_and_running_per_type(collection_tasks_repo):
+    """#2349: (pending, running) per task_type; a type without an active row is absent."""
+    await collection_tasks_repo.create_collection_task(1900000101, "Pending")
+    running_id = await collection_tasks_repo.create_collection_task(1900000102, "Running")
+    await collection_tasks_repo.update_collection_task(running_id, CollectionTaskStatus.RUNNING)
+    done_id = await collection_tasks_repo.create_collection_task(1900000103, "Done")
+    await collection_tasks_repo.update_collection_task(done_id, CollectionTaskStatus.COMPLETED)
+    await collection_tasks_repo.create_stats_task(StatsAllTaskPayload(channel_ids=[1900000101]))
+
+    assert await collection_tasks_repo.count_active_by_type() == {
+        CollectionTaskType.CHANNEL_COLLECT.value: (1, 1),
+        CollectionTaskType.STATS_ALL.value: (1, 0),
+    }
+
+
 # get_collection_tasks_paginated ordering tests (#1304)
 
 
