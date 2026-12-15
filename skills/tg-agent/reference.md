@@ -1013,12 +1013,17 @@ never the bare promote. `--rights` cannot go with `--no-admin`.
 `dialogs leave` never leaves a channel/supergroup this account created (#2341) —
 the creator cannot come back without an admin's invite. The dialog cache's
 `is_own` refuses the whole list before the prompt: exit 1, the reason on stderr,
-nothing on stdout, nothing sent. Where the cache does not know the channel (a
+nothing on stdout, nothing sent — a cache match is what stops the entire list,
+half of it never runs (#2337 review). Where the cache does not know the channel (a
 stale cache, an id in another form) the pool reads `creator` off the live
 entity: the channel's line is `not left: the account created this channel —
-transfer ownership or use dialogs delete` and no leave request is sent.
+transfer ownership or use dialogs delete`, no leave request is sent for it, and
+the other dialogs of the list still go out — the command then exits 1 naming
+the one left undone.
 Transfer ownership first, or `dialogs delete` when the channel should go; DMs,
-bots and groups the account merely joined are left. Both `dialogs leave` and
+bots and groups the account merely joined are left, and a legacy basic group
+the account created is a plain chat to the pool — its creator leaves it, the
+preflight does not stop on it (#2337 review). Both `dialogs leave` and
 `dialogs delete` accept either a bare positive id or Telegram's marked `-100…`
 channel/supergroup form (as `dialogs join-status` prints) (#2336).
 `dialogs add-member CHAT USER [--yes]` adds one user or bot to a basic group, a supergroup

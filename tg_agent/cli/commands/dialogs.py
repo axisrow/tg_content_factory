@@ -21,6 +21,7 @@ from tg_agent.cli.commands.common import (
     apply_startup,
     caller_path,
     cli_error,
+    marked_id_misses_cached_peer,
     parse_bool,
     positive_id,
     raise_connect_deferral,
@@ -134,8 +135,11 @@ def _print_dialog_results(result, *, verb: str) -> None:
 def _refuse_own_dialogs(dialog_ids: list[int], dialogs_info: list[dict]) -> None:
     """Refuse a leave list holding a channel this account created (#2341).
 
-    The dialog cache records ``is_own`` from ``entity.creator`` at the sweep. One
-    own channel refuses the whole request — a destructive dialog command never
+    The dialog cache records ``is_own`` from ``entity.creator`` at the sweep —
+    for a legacy basic ``group`` too, whose creator the pool still addresses as
+    a ``PeerChat`` and who can simply leave; the preflight is for the marked
+    peers the advice fits and leaves a basic group to the live path. One own
+    channel refuses the whole request — a destructive dialog command never
     runs half of a list (#1965) — before the prompt and before any request. The
     cache is not the last word (a leave clears it, a newer channel is not in it
     yet): the pool's ``leave_channels`` refuses by the live entity as well.
@@ -274,9 +278,7 @@ def _resolve_dialog_targets(
         # User ids are always positive; a marked ``-100…`` id is always a
         # channel/supergroup — never a cached DM/bot/Saved Messages or a legacy
         # group sharing the same bare number.
-        if channel_id < 0 and (
-            ctype in ("dm", "bot", "saved") or (bare != abs(channel_id) and ctype == "group")
-        ):
+        if cached is not None and marked_id_misses_cached_peer(channel_id, ctype):
             cached, ctype = None, "channel"
         dialogs.append((channel_id, ctype))
         if cached is not None:

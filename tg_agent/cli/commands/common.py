@@ -14,6 +14,7 @@ import typer
 from tg_agent.cli.typer_app import apply_startup as _apply_startup
 from tg_agent.cli.typer_app import run_async as _run_async
 from tg_agent.database.live_accounts import account_row_exists
+from tg_agent.parsers import bare_channel_id
 from tg_agent.services.telegram_command_service import TelegramCommandService
 from tg_agent.utils.datetime import normalize_utc, parse_date_bound, parse_datetime_bound
 from tg_agent.utils.errors import error_text
@@ -468,6 +469,25 @@ def stop_on_termination() -> Iterator[asyncio.Event]:
 def split_ids(values) -> list[str]:
     """Comma-separated id arguments as bare tokens."""
     return [part.strip() for item in values for part in item.split(",") if part.strip()]
+
+
+def marked_id_misses_cached_peer(dialog_id: int, channel_type: str | None) -> bool:
+    """Whether a marked ``-100…`` id's bare-number cache match is another peer (#2336).
+
+    User ids are always positive; a marked id is always a channel/supergroup. A
+    cached row that is a DM, a bot, Saved Messages — or a legacy basic group,
+    whose small negative id is not a marked one — shares the bare number with a
+    different peer: the marked id names a channel the cache does not hold, and
+    importing or addressing that row would save another peer under it. A
+    negative id that is not marked (a basic group's own ``-<n>``) names its
+    group and is its own peer.
+    """
+    if dialog_id >= 0:
+        return False
+    bare = bare_channel_id(dialog_id)
+    if channel_type in ("dm", "bot", "saved"):
+        return True
+    return bare != abs(dialog_id) and channel_type == "group"
 
 
 def positive_id(raw: str) -> int:
