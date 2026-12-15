@@ -362,7 +362,7 @@ async def test_automatic_replies_have_one_owner_per_dialog(gateway):
 
 
 async def test_the_reply_owner_check_says_who_holds_the_claim(gateway):
-    """#2340: `reply_owner.check` answers `owner`, `other` or `unclaimed` — a dialog
+    """#2340: `reply_owner.state` answers `owner`, `other` or `unclaimed` — a dialog
     nobody claimed used to be the same `False` as a dialog another project owned, and
     a ping monitor blamed that project for an unclaimed personal dialog. An account
     the project is not granted answers nothing about anybody's claims."""
@@ -377,6 +377,20 @@ async def test_the_reply_owner_check_says_who_holds_the_claim(gateway):
     with pytest.raises(GatewayRequestError) as refused:
         await project_a.can_auto_reply(gateway.other, 77)
     assert refused.value.status == 403
+
+
+async def test_the_boolean_check_says_owner_alone(gateway):
+    """#2340 review: an older worker reads the bare bool of `reply_owner.check`, and
+    the worded states are all truthy — `other` leaked through `if not state` and an
+    older worker pinged a dialog another project owns. `True` is the owner alone."""
+    project_a = TelegramGatewayClient(await gateway.connect(TOKEN_A))
+
+    assert await project_a.call("reply_owner.check", account_id=gateway.account, dialog_id=77) is False
+    await gateway.store.grant(PROJECT_B, gateway.account)
+    await gateway.store.assign_reply_owner(PROJECT_B, gateway.account, 77)
+    assert await project_a.call("reply_owner.check", account_id=gateway.account, dialog_id=77) is False
+    await gateway.store.assign_reply_owner(PROJECT_A, gateway.account, 79)
+    assert await project_a.call("reply_owner.check", account_id=gateway.account, dialog_id=79) is True
 
 
 async def test_the_administrator_imports_grants_and_retires_accounts(gateway):

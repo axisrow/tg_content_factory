@@ -175,8 +175,16 @@ def auto_reply_guard(db, client: TelegramGatewayClient):
             return f"account {phone} is not an account of this gateway project"
         claim = f"gateway reply-owner {phone} {dialog_id}"
         state = await client.can_auto_reply(account_id, dialog_id)
-        if state == "owner":
+        if state is True or state == "owner":
             return None
+        if state is False:
+            # A gateway of an older build answered the boolean check: it cannot
+            # say another project owns the dialog — the reason claims nothing
+            # about another project's claim.
+            return (
+                f"this project does not own automatic replies in this dialog; "
+                f"{claim} claims it for this project"
+            )
         if state == "other":
             return (
                 "another project owns automatic replies in this dialog; "
