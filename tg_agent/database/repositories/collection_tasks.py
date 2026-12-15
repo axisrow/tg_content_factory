@@ -428,6 +428,7 @@ class CollectionTasksRepository:
         result_payload: dict[str, Any] | None = None,
         close_deferral: bool = False,
         payload: dict[str, Any] | None = None,
+        only_from: CollectionTaskStatus | None = None,
     ) -> int:
         """Update a task's status (and optional fields). Returns affected rowcount,
         so callers can tell a real update apart from a no-op (missing id, or a
@@ -437,6 +438,10 @@ class CollectionTasksRepository:
         stored ``run_after`` is cleared and the note becomes ``note``, or none.
         ``payload`` replaces the task's payload — the queue stores a task's
         archive mark with the status its first pass starts with (#2130).
+        ``only_from`` narrows the write to rows in that status (#2349 review):
+        a claim of a dequeued item writes RUNNING only over a PENDING row —
+        clear-pending deletes rows between the dequeue and this write, and a
+        reused rowid must not be flipped RUNNING by a foreign item.
         """
         assert self._database is not None, (
             "CollectionTasksRepository.update_collection_task requires a Database reference"
@@ -484,6 +489,9 @@ class CollectionTasksRepository:
         if status_value != CollectionTaskStatus.CANCELLED.value:
             where += " AND status != ?"
             params.append(CollectionTaskStatus.CANCELLED.value)
+        if only_from is not None:
+            where += " AND status = ?"
+            params.append(only_from.value)
         cur = await self._database.execute_write(
             f"UPDATE collection_tasks SET {', '.join(sets)} {where}",
             tuple(params),

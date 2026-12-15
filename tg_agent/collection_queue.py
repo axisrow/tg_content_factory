@@ -361,6 +361,10 @@ class CollectionQueue:
             task.cancel()
         self._delayed_requeues.clear()
         self._retry_pass.clear()
+        # A reconnect requeue leaves its marker on a PENDING row (#2349 review):
+        # the marker belongs to the rows the drain deletes — a task created on a
+        # reused id must not fail its first connection error as already retried.
+        self._retried_tasks.clear()
         self._known_task_ids.clear()
         logger.info(
             "Cleared %d pending collection tasks from DB and %d queued items from memory",
@@ -701,9 +705,21 @@ class CollectionQueue:
                 resume_from = _resume_from(stored_payload)
                 saved_before = await self._saved_before(task_id, full, resumed=resume_from is not None)
                 archive_until, payload = self._archive_until(stored_payload, full=full)
-                await self._channels.update_collection_task(
-                    task_id, CollectionTaskStatus.RUNNING, payload=payload
+                # The claim is guarded by the pending state (#2349 review): the row
+                # the validate read may be gone by now (drain), and a reused rowid
+                # must not go RUNNING under a foreign item — the read answers the
+                # write, nothing is collected for an item that claims nothing.
+                claimed = await self._channels.update_collection_task(
+                    task_id, CollectionTaskStatus.RUNNING, payload=payload,
+                    only_from=CollectionTaskStatus.PENDING,
                 )
+                if claimed == 0:
+                    logger.warning(
+                        "Collection task %d is no longer claimable (drained between the read and the claim); "
+                        "nothing is collected for it",
+                        task_id,
+                    )
+                    continue
                 collect_kwargs = self._build_collect_kwargs(
                     task_id, full=full, force=force, cancel_event=cancel_event, saved_before=saved_before,
                     archive_until=archive_until, resume_from=resume_from,
@@ -908,6 +924,20 @@ class CollectionQueue:
         task = await self._channels.get_collection_task(task_id)
         if task is None:
             logger.info("Task %d skipped: task was deleted before collection", task_id)
+            self._queue.task_done()
+            return None
+        if task.channel_id != channel.channel_id:
+            # The row this item was queued for is gone: clear-pending deleted it
+            # and SQLite handed its id to another task (#2349 review). The item's
+            # id now names a row that collects another channel — neither the
+            # queued channel nor the row's own is addressed from here.
+            logger.warning(
+                "Task %d skipped: the queued item names channel %d, its row now names channel %d "
+                "(the row was drained and its id reused)",
+                task_id,
+                channel.channel_id,
+                task.channel_id,
+            )
             self._queue.task_done()
             return None
         if task and task.status == CollectionTaskStatus.CANCELLED:

@@ -467,13 +467,16 @@ class ChannelBundle(_ChannelOps, _CollectionTaskCreateOps, _CollectionTaskReadOp
         run_after: datetime | None = None,
         close_deferral: bool = False,
         payload: dict[str, Any] | None = None,
-    ) -> None:
+        only_from: CollectionTaskStatus | None = None,
+    ) -> int:
         """Обновить статус задачи сбора и сопутствующие поля (счётчик, ошибка, заметка, run_after).
 
         ``close_deferral`` закрывает и то, что оставила открытой отложка: ``run_after`` и заметку (#2017).
         ``payload`` заменяет нагрузку задачи (#2130: очередь хранит на ней метку первичного сбора).
+        ``only_from`` — гард записи по статусу (#2349 review): клейм dequeued-итема пишет RUNNING
+        только по PENDING-строке; возвращает rowcount (0 — строка не клеймится).
         """
-        await self.tasks.update_collection_task(
+        return await self.tasks.update_collection_task(
             task_id,
             status,
             messages_collected,
@@ -482,6 +485,7 @@ class ChannelBundle(_ChannelOps, _CollectionTaskCreateOps, _CollectionTaskReadOp
             run_after,
             close_deferral=close_deferral,
             payload=payload,
+            only_from=only_from,
         )
 
     async def reschedule_collection_task(

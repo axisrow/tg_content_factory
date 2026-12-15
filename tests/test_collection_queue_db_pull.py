@@ -994,6 +994,95 @@ async def test_clear_pending_with_ids_spares_a_task_enqueued_after_the_command(t
 
 
 @pytest.mark.anyio
+async def test_clear_pending_tasks_clears_the_reconnect_marker(tmp_path):
+    """#2349 review: a reconnect requeue put the task id into ``_retried_tasks``
+    and its row back to PENDING. The scoped drain deletes those rows and SQLite
+    hands the id to a new task — the replacement must not fail its first
+    connection error as already retried, so the drain clears the marker too."""
+    db = Database(str(tmp_path / "queue.db"))
+    await db.initialize()
+    queue: CollectionQueue | None = None
+    try:
+        await _seed_channel(db)
+        queue = _make_queue(_FakeCollector(), db)
+        channel = (await db.get_channels(active_only=True))[0]
+        task_id = await queue.enqueue(channel)
+        queue._retried_tasks.add(task_id)
+
+        await queue.clear_pending_tasks()
+
+        assert task_id not in queue._retried_tasks
+    finally:
+        if queue is not None:
+            await queue.shutdown()
+        await db.close()
+
+
+@pytest.mark.anyio
+async def test_a_drained_row_reused_by_another_task_never_runs_the_queued_item(tmp_path):
+    """#2349 review: the queued item holds channel A; clear-pending deleted A's
+    row and the next task took the same rowid. The identity guard skips the
+    item: the foreign row is not addressed, no channel is collected."""
+    db = Database(str(tmp_path / "queue.db"))
+    await db.initialize()
+    queue: CollectionQueue | None = None
+    try:
+        await _seed_channel(db, -1001)
+        await _seed_channel(db, -1002)
+        channels = await db.get_channels(active_only=True)
+        channel_a, channel_b = channels[0], channels[1]
+        collector = _FakeCollector()
+        queue = _make_queue(collector, db)  # no worker: the item is dequeued by hand
+        task_id = await db.repos.tasks.create_collection_task_if_not_active(
+            channel_a.channel_id, "t", channel_username=None, payload=None
+        )
+        assert task_id is not None
+        queue._queue.put_nowait((task_id, channel_a, False, False))
+
+        await db.repos.tasks.delete_pending_channel_tasks()
+        reused_id = await db.repos.tasks.create_collection_task_if_not_active(
+            channel_b.channel_id, "t2", channel_username=None, payload=None
+        )
+        assert reused_id == task_id  # SQLite handed the drained rowid to the new task
+
+        queue._queue.get_nowait()  # the worker's dequeue of the dead item
+        validated = await queue._validate_task_pre_dispatch(task_id, channel_a, False, False)
+
+        assert validated is None
+        task = await db.get_collection_task(task_id)
+        assert task is not None and task.status == CollectionTaskStatus.PENDING
+        assert collector.calls == []  # neither channel was collected
+    finally:
+        if queue is not None:
+            await queue.shutdown()
+        await db.close()
+
+
+@pytest.mark.anyio
+async def test_a_running_row_is_not_claimed_running_again(tmp_path):
+    """#2349 review, the pending guard: the claim of a dequeued item writes
+    RUNNING over a PENDING row only — a row already claimed (or drained) answers
+    rowcount 0 and nothing is collected for the item."""
+    db = Database(str(tmp_path / "queue.db"))
+    await db.initialize()
+    try:
+        await _seed_channel(db)
+        task_id = await _create_pending_task(db)
+
+        claimed = await db.repos.tasks.update_collection_task(
+            task_id, CollectionTaskStatus.RUNNING, only_from=CollectionTaskStatus.PENDING
+        )
+        assert claimed == 1
+
+        claimed_again = await db.repos.tasks.update_collection_task(
+            task_id, CollectionTaskStatus.RUNNING, only_from=CollectionTaskStatus.PENDING
+        )
+        assert claimed_again == 0
+    finally:
+        await db.close()
+
+
+@pytest.mark.anyio
 async def test_shutdown_waits_for_active_collection_and_leaves_queued_pending(tmp_path, caplog):
     db = Database(str(tmp_path / "queue.db"))
     await db.initialize()
