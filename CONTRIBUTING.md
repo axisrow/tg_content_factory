@@ -49,6 +49,11 @@ telegram backends (tg_agent/telegram)            ← all raw Telethon lives here
   that connection, so each account keeps one authorization and one flood budget.
 - Broader overview: [docs/architecture.md](docs/architecture.md).
 
+## Third-party cloud integrations
+
+Do not add new integrations with third-party cloud services to the core.
+Build them as optional plugins that users explicitly enable.
+
 ## Development setup
 
 ```bash
