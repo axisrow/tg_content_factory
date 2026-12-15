@@ -91,7 +91,8 @@ class GatewayHub:
             "events.ack": self._acknowledge,
             "events.subscribe": self._subscribe_events,
             "reply_owner": self._reply_owner,
-            "reply_owner.check": self._can_auto_reply,
+            "reply_owner.check": self._reply_owner_check_bool,
+            "reply_owner.state": self._can_auto_reply,
             "bots.export": self._export_bots,
         }
         admin_ops = {
@@ -294,6 +295,15 @@ class GatewayHub:
         except PermissionError:
             raise GatewayStatusError(403, "Account is not granted to this project") from None
         return not body.release
+
+    async def _reply_owner_check_bool(self, project: str, message: dict, _peer) -> bool:
+        """The boolean check an older worker calls (#2340 review): ``True`` is the
+        owner, every other state is ``False``. The state words are all truthy, so
+        an older worker's ``if not await guard(...)`` must never see one — it used
+        to ping a dialog another project owns. The worded state is the negotiated
+        ``reply_owner.state``; the bool op keeps its wire contract."""
+        state = await self._can_auto_reply(project, message, _peer)
+        return state == "owner"
 
     async def _can_auto_reply(self, project: str, message: dict, _peer) -> ReplyOwnerState:
         """Who holds the claim to automatic replies in the dialog (#2340): ``owner``,

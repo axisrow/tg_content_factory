@@ -392,7 +392,7 @@ def test_cli_run_due_in_a_gateway_project_respects_the_dialog_owner(cli_db, caps
         ping_cli.run_async(ping_cli.run_due_impl("cfg"))
 
     actions.send_message.assert_not_awaited()
-    relay.call.assert_awaited_once_with("reply_owner.check", account_id="account-p", dialog_id=777)
+    relay.call.assert_awaited_once_with("reply_owner.state", account_id="account-p", dialog_id=777)
     # The refusal is on the row for `ping list` (#2340) — it used to leave `error` empty.
     assert "+1234" in _monitors(cli_db)[0].error
     assert "gateway reply-owner +1234 777" in _monitors(cli_db)[0].error
@@ -780,9 +780,10 @@ GW_ACCOUNT = "19000001-0000-4000-8000-000000000001"  # the gateway's id for ACCO
 
 def _run_due_in_a_gateway_project(db, *, actions, answer, account_id=GW_ACCOUNT):
     """Run `run_due_impl` without a daemon in a project bound to the shared gateway:
-    the pool is a relay double whose `reply_owner.check` answers ``answer`` (the
-    gateway's, or ``False`` as an older build answers), and ``account_id`` is what the
-    mirrored catalog holds for ACCOUNT (``None``: not an account of this project)."""
+    the pool is a relay double whose `reply_owner.state` answers ``answer`` (the
+    gateway's, or a bare ``True``/``False`` as an older build answers), and
+    ``account_id`` is what the mirrored catalog holds for ACCOUNT (``None``: not an
+    account of this project)."""
     relay = MagicMock()
     relay.call = AsyncMock(return_value=answer)
     pool = MagicMock(relay=relay)
@@ -836,7 +837,7 @@ def test_cli_run_due_in_a_gateway_project_pings_an_unclaimed_personal_dialog(cli
     actions.send_message.assert_awaited_once_with(
         phone=ACCOUNT, recipient=CONTACT, text="ping", is_user=True, source="ping", ref="1"
     )
-    relay.call.assert_awaited_once_with("reply_owner.check", account_id=GW_ACCOUNT, dialog_id=CONTACT)
+    relay.call.assert_awaited_once_with("reply_owner.state", account_id=GW_ACCOUNT, dialog_id=CONTACT)
     assert _monitors(cli_db)[0].error == ""
 
 
@@ -913,6 +914,21 @@ def test_cli_run_due_in_a_gateway_project_does_not_blame_another_project_for_an_
     assert "does not own automatic replies" in error
     assert "another project" not in error
     assert f"gateway reply-owner {ACCOUNT} {CONTACT}" in error
+
+
+def test_cli_run_due_in_a_gateway_project_pings_when_an_older_gateway_says_owner(cli_db):
+    """#2340 review: a legacy gateway answers the bare bool, and ``True`` is
+    ownership — a valid owner used to get the fallback refusal after the client
+    alone was upgraded. Both boolean results are pinned: ``True`` pings."""
+    _seed_monitors(cli_db, CONTACT)
+    actions = _silent_dialog_actions(CONTACT)
+
+    _run_due_in_a_gateway_project(cli_db, actions=actions, answer=True)
+
+    actions.send_message.assert_awaited_once_with(
+        phone=ACCOUNT, recipient=CONTACT, text="ping", is_user=True, source="ping", ref="1"
+    )
+    assert _monitors(cli_db)[0].error == ""
 
 
 def test_cli_create_accepts_a_phone_a_fresh_gateway_grant_attached(cli_db, monkeypatch):
