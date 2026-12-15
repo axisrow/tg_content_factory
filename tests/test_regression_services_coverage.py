@@ -881,6 +881,7 @@ class TestPhotoAutoUploadServiceCoverage:
             last_run_at=None,  # never run = due
         )
         bundle.list_auto_jobs = AsyncMock(return_value=[job])
+        bundle.photo_loader.unreadable_auto_jobs = AsyncMock(return_value=[])
         bundle.get_auto_job = AsyncMock(return_value=job)
         bundle.update_auto_job = AsyncMock()
         bundle.has_sent_auto_file = AsyncMock(return_value=False)

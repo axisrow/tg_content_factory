@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import TypeVar
 
 import typer
+from pydantic import ValidationError
 
 from tg_agent.cli import runtime
 from tg_agent.cli.commands.common import (
@@ -331,6 +332,55 @@ async def _auto_job_or_missing(s: _Services, job_id: int):
     return job
 
 
+async def _auto_job_id_or_missing(s: _Services, job_id: int) -> int:
+    """``job_id`` once a job of that id is stored, or a refusal that names it.
+
+    For a command that needs the job's id and not the job (#1965's refusal
+    kept). The answer is read off the one job read every caller makes, which
+    tells all three cases apart (#2355): ``None`` is a job that is not there —
+    refused by name; a ``ValidationError`` is a row the model does not accept,
+    stored all the same — it is no job to read, but it is changed and deleted
+    by its id, and reading it first would lock it out of its own fix."""
+    try:
+        job = await s.auto.get_job(job_id)
+    except ValidationError:
+        return job_id
+    if job is None:
+        cli_error(f"Auto job #{job_id} not found.")
+    return job_id
+
+
+def _folder_option(value: str) -> str:
+    """``--folder`` as the caller spelled it, or a usage error for an empty one (#2376).
+
+    Called BEFORE ``caller_path``: that resolves ``""`` to the working directory
+    of the command, and a job armed on it uploads whatever lies there on its
+    next due pass — a project folder, a downloads folder. A blank value names
+    nothing; ``.`` names the directory the caller is in."""
+    if not value.strip():
+        raise typer.BadParameter(
+            "an empty value is the working directory of the command — the job would upload "
+            "whatever lies there; name the folder",
+            param_hint="--folder",
+        )
+    return value
+
+
+def _interval_option(value: int | None) -> int | None:
+    """``--interval`` in minutes, or a usage error for one below 1 (#2355).
+
+    ``PhotoAutoUploadJob.interval_minutes`` is ``ge=1``; ``auto-update <id>
+    --interval 0`` wrote the column past the model and left a row no command
+    could read. The service refuses it for every caller; at the surface it is
+    what it is — a value the option does not take."""
+    if value is not None and value < 1:
+        raise typer.BadParameter(
+            "an interval is a whole number of minutes, 1 or more",
+            param_hint="--interval",
+        )
+    return value
+
+
 async def publish_impl(config_path: str, *, batch_id: int) -> None:
     """Publish a held photo batch into the due queue."""
     async def _body(s: _Services) -> None:
@@ -433,6 +483,11 @@ async def auto_list_impl(config_path: str) -> None:
                 f"#{job.id} target={job.target_dialog_id} folder={job.folder_path} "
                 f"interval={job.interval_minutes} active={job.is_active}{error}"
             )
+        # A row the model does not accept is no job to print, but it is stored
+        # (#2355): named by id with its reason, so the operator sees what to
+        # repair (`auto-update <id> …`) or delete (`auto-delete <id>`).
+        for job_id, reason in await s.auto.unreadable_jobs():
+            print(f"#{job_id} unreadable: its row does not read ({reason})")
     await _run_with_services(config_path, _body)
 
 
@@ -449,7 +504,11 @@ async def auto_update_impl(
 ) -> None:
     """Update an auto-upload job."""
     async def _body(s: _Services) -> None:
-        await _auto_job_or_missing(s, job_id)
+        # The job's id, not the job: a row the model does not accept is changed
+        # through here — the repair — and could not be if it were read first
+        # (#2355). The service judges the new values through the model before
+        # anything is written; its refusal leaves as `Error: …`, exit 1.
+        await _auto_job_id_or_missing(s, job_id)
         kwargs = {
             "folder_path": folder,
             "send_mode": PhotoSendMode(mode) if mode else None,
@@ -478,7 +537,9 @@ async def auto_toggle_impl(config_path: str, *, job_id: int) -> None:
 async def auto_delete_impl(config_path: str, *, job_id: int) -> None:
     """Delete an auto-upload job."""
     async def _body(s: _Services) -> None:
-        await _auto_job_or_missing(s, job_id)
+        # Not read first: a row no command can read is removed by its id, and
+        # this is the way out of it (#2355).
+        await _auto_job_id_or_missing(s, job_id)
         await s.auto.delete_job(job_id)
         print(f"Deleted auto job #{job_id}")
     await _run_with_services(config_path, _body)
@@ -599,7 +660,7 @@ def run(args: argparse.Namespace) -> None:
                 args.config,
                 phone=args.phone,
                 target=args.target,
-                folder=args.folder,
+                folder=_folder_option(args.folder),
                 interval=args.interval,
                 mode=getattr(args, "mode", "album"),
                 caption=getattr(args, "caption", None),
@@ -608,11 +669,14 @@ def run(args: argparse.Namespace) -> None:
     elif action == "auto-list":
         asyncio.run(auto_list_impl(args.config))
     elif action == "auto-update":
+        folder = getattr(args, "folder", None)
         asyncio.run(
             auto_update_impl(
                 args.config,
                 job_id=args.id,
-                folder=getattr(args, "folder", None),
+                folder=_folder_option(folder) if folder is not None else None,
+                # The interval is not checked here: the service refuses one the
+                # model forbids (`Error: …`, exit 1), as `auto-create` does.
                 interval=getattr(args, "interval", None),
                 mode=getattr(args, "mode", None),
                 caption=getattr(args, "caption", None),
@@ -786,7 +850,7 @@ def photo_loader_auto_create(
     caption: str | None = typer.Option(None, "--caption", help="Caption"),
 ) -> None:
     """Create auto-upload job."""
-    folder = caller_path(folder)  # caller-relative, pre-chdir (#1959)
+    folder = caller_path(_folder_option(folder))  # caller-relative, pre-chdir (#1959)
     apply_startup(ctx)
     run_async(
         auto_create_impl(
@@ -821,7 +885,8 @@ def photo_loader_auto_update(
 ) -> None:
     """Update auto-upload job."""
     if folder is not None:
-        folder = caller_path(folder)  # caller-relative, pre-chdir (#1959)
+        folder = caller_path(_folder_option(folder))  # caller-relative, pre-chdir (#1959)
+    interval = _interval_option(interval)  # a value the model forbids, refused here (#2355)
     apply_startup(ctx)
     run_async(
         auto_update_impl(

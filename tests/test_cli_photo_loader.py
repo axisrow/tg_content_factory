@@ -4,6 +4,8 @@ from __future__ import annotations
 import argparse
 import asyncio
 from collections.abc import Callable
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -701,6 +703,212 @@ def test_auto_create_action(tmp_path, cli_init_patch, capsys):
     assert "Created auto job #4" in out
 
 
+def _exit_code(run, args: argparse.Namespace) -> int:
+    """``run(args)`` and the exit code it ends with: a refusal of
+    ``_run_with_services`` leaves through ``SystemExit``."""
+    try:
+        run(args)
+    except SystemExit as exc:
+        return int(exc.code)
+    return 0
+
+
+def test_auto_create_refuses_a_second_job_for_the_same_folder(tmp_path, cli_init_patch, capsys):
+    """#2367: the setup command run again on the folder of a job of the same
+    account and target added a second job — `Created auto job #2`, exit 0 —
+    `run-due --dry-run` listed the folder's file once per job, and the run
+    posted it once per job. The second job is refused: exit 1, the reason on
+    stderr, and the plan lists the file once. The real service and store."""
+    folder = tmp_path / "shots"
+    folder.mkdir()
+    (folder / "photo.png").write_bytes(b"\x89PNG")
+    db_path = str(tmp_path / "photo_auto_create_twice.db")
+    db = Database(db_path)
+    asyncio.run(db.initialize())
+
+    async def fake_init_pool(_config, _db):
+        # `--target me` is the account's own Saved Messages (the issue's setup).
+        session = MagicMock()
+        session.get_me = AsyncMock(return_value=MagicMock(id=1900000107))
+        pool = MagicMock()
+        pool.get_client_by_phone = AsyncMock(return_value=(session, "+79000000001"))
+        pool.release_client = AsyncMock()
+        pool.disconnect_all = AsyncMock()
+        return MagicMock(), pool
+
+    with (
+        cli_init_patch(db, _PHOTO_LOADER_INIT_DB_TARGET),
+        patch("tg_agent.cli.commands.photo_loader.runtime.init_pool", side_effect=fake_init_pool),
+    ):
+        from tg_agent.cli.commands.photo_loader import run
+
+        def create(folder_option: str, interval: int) -> int:
+            return _exit_code(
+                run,
+                _ns(
+                    photo_loader_action="auto-create",
+                    phone="+79000000001",
+                    target="me",
+                    folder=folder_option,
+                    mode="album",
+                    caption=None,
+                    interval=interval,
+                ),
+            )
+
+        assert create(str(folder), 5) == 0
+        # The re-run: another interval, and the folder spelled with a trailing slash.
+        second = create(f"{folder}/", 60)
+        run(_ns(photo_loader_action="run-due", item_id=None, dry_run=True))
+
+    captured = capsys.readouterr()
+    assert captured.out.count("    - ") == 1  # the plan lists each file of the folder once
+    assert captured.out.count("Created auto job") == 1
+    assert second == 1
+    assert "Error: Auto job #1 already watches folder" in captured.err
+    assert "Traceback" not in captured.err
+
+
+def test_auto_update_refuses_the_folder_of_another_job(tmp_path, cli_init_patch, capsys):
+    """#2367 (a comment): `auto-update <id> --folder <the folder of another
+    job>` answered `Updated auto job` and left two jobs of one account and
+    target on one directory. It is refused the same way and the job keeps its
+    folder. The real service and store."""
+    first, second = tmp_path / "first", tmp_path / "second"
+    for folder in (first, second):
+        folder.mkdir()
+    db_path = str(tmp_path / "photo_auto_update_folder.db")
+    db = Database(db_path)
+    asyncio.run(db.initialize())
+
+    async def fake_init_pool(_config, _db):
+        pool = MagicMock()
+        pool.disconnect_all = AsyncMock()
+        return MagicMock(), pool
+
+    with (
+        cli_init_patch(db, _PHOTO_LOADER_INIT_DB_TARGET),
+        patch("tg_agent.cli.commands.photo_loader.runtime.init_pool", side_effect=fake_init_pool),
+    ):
+        from tg_agent.cli.commands.photo_loader import run
+
+        for folder in (first, second):
+            run(
+                _ns(
+                    photo_loader_action="auto-create",
+                    phone="+79000000001",
+                    target="-1002000000001",
+                    folder=str(folder),
+                    mode="album",
+                    caption=None,
+                    interval=5,
+                )
+            )
+        code = _exit_code(run, _ns(photo_loader_action="auto-update", id=2, folder=str(first)))
+
+    asyncio.run(db.initialize())  # the handler closed its own connection
+    moved = asyncio.run(db.repos.photo_loader.get_auto_job(2))
+
+    assert moved is not None and moved.folder_path == str(second)
+    captured = capsys.readouterr()
+    assert code == 1
+    assert "Updated auto job" not in captured.out
+    assert "Error: Auto job #1 already watches folder" in captured.err
+    assert "Traceback" not in captured.err
+
+
+def test_auto_create_refuses_an_empty_folder(tmp_path, cli_init_patch, capsys, monkeypatch):
+    """#2376: `auto-create --folder ""` was accepted — `Created auto job #N` on
+    the working directory of the command, whose top-level images the next due
+    pass uploaded. It is a usage error (exit 2), as an empty `--files` is for
+    `send`: the pool is not opened and no job exists. The real service and
+    store."""
+    monkeypatch.chdir(tmp_path)  # the issue's scratch directory; it holds an image
+    (tmp_path / "photo.png").write_bytes(b"\x89PNG")
+    db_path = str(tmp_path / "photo_auto_create_empty_folder.db")
+    db = Database(db_path)
+
+    async def fake_init_pool(_config, _db):
+        pool = MagicMock()
+        pool.disconnect_all = AsyncMock()
+        return MagicMock(), pool
+
+    with (
+        cli_init_patch(db, _PHOTO_LOADER_INIT_DB_TARGET),
+        patch(
+            "tg_agent.cli.commands.photo_loader.runtime.init_pool", side_effect=fake_init_pool
+        ) as init_pool,
+    ):
+        from tg_agent.cli.commands.photo_loader import run
+
+        with pytest.raises(typer.BadParameter) as raised:
+            run(
+                _ns(
+                    photo_loader_action="auto-create",
+                    phone="+79000000001",
+                    target="-1002000000001",
+                    folder="",
+                    mode="album",
+                    caption=None,
+                    interval=60,
+                )
+            )
+
+    assert raised.value.exit_code == 2
+    assert "Invalid value for --folder" in raised.value.format_message()
+    init_pool.assert_not_called()  # refused before anything was opened
+    asyncio.run(db.initialize())  # the handler never opened it
+    assert asyncio.run(db.repos.photo_loader.list_auto_jobs()) == []
+    assert capsys.readouterr().out == ""
+
+
+def test_auto_update_refuses_an_empty_folder(tmp_path, cli_init_patch, capsys, monkeypatch):
+    """#2376: `auto-update <id> --folder ""` moved the job onto the working
+    directory of the command the same way. It is a usage error (exit 2) — for a
+    blank value too — and the job keeps its folder. The real service and store."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "photo.png").write_bytes(b"\x89PNG")
+    folder = tmp_path / "shots"
+    folder.mkdir()
+    db_path = str(tmp_path / "photo_auto_update_empty_folder.db")
+    db = Database(db_path)
+
+    async def fake_init_pool(_config, _db):
+        pool = MagicMock()
+        pool.disconnect_all = AsyncMock()
+        return MagicMock(), pool
+
+    with (
+        cli_init_patch(db, _PHOTO_LOADER_INIT_DB_TARGET),
+        patch("tg_agent.cli.commands.photo_loader.runtime.init_pool", side_effect=fake_init_pool),
+    ):
+        from tg_agent.cli.commands.photo_loader import run
+
+        run(
+            _ns(
+                photo_loader_action="auto-create",
+                phone="+79000000001",
+                target="-1002000000001",
+                folder=str(folder),
+                mode="album",
+                caption=None,
+                interval=5,
+            )
+        )
+        codes = []
+        for blank in ("", "  "):
+            with pytest.raises(typer.BadParameter) as raised:
+                run(_ns(photo_loader_action="auto-update", id=1, folder=blank))
+            codes.append(raised.value.exit_code)
+
+    asyncio.run(db.initialize())  # the handler closed its own connection
+    job = asyncio.run(db.repos.photo_loader.get_auto_job(1))
+
+    assert job is not None and job.folder_path == str(folder)
+    assert codes == [2, 2]
+    assert "Updated auto job" not in capsys.readouterr().out
+
+
 def test_auto_list_action(tmp_path, cli_init_patch, capsys):
     """Test auto-list action lists auto jobs."""
     db_path = str(tmp_path / "photo_auto_list.db")
@@ -715,6 +923,7 @@ def test_auto_list_action(tmp_path, cli_init_patch, capsys):
 
     fake_task, fake_auto = _create_fake_services(
         auto_methods={
+            "unreadable_jobs": AsyncMock(return_value=[]),  # no row the model refuses (#2355)
             "list_jobs": AsyncMock(
                 return_value=[
                     MagicMock(
@@ -1218,3 +1427,221 @@ def test_auto_update_action(tmp_path, cli_init_patch, capsys):
 
     out = capsys.readouterr().out
     assert "Updated auto job #1" in out
+
+
+# The one line a row stored at 0 says about itself.
+_REASON = "interval_minutes: Input should be greater than or equal to 1"
+_AUTO_JOB_DB = "photo_auto_jobs.db"
+
+
+@pytest.fixture
+def auto_job_stand(tmp_path, cli_init_patch, monkeypatch):
+    """The real service and store behind ``photo-loader run`` for several
+    commands in one test.
+
+    A command closes the database it was given, so every command opens its own
+    connection to the same file (``fresh_database=True``); ``seed`` is the
+    test's own connection, for the rows it writes and reads itself. The pool
+    needs no account: the commands of #2355 take their target as a numeric id."""
+    seed = Database(str(tmp_path / _AUTO_JOB_DB))
+    asyncio.run(seed.initialize())
+
+    async def fake_init_pool(_config, _db):
+        pool = MagicMock()
+        pool.disconnect_all = AsyncMock()
+        return MagicMock(), pool
+
+    from tg_agent.cli.commands.photo_loader import run
+
+    stand = SimpleNamespace(seed=seed, run=run)
+
+    def _create(folder: Path, interval: int) -> int:
+        return _exit_code(
+            run,
+            _ns(
+                photo_loader_action="auto-create",
+                phone="+79000000001",
+                target="-1002000000001",
+                folder=str(folder),
+                mode="album",
+                caption=None,
+                interval=interval,
+            ),
+        )
+
+    stand.create = _create
+    with (
+        cli_init_patch(seed, _PHOTO_LOADER_INIT_DB_TARGET, fresh_database=True),
+        patch("tg_agent.cli.commands.photo_loader.runtime.init_pool", side_effect=fake_init_pool),
+    ):
+        try:
+            yield stand
+        finally:
+            asyncio.run(seed.close())
+
+
+def _auto_job_folder(tmp_path: Path, name: str) -> Path:
+    folder = tmp_path / name
+    folder.mkdir()
+    (folder / "photo.png").write_bytes(b"\x89PNG")
+    return folder
+
+
+async def _poison_interval(seed: Database, job_id: int) -> None:
+    """Store job ``job_id`` with the interval the model forbids — the row as
+    ``auto-update --interval 0`` wrote it before #2355: a raw write past the
+    model, by the SQL of the old command."""
+    await seed.execute_write("UPDATE photo_auto_upload_jobs SET interval_minutes = ? WHERE id = ?", (0, job_id))
+
+
+def _auto_job_ids(seed: Database) -> list[int | None]:
+    return [job.id for job in asyncio.run(seed.repos.photo_loader.list_auto_jobs())]
+
+
+def test_auto_update_refuses_an_interval_the_model_forbids(auto_job_stand, tmp_path, capsys):
+    """#2355: `auto-update <id> --interval 0` answered `Updated auto job #1` and
+    left a row no command could read. It is refused as `auto-create` refuses it:
+    exit 1, the reason on stderr, nothing on stdout, the job unchanged. The real
+    service and store."""
+    folder = _auto_job_folder(tmp_path, "shots")
+    assert auto_job_stand.create(folder, 60) == 0
+
+    code = _exit_code(auto_job_stand.run, _ns(photo_loader_action="auto-update", id=1, interval=0))
+
+    job = asyncio.run(auto_job_stand.seed.repos.photo_loader.get_auto_job(1))
+    captured = capsys.readouterr()
+
+    assert job is not None and job.interval_minutes == 60
+    assert code == 1
+    assert captured.out.count("Created auto job") == 1 and "Updated auto job" not in captured.out
+    assert "Error: " in captured.err and "interval_minutes" in captured.err
+    assert "Traceback" not in captured.err
+
+
+def test_a_row_nobody_can_parse_stops_no_command(auto_job_stand, tmp_path, capsys):
+    """#2355: with a row stored at the interval the model forbids, every command
+    after it — `auto-list`, `run-due --dry-run`, the repair, the delete — ended
+    with the validation error, exit 1. Each one works again: the list names the
+    jobs it can read, the plan is the healthy job's, the repair and the delete
+    take the row. The real service and store."""
+    run = auto_job_stand.run
+    assert auto_job_stand.create(_auto_job_folder(tmp_path, "shots"), 60) == 0
+    assert auto_job_stand.create(_auto_job_folder(tmp_path, "other"), 5) == 0
+    # The row as the command wrote it before this rule: a raw write past the model.
+    asyncio.run(_poison_interval(auto_job_stand.seed, 1))
+
+    listed = _exit_code(run, _ns(photo_loader_action="auto-list"))
+    planned = _exit_code(run, _ns(photo_loader_action="run-due", item_id=None, dry_run=True))
+    repaired = _exit_code(run, _ns(photo_loader_action="auto-update", id=1, interval=60))
+    removed = _exit_code(run, _ns(photo_loader_action="auto-delete", id=1))
+    left = _auto_job_ids(auto_job_stand.seed)
+
+    captured = capsys.readouterr()
+    assert (listed, planned, repaired, removed) == (0, 0, 0, 0)
+    assert "1 validation error" not in captured.err and "Traceback" not in captured.err
+    assert f"#1 unreadable: its row does not read ({_REASON})" in captured.out  # the row, named
+    assert "#2 target=" in captured.out  # the list names the healthy job too
+    # The plan is the healthy job's alone: a row that does not read has no plan
+    # to preview, and the dry run does not fail for it.
+    assert captured.out.count("    - ") == 1 and "other/photo.png" in captured.out
+    assert "Updated auto job #1" in captured.out and "Deleted auto job #1" in captured.out
+    assert left == [2]
+
+
+def test_auto_list_says_why_a_row_cannot_be_read(auto_job_stand, tmp_path, capsys):
+    """#2355: a row that cannot be rebuilt is reported in the list with its
+    reason — as a job that could not run is — instead of taking the list down."""
+    assert auto_job_stand.create(_auto_job_folder(tmp_path, "shots"), 60) == 0
+    asyncio.run(_poison_interval(auto_job_stand.seed, 1))
+
+    code = _exit_code(auto_job_stand.run, _ns(photo_loader_action="auto-list"))
+
+    captured = capsys.readouterr()
+    assert code == 0
+    assert "#1 unreadable: " in captured.out and _REASON in captured.out
+
+
+async def _poison_send_mode(seed: Database, job_id: int) -> None:
+    """Store job ``job_id`` with a send mode the enum has no member for — the
+    raw ``PhotoSendMode(row)`` conversion raised a bare ValueError no reader
+    caught (#2355 review)."""
+    await seed.execute_write(
+        "UPDATE photo_auto_upload_jobs SET send_mode = ? WHERE id = ?", ("no-such-mode", job_id)
+    )
+
+
+async def _poison_timestamp(seed: Database, job_id: int) -> None:
+    """Store job ``job_id`` with a ``last_run_at`` no parser accepts."""
+    await seed.execute_write(
+        "UPDATE photo_auto_upload_jobs SET last_run_at = ? WHERE id = ?", ("not-a-date", job_id)
+    )
+
+
+def test_a_row_the_enum_and_the_clock_reject_stops_no_command(auto_job_stand, tmp_path, capsys):
+    """#2355 review: the raw conversions of a row — the enum lookup and the
+    timestamp parser — raised a bare ValueError, which escaped the per-row
+    normalization and killed the list, the plan and the delete lockout. Every
+    row read goes through the model now: the listing skips and names, the
+    plan is the healthy sibling's, the delete takes the row."""
+    run = auto_job_stand.run
+    assert auto_job_stand.create(_auto_job_folder(tmp_path, "shots"), 60) == 0
+    assert auto_job_stand.create(_auto_job_folder(tmp_path, "other"), 5) == 0
+    asyncio.run(_poison_send_mode(auto_job_stand.seed, 1))
+    asyncio.run(_poison_timestamp(auto_job_stand.seed, 1))
+
+    listed = _exit_code(run, _ns(photo_loader_action="auto-list"))
+    planned = _exit_code(run, _ns(photo_loader_action="run-due", item_id=None, dry_run=True))
+    removed = _exit_code(run, _ns(photo_loader_action="auto-delete", id=1))
+    left = _auto_job_ids(auto_job_stand.seed)
+
+    captured = capsys.readouterr()
+    assert (listed, planned, removed) == (0, 0, 0)
+    assert "Traceback" not in captured.err and "ValueError" not in captured.err
+    assert "#1 unreadable: " in captured.out
+    assert "#2 target=" in captured.out  # the healthy sibling is named too
+    assert captured.out.count("    - ") == 1 and "other/photo.png" in captured.out
+    assert "Deleted auto job #1" in captured.out
+    assert left == [2]
+
+
+def test_repairing_an_unreadable_job_refuses_the_folder_a_job_created_meanswhile(
+    auto_job_stand, tmp_path, capsys
+):
+    """#2355 review: job A stored at interval 0 is unreadable, so creating job
+    B on its folder succeeds — and repairing A with `--interval 60` skipped
+    the twin check (an interval-only change reads no folder) and armed both
+    on one folder. The repair checks the stored identity: the twin is named,
+    the broken row stays as it was. A repair that pauses the job posts
+    nothing and is refused by nothing."""
+    run = auto_job_stand.run
+    folder = _auto_job_folder(tmp_path, "shots")
+    assert auto_job_stand.create(folder, 60) == 0
+    asyncio.run(_poison_interval(auto_job_stand.seed, 1))
+    # B on the same folder: A is unreadable, the twin check cannot see it.
+    assert auto_job_stand.create(folder, 5) == 0
+
+    repaired = _exit_code(run, _ns(photo_loader_action="auto-update", id=1, interval=60))
+
+    async def _rows() -> list[tuple]:
+        cur = await auto_job_stand.seed.execute(
+            "SELECT id, interval_minutes, is_active FROM photo_auto_upload_jobs ORDER BY id"
+        )
+        return [(r["id"], r["interval_minutes"], r["is_active"]) for r in await cur.fetchall()]
+
+    state = asyncio.run(_rows())
+
+    captured = capsys.readouterr()
+    assert repaired == 1
+    assert "already watches folder" in captured.err
+    assert (1, 0, 1) in state  # the refused repair left the broken row as it was
+
+    # A repair that pauses the job posts nothing: it is refused by nothing, and
+    # it is the way out of the collision.
+    paused = _exit_code(
+        run,
+        _ns(photo_loader_action="auto-update", id=1, interval=60, paused=True),
+    )
+    state = asyncio.run(_rows())
+    captured = capsys.readouterr()
+    assert paused == 0
+    assert (1, 60, 0) in state

@@ -644,9 +644,45 @@ search-query list | get | add | edit | delete | toggle | run | stats
   files of a job are taken ends its turn (#2181): the job is not run — nothing
   is sent, `last_run_at` is not stamped, and it is not counted in `auto_jobs=`
   (`Progress` can read 1/2 on an exit-0 run); an upload whose files are already
-  taken is not cancelled. A relative file path in a `batch-create` manifest is
-  read from the manifest's own directory and stored absolute (#2090, anchored
-  since #1959) — the item is sent from the worker's directory.
+  taken is not cancelled. One folder belongs to one job per account and
+  dialog (#2367): the sent-file ledger is kept per job, so a second job on
+  the same folder posted every file twice. `photo-loader auto-create` refuses
+  it — exit 1, `Error: Auto job #N already watches folder …` on stderr,
+  nothing on stdout — whatever the interval, however the folder is spelled (a
+  trailing slash, `..`, a symlink), whether job #N is paused, and by the peer
+  the target names: a channel under its bare id and under the marked `-100…`
+  form is one chat, while a Saved Messages or user job and a channel job
+  under one number, or a basic group and a user under one, are different
+  peers and pass (#2367 review); change,
+  resume or delete job #N instead. `auto-update <id> --folder` is refused the
+  same way for a folder another job of the same account and target watches,
+  and the `create_auto_upload` / `update_auto_upload` tools answer with the
+  same reason. Two jobs registered on one folder before this rule keep
+  posting twice until one is deleted (`auto-delete`). An empty `--folder` is
+  a usage error (#2376): `auto-create --folder ""` and `auto-update <id>
+  --folder ""` exit 2 with `Invalid value for --folder: …` — the empty value
+  was the working directory of the command, and the job uploaded whatever lay
+  there; `.` names the directory you are in. A job whose stored folder is
+  empty (armed before this rule) does not run: its turn fails with `Folder
+  not given: …` on the job's row (`auto-list` prints it as `error=…`), and
+  the `update_auto_upload` tool answers with the same reason for an empty
+  `folder_path` — give the job a folder with `auto-update <id> --folder
+  <dir>` or delete it. An `--interval` below 1 is a usage error (#2355):
+  `auto-update <id> --interval 0` exits 2 with `Invalid value for
+  --interval: …` — the job's interval must be 1 minute or more, and a value
+  past that rule was stored raw and left a row no command could read. The
+  service refuses it for every caller (the `update_auto_upload` tool
+  included), and a stored row that does not read stops no other job:
+  `auto-list` prints it as `#<id> unreadable: its row does not read (…)` and
+  the healthy jobs as before; `run-due` runs the jobs that read and then
+  exits 1 naming it in `N of M due auto job(s) failed: job #<id>: its row
+  does not read (…)` (`--dry-run` previews the jobs that read and skips it
+  without failing). Repair it with `auto-update <id> --interval <n>` or
+  delete it with `auto-delete <id>` — both take the id without reading the
+  row, so a broken job is never locked out of its own fix. A relative file path in
+  a `batch-create` manifest is read from the manifest's own directory and
+  stored absolute (#2090, anchored since #1959) — the item is sent from the
+  worker's directory.
   A photo schedule needs lead (#2077): Telegram publishes a time less than ten
   seconds ahead at once, so `photo-loader schedule-send` and the
   `schedule_photos` tool refuse a time closer than 15 seconds — also when the

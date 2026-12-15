@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -38,6 +39,7 @@ def _make_bundle():
     bundle.create_auto_job = AsyncMock(return_value=1)
     bundle.list_auto_jobs = AsyncMock(return_value=[])
     bundle.get_auto_job = AsyncMock(return_value=None)
+    bundle.photo_loader.raw_auto_job = AsyncMock(return_value=None)  # no stored row re-checked on repair
     bundle.update_auto_job = AsyncMock()
     bundle.delete_auto_job = AsyncMock()
     bundle.mark_auto_file_sent = AsyncMock()
@@ -47,6 +49,7 @@ def _make_bundle():
     # is granted.
     bundle.photo_loader.claim_auto_files = AsyncMock(side_effect=lambda _job_id, paths: list(paths))
     bundle.photo_loader.release_auto_files = AsyncMock()
+    bundle.photo_loader.unreadable_auto_jobs = AsyncMock(return_value=[])  # no row the model refuses (#2355)
     return bundle
 
 
@@ -121,6 +124,214 @@ async def test_update_job(service, bundle, tmp_path):
 async def test_update_job_invalid_folder(service):
     with pytest.raises(ValueError, match="Folder not found"):
         await service.update_job(1, folder_path="/nonexistent/path")
+
+
+# --- #2367: one job per account, dialog and folder ---
+# The sent-file ledger is kept per job (UNIQUE(job_id, file_path)), so two jobs
+# of one account on one folder and one dialog post every file of the folder
+# twice. The second job is refused where one is asked for: create_job, and the
+# folder of update_job.
+
+
+_ACCOUNT, _DIALOG = "+79000000001", -1002000000001
+
+
+def _job_on(folder: Path, **overrides: Any) -> PhotoAutoUploadJob:
+    """A job of ``_ACCOUNT`` uploading ``folder`` to ``_DIALOG``."""
+    fields: dict[str, Any] = dict(phone=_ACCOUNT, target_dialog_id=_DIALOG, folder_path=str(folder))
+    fields.update(overrides)
+    return _make_job(**fields)
+
+
+def _shots(tmp_path: Path) -> Path:
+    """``shots/`` under ``tmp_path``, with a sub-folder and a symlink to it."""
+    folder = tmp_path / "shots"
+    (folder / "sub").mkdir(parents=True)
+    try:
+        (tmp_path / "link").symlink_to(folder, target_is_directory=True)
+    except (OSError, NotImplementedError) as exc:  # a filesystem that makes no symlink
+        pytest.skip(f"the filesystem here makes no symlink: {exc}")
+    return folder
+
+
+def _spelled(folder: Path, spelling: str) -> Path:
+    """``folder`` under ``spelling``: each names the same directory."""
+    if spelling == "trailing-slash":
+        return Path(f"{folder}/")
+    if spelling == "dot-dot":
+        return folder / "sub" / ".."
+    if spelling == "symlink":
+        return folder.parent / "link"
+    assert spelling == "plain"
+    return folder
+
+
+async def test_create_job_refuses_a_second_job_for_the_same_folder(service, bundle, tmp_path):
+    """#2367: `auto-create` run again on the folder a job of the same account
+    and dialog already watches is refused and names that job. The ledger is
+    kept per job, so a second one posted every file of the folder twice —
+    whatever interval it was given."""
+    first = _job_on(tmp_path, id=1, interval_minutes=60)
+    bundle.list_auto_jobs.return_value = [first]
+
+    with pytest.raises(ValueError, match="Auto job #1 already watches folder"):
+        await service.create_job(_job_on(tmp_path, id=None, interval_minutes=5))
+
+    bundle.create_auto_job.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("stored", "requested"),
+    [("plain", "trailing-slash"), ("plain", "dot-dot"), ("plain", "symlink"), ("symlink", "plain")],
+)
+async def test_create_job_compares_folders_resolved(service, bundle, tmp_path, stored, requested):
+    """The folder is told by its resolved path: a trailing slash, a ``..``
+    segment or a symlink names the directory the first job already watches,
+    whichever of the two was spelled that way."""
+    folder = _shots(tmp_path)
+    bundle.list_auto_jobs.return_value = [_job_on(_spelled(folder, stored), id=1)]
+
+    with pytest.raises(ValueError, match="Auto job #1 already watches folder"):
+        await service.create_job(_job_on(_spelled(folder, requested), id=None))
+
+    bundle.create_auto_job.assert_not_awaited()
+
+
+async def test_create_job_knows_the_dialog_under_both_ids(service, bundle, tmp_path):
+    """The marked ``-100…`` id and the bare one name one channel, as the
+    resolver reads them: two jobs spelled either way post to the same chat."""
+    bundle.list_auto_jobs.return_value = [_job_on(tmp_path, id=1)]
+
+    with pytest.raises(ValueError, match="Auto job #1 already watches folder"):
+        await service.create_job(_job_on(tmp_path, id=None, target_dialog_id=2000000001))
+
+    bundle.create_auto_job.assert_not_awaited()
+
+
+#: A number two peers share: a user's id and a channel's bare id (#1453 shape).
+_SAME_NUMBER = 9000000107
+
+
+async def test_a_saved_messages_job_and_a_channel_job_are_two_jobs(service, bundle, tmp_path):
+    """#2367 review: ``bare_channel_id`` drops the peer kind as well as the
+    marker. A Saved Messages job for a user id and a job for a channel
+    explicitly resolved under the same number are two different peers — the
+    second job is not refused over the first."""
+    bundle.list_auto_jobs.return_value = [
+        _job_on(tmp_path, id=1, target_dialog_id=_SAME_NUMBER, target_type="saved")
+    ]
+
+    assert await service.create_job(
+        _job_on(tmp_path, id=None, target_dialog_id=_SAME_NUMBER, target_type="channel")
+    ) == 1
+
+    bundle.create_auto_job.assert_awaited_once()
+
+
+async def test_a_basic_group_job_is_its_own_peer(service, bundle, tmp_path):
+    """#2367 review: a basic group's small negative id bare-compares equal to a
+    user's positive one. The families are different peers; the second job is
+    not refused over the first."""
+    bundle.list_auto_jobs.return_value = [
+        _job_on(tmp_path, id=1, target_dialog_id=-107, target_type="group")
+    ]
+
+    assert await service.create_job(
+        _job_on(tmp_path, id=None, target_dialog_id=107, target_type="user")
+    ) == 1
+
+    bundle.create_auto_job.assert_awaited_once()
+
+
+async def test_a_channel_job_knows_its_marked_form(service, bundle, tmp_path):
+    """#2367 review: the family in the comparison keeps the equivalence the rule
+    is there for — a channel resolved under its bare id and one under the
+    marked ``-100…`` form are one chat, and the second job is refused."""
+    bundle.list_auto_jobs.return_value = [
+        _job_on(tmp_path, id=1, target_dialog_id=_SAME_NUMBER, target_type="channel")
+    ]
+
+    with pytest.raises(ValueError, match="Auto job #1 already watches folder"):
+        await service.create_job(
+            _job_on(tmp_path, id=None, target_dialog_id=-1009000000107, target_type="channel")
+        )
+
+    bundle.create_auto_job.assert_not_awaited()
+
+
+async def test_update_of_a_saved_job_ignores_a_channel_job_on_the_number(service, bundle, tmp_path):
+    """#2367 review: the same rule on the update path — moving a Saved Messages
+    job to a folder a channel job of the same number watches is allowed: they
+    post to different peers."""
+    mine, theirs = tmp_path / "mine", tmp_path / "theirs"
+    mine.mkdir()
+    theirs.mkdir()
+    bundle.get_auto_job.return_value = _job_on(
+        mine, id=2, target_dialog_id=_SAME_NUMBER, target_type="saved"
+    )
+    bundle.list_auto_jobs.return_value = [
+        _job_on(theirs, id=1, target_dialog_id=_SAME_NUMBER, target_type="channel")
+    ]
+
+    await service.update_job(2, folder_path=str(theirs))
+
+    bundle.update_auto_job.assert_awaited_once()
+
+
+@pytest.mark.parametrize("difference", ["folder", "dialog", "account"])
+async def test_create_job_accepts_a_job_that_is_another_one(service, bundle, tmp_path, difference):
+    """Another folder, another dialog or another account is another job: it
+    posts other files, or the same files somewhere else."""
+    shots, other = tmp_path / "shots", tmp_path / "other"
+    shots.mkdir()
+    other.mkdir()
+    bundle.list_auto_jobs.return_value = [_job_on(shots, id=1)]
+    request = _job_on(shots, id=None)
+    if difference == "folder":
+        request = _job_on(other, id=None)
+    elif difference == "dialog":
+        request = _job_on(shots, id=None, target_dialog_id=-1002000000002)
+    else:
+        request = _job_on(shots, id=None, phone="+79000000002")
+
+    assert await service.create_job(request) == 1
+
+    bundle.create_auto_job.assert_awaited_once_with(request)
+
+
+async def test_update_job_refuses_the_folder_another_job_watches(service, bundle, tmp_path):
+    """#2367 (a comment): `auto-update <id> --folder` carried the same absence
+    of a check — it could set two jobs of one account and dialog on one
+    directory."""
+    mine, theirs = tmp_path / "mine", tmp_path / "theirs"
+    mine.mkdir()
+    theirs.mkdir()
+    bundle.get_auto_job.return_value = _job_on(mine, id=2)
+    bundle.list_auto_jobs.return_value = [_job_on(theirs, id=1), _job_on(mine, id=2)]
+
+    with pytest.raises(ValueError, match="Auto job #1 already watches folder"):
+        await service.update_job(2, folder_path=str(theirs))
+
+    bundle.update_auto_job.assert_not_awaited()
+
+
+async def test_update_job_keeps_its_own_folder_and_takes_one_of_another_job(service, bundle, tmp_path):
+    """A job may keep the folder it already has, and take one that only a job
+    of another account or dialog uploads."""
+    mine, theirs = tmp_path / "mine", tmp_path / "theirs"
+    mine.mkdir()
+    theirs.mkdir()
+    bundle.get_auto_job.return_value = _job_on(mine, id=2)
+    bundle.list_auto_jobs.return_value = [
+        _job_on(theirs, id=3, phone="+79000000002"),
+        _job_on(theirs, id=4, target_dialog_id=-1002000000002),
+        _job_on(mine, id=2),
+    ]
+
+    await service.update_job(2, folder_path=str(mine))
+    await service.update_job(2, folder_path=str(theirs))
+
+    assert bundle.update_auto_job.await_count == 2
 
 
 # --- delete_job ---
@@ -456,6 +667,14 @@ def test_validate_folder_file_not_dir(tmp_path):
 
 def test_validate_folder_valid(tmp_path):
     PhotoAutoUploadService._validate_folder(str(tmp_path))
+
+
+@pytest.mark.parametrize("blank", ["", "  "], ids=["empty", "blank"])
+def test_validate_folder_refuses_an_empty_path(blank):
+    """#2376: ``Path("")`` is ``.`` — an empty path exists and is a directory, so
+    the existence check alone let it through as the working directory."""
+    with pytest.raises(ValueError, match="Folder not given"):
+        PhotoAutoUploadService._validate_folder(blank)
 
 
 # ---------------------------------------------------------------------------
@@ -831,3 +1050,269 @@ async def test_a_pause_confirmed_during_the_jobs_own_upload_changes_nothing(tmp_
             "SELECT sent_at FROM photo_auto_upload_files WHERE job_id = ?", (stand.paused_id,)
         )
         assert len(rows) == 1 and rows[0]["sent_at"] is not None
+
+
+# ---------------------------------------------------------------------------
+# #2367: a folder belongs to one job of an account and a dialog
+# ---------------------------------------------------------------------------
+# The real service, bundle and repository on a temporary SQLite file, with a
+# publisher that records what went out: the setup command run twice on one
+# folder — the issue's steps — and then the run due.
+
+
+@asynccontextmanager
+async def _one_folder_stand(tmp_path: Path) -> AsyncIterator[tuple[PhotoAutoUploadService, _TrackingPublish, Path]]:
+    """The service over the real store; ``shots/`` holds one image."""
+    folder = tmp_path / "shots"
+    folder.mkdir()
+    (folder / "photo.png").write_bytes(b"\x89PNG")
+    db = Database(str(tmp_path / "auto_jobs.db"))
+    await db.initialize()
+    try:
+        publisher = _TrackingPublish()
+        worker = PhotoAutoUploadService(PhotoLoaderBundle.from_database(db), publisher)  # type: ignore[arg-type]
+        yield worker, publisher, folder
+    finally:
+        await db.close()
+
+
+def _saved_messages_job(folder: Path, **overrides: Any) -> PhotoAutoUploadJob:
+    """The issue's request: ``folder`` to the account's Saved Messages."""
+    fields: dict[str, Any] = dict(
+        phone="+79000000001",
+        target_dialog_id=1900000107,  # the account's own id: what `--target me` resolves to
+        target_title="Saved Messages",
+        target_type="saved",
+        folder_path=str(folder),
+        interval_minutes=5,
+    )
+    fields.update(overrides)
+    return PhotoAutoUploadJob(**fields)
+
+
+async def test_a_folder_registered_twice_posts_its_file_once(tmp_path):
+    """#2367: `auto-create` run a second time on the folder added a second job,
+    and the run due posted the folder's file once per job. The second job is
+    refused, so the file goes out once."""
+    async with _one_folder_stand(tmp_path) as (worker, publisher, folder):
+        request = _saved_messages_job(folder)
+        await worker.create_job(request)
+        refusal = None
+        try:
+            # The re-run of the setup command: another interval, the same folder.
+            await worker.create_job(request.model_copy(update={"interval_minutes": 60}))
+        except ValueError as exc:
+            refusal = str(exc)
+
+        runs = await worker.run_due()
+        assert publisher.sent_paths == [str(folder / "photo.png")]  # posted once, not once per job
+        assert runs == 1
+        assert refusal is not None and "already watches folder" in refusal
+
+
+async def test_a_paused_job_still_owns_its_folder(tmp_path):
+    """The twin is looked for among every job of the account and dialog, the
+    paused ones too: resumed, it posts what the other job sent meanwhile — its
+    own ledger knows none of it."""
+    async with _one_folder_stand(tmp_path) as (worker, _publisher, folder):
+        request = _saved_messages_job(folder)
+        await worker.create_job(request)
+        await worker.update_job(1, is_active=False)
+
+        with pytest.raises(ValueError, match="Auto job #1 already watches folder"):
+            await worker.create_job(request)
+
+
+# ---------------------------------------------------------------------------
+# #2376: an empty folder is no folder
+# ---------------------------------------------------------------------------
+# `Path("")` is the working directory, so an empty folder path passed
+# `_validate_folder` and a job was armed on whatever the directory of the
+# process that ran it holds. It is refused where the folder is checked:
+# create_job, update_job (the `update_auto_upload` tool passes `""` through)
+# and the turn of a job registered with it before this rule.
+
+_BLANKS = ["", "  "]
+
+
+@pytest.mark.parametrize("blank", _BLANKS, ids=["empty", "blank"])
+async def test_create_job_refuses_an_empty_folder(service, bundle, tmp_path, monkeypatch, blank):
+    """#2376: `auto-create --folder ""` reached the service as the command's
+    working directory and was stored as the job's folder. Nothing is written."""
+    monkeypatch.chdir(tmp_path)  # the empty path named this directory
+
+    with pytest.raises(ValueError, match="Folder not given"):
+        await service.create_job(_make_job(folder_path=blank, phone=_ACCOUNT, target_dialog_id=_DIALOG))
+
+    bundle.create_auto_job.assert_not_awaited()
+
+
+@pytest.mark.parametrize("blank", _BLANKS, ids=["empty", "blank"])
+async def test_update_job_refuses_an_empty_folder(service, bundle, tmp_path, monkeypatch, blank):
+    """#2376: `auto-update <id> --folder ""` — and the `update_auto_upload` tool
+    with `folder_path=""` — moved the job onto the working directory the same
+    way. It is refused and the job keeps its folder."""
+    monkeypatch.chdir(tmp_path)
+    bundle.get_auto_job.return_value = _job_on(tmp_path, id=2)
+
+    with pytest.raises(ValueError, match="Folder not given"):
+        await service.update_job(2, folder_path=blank)
+
+    bundle.update_auto_job.assert_not_awaited()
+
+
+@pytest.mark.parametrize("dry_run", [False, True], ids=["run", "dry-run"])
+async def test_a_job_armed_on_the_empty_folder_uploads_nothing(tmp_path, monkeypatch, dry_run):
+    """A job registered with the empty folder before this rule — the issue's
+    `auto-create --folder ""` — read the working directory of whoever ran it.
+    Its turn now fails with the reason on its row (a dry run only says it) and
+    nothing of the directory is sent."""
+    monkeypatch.chdir(tmp_path)  # a directory with an image at its top level
+    (tmp_path / "photo.png").write_bytes(b"\x89PNG")
+    async with _one_folder_stand(tmp_path) as (worker, publisher, _folder):
+        # The row as the command wrote it before the rule: the working directory.
+        job_id = await worker._bundle.create_auto_job(_saved_messages_job(tmp_path, folder_path=""))
+        assert job_id == 1
+        before = await worker._bundle.get_auto_job(job_id)
+
+        with pytest.raises(ValueError, match="Folder not given"):
+            if dry_run:
+                await worker.run_job(job_id, dry_run=True)
+            else:
+                await worker.run_due()
+
+        row = await worker._bundle.get_auto_job(job_id)
+        assert row is not None
+        if dry_run:
+            # A preview writes nothing: the row reads as it did before.
+            assert (row.error, row.last_run_at) == (before.error, before.last_run_at)
+        else:
+            assert "Folder not given" in (row.error or "")
+            assert row.last_run_at is not None
+        assert publisher.sent_paths == []
+
+
+# ---------------------------------------------------------------------------
+# #2355: a row nobody can parse
+# ---------------------------------------------------------------------------
+# `update_job` wrote `interval_minutes` with raw SQL, past the model, so
+# `auto-update <id> --interval 0` stored what `PhotoAutoUploadJob` forbids
+# (`Field(ge=1)`). Every later read rebuilt the model off that row and raised:
+# `auto-list`, `run-due`, the repair (`auto-update`) and the removal
+# (`auto-delete`) alike — the broken row blocked its own repair, and the
+# auto-upload half of the due work stopped for every job while it existed.
+
+
+@pytest.mark.parametrize("interval", [0, -1], ids=["zero", "negative"])
+async def test_update_job_refuses_an_interval_the_model_forbids(service, bundle, tmp_path, interval):
+    """#2355: `auto-update <id> --interval 0` was written as it came and left a
+    row no command could read. It is refused before the write — as `auto-create`
+    refuses it — and the job keeps its interval."""
+    bundle.get_auto_job.return_value = _job_on(tmp_path, id=1, interval_minutes=60)
+
+    with pytest.raises(ValueError, match="interval_minutes"):
+        await service.update_job(1, interval_minutes=interval)
+
+    bundle.update_auto_job.assert_not_awaited()
+
+
+async def test_update_job_validates_the_job_it_would_write(service, bundle, tmp_path):
+    """The new value is judged on the row as it would be, not on its own: an
+    update that names another field writes what the model accepts."""
+    bundle.get_auto_job.return_value = _job_on(tmp_path, id=1, interval_minutes=60)
+
+    await service.update_job(1, interval_minutes=1, caption="shots")
+
+    written = bundle.update_auto_job.await_args.kwargs
+    assert (written["caption"], written["interval_minutes"]) == ("shots", 1)
+
+
+# What a row stored at 0 says about itself, on one line.
+_REASON = "interval_minutes: Input should be greater than or equal to 1"
+
+
+async def _store_interval_zero(db: Database, job_id: int) -> None:
+    """Store job ``job_id`` with the interval the model forbids. The row as
+    ``auto-update --interval 0`` wrote it before #2355: a raw write past the
+    model — the model refuses to build it, which is the whole point."""
+    await db.execute_write("UPDATE photo_auto_upload_jobs SET interval_minutes = ? WHERE id = ?", (0, job_id))
+
+
+@asynccontextmanager
+async def _two_jobs_one_poisoned(
+    tmp_path: Path,
+) -> AsyncIterator[tuple[PhotoAutoUploadService, _TrackingPublish]]:
+    """The real store with a healthy job and one stored with the forbidden
+    interval — the issue's database, before any repair — and the publisher
+    that records what went out."""
+    folder, other = tmp_path / "shots", tmp_path / "other"
+    for path in (folder, other):
+        path.mkdir()
+    db = Database(str(tmp_path / "auto_jobs.db"))
+    await db.initialize()
+    try:
+        publisher = _TrackingPublish()
+        worker = PhotoAutoUploadService(PhotoLoaderBundle.from_database(db), publisher)  # type: ignore[arg-type]
+        await worker.create_job(_saved_messages_job(folder))
+        await _store_interval_zero(db, 1)
+        await worker.create_job(_saved_messages_job(other))
+        yield worker, publisher
+    finally:
+        await db.close()
+
+
+async def test_a_row_nobody_can_parse_is_listed_with_its_error(tmp_path, caplog):
+    """#2355: `auto-list` answered the validation error and listed nothing. The
+    healthy job is listed; the row that cannot be read is reported with the
+    reason, and nothing is invented for it."""
+    async with _two_jobs_one_poisoned(tmp_path) as (worker, _publisher):
+        with caplog.at_level(logging.WARNING, logger="tg_agent.database.repositories.photo_loader"):
+            jobs = await worker.list_jobs()
+
+    assert [job.id for job in jobs] == [2]
+    assert "job #1" in caplog.text and _REASON in caplog.text
+
+
+async def test_a_row_nobody_can_parse_does_not_stop_the_other_jobs(tmp_path):
+    """#2355: `run-due` ended with the validation error at its list read, so the
+    auto-upload half of the due work stopped for every job. The healthy job
+    runs; the run ends in a failure that names the row that could not be read."""
+    async with _two_jobs_one_poisoned(tmp_path) as (worker, publisher):
+        (tmp_path / "other" / "photo.png").write_bytes(b"\x89PNG")
+
+        failure = None
+        try:
+            await worker.run_due()
+        except ValueError as exc:
+            failure = str(exc)
+
+    assert publisher.sent_paths == [str(tmp_path / "other" / "photo.png")]  # the healthy job ran
+    assert failure is not None and f"job #1: its row does not read ({_REASON})" in failure
+
+
+async def test_a_row_nobody_can_parse_can_be_repaired_and_deleted(tmp_path):
+    """#2355: the broken row blocked its own repair and its removal — both began
+    with the read that raised. `update_job` puts a valid interval on it, and the
+    row reads as any other afterwards; `delete_job` removes it."""
+    async with _two_jobs_one_poisoned(tmp_path) as (worker, _publisher):
+        with pytest.raises(ValueError, match="interval_minutes"):
+            await worker.get_job(1)  # a read of that row alone still says what is wrong with it
+
+        await worker.update_job(1, interval_minutes=60)  # the repair, as the issue runs it
+        repaired = await worker.get_job(1)
+
+        await worker.delete_job(1)
+        assert [job.id for job in await worker.list_jobs()] == [2]
+
+    assert repaired is not None and repaired.interval_minutes == 60
+
+
+async def test_delete_job_removes_a_row_nobody_can_parse(tmp_path):
+    """The removal does not need the parsed job: a row that cannot be read is
+    deleted by its id, and a job that is not there is still not there."""
+    async with _two_jobs_one_poisoned(tmp_path) as (worker, _publisher):
+        await worker.delete_job(1)
+        assert [job.id for job in await worker.list_jobs()] == [2]
+
+        await worker.delete_job(1)  # nothing left: not an error
+        assert [job.id for job in await worker.list_jobs()] == [2]
