@@ -434,12 +434,24 @@ class SeedingPublisherService:
 
         Провалив зависшие реплики, старт закрывает и их треды (#2356): такая
         реплика могла быть последней живой — как реплика упавшего прогона, —
-        и ни один прогон этот тред больше не тронет."""
-        stuck_threads = await self._db.repos.seeding.list_sending_thread_ids()
-        stuck = await self._db.repos.seeding.fail_stuck_sending(_RESTART_ERROR_TEXT)
+        и ни один прогон этот тред больше не тронет.
+
+        Recovery и закрытие недозакрытых тредов — один коммит (#2357 review):
+        разрыв между «реплики failed» и «треды обновлены» (сбой записи или
+        смерть процесса) раньше оставлял тред ``scheduled`` без SENDING-реплик
+        и без задачи, и settlement не ретраился никогда. Внутри транзакции
+        ``settle_finished_threads`` доводит до конца и этот разрыв, и такой же
+        после финальной отправки рана — реплики не трогаются, повторной
+        отправки не существует."""
+        async with self._db.transaction() as conn:
+            stuck = await self._db.repos.seeding.fail_stuck_sending(_RESTART_ERROR_TEXT, conn=conn)
+            settled = await self._db.repos.seeding.settle_finished_threads(conn=conn)
         if stuck:
             logger.warning("Seeding reconcile: %d stuck 'sending' replicas failed on startup", stuck)
-        for thread_id in stuck_threads:
-            await self._sync_thread_status(thread_id)
+        if settled:
+            logger.warning(
+                "Seeding reconcile: %d thread(s) whose replicas are all terminal closed by the startup sweep",
+                settled,
+            )
         await self._enqueue_next_run(dedup_active=True)
         return stuck

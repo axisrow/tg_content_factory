@@ -454,6 +454,57 @@ async def test_reconcile_settles_the_threads_of_the_replicas_it_fails(db):
 
 
 @pytest.mark.anyio
+async def test_next_startup_settles_a_thread_a_break_between_recovery_writes_left_unsynced(db):
+    """#2357 review: recovery писал реплики и треды двумя коммитами — прерывание между ними
+    (сбой записи или смерть процесса после ``fail_stuck_sending``) оставляло тред без
+    SENDING-реплик и без задачи, и settlement не ретраился никогда. Теперь sweep идёт в той же
+    транзакции; разрыв, смоделированный прямым repo-вызовом (sync не дошёл), доводит следующий
+    старт: ``done`` — если что-то уже ушло, ``failed`` — нет; отправки нет ни одной."""
+    now = datetime.now(timezone.utc)
+    past = now - timedelta(minutes=5)
+    sent_one = await _armed_thread(db, [_row(1, planned_at=past), _row(2, planned_at=past)])
+    assert await SeedingPublisherService(db, FakeActions()).run_due(now=now) == 1
+    nothing_sent = await _armed_thread(db, [_row(1, planned_at=past)])
+    for thread_id in (sent_one, nothing_sent):
+        rows = await db.repos.seeding.list_messages_for_thread(thread_id)
+        assert await db.repos.seeding.set_message_status(rows[-1].id, SeedingMessageStatus.SENDING)
+
+    # The break: the replica write committed, the thread write never happened.
+    assert await db.repos.seeding.fail_stuck_sending("перезапущен") == 2
+    actions = FakeActions()
+
+    stuck = await SeedingPublisherService(db, actions).reconcile_on_startup()
+
+    assert stuck == 0  # no SENDING rows are left for the plain path
+    assert actions.calls == []  # settlement never sends
+    assert (await db.repos.seeding.get_thread(sent_one)).status.value == "done"
+    assert (await db.repos.seeding.get_thread(nothing_sent)).status.value == "failed"
+
+
+@pytest.mark.anyio
+async def test_startup_settles_a_thread_the_final_send_left_unsynced(db):
+    """#2357 review: финал рана — та же двух-записная точка, что recovery: последняя реплика
+    записана, тред не успел. Реплики все терминальны, но тред ещё ``scheduled`` — следующий
+    старт закрывает его sweep'ом: ``done`` (отправка была), без resend."""
+    now = datetime.now(timezone.utc)
+    past = now - timedelta(minutes=5)
+    thread_id = await _armed_thread(db, [_row(1, planned_at=past), _row(2, planned_at=past)])
+    rows = await db.repos.seeding.list_messages_for_thread(thread_id)
+    assert (await db.repos.seeding.get_thread(thread_id)).status.value == "scheduled"
+    for row in rows:  # both sends landed, the process died before the thread write
+        assert await db.repos.seeding.set_message_status(
+            row.id, SeedingMessageStatus.SENT, tg_message_id=1000 + row.position
+        )
+    actions = FakeActions()
+
+    stuck = await SeedingPublisherService(db, actions).reconcile_on_startup()
+
+    assert stuck == 0
+    assert actions.calls == []
+    assert (await db.repos.seeding.get_thread(thread_id)).status.value == "done"
+
+
+@pytest.mark.anyio
 async def test_reconcile_rearms_seed_due_and_dedups(db):
     now = datetime.now(timezone.utc)
     future = now + timedelta(hours=3)
