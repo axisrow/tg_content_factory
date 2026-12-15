@@ -268,13 +268,20 @@ request, or cannot be read, exits 1 and names both sets (#2282).
 `dialogs add-member` adds one user or bot to a basic group, a supergroup or a channel
 (`messages.addChatUser` / `channels.inviteToChannel`); the account needs the right to add
 members there, and the command asks for confirmation unless `--yes`. A chat that is none of
-them, or a member that is not a user, is refused with nothing sent. `dialogs export-invite`
+them, or a member that is not a user, is refused with nothing sent. A member is named by a
+positive id or a username — a negative id names a chat. A basic group is accepted by its id even
+when the dialog cache holds no row for it. The command exits 1 when Telegram lists the member
+among the invitees it could not add: its privacy settings may forbid adding it, and an invite
+link reaches it. `dialogs export-invite`
 exports a **new** invite link of a group or channel (`messages.exportChatInvite`) and prints
 `Invite link for CHAT: https://t.me/+…`: `--title` names the link, `--expire-date` (an ISO
 datetime; a naive one is UTC) is when it stops working, `--usage-limit` is how many accounts can
 join through it — without them the link never expires and admits anyone. Every run exports a
-new link; the links a chat already has are not read. A limit Telethon could not serialize (a
-usage limit outside `1…2**31 - 1`, a moment in the past or past 2038) is a usage error, exit 2.
+new link; the links a chat already has are not read. A limit Telethon could not take is a usage
+error, exit 2: a usage limit that is not an integer in `1…2147483647`, or an end that is not an
+ISO datetime, is in the past or past 2038. A queued `dialogs.export_invite` command is checked
+the same way, and is not run again after an interruption that left its request out — a second
+run would be a second link.
 Both commands need a telethon-cli that lists `chats add-member` / `chats export-invite`; an
 older package is refused with nothing sent (#2301).
 

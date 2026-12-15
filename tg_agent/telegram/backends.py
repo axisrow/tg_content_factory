@@ -1716,15 +1716,19 @@ class TelegramTransportSession:
         title: str | None = None,
         expire_date: datetime | None = None,
         usage_limit: int | None = None,
+        before_send: Callable[[], Awaitable[None]] | None = None,
     ) -> Any:
         """Export a new invite link of a chat (#2301), ``messages.exportChatInvite``: named by
         ``title``, ending at ``expire_date`` (an aware moment — Telethon writes its Unix time on
         the wire), admitting ``usage_limit`` accounts — without the limits the link never expires
         and admits anyone. Every call exports a new link; the links a chat already has are not
-        read."""
+        read. ``before_send`` is awaited where the request leaves, after the chat is resolved
+        (#2141): a run stopped before that has exported nothing and may run again."""
         from telethon.tl.functions.messages import ExportChatInviteRequest
 
         peer = _group_or_channel(await self.resolve_input_entity(chat))
+        if before_send is not None:
+            await before_send()
         return await self._run(
             "telegram_export_invite",
             self._client(

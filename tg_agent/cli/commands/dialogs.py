@@ -37,11 +37,13 @@ from tg_agent.services.join_watch import DEFAULT_WATCH_SEC, refresh_join_status
 from tg_agent.services.telegram_actions import (
     BROADCAST_STAT_FIELDS,
     AdminRightsError,
+    InviteLimitError,
     JoinLimitExceededError,
     TelegramActionClientUnavailableError,
     TelegramActionMessageNotFoundError,
     TelegramActionNoMediaError,
     TelegramActionService,
+    checked_invite_limits,
     enabled_admin_rights,
 )
 from tg_agent.services.telegram_command_service import TelegramCommandService
@@ -55,7 +57,7 @@ from tg_agent.telegram.reactions import (
 )
 from tg_agent.telegram.rpc_guard import describe_rpc_failure
 from tg_agent.telegram.transcription import default_engine
-from tg_agent.utils.datetime import parse_required_datetime, parse_required_utc_datetime
+from tg_agent.utils.datetime import parse_required_datetime
 from tg_agent.utils.errors import error_text
 from tg_agent.utils.text_safety import csv_safe_cell
 
@@ -1056,19 +1058,15 @@ def _explicit_rights(value: str | None, *, is_admin: bool) -> dict[str, bool] | 
     return {name: True for name in named}
 
 
-def _expire_date(value: str | None) -> datetime | None:
-    """``--expire-date`` as the moment an invite link ends (#2301). A date Telegram would refuse
-    is refused here, before the command opens anything: a limit it cannot serialize fails while
-    sending, which counts as a request sent."""
-    if value is None:
-        return None
+def _invite_limits(expire_date: str | None, usage_limit: int | None) -> tuple[datetime | None, int | None]:
+    """The limits of an invite link as the service takes them (#2301). Checked here with the
+    service's own check, so that a limit Telegram cannot take is a usage error before the command
+    opens anything; the service runs the same check again for a queued command."""
     try:
-        moment = parse_required_utc_datetime(value)
-    except ValueError:
-        raise typer.BadParameter(f"not an ISO datetime: {value!r}", param_hint="--expire-date") from None
-    if not time.time() < moment.timestamp() < 2**31:
-        raise typer.BadParameter("it must be in the future and before 2038", param_hint="--expire-date")
-    return moment
+        return checked_invite_limits(expire_date, usage_limit)
+    except InviteLimitError as exc:
+        option = "--" + exc.field.replace("_", "-")
+        raise typer.BadParameter(f"{exc.reason}; nothing was sent", param_hint=option) from None
 
 
 async def _grant_admin_rights(args, pool, phone: str, rights: dict[str, bool]) -> None:
@@ -2368,13 +2366,16 @@ def dialogs_export_invite(
         help="When the link stops working: an ISO datetime, e.g. 2026-12-31T12:00+03:00 (a naive one is UTC)",
     ),
     usage_limit: int | None = typer.Option(
-        None, "--usage-limit", min=1, max=2_147_483_647, help="How many accounts can join through the link"
+        None,
+        "--usage-limit",
+        help="How many accounts can join through the link (an integer in 1…2147483647)",
     ),
 ) -> None:
     """Export a new invite link of a group or channel. Every run exports a new link."""
+    moment, limit = _invite_limits(expire_date, usage_limit)
     _run_dialogs(
         ctx, "export-invite", chat_id=chat_id, phone=phone, title=title,
-        expire_date=_expire_date(expire_date), usage_limit=usage_limit,
+        expire_date=moment, usage_limit=limit,
     )
 
 

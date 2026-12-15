@@ -22,7 +22,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import typer
-from telethon import TelegramClient, functions, types
+from telethon import TelegramClient, errors, functions, types
 from telethon.sessions import MemorySession
 from telethon_cli import registry as telethon_cli_registry
 from telethon_floodgate import TelegramRateLimitGate
@@ -33,8 +33,15 @@ from tests.test_dialogs_admin_rights import _flat
 from tests.test_rpc_guard_integration import make_pool
 from tg_agent.cli.typer_app import app
 from tg_agent.config import TelegramRuntimeConfig
-from tg_agent.models import Account
-from tg_agent.services.telegram_actions import TelegramActionService
+from tg_agent.database.repositories import telegram_commands as commands_repo
+from tg_agent.models import Account, TelegramCommand, TelegramCommandStatus
+from tg_agent.services.dispatcher import dialogs_mixin
+from tg_agent.services.telegram_actions import (
+    InviteLimitError,
+    MemberNotAddedError,
+    TelegramActionService,
+)
+from tg_agent.services.telegram_command_dispatcher import TelegramCommandDispatcher
 from tg_agent.telegram import backends as backends_module
 from tg_agent.telegram.backends import (
     MembershipTargetError,
@@ -141,6 +148,12 @@ def _supergroup() -> types.Channel:
     )
 
 
+def _basic_group() -> types.Chat:
+    return types.Chat(
+        id=GROUP, title="t2301 group", photo=types.ChatPhotoEmpty(), participants_count=2, date=NOW, version=0
+    )
+
+
 def _person() -> types.User:
     return types.User(
         id=MEMBER, access_hash=3, first_name="t2301 member", username=MEMBER_NAME.lstrip("@")
@@ -154,23 +167,36 @@ def _resolved(entity: Any) -> types.contacts.ResolvedPeer:
     return types.contacts.ResolvedPeer(peer=types.PeerChannel(entity.id), chats=[entity], users=[])
 
 
+def _invited(*missing: Any) -> types.messages.InvitedUsers:
+    """What Telegram answers an add with — ``messages.invitedUsers``, naming the invitees it
+    could not add."""
+    return types.messages.InvitedUsers(
+        updates=types.Updates(updates=[], users=[], chats=[], date=NOW, seq=0), missing_invitees=list(missing)
+    )
+
+
 def _answer(request: Any) -> Any:
-    """What Telegram answers a membership write with."""
+    """What Telegram answers a membership write with: an add nobody was missing from, an export
+    with its link."""
     if isinstance(request, functions.messages.ExportChatInviteRequest):
         return types.ChatInviteExported(link=LINK, admin_id=MEMBER, date=NOW)
-    return types.Updates(updates=[], users=[], chats=[], date=NOW, seq=0)
+    return _invited()
 
 
-def _answering(entities: dict[str, Any]) -> Any:
+def _answering(entities: dict[str, Any], answer: Any = _answer) -> Any:
     """What the sender answers: the two names resolve as ``entities`` say, a membership write as
-    Telegram does."""
+    ``answer`` says."""
 
-    def answer(request: Any) -> Any:
+    def reply(request: Any) -> Any:
         if isinstance(request, functions.contacts.ResolveUsernameRequest):
             return _resolved(entities[request.username])
-        return _answer(request)
+        return answer(request)
 
-    return answer
+    return reply
+
+
+def _named_entities() -> dict[str, Any]:
+    return {CHANNEL.lstrip("@"): _supergroup(), MEMBER_NAME.lstrip("@"): _person()}
 
 
 def _pool(transport: Any, db: Any = None) -> MagicMock:
@@ -193,27 +219,46 @@ def _live_client(dispatched: list[Any], answer: Any = _answer) -> TelegramClient
     def send(request: Any, ordered: bool = False) -> Any:
         dispatched.append(request)
         future = asyncio.get_running_loop().create_future()
-        future.set_result(answer(request))
+        try:
+            result = answer(request)
+        except Exception as exc:
+            future.set_exception(exc)
+        else:
+            if isinstance(result, asyncio.Future):
+                return result  # a request Telegram holds: this run never gets its answer
+            future.set_result(result)
         return future
 
     client._sender.send = send  # type: ignore[method-assign]
     return client
 
 
-def _stand(db: Any = None, *, chat: Any = None, member: Any = None) -> tuple[MagicMock, list[Any]]:
+def _stand(
+    db: Any = None, *, chat: Any = None, member: Any = None, answer: Any = _answer
+) -> tuple[MagicMock, list[Any]]:
     """A pool double whose account is served by the real transport over a real Telethon client
     on a fake sender. The names resolve as ``chat`` and ``member`` say (a supergroup and a user
-    by default); the sender is asked nothing else. Returns the pool and what the sender was
-    asked."""
+    by default); a write is answered as ``answer`` says, and the sender is asked nothing else.
+    Returns the pool and what the sender was asked."""
     entities = {CHANNEL.lstrip("@"): chat or _supergroup(), MEMBER_NAME.lstrip("@"): member or _person()}
     dispatched: list[Any] = []
-    session = TelegramTransportSession(_live_client(dispatched, _answering(entities)))
+    session = TelegramTransportSession(_live_client(dispatched, _answering(entities, answer)))
     return _pool(session, db), dispatched
 
 
+#: The reads a membership write may cost: the name resolves, and the lookups of a chat by its id.
+_READS = (
+    functions.contacts.ResolveUsernameRequest,
+    functions.channels.GetChannelsRequest,
+    functions.messages.GetDialogsRequest,
+    functions.users.GetUsersRequest,
+    functions.messages.GetChatsRequest,
+)
+
+
 def _writes(dispatched: list[Any]) -> list[Any]:
-    """The membership writes among what the sender was asked — the name resolves apart."""
-    return [r for r in dispatched if not isinstance(r, functions.contacts.ResolveUsernameRequest)]
+    """The membership writes among what the sender was asked — the reads apart."""
+    return [r for r in dispatched if not isinstance(r, _READS)]
 
 
 def _write(pool: Any, method: str, **kwargs: Any) -> Any:
@@ -238,11 +283,21 @@ def _run(db: Any, pool: Any, *argv: str) -> Any:
         return CliRunner().invoke(app, ["dialogs", *argv])
 
 
-def _live_pool(db: Any, dispatched: list[Any], tmp_path: Any, telethon_cli_spy: Any) -> ClientPool:
+def _live_pool(
+    db: Any,
+    dispatched: list[Any],
+    tmp_path: Any,
+    telethon_cli_spy: Any,
+    *,
+    answer: Any = None,
+    known: list[Any] | None = None,
+) -> ClientPool:
     """A real ClientPool on ``db``: a real Telethon client over a fake sender, so the RPC guard
-    binds as in production and every request is the one Telethon builds."""
-    entities = {CHANNEL.lstrip("@"): _supergroup(), MEMBER_NAME.lstrip("@"): _person()}
-    client = _live_client(dispatched, _answering(entities))
+    binds as in production and every request is the one Telethon builds. ``known`` is what the
+    client's session store already holds."""
+    client = _live_client(dispatched, answer or _answering(_named_entities()))
+    for entity in known or []:
+        client.session.process_entities(entity)  # type: ignore[attr-defined]
     # Never connected in a test: the pool would otherwise try to reconnect it.
     client.is_connected = MagicMock(return_value=True)  # type: ignore[method-assign]
     # The account is served by this client at telethon-cli's seam: the pooled session
@@ -373,6 +428,21 @@ async def test_a_member_that_is_no_user_sends_nothing():
         await _write(pool, "add_member")
 
     assert _writes(dispatched) == []
+
+
+@pytest.mark.anyio
+@CHAT_TYPES
+async def test_an_add_telegram_did_not_take_is_an_error_not_a_success(chat, chat_id, request_name, fields):
+    """``messages.invitedUsers`` names the invitees it could not add — a privacy setting that
+    forbids adding the member. The request went out and the member is not in the chat: that is
+    the failure, for the request of either chat type."""
+    pool, dispatched = _stand(answer=lambda request: _invited(_person()))
+
+    with pytest.raises(MemberNotAddedError, match=f"{MEMBER_NAME} was not added to {chat_id}") as not_added:
+        await _write(pool, "add_member", chat_id=chat_id)
+
+    assert "among the invitees it could not add" in str(not_added.value)
+    assert [type(r).__name__ for r in _writes(dispatched)] == [request_name]
 
 
 @pytest.mark.anyio
@@ -597,20 +667,34 @@ def test_a_chat_that_is_no_group_or_channel_fails_the_command(cli_env, argv):
     assert _writes(dispatched) == []
 
 
+def test_the_command_fails_when_telegram_did_not_take_the_member(cli_env):
+    pool, dispatched = _stand(cli_env, answer=lambda request: _invited(_person()))
+
+    result = _run(cli_env, pool, "add-member", CHANNEL, MEMBER_NAME, *_ADD)
+
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    assert f"{MEMBER_NAME} was not added to {CHANNEL}" in result.stderr
+    assert "Telegram lists it among the invitees it could not add" in result.stderr
+
+
 @pytest.mark.parametrize(
     ("flags", "message"),
     [
-        (["--usage-limit", "0"], "Invalid value for '--usage-limit'"),
-        (["--usage-limit", str(2**31)], "Invalid value for '--usage-limit'"),
+        (["--usage-limit", "0"], "Invalid value for --usage-limit: must be an integer in 1…2147483647, not 0"),
+        (
+            ["--usage-limit", str(2**31)],
+            "Invalid value for --usage-limit: must be an integer in 1…2147483647, not 2147483648",
+        ),
         (
             ["--expire-date", "2020-01-01T00:00:00Z"],
-            "Invalid value for --expire-date: it must be in the future and before 2038",
+            "Invalid value for --expire-date: must be in the future and before 2038",
         ),
         (
             ["--expire-date", "2040-01-01T00:00:00Z"],
-            "Invalid value for --expire-date: it must be in the future and before 2038",
+            "Invalid value for --expire-date: must be in the future and before 2038",
         ),
-        (["--expire-date", "tomorrow"], "Invalid value for --expire-date: not an ISO datetime"),
+        (["--expire-date", "tomorrow"], "Invalid value for --expire-date: must be an ISO datetime, not 'tomorrow'"),
     ],
     ids=["no-limit", "beyond-int32", "in-the-past", "beyond-2038", "not-a-date"],
 )
@@ -681,3 +765,269 @@ def test_the_link_the_command_prints_is_the_one_telegram_exported(cli_env, tmp_p
     (request,) = _writes(dispatched)
     assert type(request).__name__ == "ExportChatInviteRequest"
     assert (request.title, request.expire_date, request.usage_limit) == ("QA", expires, 1)
+
+
+def _by_id(request: Any) -> Any:
+    """What Telegram answers a basic group looked up by its id with nothing cached: no channel
+    (``GetChannelsRequest``), in no dialog — and then the chat itself (``GetChatsRequest``).
+    Anything else the sender is asked is a request this script did not expect."""
+    if isinstance(request, functions.channels.GetChannelsRequest):
+        raise errors.ChannelInvalidError(request)
+    if isinstance(request, functions.messages.GetDialogsRequest):
+        return types.messages.Dialogs(dialogs=[], messages=[], chats=[], users=[])
+    if isinstance(request, functions.messages.GetChatsRequest):
+        return types.messages.Chats(chats=[_basic_group()])
+    return _answering(_named_entities())(request)
+
+
+@pytest.mark.real_cli_client
+@pytest.mark.parametrize("member_id", [-(10**12 + CLUB), -GROUP], ids=["a-channel-id", "a-group-id"])
+def test_a_negative_member_id_names_no_user_however_the_pool_would_resolve_it(
+    cli_env, tmp_path, telethon_cli_spy, member_id
+):
+    """With a real pool the numeric lookup of a member strips the id's marker: the ``-100…`` of a
+    channel became the id of a user — and one the session holds under that bare id was invited
+    instead of nobody. Refused before anything is resolved."""
+    dispatched: list[Any] = []
+    namesake = types.User(id=CLUB, access_hash=3, first_name="t2301 namesake")
+    pool = _live_pool(cli_env, dispatched, tmp_path, telethon_cli_spy, known=[namesake])
+
+    result = _run(cli_env, pool, "add-member", CHANNEL, str(member_id), *_ADD)
+
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    assert "is not a user: a negative id names a chat" in result.stderr
+    assert dispatched == []
+
+
+@pytest.mark.real_cli_client
+@pytest.mark.parametrize(
+    ("argv", "write"),
+    [
+        (("add-member", str(-GROUP), MEMBER_NAME, *_ADD), "AddChatUserRequest"),
+        (("export-invite", str(-GROUP), "--phone", PHONE), "ExportChatInviteRequest"),
+    ],
+    ids=["add-member", "export-invite"],
+)
+def test_a_basic_group_is_reached_by_its_id_with_no_dialog_cache_row(
+    cli_env, tmp_path, telethon_cli_spy, argv, write
+):
+    """The real pool with an empty dialog cache: its numeric lookup takes a basic group only off
+    such a row and otherwise tries the id as a channel and as a user. The write then asks for the
+    chat itself, and the request addresses it."""
+    dispatched: list[Any] = []
+    pool = _live_pool(cli_env, dispatched, tmp_path, telethon_cli_spy, answer=_by_id)
+
+    result = _run(cli_env, pool, *argv)
+
+    assert result.exit_code == 0, result.output
+    (request,) = _writes(dispatched)
+    assert type(request).__name__ == write
+    # A basic group is addressed by its bare id: `chat_id` of the add, inside the peer of the export.
+    assert getattr(request, "chat_id", None) == GROUP or request.peer == GROUP_PEER
+    kinds = [type(r).__name__ for r in dispatched]
+    # The pool's own candidates missed first — no channel, in no dialog — and then Telegram was
+    # asked for the chat by its id.
+    assert "GetChatsRequest" in kinds, kinds
+    assert kinds.index("GetChatsRequest") < kinds.index(write)
+    assert {"GetChannelsRequest", "GetDialogsRequest"} <= set(kinds), kinds
+
+
+def _no_such_chat(request: Any) -> Any:
+    """As ``_by_id``, but Telegram holds no chat under the id."""
+    if isinstance(request, functions.messages.GetChatsRequest):
+        raise errors.ChatIdInvalidError(request)
+    return _by_id(request)
+
+
+@pytest.mark.real_cli_client
+@pytest.mark.parametrize(
+    "argv",
+    [("add-member", str(-GROUP), MEMBER_NAME, *_ADD), ("export-invite", str(-GROUP), "--phone", PHONE)],
+    ids=["add-member", "export-invite"],
+)
+def test_an_id_no_chat_answers_is_not_written_to(cli_env, tmp_path, telethon_cli_spy, argv):
+    """The lookup is verified by Telegram's answer: an id that names no chat the account can see
+    stays unresolved, and nothing is sent to it."""
+    dispatched: list[Any] = []
+    pool = _live_pool(cli_env, dispatched, tmp_path, telethon_cli_spy, answer=_no_such_chat)
+
+    result = _run(cli_env, pool, *argv)
+
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    assert "не удалось получить entity" in result.stderr
+    assert _writes(dispatched) == []
+
+
+def _colliding_chat(request: Any) -> Any:
+    """As ``_by_id``, but a basic group exists under the bare id of the channel that was named."""
+    if isinstance(request, functions.messages.GetChatsRequest):
+        namesake = types.Chat(
+            id=CLUB, title="t2301 namesake group", photo=types.ChatPhotoEmpty(),
+            participants_count=2, date=NOW, version=0,
+        )
+        return types.messages.Chats(chats=[namesake])
+    return _by_id(request)
+
+
+@pytest.mark.real_cli_client
+def test_a_channel_id_that_resolves_nowhere_is_never_taken_for_a_basic_group(
+    cli_env, tmp_path, telethon_cli_spy
+):
+    """The lookup by id keeps the channel ids' handling: the marked ``-100…`` form is a channel's,
+    and one Telegram does not answer for is not looked up as a basic group under its bare id —
+    not even where such a group exists."""
+    dispatched: list[Any] = []
+    pool = _live_pool(cli_env, dispatched, tmp_path, telethon_cli_spy, answer=_colliding_chat)
+
+    result = _run(cli_env, pool, "add-member", str(-(10**12 + CLUB)), MEMBER_NAME, *_ADD)
+
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    assert "не удалось получить entity" in result.stderr
+    assert "GetChatsRequest" not in [type(r).__name__ for r in dispatched]
+    assert _writes(dispatched) == []
+
+
+# --------------------------------------------------------------------------- #
+# the queue
+# --------------------------------------------------------------------------- #
+
+
+def _dispatcher(pool: Any, db: Any = None) -> TelegramCommandDispatcher:
+    return TelegramCommandDispatcher(db if db is not None else MagicMock(), pool)
+
+
+@pytest.mark.anyio
+async def test_a_queued_export_with_limits_telegram_takes_exports_one_link():
+    pool, dispatched = _stand()
+    expires = _tomorrow()
+
+    result = await _dispatcher(pool)._handle_dialogs_export_invite(
+        {"phone": PHONE, "chat_id": CHANNEL, "title": "QA", "expire_date": expires.isoformat(), "usage_limit": 1}
+    )
+
+    assert result == {"phone": PHONE, "link": LINK}
+    (request,) = _writes(dispatched)
+    assert (request.title, request.expire_date, request.usage_limit) == ("QA", expires, 1)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("limits", "message"),
+    [
+        ({"expire_date": 0}, "expire_date must be an ISO datetime, not 0"),
+        ({"expire_date": "2020-01-01T00:00:00Z"}, "expire_date must be in the future and before 2038"),
+        ({"usage_limit": 2**31}, "usage_limit must be an integer in 1…2147483647, not 2147483648"),
+        ({"usage_limit": "5"}, "usage_limit must be an integer in 1…2147483647, not '5'"),
+    ],
+    ids=["zero-end", "elapsed-end", "beyond-int32", "a-text-limit"],
+)
+async def test_a_queued_export_with_a_limit_telegram_cannot_take_fails_before_the_request(limits, message):
+    """The queue reaches the service without the CLI, and the service refuses there too: an
+    omitted limit is none, a supplied bad one is the command's failure — and no link is exported."""
+    pool, dispatched = _stand()
+
+    with pytest.raises(InviteLimitError, match=message):
+        await _dispatcher(pool)._handle_dialogs_export_invite({"phone": PHONE, "chat_id": CHANNEL, **limits})
+
+    assert dispatched == []
+    assert pool.get_native_client_by_phone.await_count == 0
+
+
+@pytest.mark.anyio
+async def test_a_queued_export_stopped_after_its_request_left_is_not_exported_again(db, monkeypatch):
+    """``dialogs.export_invite`` is once-only (#2067, #2141). A worker that stopped after Telegram
+    took the request and before the link was stored leaves the command failed: a second run would
+    be a second link, the first one active and unreported."""
+    left: list[str] = []
+    answered = asyncio.Event()
+
+    class _Exporting:
+        """The service's seam: the request leaves where the real transport writes the journal's mark."""
+
+        def __init__(self, pool: Any) -> None:
+            pass
+
+        async def export_invite(self, *, phone: str, before_send: Any = None, **_limits: Any) -> Any:
+            assert before_send is not None, "a queued export runs on the step journal"
+            await before_send()
+            left.append(phone)
+            await answered.wait()  # Telegram has the request; this run never stores its answer
+            return SimpleNamespace(phone=phone, link=LINK)
+
+    monkeypatch.setattr(dialogs_mixin, "TelegramActionService", _Exporting)
+    repo = db.repos.telegram_commands
+    command_id = await repo.create_command(
+        TelegramCommand(command_type="dialogs.export_invite", payload={"phone": PHONE, "chat_id": CHANNEL})
+    )
+    pool = MagicMock()
+    pool.release_client = AsyncMock()
+
+    first = TelegramCommandDispatcher(db, pool)
+    await first.start()
+    try:
+        async with asyncio.timeout(10):
+            while not left:
+                await asyncio.sleep(0.01)
+    finally:
+        await first.stop()  # the worker goes down with the request out and its answer not stored
+    stored = await repo.get_command(command_id)
+    assert stored is not None and stored.status is TelegramCommandStatus.FAILED
+    assert stored.error == commands_repo.INTERRUPTED_ONCE_ONLY_ERROR
+    assert stored.result_payload == {"state": "interrupted", "delivery_state": "uncertain"}
+
+    # A restart offers no second attempt — neither to the startup recovery nor to the queue.
+    assert await repo.reset_running_on_startup() == 0
+    answered.set()
+    second = TelegramCommandDispatcher(db, pool)
+    await second.start()
+    try:
+        await asyncio.sleep(0.2)
+    finally:
+        await second.stop()
+    assert left == [PHONE]
+
+
+@pytest.mark.anyio
+async def test_through_the_real_transport_a_run_stopped_with_the_export_out_is_not_exported_again(db):
+    """The journal's mark is the transport's, written where its request leaves (#2141). Through
+    the real service and transport: the worker is stopped with the export request out and
+    unanswered — the command is failed as interrupted, and a restarted worker exports nothing
+    more. Without the mark the command was reset for a retry, and the retry was a second link."""
+    out = asyncio.Event()
+
+    def stalling(request: Any) -> Any:
+        if isinstance(request, functions.messages.ExportChatInviteRequest):
+            out.set()
+            return asyncio.get_running_loop().create_future()  # Telegram holds the request
+        return _answer(request)
+
+    pool, dispatched = _stand(answer=stalling)
+    repo = db.repos.telegram_commands
+    command_id = await repo.create_command(
+        TelegramCommand(command_type="dialogs.export_invite", payload={"phone": PHONE, "chat_id": CHANNEL})
+    )
+
+    first = TelegramCommandDispatcher(db, pool)
+    await first.start()
+    try:
+        async with asyncio.timeout(10):
+            await out.wait()  # the request is out
+    finally:
+        await first.stop()  # the worker goes down before the answer is stored
+    stored = await repo.get_command(command_id)
+    assert stored is not None and stored.status is TelegramCommandStatus.FAILED
+    assert stored.error == commands_repo.INTERRUPTED_ONCE_ONLY_ERROR
+    assert stored.result_payload == {"state": "interrupted", "delivery_state": "uncertain"}
+    assert [type(r).__name__ for r in _writes(dispatched)] == ["ExportChatInviteRequest"]
+
+    assert await repo.reset_running_on_startup() == 0
+    second = TelegramCommandDispatcher(db, pool)
+    await second.start()
+    try:
+        await asyncio.sleep(0.2)
+    finally:
+        await second.stop()
+    assert [type(r).__name__ for r in _writes(dispatched)] == ["ExportChatInviteRequest"]

@@ -862,12 +862,17 @@ Transfer ownership first, or `dialogs delete` when the channel should go; DMs,
 bots and groups the account merely joined are left.
 `dialogs add-member CHAT USER [--yes]` adds one user or bot to a basic group, a supergroup
 or a channel (the account needs the right to add members there); a chat that is none of them,
-or a member that is not a user, exits 1 with nothing sent.
+or a member that is not a user, exits 1 with nothing sent. A member is named by a positive id
+or a username: a negative id names a chat and is refused. The command also exits 1 when Telegram
+lists the member among the invitees it could not add — its privacy settings may forbid adding
+it; an invite link reaches it. A basic group goes by its id as well.
 `dialogs export-invite CHAT [--title T] [--expire-date ISO] [--usage-limit N]` exports a
 **new** invite link and prints `Invite link for CHAT: https://t.me/+…` (exit 0). Without the
 limits the link never expires and admits anyone; existing links are not read. A limit Telegram
 could not take — `--usage-limit` outside `1…2147483647`, an `--expire-date` that is not an ISO
-datetime, is in the past or past 2038 — is a usage error (exit 2) before anything is sent.
+datetime, is in the past or past 2038 — is a usage error (exit 2) before anything is sent; a
+queued `dialogs.export_invite` is checked the same way and is never run again after an
+interruption that left its request out.
 A link is a credential to the chat: prefer `--usage-limit 1` and an expiry for a one-off.
 Both need a telethon-cli that lists `chats add-member` / `chats export-invite`; an older
 package is refused with nothing sent (#2301).

@@ -1738,8 +1738,8 @@ async def test_dialogs_kick():
 
 async def test_dialogs_membership_writes_pass_the_payload_to_the_service():
     """``dialogs.add_member`` / ``dialogs.export_invite`` (#2301): the payload's fields as the
-    service takes them, and the link it exports comes back."""
-    expires = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
+    service takes them — the limits unconverted, for the service to judge — and the link it
+    exports comes back."""
     d = _dispatcher()
     with patch.object(dialogs_mixin, "TelegramActionService") as service:
         service.return_value.add_member = AsyncMock(return_value=SimpleNamespace(phone="+1"))
@@ -1759,10 +1759,31 @@ async def test_dialogs_membership_writes_pass_the_payload_to_the_service():
     service.return_value.add_member.assert_awaited_once_with(phone="+1", chat_id=-100, user_id=42)
     assert service.return_value.export_invite.await_count == 2
     service.return_value.export_invite.assert_any_await(
-        phone="+1", chat_id=-100, title="QA", expire_date=expires, usage_limit=5
+        phone="+1", chat_id=-100, title="QA", expire_date="2026-12-20T12:00:00Z", usage_limit=5,
+        before_send=None,
     )
     service.return_value.export_invite.assert_any_await(
-        phone="+1", chat_id=-100, title=None, expire_date=None, usage_limit=None
+        phone="+1", chat_id=-100, title=None, expire_date=None, usage_limit=None, before_send=None
+    )
+
+
+async def test_a_queued_export_marks_its_step_where_the_request_leaves():
+    """On the step journal (#2141): the handler hands the service the hook that marks the
+    ``export_invite`` step, and a run that stopped after it left is not run again."""
+    d = _dispatcher()
+    steps = cast(Any, SimpleNamespace())
+    hook = AsyncMock()
+    with (
+        patch.object(dialogs_mixin, "TelegramActionService") as service,
+        patch.object(dialogs_mixin, "leaving", return_value=hook) as leaving,
+    ):
+        service.return_value.export_invite = AsyncMock(return_value=SimpleNamespace(phone="+1", link="l"))
+
+        await d._handle_dialogs_export_invite({"phone": "+1", "chat_id": -100}, steps)
+
+    leaving.assert_called_once_with(steps, "export_invite")
+    service.return_value.export_invite.assert_awaited_once_with(
+        phone="+1", chat_id=-100, title=None, expire_date=None, usage_limit=None, before_send=hook
     )
 
 

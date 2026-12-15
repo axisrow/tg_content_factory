@@ -539,13 +539,20 @@ class DialogsCommandsMixin(_Base):
         )
         return {"phone": result.phone}
 
-    async def _handle_dialogs_export_invite(self, payload: dict[str, Any]) -> dict[str, Any]:
+    async def _handle_dialogs_export_invite(
+        self, payload: dict[str, Any], steps: StepJournal | None = None
+    ) -> dict[str, Any]:
+        """A queued export is once-only (#2067, #2141): its step is marked where the request
+        leaves, so a run stopped after that is not run again — a second run is a second link.
+        The limits reach the service as the payload carries them: it refuses a bad one before a
+        client is taken."""
         result = await TelegramActionService(self._pool).export_invite(
             phone=str(payload["phone"]),
             chat_id=payload["chat_id"],
             title=payload.get("title") or None,
-            expire_date=parse_required_datetime(payload["expire_date"]) if payload.get("expire_date") else None,
-            usage_limit=int(payload["usage_limit"]) if payload.get("usage_limit") is not None else None,
+            expire_date=payload.get("expire_date"),
+            usage_limit=payload.get("usage_limit"),
+            before_send=leaving(steps, "export_invite"),
         )
         return {"phone": result.phone, "link": result.link}
 
