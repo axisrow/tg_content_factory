@@ -107,7 +107,7 @@ Sending a wrong message or kicking a wrong member is not reversible by you.
   user explicitly asked for this action. Confirm target chat + content before first send in
   a task.
 - **Destructive / hard to undo** (`delete`, `kick`, `leave`, `edit-admin`, `edit-permissions`,
-  `create-channel`, `create-group`, `channel delete`, `filter purge*`/`hard-delete`): always ask
+  `add-member`, `create-channel`, `create-group`, `channel delete`, `filter purge*`/`hard-delete`): always ask
   an explicit yes/no confirmation naming the exact target before running, even if the user
   described the intent. `dialogs delete` is permanent (DeleteChannel/DeleteChat): on an owned
   channel it deletes the channel itself for all members, not just a local entry. `dialogs leave`
@@ -119,6 +119,14 @@ Sending a wrong message or kicking a wrong member is not reversible by you.
   `dialogs edit-admin CHAT @bot --rights post_messages --yes` switches every other right off
   and reads back what Telegram recorded (exit 1 when the record differs; `other` in the record
   is Telegram's own beside any right — printed, not counted).
+  `dialogs add-member CHAT USER` adds one user or bot to a group or channel and confirms
+  unless `--yes`: name the chat and the user exactly, as for `kick`.
+- **Invite links** (`dialogs export-invite CHAT`, #2301): exports a **new** link and prints
+  `Invite link for CHAT: https://t.me/+…` — existing links are not read. `--title`,
+  `--expire-date ISO` (a naive one is UTC), `--usage-limit N`; without them the link never
+  expires and admits anyone. Treat the printed link as a credential: prefer
+  `--usage-limit 1 --expire-date …` for a one-off, and do not paste it where the user did
+  not ask for it.
 - **No bulk messaging** (broadcast to many chats) unless the user spelled out the exact
   recipient list and content.
 - On `FloodWait` errors: stop and wait the reported seconds (or tell the user); do not retry

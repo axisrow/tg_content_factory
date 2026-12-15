@@ -245,6 +245,8 @@ python -m tg_agent.main dialogs participants CHAT_ID [--phone PHONE] [--limit N]
 python -m tg_agent.main dialogs edit-admin CHAT_ID USER_ID [--phone PHONE] [--title TITLE] [--is-admin|--no-admin] [--rights RIGHT[,RIGHT ...]] [--yes]
 python -m tg_agent.main dialogs edit-permissions CHAT_ID USER_ID [--phone PHONE] [--until-date ISO_DATE] [--send-messages BOOL] [--send-media BOOL] [--yes]
 python -m tg_agent.main dialogs kick CHAT_ID USER_ID [--phone PHONE] [--yes]
+python -m tg_agent.main dialogs add-member CHAT USER [--phone PHONE] [--yes]
+python -m tg_agent.main dialogs export-invite CHAT [--phone PHONE] [--title TITLE] [--expire-date ISO_DATETIME] [--usage-limit N]
 python -m tg_agent.main dialogs broadcast-stats CHAT_ID [--phone PHONE]
 python -m tg_agent.main dialogs archive CHAT_ID [--phone PHONE]
 python -m tg_agent.main dialogs unarchive CHAT_ID [--phone PHONE]
@@ -262,6 +264,29 @@ rights Telegram recorded are read back and printed — the ten, and the flags be
 are on. `other` is Telegram's own: it sets that flag beside any right it grants, so a post-only
 bot's record reads `other, post_messages` and is a success. A record that differs from the
 request, or cannot be read, exits 1 and names both sets (#2282).
+
+`dialogs add-member` adds one user or bot to a basic group, a supergroup or a channel
+(`messages.addChatUser` / `channels.inviteToChannel`); the account needs the right to add
+members there, and the command asks for confirmation unless `--yes`. A chat that is none of
+them, or a member that is not a user, is refused with nothing sent. A member is named by a
+positive id or a username — a negative id names a chat. A basic group is accepted by its id even
+when the dialog cache holds no row for it. The command exits 1 when Telegram lists the member
+among the invitees it could not add: its privacy settings may forbid adding it, and an invite
+link reaches it. Neither command takes a lookup's answer on trust: Telegram's id ranges overlap
+and the account's dialog cache is read by the bare id, so a channel's marked `-100…` can answer
+a basic group cached under the same bare id, and a numeric id a username that moved to another
+account — an answer that is not what the id names is refused with nothing sent. `dialogs export-invite`
+exports a **new** invite link of a group or channel (`messages.exportChatInvite`) and prints
+`Invite link for CHAT: https://t.me/+…`: `--title` names the link, `--expire-date` (an ISO
+datetime; a naive one is UTC) is when it stops working, `--usage-limit` is how many accounts can
+join through it — without them the link never expires and admits anyone. Every run exports a
+new link; the links a chat already has are not read. A limit Telethon could not take is a usage
+error, exit 2: a usage limit that is not an integer in `1…2147483647`, or an end that is not an
+ISO datetime, is in the past or past 2038. A queued `dialogs.export_invite` command is checked
+the same way, and is not run again after an interruption that left its request out — a second
+run would be a second link.
+Both commands need a telethon-cli that lists `chats add-member` / `chats export-invite`; an
+older package is refused with nothing sent (#2301).
 
 ## notification
 

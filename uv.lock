@@ -4755,7 +4755,7 @@ wheels = [
 [[package]]
 name = "telethon-cli"
 version = "0.1.2"
-source = { git = "https://github.com/axisrow/telethon-cli?rev=81f8ac45432209fa0418760548d5d3dbf663148d#81f8ac45432209fa0418760548d5d3dbf663148d" }
+source = { git = "https://github.com/axisrow/telethon-cli?rev=0c40135aa6f37881ec8ada808df3d7c00bedc2f1#0c40135aa6f37881ec8ada808df3d7c00bedc2f1" }
 dependencies = [
     { name = "telethon" },
 ]
@@ -4940,7 +4940,7 @@ requires-dist = [
     { name = "scikit-learn", specifier = ">=1.8.0" },
     { name = "setuptools", marker = "extra == 'dev'", specifier = ">=77.0" },
     { name = "telethon", specifier = ">=1.46" },
-    { name = "telethon-cli", extras = ["floodgate"], git = "https://github.com/axisrow/telethon-cli?rev=81f8ac45432209fa0418760548d5d3dbf663148d" },
+    { name = "telethon-cli", extras = ["floodgate"], git = "https://github.com/axisrow/telethon-cli?rev=0c40135aa6f37881ec8ada808df3d7c00bedc2f1" },
     { name = "telethon-floodgate", specifier = ">=0.1.12,<0.2" },
     { name = "tenacity", specifier = ">=9.1.4" },
     { name = "tg-messenger", specifier = ">=0.1.0" },
