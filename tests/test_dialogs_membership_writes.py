@@ -65,8 +65,10 @@ CLUB_PEER = types.InputPeerChannel(CLUB, 7)
 GROUP_PEER = types.InputPeerChat(GROUP)
 MEMBER_PEER = types.InputPeerUser(MEMBER, 5)
 LINK = "https://t.me/+t2301-link"
-EXPIRES = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)  # Unix time 1797768000
-EXPIRES_STAMP = 1797768000
+#: A moment a link can end at: a day ahead, to the second. The service refuses a moment in the
+#: past, so a fixed date here would turn these tests red on that day.
+EXPIRES = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(days=1)
+EXPIRES_STAMP = int(EXPIRES.timestamp())
 
 #: The chat types a membership write addresses, and the request each one takes.
 CHAT_TYPES = pytest.mark.parametrize(
@@ -296,8 +298,9 @@ def _live_pool(
     binds as in production and every request is the one Telethon builds. ``known`` is what the
     client's session store already holds."""
     client = _live_client(dispatched, answer or _answering(_named_entities()))
-    for entity in known or []:
-        client.session.process_entities(entity)  # type: ignore[attr-defined]
+    if known:
+        # The store takes a list; one entity on its own is read as a container and yields no row.
+        client.session.process_entities(list(known))  # type: ignore[attr-defined]
     # Never connected in a test: the pool would otherwise try to reconnect it.
     client.is_connected = MagicMock(return_value=True)  # type: ignore[method-assign]
     # The account is served by this client at telethon-cli's seam: the pooled session
@@ -887,6 +890,170 @@ def test_a_channel_id_that_resolves_nowhere_is_never_taken_for_a_basic_group(
     assert result.stdout == ""
     assert "не удалось получить entity" in result.stderr
     assert "GetChatsRequest" not in [type(r).__name__ for r in dispatched]
+    assert _writes(dispatched) == []
+
+
+def _cache_dialogs(db: Any, *dialogs: dict[str, Any]) -> None:
+    """What the account's dialog cache holds — the rows the pool reads a peer's kind and its
+    cached username off."""
+    asyncio.run(db.repos.dialog_cache.replace_dialogs(PHONE, list(dialogs)))
+
+
+MARKED_CLUB = -(10**12 + CLUB)  # the supergroup's marked id
+ADD_TO_CLUB = ("add-member", str(MARKED_CLUB), MEMBER_NAME, *_ADD)
+EXPORT_FROM_CLUB = ("export-invite", str(MARKED_CLUB), "--phone", PHONE)
+TO_CLUB = pytest.mark.parametrize("argv", [ADD_TO_CLUB, EXPORT_FROM_CLUB], ids=["add-member", "export-invite"])
+
+
+def _channel(bare: int, title: str, *, access_hash: int) -> types.Channel:
+    return types.Channel(
+        id=bare, title=title, photo=types.ChatPhotoEmpty(), date=NOW, access_hash=access_hash, megagroup=True
+    )
+
+
+def _addressed_channel(request: Any) -> int:
+    """The bare id of the channel a membership write addresses."""
+    peer = request.channel if hasattr(request, "channel") else request.peer
+    return peer.channel_id
+
+
+@TO_CLUB
+@pytest.mark.real_cli_client
+def test_a_channel_id_resolving_to_that_channel_is_written_to(cli_env, tmp_path, telethon_cli_spy, argv):
+    """The check holds the answer to the id, not against it: the channel the session knows
+    answers its own marked id."""
+    dispatched: list[Any] = []
+    pool = _live_pool(cli_env, dispatched, tmp_path, telethon_cli_spy, known=[_supergroup()])
+
+    result = _run(cli_env, pool, *argv)
+
+    assert result.exit_code == 0, result.output
+    (request,) = _writes(dispatched)
+    assert _addressed_channel(request) == CLUB
+
+
+@TO_CLUB
+@pytest.mark.real_cli_client
+def test_a_channel_id_is_never_written_to_a_basic_group_cached_under_its_bare_id(
+    cli_env, tmp_path, telethon_cli_spy, argv
+):
+    """Telegram's id ranges overlap, and the pool's numeric lookup reads the peer's kind off the
+    dialog cache by the bare id: with a basic group cached under the channel's bare id, the
+    channel's marked ``-100…`` answered that group — and the write went there."""
+    dispatched: list[Any] = []
+    pool = _live_pool(cli_env, dispatched, tmp_path, telethon_cli_spy)
+    _cache_dialogs(cli_env, {"channel_id": CLUB, "title": "t2301 namesake group", "channel_type": "group"})
+
+    result = _run(cli_env, pool, *argv)
+
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    assert "resolved to another chat than its id names (its -100… marker names a channel)" in result.stderr
+    assert dispatched == []
+
+
+@pytest.mark.real_cli_client
+def test_a_basic_group_id_is_never_written_to_a_channel_held_under_the_same_bare_id(
+    cli_env, tmp_path, telethon_cli_spy
+):
+    """The other way round: an id below zero without the marker names a basic group, and the
+    lookup answered a channel the session holds under the same bare id."""
+    dispatched: list[Any] = []
+    namesake = _channel(GROUP, "t2301 namesake channel", access_hash=5)
+    pool = _live_pool(cli_env, dispatched, tmp_path, telethon_cli_spy, known=[namesake])
+
+    result = _run(cli_env, pool, "add-member", str(-GROUP), MEMBER_NAME, *_ADD)
+
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    assert "resolved to another chat than its id names (a negative id without the marker names a basic group)" in (
+        result.stderr
+    )
+    assert dispatched == []
+
+
+@pytest.mark.real_cli_client
+@pytest.mark.parametrize(
+    "argv",
+    [ADD_TO_CLUB, ("add-member", str(CLUB), MEMBER_NAME, *_ADD)],
+    ids=["the-marked-id", "the-bare-id"],
+)
+def test_a_channel_id_is_never_written_to_whoever_holds_its_cached_username(
+    cli_env, tmp_path, telethon_cli_spy, argv
+):
+    """On a miss the pool's numeric lookup falls back to a username cached for the id. The name
+    cached for the channel moved to another channel: that one answered, with its own id — for the
+    bare id as for the marked one."""
+    other = 2900000103  # another supergroup, unrelated to the one that was asked for
+    moved = "t2301_moved_chat"
+    entities = {CHANNEL.lstrip("@"): _supergroup(), moved: _channel(other, "t2301 other channel", access_hash=6)}
+
+    def answer(request: Any) -> Any:
+        if isinstance(request, functions.channels.GetChannelsRequest):
+            raise errors.ChannelInvalidError(request)  # the account cannot see the channel by its id
+        return _answering(entities)(request)
+
+    dispatched: list[Any] = []
+    pool = _live_pool(cli_env, dispatched, tmp_path, telethon_cli_spy, answer=answer)
+    pool.mark_dialogs_fetched(PHONE)
+    _cache_dialogs(cli_env, {"channel_id": CLUB, "title": "t2301 club", "username": moved, "channel_type": "channel"})
+
+    result = _run(cli_env, pool, *argv)
+
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    assert "resolved to another chat than its id names" in result.stderr
+    assert _writes(dispatched) == []
+
+
+@pytest.mark.real_cli_client
+def test_a_numeric_member_id_the_session_knows_is_added_as_that_user(cli_env, tmp_path, telethon_cli_spy):
+    """The check holds the answer to the id, not against it: the user the session knows answers
+    its own id."""
+    dispatched: list[Any] = []
+    pool = _live_pool(cli_env, dispatched, tmp_path, telethon_cli_spy, known=[_person()])
+
+    result = _run(cli_env, pool, "add-member", CHANNEL, str(MEMBER), *_ADD)
+
+    assert result.exit_code == 0, result.output
+    (request,) = _writes(dispatched)
+    assert request.users == [types.InputUser(MEMBER, 3)]
+    assert result.stdout == f"{MEMBER} added to {CHANNEL}.\n"
+
+
+@pytest.mark.real_cli_client
+def test_a_numeric_member_id_is_never_added_as_whoever_holds_its_cached_username(
+    cli_env, tmp_path, telethon_cli_spy
+):
+    """On a miss the pool's numeric lookup falls back to a username cached for the id. The name
+    cached for the user asked for moved to another account: that one was added while the command
+    said the id was."""
+    asked, holder = 9000000142, 9000000199
+    moved = "t2301_moved_member"
+    entities = {
+        CHANNEL.lstrip("@"): _supergroup(),
+        moved: types.User(id=holder, access_hash=9, first_name="t2301 holder", username=moved),
+    }
+
+    def answer(request: Any) -> Any:
+        if isinstance(request, functions.users.GetUsersRequest):
+            return [types.UserEmpty(id=cast(Any, request.id[0]).user_id)]  # the account cannot see the user by its id
+        return _answering(entities)(request)
+
+    dispatched: list[Any] = []
+    pool = _live_pool(cli_env, dispatched, tmp_path, telethon_cli_spy, answer=answer)
+    pool.mark_dialogs_fetched(PHONE)
+    _cache_dialogs(
+        cli_env, {"channel_id": asked, "title": "t2301 moved", "username": moved, "channel_type": "dm"}
+    )
+
+    result = _run(cli_env, pool, "add-member", CHANNEL, str(asked), *_ADD)
+
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    assert f"{asked} is not the user the lookup answered: it answered user {holder}; nothing was sent" in (
+        result.stderr
+    )
     assert _writes(dispatched) == []
 
 

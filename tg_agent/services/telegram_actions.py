@@ -24,9 +24,13 @@ from telethon.tl.types import (
     ChannelParticipantBanned,
     ChannelParticipantLeft,
     ForumTopic,
+    InputPeerChannel,
+    InputPeerChat,
     InputPeerSelf,
+    InputPeerUser,
     PeerChat,
 )
+from telethon.utils import get_input_peer
 from telethon_floodgate import (
     HandledFloodWaitError,
     TelegramRpcDeferredError,
@@ -267,11 +271,20 @@ def _written_number(value: Any) -> str:
     return str(value).strip() if isinstance(value, (int, str)) else ""
 
 
+def _numeric_id(value: Any) -> int | None:
+    """``value`` as the integer it was written as, or ``None`` for anything that is no number — a
+    username, a link, ``me``, a phone number."""
+    text = _written_number(value)
+    if text.isdigit() or (text.startswith("-") and text[1:].isdigit()):
+        return int(text)
+    return None
+
+
 def _negative_number(value: Any) -> bool:
     """True when ``value`` is a number below zero. A user's id is positive in Telegram; a negative
     id names a chat."""
-    text = _written_number(value)
-    return text.startswith("-") and text[1:].isdigit() and int(text) < 0
+    number = _numeric_id(value)
+    return number is not None and number < 0
 
 
 def basic_group_id(identifier: Any) -> int | None:
@@ -282,6 +295,59 @@ def basic_group_id(identifier: Any) -> int | None:
         return None
     value = int(_written_number(identifier))
     return None if is_channel_peer_id(value) else -value
+
+
+def _chat_mismatch(identifier: Any, resolved: Any) -> str | None:
+    """Why what a chat id resolved to is not the chat the id names, or ``None`` when it is (#2301).
+
+    Telegram's id ranges overlap, and the pool's numeric lookup reads the peer's kind off the
+    dialog cache by the bare id — and, on a miss, falls back to a username cached for it. So the
+    marked ``-100…`` of a channel answered a basic group cached under the same bare id, a group's
+    id a channel, and a name that moved answered whoever holds it now. A membership write has to
+    reach the conversation that was asked for: an id with a marker is held to its kind and its
+    id, a bare positive one to its id.
+    """
+    value = _numeric_id(identifier)
+    if value is None:
+        return None
+    try:
+        peer = get_input_peer(resolved)
+    except TypeError:
+        return None  # nothing that stands for a peer: the transport refuses it on its own
+    bare = bare_channel_id(value)
+    if value < 0:
+        if is_channel_peer_id(value):
+            if isinstance(peer, InputPeerChannel) and peer.channel_id == bare:
+                return None
+            return "its -100… marker names a channel"
+        if isinstance(peer, InputPeerChat) and peer.chat_id == bare:
+            return None
+        return "a negative id without the marker names a basic group"
+    if (isinstance(peer, InputPeerChat) and peer.chat_id == bare) or (
+        isinstance(peer, InputPeerChannel) and peer.channel_id == bare
+    ):
+        return None
+    return "its id names a chat, not a user"
+
+
+def _user_mismatch(identifier: Any, resolved: Any) -> str | None:
+    """Why a numeric member id did not resolve to the user it names, or ``None`` when it did (#2301).
+
+    On a miss the pool's numeric lookup falls back to a username cached for the id, and a name
+    that moved adds whoever holds it now.
+    """
+    value = _numeric_id(identifier)
+    if value is None or value < 0:
+        return None
+    try:
+        peer = get_input_peer(resolved)
+    except TypeError:
+        return None
+    if isinstance(peer, InputPeerUser) and peer.user_id == value:
+        return None
+    if isinstance(peer, InputPeerUser):
+        return f"it answered user {peer.user_id}"
+    return "it answered something that is no user"
 
 
 # An account's standing in a chat, as one ``channels.getParticipant`` answers it (#2154).
@@ -838,25 +904,35 @@ class TelegramActionService:
             ) from exc
 
     async def _resolve_membership_chat(self, client: Any, *, phone: str, identifier: Any) -> Any:
-        """The chat a membership write addresses (#2301): what ``_resolve_entity`` answers, with
-        the id of a basic group reachable without a ``dialog_cache`` row.
+        """The chat a membership write addresses (#2301): what ``_resolve_entity`` answers, held to
+        the chat the id names, with the id of a basic group reachable without a ``dialog_cache``
+        row.
 
         The pool's numeric lookup takes a basic group only off such a row; without one it tries
         the id as a channel and as a user, and a group Telethon knows as a chat cannot be found.
         When its candidates miss, the chat is asked for by its id: one ``messages.getChats`` that
         answers only if Telegram returns that very chat — a lookup that costs no request would
         not do, since Telethon casts any ``PeerChat`` to its input peer unchecked.
+
+        What it answers is not taken on trust (``_chat_mismatch``): the lookup reads the peer's
+        kind off the dialog cache by the bare id and falls back to a username cached for it, so
+        the answer can be another conversation than the one the id names.
         """
         group_id = basic_group_id(identifier)
         try:
-            return await self._resolve_entity(client, phone=phone, identifier=identifier)
+            resolved = await self._resolve_entity(client, phone=phone, identifier=identifier)
         except TelegramActionEntityResolutionError:
             if group_id is None or not callable(inspect.getattr_static(client, "fetch_peer_by_id", None)):
                 raise
-            chat = await client.fetch_peer_by_id(PeerChat(group_id))
-            if chat is None:
+            resolved = await client.fetch_peer_by_id(PeerChat(group_id))
+            if resolved is None:
                 raise
-            return chat
+        why = _chat_mismatch(identifier, resolved)
+        if why is not None:
+            raise TelegramActionEntityResolutionError(
+                f"{identifier} resolved to another chat than its id names ({why}); nothing was sent"
+            )
+        return resolved
 
     async def send_reaction(
         self,
@@ -1518,8 +1594,10 @@ class TelegramActionService:
 
         A member is named by a positive id or a username. A negative numeric id names a chat, and
         the numeric lookup would strip its marker and take the bare id for a user's — so it is
-        refused before anything is resolved. An answer that lists the member among the invitees
-        Telegram could not add is :class:`MemberNotAddedError`, not a success.
+        refused before anything is resolved. What the lookups answer is then held to what was
+        asked (``_user_mismatch``, ``_chat_mismatch``): a numeric member id has to resolve to
+        that user, the chat to the conversation its id names. An answer that lists the member
+        among the invitees Telegram could not add is :class:`MemberNotAddedError`, not a success.
         """
         if _negative_number(user_id):
             raise MembershipTargetError(
@@ -1529,6 +1607,9 @@ class TelegramActionService:
         async with self._client(phone=phone, native=True) as (client, acquired_phone):
             chat = await self._resolve_membership_chat(client, phone=acquired_phone, identifier=chat_id)
             user = await self._resolve_entity(client, phone=acquired_phone, identifier=user_id, is_user=True)
+            why = _user_mismatch(user_id, user)
+            if why is not None:
+                raise MembershipTargetError(f"{user_id} is not the user the lookup answered: {why}; nothing was sent")
             added = await client.add_member(chat, user)
             # `messages.invitedUsers` names who could not be added (a privacy setting that forbids
             # it): one member was asked for, and one it did not take is the whole result.

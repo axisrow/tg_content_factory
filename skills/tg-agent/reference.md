@@ -865,7 +865,9 @@ or a channel (the account needs the right to add members there); a chat that is 
 or a member that is not a user, exits 1 with nothing sent. A member is named by a positive id
 or a username: a negative id names a chat and is refused. The command also exits 1 when Telegram
 lists the member among the invitees it could not add — its privacy settings may forbid adding
-it; an invite link reaches it. A basic group goes by its id as well.
+it; an invite link reaches it. A basic group goes by its id as well. Both commands refuse an
+answer that is not what the id names — another chat cached under the same bare id, another
+account holding a username the id once had — and send nothing.
 `dialogs export-invite CHAT [--title T] [--expire-date ISO] [--usage-limit N]` exports a
 **new** invite link and prints `Invite link for CHAT: https://t.me/+…` (exit 0). Without the
 limits the link never expires and admits anyone; existing links are not read. A limit Telegram

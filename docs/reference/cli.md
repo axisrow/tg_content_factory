@@ -272,7 +272,10 @@ them, or a member that is not a user, is refused with nothing sent. A member is 
 positive id or a username — a negative id names a chat. A basic group is accepted by its id even
 when the dialog cache holds no row for it. The command exits 1 when Telegram lists the member
 among the invitees it could not add: its privacy settings may forbid adding it, and an invite
-link reaches it. `dialogs export-invite`
+link reaches it. Neither command takes a lookup's answer on trust: Telegram's id ranges overlap
+and the account's dialog cache is read by the bare id, so a channel's marked `-100…` can answer
+a basic group cached under the same bare id, and a numeric id a username that moved to another
+account — an answer that is not what the id names is refused with nothing sent. `dialogs export-invite`
 exports a **new** invite link of a group or channel (`messages.exportChatInvite`) and prints
 `Invite link for CHAT: https://t.me/+…`: `--title` names the link, `--expire-date` (an ISO
 datetime; a naive one is UTC) is when it stops working, `--usage-limit` is how many accounts can
