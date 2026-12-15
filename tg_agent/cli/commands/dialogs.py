@@ -151,7 +151,10 @@ def _refuse_own_dialogs(dialog_ids: list[int], dialogs_info: list[dict]) -> None
     named = [
         f"{channel_id} {own[bare]}"
         for channel_id, bare in ((channel_id, bare_channel_id(channel_id)) for channel_id in dialog_ids)
-        if bare in own
+        # An unmarked negative id is a basic group's own id: bare_channel_id
+        # strips its sign, so without this guard `-107` would hit an own
+        # CHANNEL cached at 107 and refuse a PeerChat leave (#2382 review).
+        if bare in own and not (channel_id < 0 and bare == abs(channel_id))
     ]
     if not named:
         return
