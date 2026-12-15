@@ -182,8 +182,9 @@ async def _pipeline_generate_stream(
     if pipeline_needs_llm(pipeline) and not provider_service.has_providers():
         cli_error(_NO_LLM_PROVIDER)
     if not pipeline_needs_llm(pipeline):
-        print("Pipeline has no LLM nodes; nothing to stream.")
-        return
+        # Nothing to stream is not an empty stream: a prose sentence on a JSON-Lines
+        # stream, with exit 0, read as a run that ended (#2370).
+        cli_error("Pipeline has no LLM nodes; nothing to stream.")
 
     # The stream persists what the provider answers as a run (#2292): the stub's
     # echo is not an answer — an unregistered model is refused like a missing one.

@@ -815,6 +815,9 @@ async def refresh_meta_impl(config_path: str, *, all_channels: bool, identifier:
                     print(f"SKIP: {ch.title}")
                     failed += 1
             print(f"\nRefreshed: {ok}, Failed: {failed}")
+            if failed:
+                # The lines stay on stdout; the rows that were not refreshed fail the command (#2370).
+                cli_error(f"{failed} of {len(channels)} channel(s) were not refreshed.")
         elif identifier:
             # Refresh single channel
             channels = await db.get_channels()
@@ -834,7 +837,8 @@ async def refresh_meta_impl(config_path: str, *, all_channels: bool, identifier:
                 print(f"  linked_chat_id={meta['linked_chat_id']}")
                 print(f"  has_comments={meta['has_comments']}")
             else:
-                print(f"Failed to fetch metadata for {ch.title}")
+                # The metadata was not refreshed: a not-done is a refusal (#2370).
+                cli_error(f"Failed to fetch metadata for {ch.title} ({ch.channel_id})")
         else:
             cli_error("Please provide --all or a channel identifier")
     finally:
@@ -1146,6 +1150,14 @@ async def refresh_card_impl(config_path: str, *, all_channels: bool, identifier:
             f"Skipped: {skipped}, Failed: {failed}\n"
             f"Owner unavailable: {owner_unavailable}"
         )
+        if skipped or failed:
+            # The report stays on stdout; a row the pass left untouched is a
+            # not-done and fails the command (#2370). A partial card is one of
+            # the updated: its confirmed fields were written.
+            cli_error(
+                f"{skipped + failed} of {len(channels)} channel(s) were not refreshed: "
+                f"skipped {skipped}, failed {failed}; their rows are untouched."
+            )
     finally:
         if pool:
             await pool.disconnect_all()
@@ -1477,20 +1489,19 @@ _TERMINAL_TASK_STATUSES = (
 )
 
 
-async def report_pending_approval(db, identifier: str) -> bool:
-    """If *identifier* matches a pending-approval channel, explain why it can't
-    be collected and how to approve/reject it (#1701). Returns True when the
-    channel is pending and the caller should stop; call sites report their own
-    "not found" (#1933) only when this returns False."""
+async def report_pending_approval(db, identifier: str) -> None:
+    """If *identifier* matches a pending-approval channel, refuse: explain why it can't
+    be collected and how to approve/reject it (#1701) — on stderr, with exit 1, because
+    the collection did not start (#2370). Returns only when the identifier names no
+    pending channel; the call sites report their own "not found" (#1933) then."""
     pending = await db.repos.channels.list_pending_approval()
     ch = resolve_channel(pending, identifier)
     if not ch:
-        return False
-    print(
+        return
+    cli_error(
         f"Channel '{identifier}' is pending approval ('{ch.title}'): approve it with "
         f"`channel toggle {identifier}`, or remove it with `channel reject {identifier}`."
     )
-    return True
 
 
 async def _handoff_collect_to_worker(
@@ -1507,8 +1518,8 @@ async def _handoff_collect_to_worker(
     channels = await db.get_channels()
     ch = resolve_channel(channels, identifier)
     if not ch:
-        if await report_pending_approval(db, identifier):
-            return
+        # A pending-approval row is the refusal itself (#1701): it exits 1 there.
+        await report_pending_approval(db, identifier)
         cli_error(f"Channel '{identifier}' not found")
 
     task_id, created = await db.repos.tasks.get_or_create_collection_task(
@@ -1597,8 +1608,8 @@ async def collect_impl(
         channels = await db.get_channels()
         ch = resolve_channel(channels, identifier)
         if not ch:
-            if await report_pending_approval(db, identifier):
-                return
+            # A pending-approval row is the refusal itself (#1701): it exits 1 there.
+            await report_pending_approval(db, identifier)
             cli_error(f"Channel '{identifier}' not found")
         # The live queue gates a chat whose join request still waits for an admin before
         # every pass (#2154); a one-shot collect without a daemon runs the same gate

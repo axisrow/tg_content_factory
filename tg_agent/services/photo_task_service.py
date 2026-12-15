@@ -128,6 +128,10 @@ class PhotoTaskService:
         # Claimed items nothing was sent for — their account is flooded — that
         # are pending again, due after the window (#2054).
         self.last_run_deferred = 0
+        # The item ``run_due(item_id=…)`` named and could not claim, and why
+        # (#2370): "no such item", "already done" and "not due yet" are one
+        # answer of 0 otherwise.
+        self.last_run_unclaimed: str | None = None
 
     def validate_files(self, file_paths: list[str]) -> list[str]:
         # Absolute: a relative path reads from the cwd of the process that
@@ -523,16 +527,20 @@ class PhotoTaskService:
         too; ``last_run_failed`` and ``last_run_errors`` say which ones, so no
         caller reports a send that did not happen as work done (#1969). A claimed
         item nothing was sent for — its account is flooded — is pending again,
-        due after the window; ``last_run_deferred`` counts those (#2054).
+        due after the window; ``last_run_deferred`` counts those (#2054). The item
+        ``item_id`` names, when the claim does not take it, is said by
+        ``last_run_unclaimed`` (#2370).
         """
         self.last_run_failed = 0
         self.last_run_errors = []
         self.last_run_deferred = 0
+        self.last_run_unclaimed = None
         now = datetime.now(timezone.utc)
         due_total = await self._bundle.count_due_items(now, item_id=item_id)
         if item_id is not None:
             item = await self._bundle.claim_next_due_item(now, item_id=item_id)
             if item is None:
+                self.last_run_unclaimed = await self._unclaimed_reason(item_id)
                 return 0
             await self._run_claimed_item(item)
             if on_progress is not None:
@@ -554,6 +562,22 @@ class PhotoTaskService:
                 # the pre-loop snapshot — never show progress over the total.
                 on_progress(processed, max(total, processed))
         return processed
+
+    async def _unclaimed_reason(self, item_id: int) -> str:
+        """Why the item ``run_due(item_id=…)`` named was not run (#2370).
+
+        The claim takes a row that is pending and due; it answers ``None`` for a
+        row that is not there, one that is no longer pending and one that is not
+        due yet alike. The row is read to tell them apart.
+        """
+        item = await self._bundle.get_item(item_id)
+        if item is None:
+            return f"Photo item #{item_id} was not run: there is no such item."
+        if item.status != PhotoBatchStatus.PENDING:
+            stored = f" (row: {str(item.error).splitlines()[0]})" if item.error else ""
+            return f"Photo item #{item_id} was not run: it is {item.status.value} already{stored}."
+        due = item.schedule_at.isoformat() if item.schedule_at else "its schedule time"
+        return f"Photo item #{item_id} was not run: it is pending and not due before {due}."
 
     async def _item_journal(self, item_id: int) -> StepJournal:
         """The item's step journal: a confirmed group reaches the row together

@@ -84,11 +84,11 @@ async def collect_impl(
             if channel_id:
                 channels = await db.get_channels()
                 channel = next((ch for ch in channels if ch.channel_id == channel_id), None)
-                if channel is None and await report_pending_approval(db, str(channel_id)):
-                    return
                 if channel is None:
+                    # A pending-approval row is the refusal itself (#1701): it exits 1 there.
+                    await report_pending_approval(db, str(channel_id))
                     cli_error(f"Channel {channel_id} not found in DB")
-                elif channel.is_filtered:
+                if channel.is_filtered:
                     cli_error(f"Channel {channel_id} is filtered and excluded from collection")
                 else:
                     await _handoff_collect_to_worker(
@@ -118,9 +118,9 @@ async def collect_impl(
         if channel_id:
             channels = await db.get_channels()
             channel = next((ch for ch in channels if ch.channel_id == channel_id), None)
-            if channel is None and await report_pending_approval(db, str(channel_id)):
-                return
             if not channel:
+                # A pending-approval row is the refusal itself (#1701): it exits 1 there.
+                await report_pending_approval(db, str(channel_id))
                 cli_error(f"Channel {channel_id} not found in DB")
             if channel.is_filtered:
                 cli_error(f"Channel {channel_id} is filtered and excluded from collection")

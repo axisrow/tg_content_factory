@@ -1322,7 +1322,11 @@ async def _dialogs_create_channel(args, db, pool) -> None:
         return
     is_group = args.dialogs_action == "create-group"
     noun = "group" if is_group else "channel"
-    username = "" if is_group else args.username or ""
+    # Normalized once (#2370 review): the service strips the name it assigns and
+    # answers the stripped value — the comparison below against the untrimmed
+    # option would exit 1 over a name Telegram did set, and a caller would retry
+    # an already completed creation.
+    username = "" if is_group else (args.username or "").strip()
     try:
         result = await TelegramActionService(pool).create_channel(
             phone=phone,
@@ -1342,8 +1346,15 @@ async def _dialogs_create_channel(args, db, pool) -> None:
     if username:
         if result.channel_username == username:
             print(f"Username set: @{result.channel_username}")
-        elif result.username_error:
-            print(f"Could not set username: {result.username_error}")
+        else:
+            # The channel exists without the name it was asked for: a partial success
+            # is not a full one (#2370). What was created stays on stdout — a retry
+            # would create a second one — and the reason names its id as well.
+            cli_error(
+                f"Could not set username @{username} for the {noun} id={result.channel_id}: "
+                f"{result.username_error or 'Telegram did not confirm the name'} — "
+                f"the {noun} was created without it."
+            )
     if result.channel_username:
         print(f"Channel link: {result.invite_link}")
 

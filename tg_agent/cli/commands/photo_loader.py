@@ -566,6 +566,13 @@ async def run_due_impl(config_path: str, *, item_id: int | None = None, dry_run:
             return
         item_progress, item_state = _make_progress_printer("photo item")
         items = await s.tasks.run_due(item_id=item_id, on_progress=item_progress)
+        if item_id is not None and not items:
+            # The named item was not claimed: nothing was sent for it, whatever
+            # "not due", "already done" and "no such item" looked like in a count
+            # of 0 (#2370). Nothing is printed as processed.
+            cli_error(
+                s.tasks.last_run_unclaimed or f"Photo item #{item_id} was not run: it is not a due pending item."
+            )
         _print_progress_summary("photo items", items, item_state)
         # A claimed item whose send failed is FAILED on its row; it is counted
         # in `items`, so the count of those is printed and fails the command (#1969).
