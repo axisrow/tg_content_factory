@@ -1339,6 +1339,19 @@ the scheduler's startup migration of the legacy pre-#835/2 disabled state never
 re-enables a journaled job, so an operator-disabled `content_generate_<id>` stays
 off across restarts, fresh DBs and restored dumps (#1315).
 
+Every scheduler mutation — `scheduler start|stop|job-toggle|set-interval`, `settings
+set` of a `scheduler_*` key, `pipeline add|edit|toggle|delete|import|from-template`,
+`search_query add|edit|toggle|delete` — enqueues one `scheduler.reconcile` command for
+the worker (repeats collapse into the pending one). The worker applies it by
+restarting the scheduler from the stored settings, unchanged jobs keeping their next
+run (#2230); with `scheduler_autostart` off it stops the scheduler, or leaves it
+stopped. One queued while the worker was down, or claimed while it is still
+starting, is applied the same way once the startup's own scheduler start has
+finished — it is never `failed` with `Scheduler is already running` (#2373). The
+row ends `succeeded` with `detail=` saying what was done (`scheduler restarted …`,
+`scheduler started …`, `scheduler stopped …`, `scheduler was already stopped …`);
+`dialogs queue status` prints it.
+
 ## analytics
 
 ```
