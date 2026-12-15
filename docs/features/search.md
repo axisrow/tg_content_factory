@@ -42,7 +42,7 @@ python -m tg_agent.main search "запрос" --mode channel --channel-id ID
 Отдельного AI-режима в CLI нет: агент кодирования ищет сам, комбинируя `search --mode semantic|hybrid` и `messages read`. LLM-поиск через встроенный агент-чат — устаревшая опциональная поверхность:
 
 ```bash
-python -m tg_agent.main agent chat "найди сообщения про блокчейн за последний месяц"
+python -m tg_agent.main agent chat -p "найди сообщения про блокчейн за последний месяц"
 ```
 
 ## Поисковые запросы (уведомления)
