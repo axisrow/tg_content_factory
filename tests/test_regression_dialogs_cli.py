@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import json
+import re
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import typer
+from typer.testing import CliRunner
 
 from tg_agent.config import AppConfig
 from tg_agent.database import Database
@@ -15,6 +18,29 @@ from tg_agent.database import Database
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+#: The CSI escape sequences Rich draws with: every styled span opens and closes
+#: with one.
+_CSI_ESCAPES = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+#: Box drawing and block elements — the frame of a Rich panel (│ ─ ╭ ╰ and the like).
+_BOX_CHARACTERS = re.compile(r"[─-▟]")
+
+
+def plain_terminal_text(text: str) -> str:
+    """*text* as one line with its terminal rendering taken out (#2347).
+
+    Typer shows a usage error through Rich, and on CI the console is forced to
+    a terminal (``GITHUB_ACTIONS``, like ``FORCE_COLOR``): the flag is drawn
+    with every dash styled apart — a reset lands between the two of
+    ``--format`` — and the message is wrapped inside a box at the console
+    width, so no phrase of it is a substring of the raw output. Escape
+    sequences are dropped, the box characters removed and the whitespace
+    collapsed; what is left reads as the plain message, whatever the width or
+    the colour it was drawn with. The exit code stays the assertion that does
+    not depend on the rendering at all.
+    """
+    unframed = _BOX_CHARACTERS.sub("", _CSI_ESCAPES.sub("", text))
+    return " ".join(unframed.split())
 
 
 def _make_mock_db():
@@ -422,6 +448,65 @@ class TestMyTelegramActions:
         payload = json_mod.loads(capsys.readouterr().out)
         assert payload["count"] == 1
         assert payload["drafts"][0]["peer_id"] == 42
+
+    def test_draft_list_rejects_csv_format_as_usage_error(self):
+        """``dialogs draft-list --format csv`` is a usage error, not the text layout (#2327)."""
+        from telethon import types as tt
+
+        from tg_agent.cli.typer_commands import app
+
+        phone = "+79000000001"
+        pool = _make_pool_with_clients([phone])
+        mock_client = AsyncMock()
+        pool.get_native_client_by_phone = AsyncMock(return_value=(mock_client, phone))
+        bold = tt.MessageEntityBold(offset=0, length=4)
+        mock_client.get_all_drafts = AsyncMock(
+            return_value=tt.Updates(
+                updates=[
+                    tt.UpdateDraftMessage(
+                        peer=tt.PeerUser(900000001),
+                        draft=tt.DraftMessage(message="01 CASE", date=None, entities=[bold]),
+                    )
+                ],
+                users=[tt.User(id=900000001, first_name="TestUser", username="user_001")],
+                chats=[],
+                date=None,
+                seq=0,
+            )
+        )
+        db = _make_mock_db()
+        db.close = AsyncMock()
+        config = AppConfig()
+        init_db = AsyncMock(return_value=(config, db))
+        init_pool = AsyncMock(return_value=(config, pool))
+        runner = CliRunner()
+
+        with (
+            patch("tg_agent.cli.commands.dialogs.apply_startup"),
+            patch("tg_agent.cli.commands.dialogs.runtime.init_db", init_db),
+            patch("tg_agent.cli.commands.dialogs.runtime.init_pool", init_pool),
+        ):
+            bad = runner.invoke(app, ["dialogs", "draft-list", "--phone", phone, "--format", "csv"])
+            assert bad.exit_code == 2
+            assert bad.stdout == ""
+            shown = plain_terminal_text(bad.output)
+            assert "--format" in shown and "csv" in shown
+            assert "text" in shown and "json" in shown
+            init_db.assert_not_awaited()
+            init_pool.assert_not_awaited()
+            mock_client.get_all_drafts.assert_not_awaited()
+
+            # Positive controls: the two documented formats still work through Typer.
+            text_res = runner.invoke(app, ["dialogs", "draft-list", "--phone", phone, "--format", "text"])
+            assert text_res.exit_code == 0, text_res.output
+            assert "peer_id=900000001" in text_res.stdout
+            assert "01 CASE" in text_res.stdout
+
+            json_res = runner.invoke(app, ["dialogs", "draft-list", "--phone", phone, "--format", "json"])
+            assert json_res.exit_code == 0, json_res.output
+            payload = json.loads(json_res.stdout)
+            assert payload["count"] == 1
+            assert payload["drafts"][0]["peer_id"] == 900000001
 
     def test_unpin_message_action(self, capsys):
         pool = _make_pool_with_clients()
