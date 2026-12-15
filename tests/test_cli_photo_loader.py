@@ -724,6 +724,12 @@ def _exit_code(run, args: argparse.Namespace) -> int:
     return 0
 
 
+def _seed_project_account(db: Database, phone: str = "+79000000001") -> None:
+    """Seed the account a test's ``--phone`` names (#2364): the option must
+    name an account of the project, refused before any row is written."""
+    asyncio.run(db.add_account(Account(phone=phone, session_string="sess")))
+
+
 def test_auto_create_refuses_a_second_job_for_the_same_folder(tmp_path, cli_init_patch, capsys):
     """#2367: the setup command run again on the folder of a job of the same
     account and target added a second job — `Created auto job #2`, exit 0 —
@@ -736,12 +742,14 @@ def test_auto_create_refuses_a_second_job_for_the_same_folder(tmp_path, cli_init
     db_path = str(tmp_path / "photo_auto_create_twice.db")
     db = Database(db_path)
     asyncio.run(db.initialize())
+    _seed_project_account(db)
 
     async def fake_init_pool(_config, _db):
         # `--target me` is the account's own Saved Messages (the issue's setup).
         session = MagicMock()
         session.get_me = AsyncMock(return_value=MagicMock(id=1900000107))
         pool = MagicMock()
+        pool.clients = {"+79000000001": object()}  # #2364: connected in this pool
         pool.get_client_by_phone = AsyncMock(return_value=(session, "+79000000001"))
         pool.release_client = AsyncMock()
         pool.disconnect_all = AsyncMock()
@@ -791,9 +799,11 @@ def test_auto_update_refuses_the_folder_of_another_job(tmp_path, cli_init_patch,
     db_path = str(tmp_path / "photo_auto_update_folder.db")
     db = Database(db_path)
     asyncio.run(db.initialize())
+    _seed_project_account(db)
 
     async def fake_init_pool(_config, _db):
         pool = MagicMock()
+        pool.clients = {"+79000000001": object()}  # #2364: connected in this pool
         pool.disconnect_all = AsyncMock()
         return MagicMock(), pool
 
@@ -883,9 +893,12 @@ def test_auto_update_refuses_an_empty_folder(tmp_path, cli_init_patch, capsys, m
     folder.mkdir()
     db_path = str(tmp_path / "photo_auto_update_empty_folder.db")
     db = Database(db_path)
+    asyncio.run(db.initialize())
+    _seed_project_account(db)
 
     async def fake_init_pool(_config, _db):
         pool = MagicMock()
+        pool.clients = {"+79000000001": object()}  # #2364: connected in this pool
         pool.disconnect_all = AsyncMock()
         return MagicMock(), pool
 
@@ -1581,9 +1594,13 @@ def auto_job_stand(tmp_path, cli_init_patch, monkeypatch):
     needs no account: the commands of #2355 take their target as a numeric id."""
     seed = Database(str(tmp_path / _AUTO_JOB_DB))
     asyncio.run(seed.initialize())
+    # #2364: the phone the commands pass must be an account of the project;
+    # the pool stays faked — these commands take their target as a numeric id.
+    _seed_project_account(seed)
 
     async def fake_init_pool(_config, _db):
         pool = MagicMock()
+        pool.clients = {"+79000000001": object()}  # #2364: connected in this pool
         pool.disconnect_all = AsyncMock()
         return MagicMock(), pool
 
