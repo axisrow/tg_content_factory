@@ -10,6 +10,7 @@ import asyncio
 import json
 from pathlib import Path
 
+from tg_agent.gateway.store import ReplyOwnerState
 from tg_agent.telegram.relay import RelayConnection, RelayEndpoint, RelayRemoteError, probe_endpoint
 
 
@@ -123,8 +124,20 @@ class TelegramGatewayClient:
         return await self.call("reply_owner", body={"account_id": account_id, "dialog_id": dialog_id,
                                                     "release": release})
 
-    async def can_auto_reply(self, account_id: str, dialog_id: int) -> bool:
-        return await self.call("reply_owner.check", account_id=account_id, dialog_id=dialog_id)
+    async def can_auto_reply(self, account_id: str, dialog_id: int) -> ReplyOwnerState | bool:
+        """Who holds the claim to automatic replies in the dialog (#2340): ``owner``,
+        ``other`` or ``unclaimed``.
+
+        The worded state is the negotiated ``reply_owner.state``. A gateway of an
+        older build has no such op: the boolean ``reply_owner.check`` answers then,
+        ``True`` only for the owner — the caller reads the bool as it is (#2340
+        review): the same ``False`` for the last two states."""
+        try:
+            return await self.call("reply_owner.state", account_id=account_id, dialog_id=dialog_id)
+        except GatewayRequestError as exc:
+            if "unknown relay operation" not in str(exc):
+                raise
+            return await self.call("reply_owner.check", account_id=account_id, dialog_id=dialog_id)
 
     async def export_bots(self) -> list[dict]:
         return await self.call("bots.export")

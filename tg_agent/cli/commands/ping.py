@@ -11,14 +11,61 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
+from typing import NoReturn
 
 import typer
 
 from tg_agent.cli import runtime, worker_handoff
-from tg_agent.cli.commands.common import apply_startup, cli_error, run_async
+from tg_agent.cli.commands.common import (
+    apply_startup,
+    cli_error,
+    require_account_phone,
+    require_connected_phone,
+    run_async,
+)
 from tg_agent.models import CollectionTaskType, PingMonitor
 from tg_agent.services.task_enqueuer import TaskEnqueuer
+from tg_agent.telegram.utils import chat_id_and_type
 from tg_agent.utils.errors import error_text
+
+#: What the dialog cache and the resolver call a personal dialog: a user, a bot,
+#: the account's own Saved Messages. Everything else is a channel or a group.
+_PERSONAL_DIALOG_TYPES = ("dm", "bot", "saved")
+
+
+def _refuse_non_personal_dialog(option: str, value: object, channel_type: str | None) -> NoReturn:
+    """A channel or a group is no dialog to ping: the nudge path asks for a user (#2364).
+
+    ``run-due`` resolves the stored id with ``is_user=True`` — it can never reach
+    a channel, and a bare channel id read as a user id asks for a user who may
+    exist. A usage error names the type.
+    """
+    raise typer.BadParameter(
+        f"{value} is a {channel_type or 'channel or group'}, not a personal dialog: "
+        "a ping monitor needs a user (DM) id.",
+        param_hint=option,
+    )
+
+
+async def _require_dialog_of_account(db, phone: str, dialog_id: int) -> None:
+    """``--dialog-id`` names a personal dialog the account has (#2364).
+
+    By its form first: a marked ``-100…`` id is a channel or a supergroup, and a
+    basic group's id is negative. Then by the account's dialog cache, where a
+    bare channel id is told from a user id by nothing else — an id the cache
+    does not hold is no dialog of this account, and the line names the refresh.
+    """
+    _, kind = chat_id_and_type(dialog_id)
+    if kind != "dm":
+        _refuse_non_personal_dialog("--dialog-id", dialog_id, kind)
+    dialog = await db.repos.dialog_cache.get_dialog(phone, dialog_id)
+    if dialog is None:
+        cli_error(
+            f"Dialog {dialog_id} is not a dialog of account {phone}: it is not in the account's "
+            f"dialog cache. Refresh it with `dialogs refresh --phone {phone}` and retry."
+        )
+    if dialog["channel_type"] not in _PERSONAL_DIALOG_TYPES:
+        _refuse_non_personal_dialog("--dialog-id", dialog_id, dialog["channel_type"])
 
 
 async def create_impl(
@@ -35,9 +82,16 @@ async def create_impl(
     config, db = await runtime.init_db(config_path)
     pool = None
     try:
+        if dialog_id is None and not username:
+            cli_error("Error: --dialog-id or --username is required")
+        # #2364: both references are checked where they are given, before the row —
+        # a monitor for a number that is no account, or for a dialog the account
+        # does not have, is one `run-due` could only fail.
+        await require_account_phone(config, db, phone)
         resolved_title = title
         if dialog_id is None and username:
             _, pool = await runtime.init_pool(config, db)
+            require_connected_phone(pool, phone)
             try:
                 info = await pool.resolve_any_entity(username, phone=phone)
             except (asyncio.TimeoutError, ConnectionError) as exc:
@@ -47,10 +101,14 @@ async def create_impl(
                 cli_error(f"Error resolving entity: {error_text(exc)}")
             if not info:
                 cli_error(f"Error: could not resolve: {username}")
+            if info.get("channel_type") not in _PERSONAL_DIALOG_TYPES:
+                _refuse_non_personal_dialog("--username", username, info.get("channel_type"))
             dialog_id = int(info["channel_id"])
             resolved_title = resolved_title or info.get("title")
-        if dialog_id is None:
-            cli_error("Error: --dialog-id or --username is required")
+        else:
+            # The check above leaves no case where both are missing.
+            assert dialog_id is not None
+            await _require_dialog_of_account(db, phone, dialog_id)
 
         monitor = PingMonitor(
             phone=phone,
@@ -80,8 +138,8 @@ async def list_impl(config_path: str, *, active_only: bool) -> None:
         if not monitors:
             print("No ping monitors found.")
             return
-        fmt = "{:<5} {:<12} {:>12} {:<20} {:>5} {:>5} {:<16} {}"
-        print(fmt.format("ID", "Phone", "Dialog", "Title", "Days", "Cyc", "Last nudge", "Active"))
+        fmt = "{:<5} {:<12} {:>12} {:<20} {:>5} {:>5} {:<16} {:<6} {}"
+        print(fmt.format("ID", "Phone", "Dialog", "Title", "Days", "Cyc", "Last nudge", "Active", "Error"))
         print("-" * 100)
         for m in monitors:
             print(
@@ -98,6 +156,9 @@ async def list_impl(config_path: str, *, active_only: bool) -> None:
                         else "-"
                     ),
                     "yes" if m.is_active else "no",
+                    # What the last check left on the row (#2365): a failure's
+                    # reason, or the #2063 note of a send that awaits its verdict.
+                    " ".join(m.error.split()) if m.error else "-",
                 )
             )
     finally:
@@ -148,6 +209,10 @@ async def run_due_impl(config_path: str) -> None:
     (окно read_history → send_message → update не межпроцессное). Рука передачи:
     serve_is_running → enqueue PING_DUE, дедуп has_active_task делает наложение
     невозможным (#1574-паттерн HANDS_OFF).
+
+    Локальный прогон, в котором проверка монитора не удалась, — неуспех команды
+    (#2365): сводка считает неудачу, каждая — строка на stderr с причиной
+    (она же на строке монитора), код выхода 1. Чистый прогон — как прежде.
     """
     config, db = await runtime.init_db(config_path)
     pool = None
@@ -167,8 +232,9 @@ async def run_due_impl(config_path: str) -> None:
 
         guard = None
         if shared_project(config) and pool.relay is not None:
-            # Another project may own automatic replies in a dialog; the
-            # gateway answers who, as for the worker (#1868).
+            # Another project may own automatic replies in a dialog; the gateway
+            # answers who, as for the worker (#1868) — a personal dialog nobody
+            # claimed is pinged, a refusal is worded and kept on the row (#2340).
             from tg_agent.gateway.client import TelegramGatewayClient
 
             guard = auto_reply_guard(db, TelegramGatewayClient(pool.relay))
@@ -177,8 +243,17 @@ async def run_due_impl(config_path: str) -> None:
             TelegramActionService(pool, db=db),
             auto_reply_guard=guard,
         )
-        checked = await service.run_due()
-        print(f"Checked {checked} ping monitor(s).")
+        result = await service.run_due()
+        if result.failures:
+            # A failed check is the command's failure (#2365): the summary counts
+            # it, each monitor is one line on stderr with its reason, exit 1 — as
+            # an incomplete archive does (#2058). The pool and the DB close in the
+            # `finally` on the way out.
+            print(
+                f"Checked {result.total} ping monitor(s): {result.checked} ok, {result.failed} failed."
+            )
+            cli_error("\n".join(f"Ping {failure.describe()}" for failure in result.failures))
+        print(f"Checked {result.checked} ping monitor(s).")
     finally:
         if pool is not None:
             await pool.disconnect_all()
@@ -258,6 +333,6 @@ def ping_delete(
 
 @ping_app.command("run-due")
 def ping_run_due(ctx: typer.Context) -> None:
-    """Run the due-check now (reads live history, may send real pings)."""
+    """Run the due-check now (reads live history, may send real pings; exit 1 if a check failed)."""
     apply_startup(ctx)
     run_async(run_due_impl(ctx.obj.config))
