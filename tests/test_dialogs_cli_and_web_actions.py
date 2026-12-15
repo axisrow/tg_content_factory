@@ -30,7 +30,6 @@ from tg_agent.services.telegram_actions import (
 )
 from tg_agent.telegram.backends import TelegramTransportSession
 from tg_agent.telegram.client_pool import ClientPool
-from tg_agent.telegram.dialog_removal import OWN_CHANNEL_REASON
 from tg_shared.auth import TelegramAuth
 
 # ---------------------------------------------------------------------------
@@ -1765,29 +1764,16 @@ class TestCliLeave:
         assert resolved_peers == [PeerChannel(bare_id)]
         mock_client.delete_dialog.assert_awaited_once_with(entity)
 
-    def test_leave_marked_own_channel_refused_by_pool_creator_guard(self, cli_db, capsys):
-        """#2336 + #2341: a marked id of an own channel resolves its bare PeerChannel
-        and is still refused by the pool's creator guard without sending remove_dialog."""
+    def test_leave_marked_own_channel_refused_before_the_prompt(self, cli_db, capsys):
+        """#2336 + #2341 review: a marked id of an own channel is normalized to the
+        bare key the preflight judges — the whole list is refused before the prompt
+        and before any request, never half-run with the pool refusing its item."""
         marked_own = -(1_000_000_000_000 + _OWN_ID)
         pool, mock_client = _mock_pool()
         mock_client.delete_dialog = AsyncMock()
-        pool.get_client_by_phone = AsyncMock(return_value=(mock_client, _PHONE))
-        pool.release_client = AsyncMock()
-        pool._db = cli_db
-        resolved_peers: list[object] = []
-
-        async def _resolve(session, phone, peer, *, operation, use_input_entity):
-            resolved_peers.append(peer)
-            if peer != PeerChannel(_OWN_ID):
-                raise ValueError(f"Could not find the input entity for {peer!r}")
-            return SimpleNamespace(id=_OWN_ID, creator=True)
-
-        pool.resolve_entity_with_warm = _resolve
-        pool.leave_channels = MethodType(ClientPool.leave_channels, pool)
 
         with (
             patch(_SVC_DIALOGS, new_callable=AsyncMock, return_value=[_OWN_DIALOG]),
-            patch("tg_agent.telegram.pool_dialogs.asyncio.sleep", AsyncMock()),
             pytest.raises(typer.Exit) as excinfo,
         ):
             _run_cli("leave", pool, cli_db, {
@@ -1795,14 +1781,11 @@ class TestCliLeave:
             })
 
         assert excinfo.value.exit_code == 1
-        assert resolved_peers == [PeerChannel(_OWN_ID)]
         mock_client.delete_dialog.assert_not_awaited()
         captured = capsys.readouterr()
-        # #2337: the creator refusal is its own outcome — not the word ``failed``.
-        own_line = f"not left: {OWN_CHANNEL_REASON}"
-        assert f"{marked_own}: {own_line}" in captured.out.splitlines()[0]
-        assert "Done: 0 left, 0 failed." in captured.out
-        assert captured.err.strip() == f"1 of 1 dialog(s) not left: {marked_own} ({own_line})"
+        assert captured.out == ""
+        assert f"{marked_own} Own Channel" in captured.err
+        assert "the creator does not leave" in captured.err
 
     def test_leave_deferred_by_the_local_gate_prints_the_deadline(self, cli_db, capsys, caplog):
         """#2337: the issue's own steps — the gate's window closed, the leave is
