@@ -66,6 +66,15 @@ def test_no_command_module_imports_the_permissive_loader():
     """
     offenders: dict[str, list[str]] = {}
     for source in _command_sources():
+        if source.name == "init.py":
+            # #2438's onboarding command writes the project skeleton and reads what
+            # it has just written (init's own pre-startup bootstrap): there is no
+            # validated seam to stand in yet — the rule narrowly accounts for this
+            # one path (2420 review). What it writes is judged strictly by the next
+            # ordinary command through the seam: a skeleton that is missing or
+            # invalid refuses it. An init followed by an ordinary command is what
+            # #2438 pins on the merged tree.
+            continue
         imports = _permissive_imports(source)
         if imports:
             offenders[str(source.relative_to(SRC_DIR.parent))] = [

@@ -656,6 +656,18 @@ def _photo_batch_count(db_path: str) -> int:
             "'files' of entry #1 must be a list of file paths, not str",
             id="files-is-a-string",
         ),
+        pytest.param(
+            ".yaml",
+            "- files: null\n",
+            "'files' of entry #1 must be a list of file paths, not null",
+            id="files-null-yaml",
+        ),
+        pytest.param(
+            ".json",
+            '[{"files": null}]',
+            "'files' of entry #1 must be a list of file paths, not null",
+            id="files-null-json",
+        ),
     ],
 )
 def test_batch_create_refuses_a_broken_manifest(tmp_path, cli_init_patch, capsys, suffix, body, reason):
