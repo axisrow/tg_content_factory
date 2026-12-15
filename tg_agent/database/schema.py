@@ -256,7 +256,8 @@ CREATE TABLE IF NOT EXISTS dm_reply_drafts (
     status TEXT NOT NULL DEFAULT 'draft',
     created_at TEXT DEFAULT (datetime('now')),
     updated_at TEXT DEFAULT (datetime('now')),
-    sent_message_id INTEGER
+    sent_message_id INTEGER,
+    attempt_version INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_dm_reply_drafts_status

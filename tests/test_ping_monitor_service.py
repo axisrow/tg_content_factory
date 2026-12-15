@@ -356,6 +356,29 @@ async def test_next_check_does_not_ping_twice_when_the_nudge_had_landed():
     assert _marker_cleared(repo)
 
 
+async def test_several_outgoing_messages_in_the_window_confirm_nothing():
+    """#2377 review: the unconfirmed window holds several of our outgoing messages
+    (another one on each side of the attempt) — the check cannot name the nudge:
+    it confirms neither, sends nothing, and the flag stays for the next check."""
+    monitor = _monitor(nudge_unconfirmed_at=NOW - timedelta(hours=1))
+    repo = _repo([monitor])
+    actions = _history(
+        _actions(None),
+        _msg(out=True, minutes_ago=31 * 24 * 60),
+        _own(61, message_id=11),  # an hour ago: inside the clock-slack window
+        _own(30, message_id=12),  # inside the window, but not the attempt's
+        _own(5, message_id=13),
+    )
+
+    checked = await PingMonitorService(repo, actions).run_due()
+
+    assert checked == 1
+    actions.read_history.assert_awaited_once_with(phone="+1234", chat_id=777, limit=_LOOKBACK)
+    actions.send_message.assert_not_awaited()
+    assert not _marker_cleared(repo)
+    assert _delivered_state(repo) == []
+
+
 async def test_reply_after_a_landed_unconfirmed_nudge_resets_the_cycle():
     """Пинг ушёл, и контакт уже ответил: отправка по истории, прогрессия сброшена."""
     landed_at = NOW - timedelta(minutes=59)

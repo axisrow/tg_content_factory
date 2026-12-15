@@ -62,7 +62,7 @@ async def _seed_draft(
     elif status == "unconfirmed":
         await db.repos.dm_reply_drafts.decide(draft_id, "approved")
         assert await db.repos.dm_reply_drafts.claim_for_send(draft_id)
-        await db.repos.dm_reply_drafts.mark_unconfirmed(draft_id)
+        await db.repos.dm_reply_drafts.mark_unconfirmed(draft_id, 0)
     return draft_id
 
 

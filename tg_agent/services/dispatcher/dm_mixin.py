@@ -67,8 +67,12 @@ class DmCommandsMixin(_Base):
             settled = await self._settle_unconfirmed(draft, draft_id)
             if settled is not None:
                 return settled
-            # Нашего в чате нет: ответ уходит — под собственным атомарным клеймом.
-            claimed = await drafts.claim_unconfirmed_for_send(draft_id)
+            # Нашего в чате нет: ответ уходит — под собственным атомарным клеймом,
+            # привязанным к прочитанной версии попытки (#2377 review): конкурентный
+            # потребитель, ушедший в новую попытку между этим чтением и клеймом,
+            # продвинул версию, и второй клейм получает 0 строк вместо повторной
+            # отправки.
+            claimed = await drafts.claim_unconfirmed_for_send(draft_id, draft.attempt_version)
         else:
             # Атомарный клейм: второй конкурентный потребитель получает False —
             # двойная отправка невозможна (#1429). Не «успех»: команда уходит в
@@ -95,7 +99,7 @@ class DmCommandsMixin(_Base):
                 # Черновик уже был неподтверждённым, и этот исход не известен
                 # точнее: он возвращается туда, где следующий `send` снова
                 # сверит чат, — в approved его отправил бы вслепую.
-                await drafts.mark_unconfirmed(draft_id)
+                await drafts.mark_unconfirmed(draft_id, draft.attempt_version)
             else:
                 await drafts.release_claim(draft_id)
             if not isinstance(exc, (TelegramRateLimitedError, TelegramActionClientUnavailableError)):
@@ -108,7 +112,7 @@ class DmCommandsMixin(_Base):
             # draft ends in its own state — never sent again blind, and the
             # command fails instead of reporting a delivery nobody confirmed.
             # The owner settles it: `send` again (the chat is read first) or `reject`.
-            await drafts.mark_unconfirmed(draft_id)
+            await drafts.mark_unconfirmed(draft_id, draft.attempt_version)
             raise RuntimeError(
                 f"draft_delivery_unconfirmed: draft #{draft_id} was not confirmed by Telegram "
                 "(no message id in the answer); check the chat — run `dm drafts send` again "
@@ -139,10 +143,16 @@ class DmCommandsMixin(_Base):
                 "nothing was sent"
             )
         try:
-            landed, dialog_id = await self._landed_reply(draft, draft.updated_at)
+            landed, dialog_id, ambiguous = await self._landed_reply(draft, draft.updated_at)
         except (TelegramRateLimitedError, TelegramActionClientUnavailableError) as exc:
             deferred = await self._deferred(exc, draft.phone, f"chat check for draft #{draft_id}")
             raise deferred from exc
+        if ambiguous:
+            raise RuntimeError(
+                f"draft_unconfirmed_ambiguous: the attempt at {normalize_utc(draft.updated_at).isoformat()} "
+                "holds several outgoing messages in the chat — the check cannot name the reply; "
+                "nothing was sent and the draft stays unconfirmed"
+            )
         if landed is None:
             return None
         # Реестр — первым: строка истинна, пока сообщение в чате, и уникальный
@@ -174,12 +184,13 @@ class DmCommandsMixin(_Base):
 
     async def _landed_reply(
         self, draft: DmReplyDraft, since: datetime
-    ) -> tuple[DialogMessage | None, int]:
-        """Читать чат черновика назад до начала попытки: ``(ответ или None, id диалога)``.
+    ) -> tuple[DialogMessage | None, int, bool]:
+        """Читать чат черновика назад до начала попытки: ``(ответ или None, id диалога, двусмысленно)``.
 
         ``since`` — штамп попытки (начало клейма). Страница с нашим сообщением
         с этого момента — ответ ушёл (сверка ``landed_since`` — та же, что у
-        пинга #2063). Страница, целиком лежащая раньше начала попытки, и пустая
+        пинга #2063); несколько наших исходящих в окне — двусмысленно (#2377
+        review). Страница, целиком лежащая раньше начала попытки, и пустая
         история — нашего там нет.
         """
         service = TelegramActionService(self._pool, db=self._db)
@@ -191,14 +202,14 @@ class DmCommandsMixin(_Base):
                 phone=draft.phone, chat_id=draft.chat_id, limit=_UNCONFIRMED_PAGE, offset_id=offset_id
             )
             dialog_id = page.dialog_id
-            landed = landed_since(page.messages, since)
-            if landed is not None:
-                return landed, dialog_id
+            landed, ambiguous = landed_since(page.messages, since)
+            if landed is not None or ambiguous:
+                return landed, dialog_id, ambiguous
             if not page.messages:
-                return None, dialog_id
+                return None, dialog_id, False
             oldest = min(page.messages, key=lambda message: normalize_utc(message.date))
             if normalize_utc(oldest.date) < floor:
-                return None, dialog_id
+                return None, dialog_id, False
             offset_id = min(message.id for message in page.messages)
         raise RuntimeError(
             f"draft_unconfirmed_undecided: the attempt at {normalize_utc(since).isoformat()} was not "

@@ -69,7 +69,7 @@ async def _make_unconfirmed_draft(db, *, incoming_dm_id: int = 1) -> int:
     """Черновик там, куда отправка попадает без id (#1981): sending → unconfirmed."""
     draft_id = await _make_draft(db, status="approved", incoming_dm_id=incoming_dm_id)
     assert await db.repos.dm_reply_drafts.claim_for_send(draft_id)
-    assert await db.repos.dm_reply_drafts.mark_unconfirmed(draft_id)
+    assert await db.repos.dm_reply_drafts.mark_unconfirmed(draft_id, 0)
     return draft_id
 
 
@@ -272,7 +272,7 @@ async def test_unconfirmed_draft_keeps_the_stamp_of_its_attempt(db):
     )
     attempt_start = (await drafts.get(draft_id)).updated_at
 
-    assert await drafts.mark_unconfirmed(draft_id) is True
+    assert await drafts.mark_unconfirmed(draft_id, 0) is True
 
     assert (await drafts.get(draft_id)).updated_at == attempt_start
 
@@ -282,16 +282,43 @@ async def test_claim_unconfirmed_for_send_claims_exactly_once(db):
     chat claim once; the ordinary statuses are not claimed by it."""
     drafts = db.repos.dm_reply_drafts
     draft_id = await _make_unconfirmed_draft(db, incoming_dm_id=35)
+    checked = (await drafts.get(draft_id)).attempt_version
 
     claims = await asyncio.gather(
-        drafts.claim_unconfirmed_for_send(draft_id), drafts.claim_unconfirmed_for_send(draft_id)
+        drafts.claim_unconfirmed_for_send(draft_id, checked),
+        drafts.claim_unconfirmed_for_send(draft_id, checked),
     )
 
     assert sorted(claims) == [False, True]
     assert (await drafts.get(draft_id)).status == "sending"
     for status, incoming_dm_id in (("draft", 36), ("approved", 37), ("rejected", 38)):
         other = await _make_draft(db, status=status, incoming_dm_id=incoming_dm_id)
-        assert await drafts.claim_unconfirmed_for_send(other) is False
+        assert await drafts.claim_unconfirmed_for_send(other, 0) is False
+
+
+async def test_a_stale_check_claims_nothing_after_another_consumer_s_new_attempt(db):
+    """#2377 review: both checks read the chat and saw no reply; the first sent and
+    returned to ``unconfirmed`` with a new attempt, and the second claimed the new
+    state by its own old read — the reply went out twice. The claim is bound to the
+    attempt version the check inspected; the version moves even within one second
+    (it is a counter, not a clock), and a mark bound to a moved version writes
+    nothing over the newer attempt."""
+    drafts = db.repos.dm_reply_drafts
+    draft_id = await _make_unconfirmed_draft(db, incoming_dm_id=61)
+    checked_version = (await drafts.get(draft_id)).attempt_version
+
+    assert await drafts.claim_unconfirmed_for_send(draft_id, checked_version) is True
+    # The send came back without an id: the draft returns to unconfirmed.
+    assert await drafts.mark_unconfirmed(draft_id, checked_version) is True
+
+    # The second consumer's claim, bound to the version its own read inspected.
+    assert await drafts.claim_unconfirmed_for_send(draft_id, checked_version) is False
+
+    # A fresh read sees the moved version and claims it; a stale mark writes nothing.
+    moved = (await drafts.get(draft_id)).attempt_version
+    assert moved == checked_version + 1
+    assert await drafts.claim_unconfirmed_for_send(draft_id, moved) is True
+    assert await drafts.mark_unconfirmed(draft_id, checked_version) is False
 
 
 async def test_confirm_landed_closes_an_unconfirmed_draft_with_the_id(db):
@@ -574,7 +601,7 @@ async def test_unconfirmed_draft_is_not_reopened_by_the_ordinary_verbs(db):
     drafts = db.repos.dm_reply_drafts
     draft_id = await _make_draft(db, status="sending")
 
-    assert await drafts.mark_unconfirmed(draft_id) is True
+    assert await drafts.mark_unconfirmed(draft_id, 0) is True
     assert await drafts.decide(draft_id, "approved") is False
     assert await drafts.claim_for_send(draft_id) is False
     assert await drafts.release_claim(draft_id) is False

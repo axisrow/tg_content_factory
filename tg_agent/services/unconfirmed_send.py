@@ -34,15 +34,23 @@ def attempt_floor(since: datetime) -> datetime:
     return normalize_utc(since) - timedelta(seconds=UNCONFIRMED_CLOCK_SLACK_SEC)
 
 
-def landed_since(messages: list[DialogMessage], since: datetime) -> DialogMessage | None:
-    """The latest of our messages in the dialog dated not before the attempt ``since``.
+def landed_since(messages: list[DialogMessage], since: datetime) -> tuple[DialogMessage | None, bool]:
+    """The latest of our messages in the dialog dated not before the attempt ``since``,
+    and whether the match is ambiguous.
 
-    ``None`` — our side wrote nothing there since. A send without an id counts as
-    delivered when an outgoing message appeared after the attempt: in a 1:1 dialog
-    right after the send, only we write from our side.
+    One outgoing message of ours after the attempt is the send: in a 1:1 dialog
+    right after it, only we write from our side. Several — another of our outgoing
+    messages beside the send (a hand-typed reply, the operator's own message) — and
+    the window cannot name the one the attempt made: the match names nothing and is
+    ambiguous, and the caller keeps the send unconfirmed instead of recording a
+    foreign message's id against it (#2377 review). The text is not compared — the
+    client's Markdown parse makes a stored text and its rendering in the history
+    differ.
     """
     floor = attempt_floor(since)
     landed = [message for message in messages if message.out and normalize_utc(message.date) >= floor]
     if not landed:
-        return None
-    return max(landed, key=lambda message: normalize_utc(message.date))
+        return None, False
+    if len(landed) > 1:
+        return None, True
+    return landed[0], False

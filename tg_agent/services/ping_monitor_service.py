@@ -123,7 +123,19 @@ class PingMonitorService:
         last = messages[-1] if messages else None
         if unconfirmed_since is not None:
             # Прошлый пинг ушёл без id: вердикт даёт только история (#2063).
-            landed = landed_since(messages, unconfirmed_since)
+            landed, ambiguous = landed_since(messages, unconfirmed_since)
+            if ambiguous:
+                # В окне попытки больше одного нашего исходящего — сверка не
+                # назовёт, какой из них пинг. Не подтверждать и не ретраить:
+                # флаг остаётся, следующий чек сверится по определившейся
+                # истории (#2377 review).
+                logger.warning(
+                    "Ping monitor #%s: the unconfirmed window holds several outgoing messages; "
+                    "the check confirms neither and sends nothing — the flag stays",
+                    monitor_id,
+                )
+                await self._repo.update(monitor_id, last_checked_at=now)
+                return
             if landed is not None:
                 # Ушёл: состояние «отправлен» по истории. Дальше — обычная
                 # проверка: она же увидит ответ контакта, пришедший уже после
