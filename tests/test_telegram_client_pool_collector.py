@@ -1381,6 +1381,44 @@ async def test_resolve_channel_gone_by_both_confirmed_via_owner_account(pool):
 
 
 @pytest.mark.anyio
+async def test_resolve_channel_transient_owner_lookup_never_confirms_gone(pool):
+    """#2317 review: the gone-by-name verdict rides into the numeric fallback,
+    but a lookup on the owning account that ends with Telethon's exhausted
+    request error — ValueError("Request was unsuccessful …") — is a transient
+    miss, not a peer miss (the collector's _transient_miss rule). The channel
+    is surfaced for review instead of deactivated: refresh-types keeps it
+    active."""
+    client = AsyncMock()
+
+    async def fake_get_entity(peer, *a, **kw):
+        if isinstance(peer, str):
+            raise UsernameNotOccupiedError("nope")
+        raise ValueError("Request was unsuccessful. Caused by TimeoutError(...).")
+
+    client.get_entity = AsyncMock(side_effect=fake_get_entity)
+    pool.clients["+7001"] = TelegramTransportSession(client, disconnect_on_close=False)
+
+    with patch.object(pool, "_owner_phone_for", AsyncMock(return_value="+7001")), \
+         patch.object(pool, "get_available_client", return_value=(
+            TelegramTransportSession(client, disconnect_on_close=False), "+7001"
+         )), \
+         patch.object(pool, "get_client_by_phone", AsyncMock(return_value=(
+            TelegramTransportSession(client, disconnect_on_close=False), "+7001"
+         ))):
+        result = await pool.resolve_channel(
+            "@oldname", signal_gone=True, numeric_fallback="123"
+        )
+    # Not gone: the transient miss says nothing about the peer — the uncertain
+    # verdict surfaces instead (the wrapper reviews a numeric miss itself), and
+    # refresh-types leaves the channel active.
+    assert result == {
+        "review": True,
+        "reason": "numeric_unresolved",
+        "code": "UsernameNotOccupiedError",
+    }
+
+
+@pytest.mark.anyio
 async def test_resolve_channel_numeric_miss_without_owner_is_review(pool):
     """#875 redesign (the core fix): when NO owning account is known, a numeric-peer
     ValueError is just an arbitrary account's local cache-miss, NOT proof of deletion.
