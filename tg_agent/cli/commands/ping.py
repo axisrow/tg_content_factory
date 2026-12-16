@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
+from datetime import datetime, timezone
 from typing import NoReturn
 
 import typer
@@ -26,6 +27,7 @@ from tg_agent.cli.commands.common import (
 from tg_agent.models import CollectionTaskType, PingMonitor
 from tg_agent.services.task_enqueuer import TaskEnqueuer
 from tg_agent.telegram.utils import chat_id_and_type
+from tg_agent.utils.datetime import normalize_utc
 from tg_agent.utils.errors import error_text
 
 #: What the dialog cache and the resolver call a personal dialog: a user, a bot,
@@ -95,29 +97,31 @@ async def create_impl(
             # for this one's own `not connected`.
             _, pool = await runtime.init_pool(config, db, phones=[phone])
             require_connected_phone(pool, phone)
-            # Connected is not leaseable: an account-wide flood wait leaves the
-            # pinned pool with no client to take, and the resolve would leave as
-            # a bare RuntimeError("no_client") — a traceback (#2364 review).
-            # The wait of this very account is the refusal, with its deadline;
-            # the phone stays pinned, no other account is taken.
-            if await pool.get_client_by_phone(phone) is None:
-                accounts = await db.repos.accounts.get_accounts()
-                wait_until = next(
-                    (acc.flood_wait_until for acc in accounts if acc.phone == phone), None
+            try:
+                info = await pool.resolve_any_entity(username, phone=phone)
+            except RuntimeError as exc:
+                # Connected is not leaseable: an account-wide flood wait leaves
+                # the resolve's own lease attempt empty, and it leaves as its
+                # bare RuntimeError("no_client") — a traceback (#2364 review).
+                # Only this exact refusal, on the phone pinned above, becomes
+                # the account's clean verdict with its future wait deadline;
+                # the typed deferrals (#2150/#2238) and every unrelated error
+                # keep their own paths. The summaries read no session material,
+                # so an account whose session cannot be decrypted does not
+                # stand in the deadline's way.
+                if str(exc) != "no_client":
+                    raise
+                summaries = await db.get_account_summaries()
+                wait_until = normalize_utc(
+                    next((s.flood_wait_until for s in summaries if s.phone == phone), None)
                 )
-                if wait_until:
-                    shown = (
-                        wait_until
-                        if isinstance(wait_until, str)
-                        else wait_until.strftime("%Y-%m-%d %H:%M:%S")
-                    )
+                if wait_until is not None and wait_until > datetime.now(timezone.utc):
                     cli_error(
-                        f"Account {phone} is in a flood wait until {shown} UTC; "
+                        f"Account {phone} is in a flood wait until "
+                        f"{wait_until.astimezone(timezone.utc):%Y-%m-%d %H:%M:%S UTC}; "
                         "retry after it lifts."
                     )
                 cli_error(f"Account {phone} is not connected/available.")
-            try:
-                info = await pool.resolve_any_entity(username, phone=phone)
             except (asyncio.TimeoutError, ConnectionError) as exc:
                 # #2236: the resolver no longer folds a failed lookup into None —
                 # a stalled warm-up/connection is the diagnostic (one curated line,

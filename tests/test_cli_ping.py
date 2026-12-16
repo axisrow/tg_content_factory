@@ -676,15 +676,16 @@ def test_cli_create_username_names_a_deferred_connect_as_the_wait(cli_db, capsys
 
 def test_cli_create_username_refuses_a_flood_waited_account_without_a_traceback(cli_db, capsys):
     """#2364 review: ACCOUNT is connected but its account-wide flood wait is
-    active — the pinned pool has no client to lease and the resolve used to
-    leave as a bare RuntimeError("no_client") traceback. The wait of the
-    pinned account is the refusal, with its deadline; the healthy STRANGER is
-    never taken and no monitor row is created."""
+    active — the resolve's own lease attempt leaves as a bare
+    RuntimeError("no_client"), a traceback before. Only that exact refusal
+    becomes the pinned account's verdict with its future deadline; the healthy
+    STRANGER — whose session nothing here can read, as the summaries need no
+    session material — is never taken and no monitor row is created. The
+    command itself acquires no lease: the resolver owns it."""
     _reopen(cli_db)
     wait_until = datetime.now(timezone.utc) + timedelta(minutes=7)
     asyncio.run(cli_db.add_account(Account(phone=ACCOUNT, session_string="")))
-    asyncio.run(cli_db.add_account(Account(phone=STRANGER, session_string="")))
-    # add_account writes no flood state: the wait is what the lease judge reads.
+    asyncio.run(cli_db.add_account(Account(phone=STRANGER, session_string="unreadable-not-enc")))
     asyncio.run(
         cli_db.execute_write(
             "UPDATE accounts SET flood_wait_until = ? WHERE phone = ?",
@@ -693,9 +694,11 @@ def test_cli_create_username_refuses_a_flood_waited_account_without_a_traceback(
     )
 
     pool = _pool(ACCOUNT)  # connected in this pool
-    pool.get_client_by_phone = AsyncMock(return_value=None)  # the flood wait: no lease to take
+    pool.get_client_by_phone = AsyncMock(
+        side_effect=AssertionError("create_impl must not acquire a lease on its own")
+    )
     pool.get_available_client = AsyncMock(side_effect=AssertionError("must not fall back to B"))
-    pool.resolve_any_entity = AsyncMock(side_effect=AssertionError("must not resolve"))
+    pool.resolve_any_entity = AsyncMock(side_effect=RuntimeError("no_client"))
 
     with pytest.raises(typer.Exit) as excinfo:
         _run(_create(username="@nobody_2317"), cli_db, pool=pool)
@@ -706,10 +709,52 @@ def test_cli_create_username_refuses_a_flood_waited_account_without_a_traceback(
     assert f"Account {ACCOUNT} is in a flood wait until" in captured.err
     assert "Traceback" not in captured.err
     assert STRANGER not in captured.err
+    pool.get_client_by_phone.assert_not_awaited()
     pool.get_available_client.assert_not_awaited()
-    pool.resolve_any_entity.assert_not_awaited()
     assert _monitors(cli_db) == []
     pool.disconnect_all.assert_awaited_once()
+
+
+def test_cli_create_username_names_an_expired_wait_as_unavailable(cli_db, capsys):
+    """#2364 review: a deadline already past is no wait — the clean
+    unavailable-account refusal stands, no deadline is shown."""
+    _reopen(cli_db)
+    expired = datetime.now(timezone.utc) - timedelta(minutes=7)
+    asyncio.run(cli_db.add_account(Account(phone=ACCOUNT, session_string="")))
+    asyncio.run(
+        cli_db.execute_write(
+            "UPDATE accounts SET flood_wait_until = ? WHERE phone = ?",
+            (expired.isoformat(), ACCOUNT),
+        )
+    )
+
+    pool = _pool(ACCOUNT)
+    pool.resolve_any_entity = AsyncMock(side_effect=RuntimeError("no_client"))
+
+    with pytest.raises(typer.Exit) as excinfo:
+        _run(_create(username="@nobody_2317"), cli_db, pool=pool)
+
+    assert excinfo.value.exit_code == 1
+    captured = capsys.readouterr()
+    assert f"Account {ACCOUNT} is not connected/available." in captured.err
+    assert "flood wait" not in captured.err
+    assert _monitors(cli_db) == []
+
+
+def test_cli_create_username_leaves_the_lease_to_the_resolver(cli_db, capsys):
+    """The command acquires no lease of its own (#2364 review): a normal
+    lookup succeeds through the resolver's own balanced acquire-release, and
+    nothing in create_impl touches the pool's lease API."""
+    _seed_account_dialogs(cli_db)
+    pool = _pool(ACCOUNT, resolve={"channel_id": CONTACT, "title": "Contact", "channel_type": "dm"})
+    pool.get_client_by_phone = AsyncMock(
+        side_effect=AssertionError("create_impl must not acquire a lease on its own")
+    )
+
+    _run(_create(username="@contact"), cli_db, pool=pool)
+
+    assert "Created ping monitor" in capsys.readouterr().out
+    pool.get_client_by_phone.assert_not_awaited()
 
 
 def _flat(rendered: str) -> str:
