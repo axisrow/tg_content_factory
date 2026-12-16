@@ -125,6 +125,16 @@ filter analyze | apply | reset | precheck | suspects | toggle | flag | purge | p
   names its column: when that row holds no identifier, it is not read as a channel, though it
   has the shape of a bare username (#2106). A csv whose first row is an identifier has no
   header and imports in full; a list of bare names without a header is a `.txt` file.
+- `channel add-bulk --phone PHONE --dialog-ids ID,…` — adds channels and groups out of that
+  account's cached dialogs (`dialogs refresh --phone …`, listed by `channel list-for-import`),
+  and adds what `channel add` adds (#2318): a dialog that is neither a channel nor a group —
+  a private chat, a bot, Saved Messages (the cache types `dm`, `bot`, `saved`) — is
+  `SKIP: <id> — not a channel or group (<type>)`, counted as skipped, and leaves no row and
+  no stats task, like an id already tracked. A dialog the cache marks deactivated (scam /
+  fake / restricted) is added inactive as `WARN (<type>): <title> (<id>)` with no stats task,
+  as `channel add` adds it. An id not in the account's dialogs is `Failed`, and any failed id
+  exits 1 with the reason on stderr while the table stays on stdout (#1965); skips alone
+  exit 0.
 - `channel refresh-card <id|@username>` / `channel refresh-card --all` — refresh ALL open
   channel metadata from Telegram by the stable numeric ID: title, username, channel type,
   about, linked chat, comments flag (+ created_at backfill when empty). Legacy basic groups
@@ -598,7 +608,8 @@ search-query list | get | add | edit | delete | toggle | run | stats
   `--format json` — exits 1 the same way with nothing on stdout (#2240). In `channel`, a target
   that does not resolve, `reject` outside the approval queue, `stats` /
   `refresh-meta` / `refresh-card` without a target, an import or add-bulk that
-  left requested ids undone (the table stays on stdout) and `collect --wait` on
+  left requested ids undone (the table stays on stdout; an add-bulk id skipped as no
+  channel or group, or as already tracked, is not a failure, #2318) and `collect --wait` on
   a task that failed, was cancelled or did not finish in time exit 1 the same
   way (#1965). So does a refresh that did not happen (#2370): `channel
   refresh-meta <id>` whose metadata was not fetched, and `refresh-meta --all`
