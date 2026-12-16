@@ -7,6 +7,7 @@ import io
 import json
 import sys
 import time
+from typing import Any
 
 import typer
 from telethon_floodgate import (
@@ -41,7 +42,7 @@ from tg_agent.telegram.reactions import (
     normalize_reaction_users_limit,
     parse_reactions_json,
 )
-from tg_agent.telegram.utils import chat_id_and_type, marked_peer_id
+from tg_agent.telegram.utils import chat_id_and_type, marked_peer_id, message_id_out_of_range
 from tg_agent.utils.errors import error_text
 from tg_agent.utils.text_safety import csv_safe_cell
 
@@ -257,6 +258,58 @@ def _refuse_db_only_filters_live(query: str, date_from: str | None, date_to: str
         )
 
 
+async def _read_live_page(
+    client: Any,
+    entity: Any,
+    *,
+    pool: Any,
+    phone: str,
+    limit: int,
+    offset_id: int | None,
+    after_id: int | None,
+    topic_id: int | None,
+) -> list:
+    """One page of ``entity``'s history through ``iter_messages``, under the flood wrapper.
+
+    ``limit + 1`` messages are asked for: a page that fetched its full window
+    plus one more message is truncated (``has_more``, #1872).
+
+    The ids are judged before they become request arguments (#2319) — the one
+    place the live read's ``--after-id``, ``--offset-id`` and ``--topic-id``
+    leave for Telegram. Telegram carries message ids as 32-bit integers, so
+    one at or above the range used to fail in the serializer after the peer
+    was resolved. Such an id names no message, and the page it asks for needs
+    no request: a forward cursor or a topic that high is an empty page; an
+    offset that high leaves every message before it, so the page is read from
+    the newest.
+    """
+    if message_id_out_of_range(after_id) or message_id_out_of_range(topic_id):
+        return []
+    kwargs: dict[str, Any] = {"limit": limit + 1}
+    if offset_id and not message_id_out_of_range(offset_id):
+        kwargs["offset_id"] = offset_id
+    if after_id is not None:
+        # Forward cursor: ids strictly above after_id, oldest
+        # first — Telethon's forward-pagination form.
+        kwargs["min_id"] = after_id
+        kwargs["reverse"] = True
+    if topic_id:
+        kwargs["reply_to"] = topic_id
+    collected: list = []
+
+    async def _read_messages() -> None:
+        async for msg in client.iter_messages(entity, **kwargs):
+            collected.append(msg)
+
+    await run_with_flood_wait(
+        _read_messages(),
+        operation="cli_messages_read",
+        phone=phone,
+        pool=pool,
+    )
+    return collected
+
+
 async def messages_read_impl(
     config_path: str,
     *,
@@ -284,7 +337,9 @@ async def messages_read_impl(
     ``--after-id`` is the live forward cursor (#1872): only messages with id
     strictly above it, oldest first — the mirror of the backwards
     ``--offset-id``. JSON live output is an envelope with ``newest_id`` and
-    ``has_more`` so callers loop ``read --after-id <newest_id>``.
+    ``has_more`` so callers loop ``read --after-id <newest_id>``. An id at or
+    above the message-id range is answered without the history request
+    (#2319, ``_read_live_page``).
     """
     config, db = await runtime.init_db(config_path)
     pool = None
@@ -374,28 +429,16 @@ async def messages_read_impl(
                     )
                 # limit+1 detects has_more exactly (#1872): a page that
                 # fetched its full window plus one more message is truncated.
-                kwargs = {"limit": limit + 1}
-                if offset_id:
-                    kwargs["offset_id"] = offset_id
-                if after_id is not None:
-                    # Forward cursor: ids strictly above after_id, oldest
-                    # first — Telethon's forward-pagination form.
-                    kwargs["min_id"] = after_id
-                    kwargs["reverse"] = True
-                if topic_id:
-                    kwargs["reply_to"] = topic_id
-                collected: list = []
-
-                async def _read_messages() -> None:
-                    async for msg in client.iter_messages(entity, **kwargs):
-                        collected.append(msg)
-
                 try:
-                    await run_with_flood_wait(
-                        _read_messages(),
-                        operation="cli_messages_read",
-                        phone=phone,
+                    collected = await _read_live_page(
+                        client,
+                        entity,
                         pool=pool,
+                        phone=phone,
+                        limit=limit,
+                        offset_id=offset_id,
+                        after_id=after_id,
+                        topic_id=topic_id,
                     )
                 except HandledFloodWaitError as exc:
                     cli_error(f"Flood wait: {exc.info.detail}")

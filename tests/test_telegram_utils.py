@@ -69,3 +69,22 @@ async def test_normalize_utc_preserves_values():
     assert result.minute == 59
     assert result.second == 59
     assert result.microsecond == 999999
+
+
+@pytest.mark.parametrize(
+    ("value", "out_of_range"),
+    [
+        pytest.param(None, False, id="not-given"),
+        pytest.param(0, False, id="zero"),
+        pytest.param(-5, False, id="negative"),
+        pytest.param(2**31 - 2, False, id="last-cursor-the-wire-carries"),
+        pytest.param(2**31 - 1, True, id="range-top"),
+        pytest.param(2**40, True, id="future-id"),
+    ],
+)
+def test_message_id_out_of_range_judges_the_top_of_the_wire_range(value, out_of_range):
+    """#2319: an id at or above 2**31 - 1 cannot be sent and names no message; a
+    cursor one below it still goes out (Telethon sends it as ``min_id + 1``)."""
+    from tg_agent.telegram.utils import message_id_out_of_range
+
+    assert message_id_out_of_range(value) is out_of_range
