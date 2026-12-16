@@ -654,8 +654,12 @@ def test_refresh_card_dead_username_is_stamped_terminal(cli_env, capsys, code, n
         meta_by_id={},
         resolve_by_username={"vacant916": {"gone": True, "code": code}},
     )
-    _run_refresh_card(db, pool, identifier="916")
+    # A row the pass leaves untouched is a not-done (#2370): the SKIP line and the
+    # report stay on stdout, the command exits 1.
+    with pytest.raises(typer.Exit) as excinfo:
+        _run_refresh_card(db, pool, identifier="916")
 
+    assert excinfo.value.exit_code == 1
     out = capsys.readouterr().out
     assert "SKIP" in out
     assert f"stamped terminal ({code})" in out
@@ -681,8 +685,11 @@ def test_refresh_card_numeric_miss_without_a_username_is_not_stamped(cli_env, ca
     _add_stale_channel(db, channel_id=917, title="Nameless", username=None)
 
     pool = FakeDirectPool(resolve_by_id={917: numeric_answer}, meta_by_id={})
-    _run_refresh_card(db, pool, identifier="917")
+    # The row is untouched: a not-done (#2370), the SKIP line stays on stdout.
+    with pytest.raises(typer.Exit) as excinfo:
+        _run_refresh_card(db, pool, identifier="917")
 
+    assert excinfo.value.exit_code == 1
     out = capsys.readouterr().out
     assert "SKIP" in out
     assert "stamped terminal" not in out
