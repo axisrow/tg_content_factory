@@ -296,15 +296,19 @@ async def _pipeline_auto_select(args: requests.PipelineAutoSelectCommand, db, co
     from tg_agent.services.quality_scoring_service import QualityScoringService
 
     if await db.repos.generation_runs.get(args.run_id) is None:
-        # The service answers variant 0 for a run it cannot find — never a success (#1951).
+        # Refused before the registry is built; the service refuses it too (#1951, #2366).
         cli_error(f"Run id={args.run_id} not found")
     provider_svc = await build_provider_service(db, config)
-    quality_service = QualityScoringService(db, provider_service=provider_svc)
+    # The winner's score is written on the run (#1068), so the scorer is strict
+    # (#2366): without a provider behind it the stub's echo scored every variant
+    # 0.5, variant 0 won the tie and 0.5 was recorded as its quality.
+    quality_service = QualityScoringService(db, provider_service=provider_svc, strict=True)
     ab_service = ABTestingService(db, provider_service=provider_svc, config=config)
     try:
         best_index = await ab_service.auto_select_best(args.run_id, scoring_service=quality_service)
     except ValueError as exc:
-        # The run is publishing/published: its variant stays what was sent (#2023).
+        # No provider behind the scorer or fewer than two variants (#2366), or
+        # the run is publishing/published: its variant stays what was sent (#2023).
         cli_error(error_text(exc))
     print(f"Auto-selected variant {best_index} for run id={args.run_id}")
 

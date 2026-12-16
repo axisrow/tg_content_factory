@@ -1336,6 +1336,12 @@ Choose a run's A/B variant before it goes out. Once the run is `publishing` or
 `published`, `pipeline select-variant | auto-select` and the `select_variant` /
 `auto_select_best` tools refuse the change (`Run id=N is publishing/published`, exit 1
 from the CLI) and the run keeps showing the text that was sent (#2023).
+`pipeline auto-select` and the `auto_select_best` tool score the variants with the LLM
+provider and write the winner's score on the run, so they refuse what they cannot score:
+with no provider registered (`No LLM provider is registered (only the default stub, …)`,
+exit 1 from the CLI) and for a run with fewer than two variants (`Run id=N has fewer than
+two variants, nothing to auto-select`) — nothing is selected and no score is written; the
+default stub's 0.5 never picks a variant (#2366).
 
 `pipeline export` carries the account chosen for the pipeline (`account_phone`) and
 `pipeline import` restores it (#2032). `pipeline edit` changes only the options it is
