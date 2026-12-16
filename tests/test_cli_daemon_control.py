@@ -1,4 +1,4 @@
-"""Fake-PID-file daemon lifecycle scenarios (#1698, #1714).
+"""Fake-PID-file daemon lifecycle scenarios (#1698, #1714, #2353).
 
 No live Telegram and no real daemons: every scenario builds throwaway
 project/store directories in ``tmp_path``, registers fake PID files (PID 123
@@ -10,9 +10,11 @@ with a real ``owner.json`` record shaped exactly like the one
 from __future__ import annotations
 
 import json
+import logging
 import signal
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from typer.testing import CliRunner
@@ -264,3 +266,114 @@ def test_worker_start_refuses_while_project_daemon_lives_on_previous_store(
     assert not (project / "data" / "tg_search.pid").exists()
     assert "Refusing to start" in caplog.text
     assert str(legacy_pid) in caplog.text
+
+
+# --------------------------------------------------------------------------- #
+# #2353 — a config.yaml the loader refuses must not take away stop / status
+# --------------------------------------------------------------------------- #
+
+
+def _project_with_refused_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A project whose config.yaml names its own database and an interval the loader refuses.
+
+    The daemon was started on the valid file; the operator then broke it.
+    """
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("TG_AGENT_ROOT", str(project))
+    (project / "config.yaml").write_text(
+        "database:\n  path: data/prod.db\nscheduler:\n  collect_interval_minutes: -5\n",
+        encoding="utf-8",
+    )
+    return project
+
+
+def _refusal_warnings(caplog) -> list[str]:
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "tg_agent.config" and record.levelno == logging.WARNING
+    ]
+
+
+def test_stop_still_terminates_the_daemon_of_a_refused_config(
+    tmp_path, monkeypatch, fake_daemon, caplog
+):
+    """`stop` needs the root's paths alone: it keeps working, the refusal is
+    said as a warning, and the PID file is looked up beside the database the
+    file still names — not at the default a bare fallback would use."""
+    project = _project_with_refused_config(tmp_path, monkeypatch)
+    pid_path = _write_fake_registration(project / "data" / "prod.pid")
+
+    result = runner.invoke(app, ["stop"])
+
+    assert result.exit_code == 0, result.output
+    assert fake_daemon == [(FAKE_PID, signal.SIGTERM)]
+    assert not pid_path.exists()
+    warnings = _refusal_warnings(caplog)
+    assert warnings and all("scheduler.collect_interval_minutes = -5" in w for w in warnings)
+
+
+def test_daemon_status_still_reports_up_with_a_refused_config(
+    tmp_path, monkeypatch, fake_daemon, caplog
+):
+    project = _project_with_refused_config(tmp_path, monkeypatch)
+    _write_fake_registration(project / "data" / "prod.pid")
+
+    result = runner.invoke(app, ["daemon", "status"])
+
+    assert result.exit_code == 0, result.output
+    assert "daemon: up" in result.output
+    assert str(FAKE_PID) in result.output
+    assert fake_daemon == [], "status never signals"
+    assert any("scheduler.collect_interval_minutes = -5" in w for w in _refusal_warnings(caplog))
+
+
+def test_daemon_status_still_reports_down_with_a_refused_config(tmp_path, monkeypatch, fake_daemon):
+    _project_with_refused_config(tmp_path, monkeypatch)
+
+    result = runner.invoke(app, ["daemon", "status"])
+
+    assert result.exit_code == 0, result.output
+    assert "daemon: down" in result.output
+    # The PID file was looked up beside the database the file still names.
+    assert "data/prod.pid (current store): no PID file" in result.output
+
+
+def test_restart_stops_the_daemon_then_refuses_to_start_on_a_refused_config(
+    tmp_path, monkeypatch, fake_daemon
+):
+    """The stop half goes on; the worker half refuses: no daemon is left
+    running on a broken file, and the failed start is loud (#1714)."""
+    project = _project_with_refused_config(tmp_path, monkeypatch)
+    pid_path = _write_fake_registration(project / "data" / "prod.pid")
+    started: list[object] = []
+    monkeypatch.setattr("tg_agent.runtime.worker.run_worker", lambda cfg: started.append(cfg))
+
+    result = runner.invoke(app, ["restart"])
+
+    assert result.exit_code == 1
+    assert fake_daemon == [(FAKE_PID, signal.SIGTERM)]
+    assert not pid_path.exists()
+    assert started == []
+    assert "NO daemon is running" in result.output
+
+
+@pytest.mark.parametrize("command", ["worker", "serve"])
+def test_daemon_start_still_refuses_a_refused_config(tmp_path, monkeypatch, fake_daemon, command):
+    """`worker` and `serve` load the file strictly: exit 1, nothing registered, no runtime."""
+    from tg_agent.config import ConfigError
+
+    project = _project_with_refused_config(tmp_path, monkeypatch)
+    started: list[object] = []
+    monkeypatch.setattr("tg_agent.runtime.worker.run_worker", lambda cfg: started.append(cfg))
+
+    # The optional web panel is not installed in this venv: `serve` must reach its config.
+    with patch("tg_agent.cli.commands.serve._load_web_surface"):
+        result = runner.invoke(app, [command])
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, ConfigError)
+    assert started == []
+    assert not (project / "data" / "prod.pid").exists()

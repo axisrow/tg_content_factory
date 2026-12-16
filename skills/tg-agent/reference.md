@@ -10,7 +10,15 @@ must name an existing file, an absent one is refused (`Error: tg-agent root not 
 `~/.tg-agent` when it holds `config.yaml`; otherwise the command fails with a one-line cause
 and writes nothing. From the
 root come `config.yaml`, `.env`, the database, `data/` and the PID files — the same target no
-matter which directory the command was launched from. User-supplied file paths
+matter which directory the command was launched from. A key or section of `config.yaml` that
+nothing reads is ignored with one WARNING on stderr naming the key and the file (a typo such as
+`colect_interval_minutes`: the value you meant is not applied); a value the configuration
+refuses — `scheduler.collect_interval_minutes` below 1 — exits 1 from every command that
+loads it, `worker` and `serve` included, with `Error: <file>: invalid configuration —
+<key> = <value>: …` (#2353). `stop`, `restart` (its stop half) and `daemon status` need the
+root's paths alone: on such a file they log the refusal as a warning and keep working, looking
+the daemon up beside the `database.path` the file still names.
+User-supplied file paths
 (`--files`, `--file`, `--manifest`, `--output/-o`, `--output-dir`, `--session-file`,
 `--project-db`, `--json-file`, `--personas`, the `channel import SOURCE` file mode
 and the `pipeline import` / `dialogs edit-message-media` FILE arguments) still mean
@@ -609,8 +617,12 @@ search-query list | get | add | edit | delete | toggle | run | stats
   same way — a bad node spec, an invalid regex, an FTS5 query SQLite cannot
   parse (`search-query add|edit --fts`, e.g. `a AND` with no right side), a
   missing required option, a `settings set` value the runtime cannot honor — a
-  boolean runtime key outside the true/false spellings, an interval key outside
-  1–1440 minutes (#2050, #2051) — and
+  boolean runtime key outside the true/false spellings (the pause gate, autostart,
+  the job toggles, `auto_delete_filtered`, `auto_delete_on_collect`,
+  `translation_auto_on_collect`, `agent_dev_mode_enabled`), an interval key outside
+  1–1440 minutes (#2050, #2051, #2353) — a `config.yaml` the loader refuses
+  (`scheduler.collect_interval_minutes` below 1; one `Error:` line, #2353 — not for
+  `stop`, `restart` or `daemon status`, which go on with a warning) — and
   `pipeline bulk-approve|bulk-reject` exits 1 whenever a requested run was left
   undone (the summary line stays on stdout, the skipped ids go to stderr).
   `search-query list` still lists every query when a stored FTS one does not
@@ -1558,7 +1570,11 @@ settings get | set | info | server-time | agent | filter-criteria | reactions | 
 # settings set: runtime keys reach the live worker too — collection_queue_paused
 # (true/1/yes/on → pause, false/0/no/off → resume) enqueues collection.pause/resume;
 # scheduler_autostart and scheduler_job_disabled:* take the same boolean spellings and
-# enqueue scheduler.reconcile; collect_interval_minutes and warm_dialogs_interval_minutes
+# enqueue scheduler.reconcile; auto_delete_filtered, auto_delete_on_collect,
+# translation_auto_on_collect and agent_dev_mode_enabled take them too and are stored
+# as "1"/"0" — the runtime reads them as == "1", a raw true/yes was a silent no-op
+# (#2353) — with nothing enqueued (the next pass or run reads them off the DB);
+# collect_interval_minutes and warm_dialogs_interval_minutes
 # take a whole number of minutes within 1–1440 (the range of scheduler set-interval) and
 # enqueue it too. Any other value exits 1 with the reason on stderr: nothing is stored
 # and nothing is enqueued (#2050, #2051).
