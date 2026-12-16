@@ -1407,6 +1407,27 @@ None of the four changes a run that is publishing or published: each names it
 stdout) and leaves it out of its count — `approve | reject` print no `Approved` /
 `Rejected` line for such a run (#2024).
 
+A run left `publishing` by a publisher that died is a lease that ends (#2344): the
+claim names its holder, and a claim older than ten minutes whose holder is gone is
+released — at the worker's start and by its tick, at most once a minute — back to the
+status it was taken from: `approved`, or `published` for a re-publish. A claim held by
+a live publisher stays, however long its send waits, and a claim whose holder is not
+on the row — a legacy guarded claim of an older build — is never released by age: a
+send may have landed that nothing records, so it stays `publishing` until an operator
+reconciles it by hand. A publisher that died while a
+send was out leaves a post that may already be delivered (#1383): the release records
+that target in `unconfirmed_targets`, the way the publisher records its own timeout,
+so `pipeline publish` never sends to it again (`Unconfirmed delivery — manual check
+required`, exit 1) while the other targets still get their post. Check the target and
+settle it with `pipeline resolve-unconfirmed <run> <PHONE:DIALOG_ID> --action
+delivered|failed`. Such a run is in neither moderation list until it is released:
+`pipeline moderation-list --publishing [--pipeline-id ID] [--limit N]` names each one
+(`run id=N pipeline=M publishing since <time>`, the claim's last renewal in UTC, and
+`a send to <target> has no recorded outcome` for a send to check, `claim has no
+recorded holder` for a claim to reconcile; `No runs are
+publishing.` when none), and `pipeline queue` lists it again once it is released. With
+no worker running, the release waits for the next worker start.
+
 `scheduler task-cancel` on a still-generating CONTENT_GENERATE or PIPELINE_RUN task
 also withdraws its AUTO draft (#2043, #2194, #2208): when the generation finishes,
 the run is flipped to `rejected` (`moderation_origin='human'`, journaled) — the text

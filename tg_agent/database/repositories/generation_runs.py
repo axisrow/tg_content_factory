@@ -10,6 +10,7 @@ locked-хелперы Database (execute_write/transaction).
 from __future__ import annotations
 
 import logging
+import os
 from typing import TYPE_CHECKING
 
 import aiosqlite
@@ -18,6 +19,7 @@ from tg_agent.database.pool import ReadConnection
 from tg_agent.models import GenerationRun
 from tg_agent.utils.datetime import parse_datetime
 from tg_agent.utils.json import safe_json_dumps, safe_json_loads
+from tg_agent.utils.process_identity import holder_alive, process_start_identity
 
 if TYPE_CHECKING:
     from tg_agent.database.facade import Database
@@ -34,6 +36,52 @@ _MODERATION_UPDATE_SQL = (
     "WHERE id = ? AND moderation_status NOT IN ('publishing', 'published') "
     "AND (? = 'human' OR moderation_origin != 'human')"
 )
+# The run's metadata as the JSON functions read it: a NULL or invalid blob is ``{}``.
+_METADATA_JSON = "CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END"
+# The keys a claim writes on the run; a release takes them all back.
+_CLAIM_KEYS = ("publish_recovery_guard", "publish_claim", "publish_in_flight")
+_CLAIM_KEYS_SQL = ", ".join(f"'$.{key}'" for key in _CLAIM_KEYS)
+# The statuses a claim is taken from — and so the ones a release gives back.
+_CLAIMED_FROM_STATUSES = ("approved", "published")
+# A publish claim is a lease (#2344): past this age a claim whose publisher is
+# gone is released. The publish loop renews updated_at before each target, and
+# ten minutes is well above the 120-second Telegram send timeout.
+PUBLISH_CLAIM_LEASE_SECONDS = 600
+
+
+def _publish_holder_alive(metadata: object) -> bool:
+    """Whether a claimed run's ``$.publish_claim`` names a process running now."""
+    claim = metadata.get("publish_claim") if isinstance(metadata, dict) else None
+    if not isinstance(claim, dict):
+        return False
+    return holder_alive(claim.get("pid"), claim.get("start_identity"))
+
+
+def _publish_claimed_from(metadata: object) -> str:
+    """The status a claimed run's claim was taken from; ``approved`` where the claim does not say."""
+    claim = metadata.get("publish_claim") if isinstance(metadata, dict) else None
+    if isinstance(claim, dict) and claim.get("previous_status") in _CLAIMED_FROM_STATUSES:
+        return str(claim["previous_status"])
+    return "approved"
+
+
+def publish_send_unaccounted(metadata: object) -> str | None:
+    """The target of a claimed run's send that left with no recorded outcome, or ``None``.
+
+    A publisher marks the claim with the target it is sending to and the write
+    that records the outcome — delivered or unconfirmed — takes the mark back
+    (#2344). A mark that is still there names a send that may already be out,
+    so the release of such a claim records the target as unconfirmed before
+    the claim goes (#1383): a retry never sends to it again, and
+    ``pipeline resolve-unconfirmed`` is the operator's verb (#1261).
+    """
+    if not isinstance(metadata, dict):
+        return None
+    in_flight = metadata.get("publish_in_flight")
+    if not in_flight:
+        return None
+    recorded = set(metadata.get("published_targets") or []) | set(metadata.get("unconfirmed_targets") or [])
+    return None if in_flight in recorded else str(in_flight)
 
 
 class GenerationRunsRepository:
@@ -217,26 +265,56 @@ class GenerationRunsRepository:
         return rowcount
 
     async def claim_for_publish(self, run_id: int, expected_status: str) -> bool:
-        """Atomically claim a run so concurrent publishers cannot both send it."""
+        """Atomically claim a run so concurrent publishers cannot both send it.
+
+        The claim names its holder (#2344): ``$.publish_claim`` carries the
+        pid and start identity of the claiming process (the #2125 pair), so
+        :meth:`release_expired_publish_claims` tells a publisher that is still
+        sending from one whose process is gone — and the status the claim was
+        taken from, ``approved`` or ``published``, which a release gives back.
+        """
         assert self._database is not None, (
             "GenerationRunsRepository.claim_for_publish requires a Database reference"
         )
+        try:
+            start_identity = process_start_identity(os.getpid())
+        except OSError:
+            # A host without a way to read the identity (no `ps` executable,
+            # non-Linux without one — #2344 review) still claims: the holder is
+            # written without a verifiable identity, and the sweep keeps such
+            # a claim for manual reconciliation instead of judging it dead.
+            start_identity = None
+        holder = safe_json_dumps(
+            {
+                "pid": os.getpid(),
+                "start_identity": start_identity,
+                "previous_status": expected_status,
+            },
+            ensure_ascii=False,
+        )
         cur = await self._database.execute_write(
             ("UPDATE generation_runs SET moderation_status = 'publishing', "
-             "metadata = json_set(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, "
-             "'$.publish_recovery_guard', 1), updated_at = datetime('now') "
+             f"metadata = json_set({_METADATA_JSON}, "
+             "'$.publish_recovery_guard', 1, '$.publish_claim', json(?)), updated_at = datetime('now') "
              "WHERE id = ? AND moderation_status IN ('approved', 'published') AND moderation_status = ?"),
-            (run_id, expected_status),
+            (holder, run_id, expected_status),
         )
         return cur.rowcount == 1
 
     async def release_publish_claim(self, run_id: int, previous_status: str) -> None:
-        """Release a failed publish claim without overwriting a later state."""
+        """Release a publish claim without overwriting a later state.
+
+        The guard key and the holder go with it (#2344): a released claim is
+        an ordinary run again, and a later recovery or sweep finds no claim
+        of it to release.
+        """
         assert self._database is not None, (
             "GenerationRunsRepository.release_publish_claim requires a Database reference"
         )
         await self._database.execute_write(
-            ("UPDATE generation_runs SET moderation_status = ?, updated_at = datetime('now') "
+            ("UPDATE generation_runs SET moderation_status = ?, "
+             f"metadata = json_remove({_METADATA_JSON}, {_CLAIM_KEYS_SQL}), "
+             "updated_at = datetime('now') "
              "WHERE id = ? AND moderation_status = 'publishing'"),
             (previous_status, run_id),
         )
@@ -250,6 +328,24 @@ class GenerationRunsRepository:
             "UPDATE generation_runs SET updated_at = datetime('now') "
             "WHERE id = ? AND moderation_status = 'publishing'",
             (run_id,),
+        )
+
+    async def mark_publish_in_flight(self, run_id: int, target_key: str) -> None:
+        """Say on the claim that a send to ``target_key`` is leaving (#2344).
+
+        The mark stays until the write that records the send's outcome —
+        delivered or unconfirmed — takes it back, so a publisher that dies in
+        between leaves it on the row: see :func:`publish_send_unaccounted`.
+        """
+        assert self._database is not None, (
+            "GenerationRunsRepository.mark_publish_in_flight requires a Database reference"
+        )
+        await self._database.execute_write(
+            ("UPDATE generation_runs SET "
+             f"metadata = json_set({_METADATA_JSON}, '$.publish_in_flight', ?), "
+             "updated_at = datetime('now') "
+             "WHERE id = ? AND moderation_status = 'publishing'"),
+            (target_key, run_id),
         )
 
     async def set_moderation_status_bulk(
@@ -554,18 +650,125 @@ class GenerationRunsRepository:
         cur = await self._database.execute_write(
             "UPDATE generation_runs SET status = 'failed', updated_at = datetime('now') WHERE status = 'running'",
         )
-        # A claim is a lease, not an unconditional reset: a replacement worker
-        # must not release a live publisher during an overlapping rollout. The
-        # publish loop renews updated_at before each target; ten minutes is well
-        # above the 120-second Telegram send timeout.
-        abandoned = await self._database.execute_write(
-            "UPDATE generation_runs SET moderation_status = 'approved', updated_at = datetime('now') "
-            "WHERE moderation_status = 'publishing' "
-            "AND COALESCE(json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, "
-            "'$.publish_recovery_guard'), 0) = 0 "
-            "AND updated_at < datetime('now', '-10 minutes')",
+        # A claim is a lease, not an unconditional reset (#1383): a replacement
+        # worker must not release a live publisher during an overlapping
+        # rollout — and one whose publisher is gone must not stay publishing
+        # for ever (#2344). A claim with no holder on record — a legacy guarded
+        # row — is kept: a send may have landed that nothing records, and the
+        # operator names it with ``moderation-list --publishing``.
+        abandoned = await self.release_expired_publish_claims()
+        return (cur.rowcount or 0) + abandoned
+
+    async def release_expired_publish_claims(self) -> int:
+        """Release publish claims past their lease whose publisher is gone (#2344).
+
+        Returns how many runs were released. Age alone releases nothing: the
+        publish loop renews ``updated_at`` before each target, and a live
+        publisher may wait longer than the lease inside one target (a flood
+        wait). So the claims past :data:`PUBLISH_CLAIM_LEASE_SECONDS` are read
+        and each goes by its holder (``$.publish_claim``, the #2125 pair): a
+        process still running keeps its claim, and a holder that is gone is
+        released to the status the claim was taken from
+        (:func:`_publish_claimed_from`). A claim with no holder on record — a
+        guarded row of the version before the holder was written — is not a
+        lease this rule can judge: a send may have landed that nothing records,
+        so it is kept, ``moderation-list --publishing`` names it, and an
+        operator reconciles it (#1383). For the claims that are released, a
+        send that left with no recorded outcome is first written into
+        ``unconfirmed_targets`` (:func:`publish_send_unaccounted`), so the
+        released run is never sent there twice (#1383) and the operator
+        settles it with ``pipeline resolve-unconfirmed`` (#1261).
+        ``moderation_origin`` is not written: the release gives back what the
+        claim took and decides nothing (#1307).
+        """
+        assert self._database is not None, (
+            "GenerationRunsRepository.release_expired_publish_claims requires a Database reference"
         )
-        return (cur.rowcount or 0) + (abandoned.rowcount or 0)
+        cur = await self._db.execute(
+            "SELECT id, metadata FROM generation_runs WHERE moderation_status = 'publishing' "
+            "AND updated_at < datetime('now', ?)",
+            (f"-{PUBLISH_CLAIM_LEASE_SECONDS} seconds",),
+        )
+        gone = []
+        for row in await cur.fetchall():
+            metadata = safe_json_loads(row["metadata"])
+            claim = metadata.get("publish_claim") if isinstance(metadata, dict) else None
+            if not isinstance(claim, dict):
+                continue  # no holder on record: kept, named by --publishing (#2344, #1383)
+            if not claim.get("pid") or not claim.get("start_identity"):
+                # A holder this rule cannot judge (#2344 review): the identity
+                # read failed at claim time (a host without `ps`), and liveness
+                # has no answer — a live pid with no recorded identity would
+                # read as dead and release a running publisher's claim. Kept
+                # for manual reconciliation, named by --publishing.
+                continue
+            if not _publish_holder_alive(metadata):
+                gone.append(row["id"])
+        if not gone:
+            return 0
+        released = 0
+        async with self._database.transaction() as conn:
+            for run_id in gone:
+                released += await self._release_dead_claim(conn, run_id)
+        return released
+
+    async def _release_dead_claim(self, conn: aiosqlite.Connection, run_id: int) -> int:
+        """Release one expired claim of a gone publisher inside the caller's transaction (#2344).
+
+        The row is read under the lock and written whole, so a resolution an
+        operator writes meanwhile is not overwritten. A send that left with no
+        recorded outcome is written into ``unconfirmed_targets`` first — the
+        write the publisher makes on its own timeout path — and the run goes
+        back to the status the claim was taken from.
+        """
+        cur = await conn.execute(
+            "SELECT metadata FROM generation_runs WHERE id = ? AND moderation_status = 'publishing' "
+            "AND updated_at < datetime('now', ?)",
+            (run_id, f"-{PUBLISH_CLAIM_LEASE_SECONDS} seconds"),
+        )
+        row = await cur.fetchone()
+        if row is None:
+            return 0  # released, settled or renewed since the candidates were read
+        metadata = safe_json_loads(row["metadata"])
+        metadata = dict(metadata) if isinstance(metadata, dict) else {}
+        claimed_from = _publish_claimed_from(metadata)
+        unaccounted = publish_send_unaccounted(metadata)
+        for key in _CLAIM_KEYS:
+            metadata.pop(key, None)
+        if unaccounted is not None:
+            metadata["unconfirmed_targets"] = sorted(
+                set(metadata.get("unconfirmed_targets") or []) | {unaccounted}
+            )
+        cur = await conn.execute(
+            "UPDATE generation_runs SET moderation_status = ?, metadata = ?, updated_at = datetime('now') "
+            "WHERE id = ? AND moderation_status = 'publishing'",
+            (claimed_from, safe_json_dumps(metadata, ensure_ascii=False), run_id),
+        )
+        return cur.rowcount or 0
+
+    async def list_publishing(
+        self,
+        pipeline_id: int | None = None,
+        limit: int = 50,
+    ) -> list[GenerationRun]:
+        """Runs claimed for publishing right now, the oldest claim first (#2344).
+
+        A claimed run is in no moderation queue: ``publishing`` is neither
+        ``pending`` nor ``approved``, so :meth:`list_pending_moderation` does
+        not show it. Without ``pipeline_id`` — across all pipelines.
+        """
+        where = "moderation_status = 'publishing'"
+        params: list[object] = []
+        if pipeline_id is not None:
+            where += " AND pipeline_id = ?"
+            params.append(pipeline_id)
+        params.append(limit)
+        cur = await self._db.execute(
+            f"SELECT * FROM generation_runs WHERE {where} ORDER BY updated_at, id LIMIT ?",
+            tuple(params),
+        )
+        rows = await cur.fetchall()
+        return [self._to_generation_run(row) for row in rows]
 
     async def get(self, run_id: int) -> GenerationRun | None:
         """Один запуск по id, либо ``None`` если такого нет."""

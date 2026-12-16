@@ -170,7 +170,7 @@ python -m tg_agent.main pipeline generate ID [--model MODEL] [--preview]
 python -m tg_agent.main pipeline runs ID [--limit N] [--status pending|running|completed|failed]
 python -m tg_agent.main pipeline run-show RUN_ID
 python -m tg_agent.main pipeline queue ID [--limit N]
-python -m tg_agent.main pipeline moderation-list [--pipeline-id ID] [--limit N]
+python -m tg_agent.main pipeline moderation-list [--pipeline-id ID] [--limit N] [--publishing]
 python -m tg_agent.main pipeline moderation-view RUN_ID
 python -m tg_agent.main pipeline publish RUN_ID
 python -m tg_agent.main pipeline approve RUN_ID

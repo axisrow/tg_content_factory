@@ -34,6 +34,13 @@ async def _pipeline_moderation_list(
         # The lookup its sibling ``queue`` makes (#2347): an id that is no pipeline
         # is a refusal, not «No pending moderation runs.» over every other pipeline's.
         cli_error(f"Pipeline id={args.pipeline_id} not found")
+    if args.publishing:
+        # A claimed run is in no moderation queue (#2344): this is where it is found.
+        publishing = await db.repos.generation_runs.list_publishing(
+            pipeline_id=args.pipeline_id,
+            limit=args.limit,
+        )
+        return responses.render_pipeline_publishing(publishing)
     runs = await db.repos.generation_runs.list_pending_moderation(
         pipeline_id=args.pipeline_id,
         limit=args.limit,
