@@ -357,7 +357,10 @@ async def require_account_phone(config, db, phone: str) -> None:
     from tg_agent.cli import runtime
 
     if isinstance(getattr(config, "gateway", None), dict) and bool(config.gateway):
-        await runtime.refresh_gateway_catalog(config, db)
+        # launch=False: this check runs before a phone is judged — starting a
+        # stopped gateway would connect active accounts for a command that may
+        # refuse without touching Telegram at all (#2364 review).
+        await runtime.refresh_gateway_catalog(config, db, launch=False)
     if not await account_row_exists(db, phone):
         cli_error(f"Account {phone} is not an account of this project. See `account list`.")
 

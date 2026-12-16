@@ -90,7 +90,10 @@ async def create_impl(
         await require_account_phone(config, db, phone)
         resolved_title = title
         if dialog_id is None and username:
-            _, pool = await runtime.init_pool(config, db)
+            # A pinned read initializes only the requested account (#2237, #2364
+            # review): an unrelated account's flood deferral must not stand in
+            # for this one's own `not connected`.
+            _, pool = await runtime.init_pool(config, db, phones=[phone])
             require_connected_phone(pool, phone)
             try:
                 info = await pool.resolve_any_entity(username, phone=phone)

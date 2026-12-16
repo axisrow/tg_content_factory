@@ -79,7 +79,10 @@ async def _run_with_services(
     try:
         if phone is not None:
             await require_account_phone(config, db, phone)
-        _, pool = await runtime.init_pool(config, db)
+        # A pinned read initializes only the requested account (#2237): an
+        # unrelated account's flood deferral must not stand in for this one's
+        # own `not connected` (#2364 review).
+        _, pool = await runtime.init_pool(config, db, phones=[phone] if phone is not None else None)
         bundle = PhotoLoaderBundle.from_database(db)
         publish = PhotoPublishService(pool, db=db)
         tasks = PhotoTaskService(bundle, publish)

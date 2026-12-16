@@ -130,7 +130,7 @@ def test_cli_create_resolves_username_via_pool(cli_db, capsys):
     async def fake_init_db(_):
         return None, cli_db
 
-    async def fake_init_pool(_config, _db):
+    async def fake_init_pool(_config, _db, **_kwargs):
         return None, pool
 
     _reopen(cli_db)
@@ -173,7 +173,7 @@ def test_cli_create_vacant_username_is_a_miss_without_a_traceback(cli_db, capsys
     async def fake_init_db(_):
         return None, cli_db
 
-    async def fake_init_pool(_config, _db):
+    async def fake_init_pool(_config, _db, **_kwargs):
         return None, pool
 
     _reopen(cli_db)
@@ -215,7 +215,7 @@ def test_cli_create_username_refused_is_not_could_not_resolve(cli_db, capsys):
     async def fake_init_db(_):
         return None, cli_db
 
-    async def fake_init_pool(_config, _db):
+    async def fake_init_pool(_config, _db, **_kwargs):
         return None, pool
 
     _reopen(cli_db)
@@ -259,7 +259,7 @@ def test_cli_create_username_transport_failure_is_curated(cli_db, capsys, failur
     async def fake_init_db(_):
         return None, cli_db
 
-    async def fake_init_pool(_config, _db):
+    async def fake_init_pool(_config, _db, **_kwargs):
         return None, pool
 
     _reopen(cli_db)
@@ -377,7 +377,7 @@ def test_cli_run_due_invokes_service_and_reports(cli_db, capsys):
     async def fake_init_db(_):
         return None, cli_db
 
-    async def fake_init_pool(_config, _db):
+    async def fake_init_pool(_config, _db, **_kwargs):
         return None, pool
 
     _reopen(cli_db)
@@ -426,7 +426,7 @@ def test_cli_run_due_in_a_gateway_project_respects_the_dialog_owner(cli_db, caps
     async def fake_init_db(_):
         return SimpleNamespace(gateway={"project_id": "project-a"}), cli_db
 
-    async def fake_init_pool(_config, _db):
+    async def fake_init_pool(_config, _db, **_kwargs):
         return None, pool
 
     _reopen(cli_db)
@@ -458,7 +458,7 @@ def test_cli_run_due_hands_off_to_running_worker(cli_db, capsys):
     async def fake_init_db(_):
         return None, cli_db
 
-    async def fake_init_pool(_config, _db):
+    async def fake_init_pool(_config, _db, **_kwargs):
         raise AssertionError("must not open a pool while the daemon owns the sessions")
 
     _reopen(cli_db)
@@ -531,7 +531,7 @@ def _run(coro, db, *, pool=None, open_pool=None):
 
     if open_pool is None:
 
-        async def open_pool(_config, _db):
+        async def open_pool(_config, _db, **_kwargs):
             return None, pool
 
     with (
@@ -724,12 +724,12 @@ def test_cli_create_accepts_a_phone_a_fresh_gateway_grant_attached(cli_db, monke
 
     refreshed = {"count": 0}
 
-    async def _fresh_grant(_config, db):
+    async def _fresh_grant(_config, db, **_kwargs):
         refreshed["count"] += 1
         await db.add_account(Account(phone=STRANGER, session_string="session-1", is_primary=False))
         return [{"phone": STRANGER}]
 
-    async def _offline(_config, _db):
+    async def _offline(_config, _db, **_kwargs):
         refreshed["count"] += 1
         return None  # the gateway is down: the cached mirror keeps what it had
 
@@ -752,3 +752,28 @@ def test_cli_create_accepts_a_phone_a_fresh_gateway_grant_attached(cli_db, monke
     refreshed["count"] = 0
     asyncio.run(require_account_phone(SimpleNamespace(), cli_db, STRANGER))
     assert refreshed["count"] == 0
+
+
+def test_require_account_phone_never_launches_a_stopped_gateway(cli_db, tmp_path, monkeypatch):
+    """#2364 review: the pre-check refresh goes through an already-running
+    gateway alone. A stopped one is not started — ``ensure_gateway`` would
+    connect its active accounts before the phone is judged — and the cached
+    mirror answers instead. The real refresh is on the hook, not a mock of it."""
+    from tg_agent.cli.commands.common import require_account_phone
+    from tg_agent.gateway import runtime as gateway_runtime
+
+    asyncio.run(cli_db.add_account(Account(phone="+79000000001", session_string="sess")))
+
+    def _forbidden(*_args, **_kwargs):
+        raise AssertionError("a stopped gateway must not be launched by the phone check")
+
+    monkeypatch.setattr(gateway_runtime, "ensure_gateway", _forbidden)
+    gateway_config = SimpleNamespace(gateway={"root": str(tmp_path / "quiet-gateway")})
+
+    # The gateway is down (no endpoint record): the mirror judges, unknown refused.
+    with pytest.raises(typer.Exit) as refused:
+        asyncio.run(require_account_phone(gateway_config, cli_db, "+79000000009"))
+    assert refused.value.exit_code == 1
+
+    # And a phone the mirror knows passes with the gateway still down.
+    asyncio.run(require_account_phone(gateway_config, cli_db, "+79000000001"))
