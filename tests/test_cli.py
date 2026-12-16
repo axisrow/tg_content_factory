@@ -607,6 +607,46 @@ class TestCLIChannelRefusals:
         assert "Added: 1, Skipped: 0, Failed: 1" in captured.out
         assert "1 of 2 dialog id(s) are not in this account's dialogs." in captured.err
 
+    def test_add_bulk_adds_a_repeated_dialog_once(self, cli_env, pool_with_client, capsys):
+        """#2354: a dialog named twice in ``--dialog-ids`` is one channel asked
+        for — added once and counted once, not "added" and then "skipped" as if
+        it had been in the base before the run."""
+        from tg_agent.cli.commands.channel import add_bulk_impl
+
+        pool_with_client.fetch_channel_meta = AsyncMock(return_value=None)
+        asyncio.run(
+            cli_env.repos.dialog_cache.replace_dialogs(
+                "+70001112233",
+                [{"channel_id": 1, "title": "One", "username": None, "channel_type": "channel"}],
+            )
+        )
+        with patch.object(cli_env, "add_channel", wraps=cli_env.add_channel) as add_channel:
+            asyncio.run(add_bulk_impl("config.yaml", phone="+70001112233", dialog_ids="1,1"))
+        captured = capsys.readouterr()
+        assert "Added: 1, Skipped: 0, Failed: 0" in captured.out
+        assert captured.err == ""
+        assert add_channel.call_count == 1
+
+    def test_add_bulk_names_a_repeated_missing_dialog_once(
+        self, cli_env, pool_with_client, capsys
+    ):
+        """The miss is one miss as well (#2354): ``1 of 1``, not ``2 of 2``."""
+        from tg_agent.cli.commands.channel import add_bulk_impl
+
+        pool_with_client.fetch_channel_meta = AsyncMock(return_value=None)
+        asyncio.run(
+            cli_env.repos.dialog_cache.replace_dialogs(
+                "+70001112233",
+                [{"channel_id": 1, "title": "One", "username": None, "channel_type": "channel"}],
+            )
+        )
+        with pytest.raises(typer.Exit) as excinfo:
+            asyncio.run(add_bulk_impl("config.yaml", phone="+70001112233", dialog_ids="2,2"))
+        assert excinfo.value.exit_code == 1
+        captured = capsys.readouterr()
+        assert "Added: 0, Skipped: 0, Failed: 1" in captured.out
+        assert "1 of 1 dialog id(s) are not in this account's dialogs." in captured.err
+
     @pytest.mark.parametrize(
         ("task", "fragment"),
         [

@@ -623,7 +623,13 @@ search-query list | get | add | edit | delete | toggle | run | stats
   on a pipeline without LLM nodes; and `photo-loader run-due --item-id`
   naming an item that is not a due pending one. A destructive `dialogs
   leave|delete|forward|delete-message` request with one id that does not parse is
-  refused whole before anything runs; per-dialog failures and the refusals of
+  refused whole before anything runs; an id named twice in one is one id (#2354):
+  `dialogs forward CH ME 7,7` forwards one message and exits 0, `dialogs
+  delete-message CH 7 7` deletes and counts one, `dialogs leave|delete CH CH`
+  sends one request — and a file named twice to `photo-loader
+  send|schedule-send|batch-create` is sent once, as a dialog named twice in
+  `channel add-bulk --dialog-ids` is added once (to post a file twice, copy it
+  under a second name). Per-dialog failures and the refusals of
   `dm drafts` and `stop`/`restart` put their reason on stderr (#1965). `dialogs
   leave` with a channel/supergroup this account created among the ids is refused
   whole the same way (#2341): the creator does not leave — Telegram would take

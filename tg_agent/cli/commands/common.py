@@ -433,14 +433,19 @@ def requested_ids(values, *, cast, what: str) -> list[int]:
     """The id arguments as ints — or a refusal of the whole list (#1965).
 
     A token that does not parse refuses the request before any of it runs: a
-    destructive command must not execute half of a mistyped list.
+    destructive command must not execute half of a mistyped list. An id named
+    twice — in one argument or across two — is one id at its first place
+    (#2354): the preview, the request and the count describe the one thing that
+    was asked, and a repeat never reaches Telegram as a second deletion.
     """
     ids: list[int] = []
     for raw in split_ids(values):
         try:
-            ids.append(cast(raw))
+            value = cast(raw)
         except ValueError:
             cli_error(f"Invalid {what}: {raw!r}: nothing was done.")
+        if value not in ids:
+            ids.append(value)
     if not ids:
         cli_error(f"No valid {what}s provided.")
     return ids

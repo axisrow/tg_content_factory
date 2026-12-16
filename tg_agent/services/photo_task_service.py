@@ -136,9 +136,13 @@ class PhotoTaskService:
     def validate_files(self, file_paths: list[str]) -> list[str]:
         # Absolute: a relative path reads from the cwd of the process that
         # stores it, and a due item is sent from the worker's (#2090).
-        cleaned = [str(Path(path).resolve()) for path in file_paths if str(path).strip()]
-        if not cleaned:
+        resolved = [str(Path(path).resolve()) for path in file_paths if str(path).strip()]
+        if not resolved:
             raise ValueError("No files provided")
+        # A file named twice is one file (#2354) — spelled again, or by another
+        # relative spelling of the same path: the item carries it once and
+        # sends it once.
+        cleaned = list(dict.fromkeys(resolved))
         for path_str in cleaned:
             path = Path(path_str)
             if not path.exists() or not path.is_file():
