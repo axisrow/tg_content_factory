@@ -86,6 +86,27 @@ async def test_add_channel_conflict_preserves_approval_state(db):
     assert channel.approval_state == "pending"
 
 
+async def test_add_channel_conflict_keeps_a_known_channel_type(db):
+    """A partial upsert (``channel_type=None``) never erases a stored type (#2362).
+
+    Like ``about``/``linked_chat_id``/``created_at``, a NULL from an upsert that
+    did not learn the type means "unknown here", not "no type" — the stored
+    value is kept. A type the upsert does carry is written as before.
+    """
+    pk = await db.add_channel(Channel(channel_id=710, title="Typed", channel_type="channel"))
+
+    await db.add_channel(Channel(channel_id=710, title="Retitled"))
+    channel = await db.repos.channels.get_channel_by_pk(pk)
+    assert channel is not None
+    assert channel.title == "Retitled"
+    assert channel.channel_type == "channel"
+
+    await db.add_channel(Channel(channel_id=710, title="Retitled", channel_type="supergroup"))
+    channel = await db.repos.channels.get_channel_by_pk(pk)
+    assert channel is not None
+    assert channel.channel_type == "supergroup"
+
+
 async def test_gate_hides_pending_from_channel_reads(db):
     """``get_channels*`` exclude pending unconditionally — no parameter, no opt-out."""
     await db.add_channel(Channel(channel_id=701, title="Live"))

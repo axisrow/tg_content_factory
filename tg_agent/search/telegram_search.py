@@ -49,7 +49,13 @@ class TelegramSearch:
         limit: int,
         operation: str,
     ) -> tuple[list[Message], dict[int, Channel]]:
-        """Collect and transform messages for the live search variants."""
+        """Collect and transform messages for the live search variants.
+
+        A hit is cached whatever its chat is, but only the hit of a channel or
+        a group proposes a channel row (#2362): the chat of a private chat is a
+        user, and a user id filed as a ``channels`` row became a pending — and
+        then an approved, collectible — "channel" with no type.
+        """
         collected: list[Message] = []
         seen: dict[int, Channel] = {}
         async for msg in session.stream_messages(entity, search=query, limit=limit):
@@ -62,11 +68,13 @@ class TelegramSearch:
                 )
                 continue
             collected.append(converted)
-            if converted.channel_id not in seen:
+            channel_type = TelegramMessageTransformer.chat_channel_type(getattr(msg, "chat", None))
+            if channel_type is not None and converted.channel_id not in seen:
                 seen[converted.channel_id] = Channel(
                     channel_id=converted.channel_id,
                     title=converted.channel_title,
                     username=converted.channel_username,
+                    channel_type=channel_type,
                 )
         return collected, seen
 
@@ -533,6 +541,7 @@ class TelegramSearch:
                         channel_id=chat_id,
                         title=chat_title,
                         username=chat_username,
+                        channel_type=TelegramMessageTransformer.chat_channel_type(chat),
                     )
 
                 sender_identity = TelegramMessageTransformer.resolve_sender_identity(

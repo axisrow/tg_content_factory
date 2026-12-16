@@ -56,6 +56,15 @@ class SearchPersistence:
                 # queue and stay invisible to the standard readers until the
                 # owner decides (replaces the temporary is_active=0 from #1308).
                 channel = channel.model_copy(update={"approval_state": "pending"})
+            else:
+                # A tracked row keeps its state (#2362): the upsert is fed from the
+                # stored row, carrying only what the search learned afresh — a hit
+                # built from the message carried the model's defaults (no type,
+                # active) and the upsert wrote them over a typed channel and over
+                # a row automation had parked inactive. A title or username the hit
+                # did not carry says nothing: the stored one stands.
+                learned = {k: v for k, v in (("title", ch.title), ("username", ch.username)) if v}
+                channel = existing.model_copy(update=learned)
             await self._search.add_channel(channel)
 
     async def _fetch_meta(self, channel: Channel) -> dict | None:
