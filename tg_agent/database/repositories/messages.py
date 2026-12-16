@@ -356,38 +356,57 @@ class MessagesRepository(MessageEmbeddingsMixin, MessageSearchMixin, MessageAnal
         # is fully initialized, so the import here is safe and cheap (cached).
         from tg_agent.database import DatabaseBusyError
 
-        try:
-            if premium_search_query is None:
-                # A collection write. The prefetch above can go stale against a
-                # concurrent live search (#2415 review): on another connection
-                # the search commits its tagged row between the prefetch and
-                # this write, INSERT OR IGNORE then skips the row, and the
-                # prefetch-driven refresh never sees the key — the row keeps
-                # the search tag and `--purge-cache` deletes a collected post.
-                # The insert and the tag clear share one transaction, so this
-                # write itself leaves no tag on its own posts whatever another
-                # connection wrote in the window; a purge either ran before it
-                # (the INSERT re-creates the row untagged) or waits for it (the
-                # tag is already NULL).
+        if premium_search_query is None:
+            # A collection write. The prefetch above can go stale against a
+            # concurrent live search (#2415 review): on another connection
+            # the search commits its tagged row between the prefetch and
+            # this write, INSERT OR IGNORE then skips the row, and the
+            # prefetch-driven refresh never sees the key — the row keeps
+            # the search tag and `--purge-cache` deletes a collected post.
+            # The insert and the tag clear share one transaction, so this
+            # write itself leaves no tag on its own posts whatever another
+            # connection wrote in the window; a purge either ran before it
+            # (the INSERT re-creates the row untagged) or waits for it (the
+            # tag is already NULL). The write fails closed (#2415 review): a
+            # cached-only batch's only effect is the tag clear, and the rows
+            # may already exist — so a swallowed failure would let the
+            # collector's ID verification pass while the clear rolled back,
+            # and the cursor would advance over rows `--purge-cache` then
+            # deletes.
+            try:
                 async with self._database.transaction() as conn:
                     cur = await conn.executemany(_INSERT_MESSAGE_BATCH_SQL, data)
                     await self._clear_batch_search_tags(conn, messages)
-            else:
+            except DatabaseBusyError:
+                # Transient lock — let the caller decide (the collector reverts
+                # last_collected_id and re-collects next cycle). Swallowing this
+                # into return 0 masks it as a false "Failed to persist" error.
+                raise
+            except Exception as exc:
+                logger.error(
+                    "Failed the collection batch write of %d messages: %s", len(messages), exc
+                )
+                raise
+        else:
+            try:
                 cur = await self._database.executemany_write(_INSERT_MESSAGE_BATCH_SQL, data)
-            count = cur.rowcount if cur.rowcount >= 0 else len(messages)
-            # Дельты справочника — только по реально новым строкам: дубликат,
-            # пропущенный INSERT OR IGNORE, не должен надувать счётчики.
-            # При сбое пре-фетча existing_keys пуст → считаем всё новыми
-            # (возможен завысивший счётчик; лечится `filter analyze --rebuild`).
-            new_messages = [
-                m for m in messages if (m.channel_id, m.message_id) not in existing_keys
-            ]
+            except DatabaseBusyError:
+                raise
+            except Exception as exc:
+                logger.error("Failed to insert batch of %d messages: %s", len(messages), exc)
+                if self._strict_writes:
+                    raise
+                return 0
+        count = cur.rowcount if cur.rowcount >= 0 else len(messages)
+        # Дельты справочника — только по реально новым строкам: дубликат,
+        # пропущенный INSERT OR IGNORE, не должен надувать счётчики.
+        # При сбое пре-фетча existing_keys пуст → считаем всё новыми
+        # (возможен завысивший счётчик; лечится `filter analyze --rebuild`).
+        new_messages = [
+            m for m in messages if (m.channel_id, m.message_id) not in existing_keys
+        ]
+        try:
             await self._apply_stats_deltas(new_messages)
-        except DatabaseBusyError:
-            # Transient lock — let the caller decide (the collector reverts
-            # last_collected_id and re-collects next cycle). Swallowing this
-            # into return 0 masks it as a false "Failed to persist" error.
-            raise
         except Exception as exc:
             logger.error("Failed to insert batch of %d messages: %s", len(messages), exc)
             if self._strict_writes:

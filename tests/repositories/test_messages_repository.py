@@ -1205,8 +1205,14 @@ async def test_insert_messages_batch_reactions_survive_neighbor_without_reaction
     assert [(r["emoji"], r["count"]) for r in rows] == [("🔥", 3)]
 
 
-async def test_insert_messages_batch_generic_failure_returns_zero(messages_repo, monkeypatch):
-    """Сбой вставки (не DatabaseBusyError) возвращает 0 — вызывающий не видит ложный успех."""
+async def test_insert_messages_batch_generic_failure_raises_for_a_collection_write(
+    messages_repo, monkeypatch
+):
+    """Сбой коллекционной записи (не DatabaseBusyError) выходит исключением
+    (#2415 review): строки могли уже существовать — их записал параллельный
+    живой поиск — и `return 0` позволил бы верификации по ID пройти поверх
+    откатанного снятия тега, а курсору — проехать над строками, которые
+    `--purge-cache` затем удалит."""
     import contextlib
 
     @contextlib.asynccontextmanager
@@ -1218,7 +1224,23 @@ async def test_insert_messages_batch_generic_failure_returns_zero(messages_repo,
         yield BoomConn()
 
     monkeypatch.setattr(messages_repo._database, "transaction", boom_transaction)
-    result = await messages_repo.insert_messages_batch([make_message(1, 300)])
+    with pytest.raises(ValueError, match="disk on fire"):
+        await messages_repo.insert_messages_batch([make_message(1, 300)])
+
+
+async def test_insert_messages_batch_generic_failure_returns_zero_for_a_search_write(
+    messages_repo, monkeypatch
+):
+    """Сбой поисковой вставки (не DatabaseBusyError) по-прежнему возвращает 0 —
+    вызывающий не видит ложный успех, а тегам ничто не угрожает."""
+
+    async def boom(sql, data):
+        raise ValueError("disk on fire")
+
+    monkeypatch.setattr(messages_repo._database, "executemany_write", boom)
+    result = await messages_repo.insert_messages_batch(
+        [make_message(1, 301)], premium_search_query="тест"
+    )
     assert result == 0
 
 
