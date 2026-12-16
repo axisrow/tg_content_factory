@@ -699,6 +699,53 @@ async def test_reset_running_on_startup_keeps_a_legacy_guarded_claim(db):
 
 
 @pytest.mark.anyio
+async def test_claim_for_publish_survives_an_unreadable_identity(db, monkeypatch):
+    """#2344 review: a host with no way to read the start identity (no `ps`
+    executable) still claims — the holder is written without an identity, and
+    the sweep keeps such a claim for manual reconciliation instead of judging
+    a live publisher dead."""
+    import tg_agent.database.repositories.generation_runs as gr
+
+    def raising_identity(_pid):
+        raise OSError("no ps executable")
+
+    monkeypatch.setattr(gr, "process_start_identity", raising_identity)
+    repo = db.repos.generation_runs
+    run_id = await repo.create_run(42, "prompt-template")
+    await repo.set_moderation_status(run_id, "approved")
+
+    assert await repo.claim_for_publish(run_id, "approved") is True
+    run = await repo.get(run_id)
+    assert run is not None
+    assert run.metadata["publish_claim"]["pid"] == os.getpid()
+    assert run.metadata["publish_claim"]["start_identity"] is None
+
+
+@pytest.mark.anyio
+async def test_the_sweep_keeps_an_aged_claim_whose_holder_has_no_identity(db):
+    """#2344 review: a holder without a usable pid/identity pair is not a lease
+    this rule can judge — an identity-less record would read a LIVE pid as
+    dead and release a running publisher's claim. Kept past the lease for
+    manual reconciliation."""
+    repo = db.repos.generation_runs
+    run_id = await repo.create_run(42, "prompt-template")
+    await repo.set_moderation_status(run_id, "approved")
+    assert await repo.claim_for_publish(run_id, "approved") is True
+    # The holder an identity-less claim writes: the live pid, no identity.
+    await repo.set_metadata(
+        run_id,
+        {"publish_claim": {"pid": os.getpid(), "start_identity": None, "previous_status": "approved"}},
+    )
+    await _age_publishing_row(db, run_id, 11)
+
+    assert await repo.release_expired_publish_claims() == 0
+    run = await repo.get(run_id)
+    assert run is not None
+    assert run.moderation_status == "publishing"
+    assert "publish_claim" in run.metadata
+
+
+@pytest.mark.anyio
 async def test_release_publish_claim_clears_the_guard_and_the_holder(db):
     """A released claim leaves neither key behind (#2344)."""
     repo = db.repos.generation_runs

@@ -150,6 +150,12 @@ def render_pipeline_publishing(runs: Any) -> None:
             # A claim with no holder on record is never released by age (#2344):
             # a send may have landed that nothing records — an operator reconciles it.
             line += "; claim has no recorded holder — needs manual reconciliation"
+        elif not claim.get("pid") or not claim.get("start_identity"):
+            # A holder without a verifiable pair (#2344 review): the identity
+            # read failed at claim time, liveness has no answer — a live pid
+            # with no recorded identity would read as dead. The sweep keeps it;
+            # an operator reconciles it.
+            line += "; claim holder cannot be judged (no verifiable identity) — needs manual reconciliation"
         unaccounted = publish_send_unaccounted(run.metadata)
         if unaccounted is not None:
             # When this claim is released, the target is recorded as unconfirmed:

@@ -1571,6 +1571,125 @@ async def test_publish_service_cancelled_send_persistence_failure_holds_claim():
 
 
 @pytest.mark.anyio
+async def test_publish_service_grace_wait_cancellation_is_persisted_unconfirmed():
+    """A cancellation during the confirmation-grace wait is the same in-flight
+    uncertainty as the first wait's (#2344 review): the grace wait sits inside
+    the timeout handler, whose sibling CancelledError arm cannot catch it — the
+    send is drained, the target persisted unconfirmed, the cancellation
+    propagated with the claim free to release only because the uncertainty is
+    already on record."""
+    from contextlib import suppress
+    from unittest.mock import patch
+
+    import tg_agent.services.publish_service as ps
+
+    db = FakeDB()
+    db.repos.content_pipelines.set_targets(
+        [PipelineTarget(id=1, pipeline_id=1, phone="+1234567890", dialog_id=-1001234567890)]
+    )
+    pool = _StalledSendPool(should_succeed=True)
+    service = PublishService(db, pool)
+    run = GenerationRun(
+        id=1,
+        pipeline_id=1,
+        generated_text="Test content",
+        moderation_status="approved",
+        status="completed",
+    )
+
+    with (
+        patch.object(ps, "SEND_TIMEOUT_SEC", 0.05),
+        patch.object(ps, "SEND_CONFIRMATION_GRACE_SEC", 5.0),
+    ):
+        task = asyncio.create_task(service.publish_run(run, make_pipeline()))
+        while not pool._clients:
+            await asyncio.sleep(0)
+        await asyncio.sleep(0.15)  # the first wait timed out; the grace wait runs
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+    assert db.repos.generation_runs.metadata_by_id[1]["unconfirmed_targets"] == [
+        "+1234567890:-1001234567890"
+    ]
+    assert pool._clients["+1234567890"].cancelled is True
+    assert 1 not in db.repos.generation_runs.published_ids
+
+
+@pytest.mark.anyio
+async def test_publish_service_grace_wait_persistence_failure_holds_claim():
+    """A cancellation during the grace wait whose uncertainty write fails keeps
+    the claim held (#2344 review) — a released claim would let a retry race a
+    send that may still land."""
+    from unittest.mock import patch
+
+    import tg_agent.services.publish_service as ps
+
+    db = FakeDB(fail_set_metadata_after=0)
+    db.repos.content_pipelines.set_targets(
+        [PipelineTarget(id=1, pipeline_id=1, phone="+1234567890", dialog_id=-1001234567890)]
+    )
+    pool = _StalledSendPool(should_succeed=True)
+    service = PublishService(db, pool)
+    run = GenerationRun(
+        id=1,
+        pipeline_id=1,
+        generated_text="Test content",
+        moderation_status="approved",
+        status="completed",
+    )
+
+    with (
+        patch.object(ps, "SEND_TIMEOUT_SEC", 0.05),
+        patch.object(ps, "SEND_CONFIRMATION_GRACE_SEC", 5.0),
+    ):
+        task = asyncio.create_task(service.publish_run(run, make_pipeline()))
+        while not pool._clients:
+            await asyncio.sleep(0)
+        await asyncio.sleep(0.15)  # in the grace wait
+        task.cancel()
+        with pytest.raises(ps._PublishUncertaintyPersistenceError):
+            await task
+
+    assert db.repos.generation_runs.release_calls == []
+
+
+@pytest.mark.anyio
+async def test_publish_service_cancelled_registry_write_holds_claim():
+    """Telegram has returned the post; a cancellation inside the send-registry
+    write must not release the claim (#2344 review) — the caller's finally
+    would let a retry send the same post again. The exit fails closed."""
+    from unittest.mock import patch
+
+    import tg_agent.services.publish_service as ps
+
+    db = FakeDB()
+    db.repos.content_pipelines.set_targets(
+        [PipelineTarget(id=1, pipeline_id=1, phone="+1234567890", dialog_id=-1001234567890)]
+    )
+    pool = FakeClientPool(should_succeed=True)
+    service = PublishService(db, pool)
+    run = GenerationRun(
+        id=1,
+        pipeline_id=1,
+        generated_text="Test content",
+        moderation_status="approved",
+        status="completed",
+    )
+
+    async def cancelling_record_send(*_args, **_kwargs):
+        raise asyncio.CancelledError()
+
+    with patch.object(ps, "record_send", cancelling_record_send), pytest.raises(
+        ps._PublishUncertaintyPersistenceError
+    ):
+        await service.publish_run(run, make_pipeline())
+
+    assert db.repos.generation_runs.release_calls == []
+    assert 1 not in db.repos.generation_runs.published_ids
+
+
+@pytest.mark.anyio
 async def test_publish_service_timeout_before_send_is_plain_retryable_failure():
     """A timeout BEFORE the send (client acquisition / flood wait) is a plain,
     retry-eligible failure — NOT an unconfirmed delivery. Nothing was dispatched,

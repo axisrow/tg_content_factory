@@ -276,10 +276,18 @@ class GenerationRunsRepository:
         assert self._database is not None, (
             "GenerationRunsRepository.claim_for_publish requires a Database reference"
         )
+        try:
+            start_identity = process_start_identity(os.getpid())
+        except OSError:
+            # A host without a way to read the identity (no `ps` executable,
+            # non-Linux without one — #2344 review) still claims: the holder is
+            # written without a verifiable identity, and the sweep keeps such
+            # a claim for manual reconciliation instead of judging it dead.
+            start_identity = None
         holder = safe_json_dumps(
             {
                 "pid": os.getpid(),
-                "start_identity": process_start_identity(os.getpid()),
+                "start_identity": start_identity,
                 "previous_status": expected_status,
             },
             ensure_ascii=False,
@@ -687,6 +695,13 @@ class GenerationRunsRepository:
             claim = metadata.get("publish_claim") if isinstance(metadata, dict) else None
             if not isinstance(claim, dict):
                 continue  # no holder on record: kept, named by --publishing (#2344, #1383)
+            if not claim.get("pid") or not claim.get("start_identity"):
+                # A holder this rule cannot judge (#2344 review): the identity
+                # read failed at claim time (a host without `ps`), and liveness
+                # has no answer — a live pid with no recorded identity would
+                # read as dead and release a running publisher's claim. Kept
+                # for manual reconciliation, named by --publishing.
+                continue
             if not _publish_holder_alive(metadata):
                 gone.append(row["id"])
         if not gone:

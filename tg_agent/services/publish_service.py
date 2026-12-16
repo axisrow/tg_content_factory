@@ -331,6 +331,37 @@ class PublishService:
                     run.id, previous_moderation_status
                 )
 
+    async def _persist_cancelled_uncertainty(
+        self,
+        run: GenerationRun,
+        target: PipelineTarget,
+        send_task: asyncio.Task[Any],
+        session: Any,
+    ) -> None:
+        """Drain an in-flight send and persist the target as unconfirmed.
+
+        A cancellation while the request is still in flight leaves no delivery
+        guarantee; this persistence must land before the outer finally releases
+        the publish claim, or a retry sends the post again. The write itself
+        fails closed — a cancellation or failure inside it raises
+        :class:`_PublishUncertaintyPersistenceError`, which keeps the claim
+        held for an operator (#1239, #2344 review).
+        """
+        await _stop_send_task(send_task, session)
+        try:
+            await self._db.repos.generation_runs.set_metadata(
+                run.id, {"unconfirmed_targets": [_target_key(target)]}
+            )
+        except asyncio.CancelledError as exc:
+            raise _PublishUncertaintyPersistenceError(
+                f"Cancellation interrupted persistence of cancelled send for "
+                f"{_target_key(target)}"
+            ) from exc
+        except Exception as exc:
+            raise _PublishUncertaintyPersistenceError(
+                f"Could not persist cancelled send for {_target_key(target)}"
+            ) from exc
+
     async def _record_publish(
         self,
         *,
@@ -457,6 +488,15 @@ class PublishService:
                     msg = await asyncio.wait_for(
                         asyncio.shield(send_task), timeout=SEND_CONFIRMATION_GRACE_SEC
                     )
+                except asyncio.CancelledError:
+                    # The grace wait sits inside the timeout handler, so the
+                    # sibling CancelledError arm cannot catch it (#2344 review):
+                    # a cancellation here is the same in-flight uncertainty as
+                    # the first wait's — drain the send, persist it, and fail
+                    # closed if that persistence is interrupted, so the claim
+                    # is not released under a send that may land.
+                    await self._persist_cancelled_uncertainty(run, target, send_task, session)
+                    raise
                 except asyncio.TimeoutError:
                     # A transport timeout gives no delivery guarantee: the
                     # request may already be on its way to Telegram. Stop and
@@ -496,44 +536,30 @@ class PublishService:
                 # Dispatcher shutdown can cancel either shielded wait while the
                 # request is still in flight. Persist uncertainty before the
                 # publish claim is released, then propagate cancellation.
-                await _stop_send_task(send_task, session)
-                try:
-                    await self._db.repos.generation_runs.set_metadata(
-                        run.id, {"unconfirmed_targets": [_target_key(target)]}
-                    )
-                except asyncio.CancelledError as exc:
-                    logger.exception(
-                        "Cancellation interrupted persistence of cancelled send for %s:%s",
-                        target.phone,
-                        target.dialog_id,
-                    )
-                    raise _PublishUncertaintyPersistenceError(
-                        f"Cancellation interrupted persistence of cancelled send for "
-                        f"{target.phone}:{target.dialog_id}"
-                    ) from exc
-                except Exception as exc:
-                    logger.exception(
-                        "Could not persist cancelled send for %s:%s",
-                        target.phone,
-                        target.dialog_id,
-                    )
-                    raise _PublishUncertaintyPersistenceError(
-                        f"Could not persist cancelled send for {target.phone}:{target.dialog_id}"
-                    ) from exc
+                await self._persist_cancelled_uncertainty(run, target, send_task, session)
                 raise
 
             delivery_confirmed = True
             # Sent-messages registry (#1893): one row per delivered id.
             # The uncertain/timeout paths above record nothing — no
             # confirmed id to dedupe or join the deletion store by.
-            await self._record_publish(
-                acquired_phone=acquired_phone,
-                entity=entity,
-                recipient=target.dialog_id,
-                msg=msg,
-                text=run.generated_text,
-                ref=run.id,
-            )
+            try:
+                await self._record_publish(
+                    acquired_phone=acquired_phone,
+                    entity=entity,
+                    recipient=target.dialog_id,
+                    msg=msg,
+                    text=run.generated_text,
+                    ref=run.id,
+                )
+            except asyncio.CancelledError as exc:
+                # Telegram has already returned the post; only the accounting
+                # write is interrupted (#2344 review). The outer finally must
+                # not release the claim — a retry would send the same post
+                # again. Fail closed: the claim stays held for an operator.
+                raise _PublishUncertaintyPersistenceError(
+                    f"Cancellation interrupted the send registry write for {_target_key(target)}"
+                ) from exc
             return PublishResult(
                 success=True,
                 message_id=msg.id if hasattr(msg, "id") else None,
