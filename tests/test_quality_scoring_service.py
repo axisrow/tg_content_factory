@@ -420,6 +420,76 @@ async def test_strict_scorer_scores_with_a_registered_provider(mock_db):
         assert (score.overall, score.issues) == (0.8, [])
 
 
+@pytest.mark.anyio
+async def test_strict_scorer_refuses_a_failed_provider_call(mock_db):
+    """#2366 review: a call that fails — the transport, the provider — leaves a
+    strict scorer with the reason. The failure used to answer 0.5 across the
+    axes, and the auto-select recorded that as variant 0's quality."""
+    async def _dead(prompt: str = "", **kwargs):
+        raise OSError("connection dropped")
+
+    registry = _judge_registry()
+    registry.register_provider("offline", _dead)
+    service = QualityScoringService(mock_db, provider_service=registry, strict=True)
+
+    with pytest.raises(ValueError, match="quality scoring unavailable: connection dropped"):
+        await service.score_content("text")
+
+
+@pytest.mark.anyio
+async def test_strict_scorer_refuses_an_unnamed_provider_failure(mock_db):
+    """The catch-all path refuses the same way: nothing scored, nothing persisted."""
+    async def _broken(prompt: str = "", **kwargs):
+        raise RuntimeError("provider exploded")
+
+    registry = _judge_registry()
+    registry.register_provider("offline", _broken)
+    service = QualityScoringService(mock_db, provider_service=registry, strict=True)
+
+    with pytest.raises(ValueError, match="quality scoring failed"):
+        await service.score_content("text")
+
+
+@pytest.mark.anyio
+async def test_strict_scorer_refuses_a_non_json_answer(mock_db):
+    """The stub's echo, a refusal, prose: the provider answered, but not with a
+    score — a strict scorer refuses with the answer's head instead of recording
+    0.5 across the axes."""
+    async def _prose(prompt: str = "", **kwargs):
+        return "Sorry, I cannot rate this content."
+
+    registry = _judge_registry()
+    registry.register_provider("offline", _prose)
+    service = QualityScoringService(mock_db, provider_service=registry, strict=True)
+
+    with pytest.raises(ValueError) as excinfo:
+        await service.score_content("text")
+
+    message = str(excinfo.value)
+    assert "not a JSON score" in message
+    assert "Sorry, I cannot rate" in message
+
+
+@pytest.mark.anyio
+async def test_lenient_scorer_keeps_the_defaults_on_the_failure_paths(mock_db):
+    """Control: the quality gate's scorer answers the default on a failed call and
+    on a non-JSON answer — its contract did not move."""
+    async def _dead(prompt: str = "", **kwargs):
+        raise OSError("connection dropped")
+
+    registry = _judge_registry()
+    registry.register_provider("offline", _dead)
+    lenient = QualityScoringService(mock_db, provider_service=registry)
+
+    assert (await lenient.score_content("text")).overall == 0.5
+
+    async def _prose(prompt: str = "", **kwargs):
+        return "I cannot rate this."
+
+    registry.register_provider("offline", _prose)
+    assert (await lenient.score_content("text")).overall == 0.5
+
+
 # === _response_text LangChain .text property regression (issue #1263) ===
 
 
