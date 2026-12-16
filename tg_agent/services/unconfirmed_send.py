@@ -15,6 +15,7 @@ send it again, #2377). Do not add a second "did it land" rule.
 
 from __future__ import annotations
 
+import re
 from datetime import datetime, timedelta
 
 from tg_agent.models import DialogMessage
@@ -23,6 +24,14 @@ from tg_agent.utils.datetime import normalize_utc
 # Отметка попытки ставится по нашим часам, а сообщение датирует сервер: запас
 # покрывает расхождение.
 UNCONFIRMED_CLOCK_SLACK_SEC = 60
+
+# Рендер в истории отличается от сохранённого текста разметкой клиента:
+# сравнение — по скелету, без markdown-символов и пробельных различий.
+_MARKDOWN_SKELETON = re.compile(r"[*_`~\[\]>\\]")
+
+
+def _skeleton(text: str | None) -> str:
+    return " ".join(_MARKDOWN_SKELETON.sub("", text or "").split()).casefold()
 
 
 def attempt_floor(since: datetime) -> datetime:
@@ -34,23 +43,40 @@ def attempt_floor(since: datetime) -> datetime:
     return normalize_utc(since) - timedelta(seconds=UNCONFIRMED_CLOCK_SLACK_SEC)
 
 
-def landed_since(messages: list[DialogMessage], since: datetime) -> tuple[DialogMessage | None, bool]:
+def landed_since(
+    messages: list[DialogMessage],
+    since: datetime,
+    reply_text: str | None = None,
+) -> tuple[DialogMessage | None, bool]:
     """The latest of our messages in the dialog dated not before the attempt ``since``,
     and whether the match is ambiguous.
 
-    One outgoing message of ours after the attempt is the send: in a 1:1 dialog
-    right after it, only we write from our side. Several — another of our outgoing
-    messages beside the send (a hand-typed reply, the operator's own message) — and
-    the window cannot name the one the attempt made: the match names nothing and is
-    ambiguous, and the caller keeps the send unconfirmed instead of recording a
-    foreign message's id against it (#2377 review). The text is not compared — the
-    client's Markdown parse makes a stored text and its rendering in the history
-    differ.
+    Without *reply_text* (the ping nudge, #2063): one outgoing message of ours
+    after the attempt is the send — in a 1:1 dialog right after it, only we
+    write from our side. Several — another of our outgoing messages beside the
+    send — and the window cannot name the one the attempt made: ambiguous, and
+    the caller keeps the send unconfirmed instead of recording a foreign
+    message's id against it (#2377 review).
+
+    With *reply_text* (the DM reply draft, #2377 review) a timestamp alone
+    proves nothing — an unrelated earlier reply inside the clock slack would be
+    the only candidate and would be recorded as this draft's send. The evidence
+    is the reply's own text, compared as a skeleton (markdown symbols and
+    whitespace folded away — the client's rendering differs from the stored
+    text by exactly that): a window message matching it is the send, a window
+    with outgoing messages of ours but none matching stays ambiguous, and two
+    matches — a real double send — are ambiguous too, never a verdict.
     """
     floor = attempt_floor(since)
     landed = [message for message in messages if message.out and normalize_utc(message.date) >= floor]
     if not landed:
         return None, False
+    if reply_text is not None:
+        expected = _skeleton(reply_text)
+        matching = [message for message in landed if expected and _skeleton(message.text) == expected]
+        if len(matching) == 1:
+            return matching[0], False
+        return None, True
     if len(landed) > 1:
         return None, True
     return landed[0], False

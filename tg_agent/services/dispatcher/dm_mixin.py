@@ -150,7 +150,8 @@ class DmCommandsMixin(_Base):
         if ambiguous:
             raise RuntimeError(
                 f"draft_unconfirmed_ambiguous: the attempt at {normalize_utc(draft.updated_at).isoformat()} "
-                "holds several outgoing messages in the chat — the check cannot name the reply; "
+                "holds outgoing messages in the chat the check cannot name as this reply "
+                "(several of ours in the window, or none matching the reply's text) — "
                 "nothing was sent and the draft stays unconfirmed"
             )
         if landed is None:
@@ -187,35 +188,51 @@ class DmCommandsMixin(_Base):
     ) -> tuple[DialogMessage | None, int, bool]:
         """Читать чат черновика назад до начала попытки: ``(ответ или None, id диалога, двусмысленно)``.
 
-        ``since`` — штамп попытки (начало клейма). Страница с нашим сообщением
-        с этого момента — ответ ушёл (сверка ``landed_since`` — та же, что у
-        пинга #2063); несколько наших исходящих в окне — двусмысленно (#2377
-        review). Страница, целиком лежащая раньше начала попытки, и пустая
-        история — нашего там нет.
+        ``since`` — штамп попытки (начало клейма). Окно собирается по страницам
+        до пола попытки или до конца истории — вердикт выносится один раз по
+        всему окну: кандидат на первой странице не отменяет второй (#2377
+        review). Сверка — ``landed_since`` с текстом ответа как уликой: лишь
+        совпадение с ним — ответ; наши исходящие без совпадения —
+        двусмысленно. Страница, разрешённая в другой диалог, чем DM, куда
+        уходит ответ (канал первым при пустом кэше), — fail closed, её история
+        ничего не говорит об этом ответе (#2377 review). Пустая история и
+        страница, целиком лежащая раньше начала попытки, — нашего там нет.
         """
         service = TelegramActionService(self._pool, db=self._db)
         floor = attempt_floor(since)
         offset_id = 0
         dialog_id = 0
+        window: list[DialogMessage] = []
+        reached = False
         for _ in range(_UNCONFIRMED_MAX_PAGES):
             page = await service.read_history(
                 phone=draft.phone, chat_id=draft.chat_id, limit=_UNCONFIRMED_PAGE, offset_id=offset_id
             )
             dialog_id = page.dialog_id
-            landed, ambiguous = landed_since(page.messages, since)
-            if landed is not None or ambiguous:
-                return landed, dialog_id, ambiguous
+            if page.dialog_id != draft.chat_id:
+                raise RuntimeError(
+                    f"draft_unconfirmed_wrong_chat: the chat check resolved dialog "
+                    f"{page.dialog_id}, not the DM {draft.chat_id} the reply sends to — "
+                    "its history says nothing about this reply; nothing was sent and "
+                    "the draft stays unconfirmed"
+                )
             if not page.messages:
-                return None, dialog_id, False
+                reached = True
+                break
+            window.extend(page.messages)
             oldest = min(page.messages, key=lambda message: normalize_utc(message.date))
             if normalize_utc(oldest.date) < floor:
-                return None, dialog_id, False
+                reached = True
+                break
             offset_id = min(message.id for message in page.messages)
-        raise RuntimeError(
-            f"draft_unconfirmed_undecided: the attempt at {normalize_utc(since).isoformat()} was not "
-            f"reached within {_UNCONFIRMED_MAX_PAGES} pages of the chat history — nothing was sent; "
-            "the draft stays unconfirmed"
-        )
+        if not reached:
+            raise RuntimeError(
+                f"draft_unconfirmed_undecided: the attempt at {normalize_utc(since).isoformat()} was not "
+                f"reached within {_UNCONFIRMED_MAX_PAGES} pages of the chat history — nothing was sent; "
+                "the draft stays unconfirmed"
+            )
+        landed, ambiguous = landed_since(window, since, reply_text=draft.reply_text)
+        return landed, dialog_id, ambiguous
 
     async def _deferred(
         self, exc: Exception, phone: str, subject: str

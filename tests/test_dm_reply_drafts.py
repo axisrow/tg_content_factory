@@ -359,8 +359,10 @@ def _history_page(messages: list[DialogMessage], chat_id: int) -> MessagesResult
     return MessagesResult(phone="+10000000001", dialog_id=chat_id, messages=messages)
 
 
-def _chat_message(message_id: int, date: datetime, *, out: bool, chat_id: int) -> DialogMessage:
-    return DialogMessage(id=message_id, dialog_id=chat_id, out=out, date=date, text="сообщение")
+def _chat_message(
+    message_id: int, date: datetime, *, out: bool, chat_id: int, text: str = "сообщение"
+) -> DialogMessage:
+    return DialogMessage(id=message_id, dialog_id=chat_id, out=out, date=date, text=text)
 
 
 async def test_handler_claims_sends_once_and_marks_sent(db):
@@ -583,9 +585,11 @@ async def test_handler_without_a_message_id_leaves_the_draft_unconfirmed(db):
     assert draft.status == "unconfirmed"
     assert draft.sent_message_id is None
     landed = _chat_message(
-        4242, normalize_utc(draft.updated_at) + timedelta(seconds=2), out=True, chat_id=556
+        4242, normalize_utc(draft.updated_at) + timedelta(seconds=2), out=True, chat_id=556, text="ответ"
     )
-    history = AsyncMock(return_value=_history_page([landed], 556))
+    history = AsyncMock(
+        side_effect=[_history_page([landed], 556), _history_page([], 556)]
+    )
 
     with _patched_action(send_message, history):
         rerun = await dispatcher._dispatch("dm.send_reply", {"draft_id": draft_id})
@@ -618,13 +622,16 @@ async def test_handler_unconfirmed_reply_that_landed_is_closed_not_resent(db):
     chat_id = 555 + 51
     attempt = await _attempt_start(db, draft_id)
     history = AsyncMock(
-        return_value=_history_page(
-            [
-                _chat_message(4242, attempt + timedelta(seconds=2), out=True, chat_id=chat_id),
-                _chat_message(4243, attempt + timedelta(minutes=3), out=False, chat_id=chat_id),
-            ],
-            chat_id,
-        )
+        side_effect=[
+            _history_page(
+                [
+                    _chat_message(4242, attempt + timedelta(seconds=2), out=True, chat_id=chat_id, text="ответ"),
+                    _chat_message(4243, attempt + timedelta(minutes=3), out=False, chat_id=chat_id),
+                ],
+                chat_id,
+            ),
+            _history_page([], chat_id),
+        ]
     )
     send_message = AsyncMock()
     dispatcher = TelegramCommandDispatcher(db, _mock_pool())
@@ -634,7 +641,7 @@ async def test_handler_unconfirmed_reply_that_landed_is_closed_not_resent(db):
 
     assert result == {"draft_id": draft_id, "already_sent": True, "message_id": 4242}
     send_message.assert_not_awaited()
-    history.assert_awaited_once()
+    assert history.await_count == 2
     assert history.await_args.kwargs["phone"] == "+10000000001"
     assert history.await_args.kwargs["chat_id"] == chat_id
     draft = await db.repos.dm_reply_drafts.get(draft_id)
@@ -731,7 +738,7 @@ async def test_handler_unconfirmed_check_walks_back_to_the_attempt(db):
             _history_page(
                 [
                     _chat_message(4999, attempt - timedelta(minutes=5), out=False, chat_id=chat_id),
-                    _chat_message(5000, attempt + timedelta(seconds=1), out=True, chat_id=chat_id),
+                    _chat_message(5000, attempt + timedelta(seconds=1), out=True, chat_id=chat_id, text="ответ"),
                 ],
                 chat_id,
             ),
@@ -746,6 +753,124 @@ async def test_handler_unconfirmed_check_walks_back_to_the_attempt(db):
     assert result == {"draft_id": draft_id, "already_sent": True, "message_id": 5000}
     send_message.assert_not_awaited()
     assert [call.kwargs["offset_id"] for call in history.await_args_list] == [0, 5001]
+
+
+async def test_handler_unconfirmed_an_unrelated_earlier_reply_is_not_the_send(db):
+    """#2377 review: an earlier reply of ours inside the clock slack is not
+    evidence — the window holds it, the reply's text matches none of it, and
+    the check refuses as ambiguous instead of recording the foreign id and
+    never sending."""
+    draft_id = await _make_unconfirmed_draft(db, incoming_dm_id=61)
+    chat_id = 555 + 61
+    attempt = await _attempt_start(db, draft_id)
+    unrelated = _chat_message(
+        6001, attempt - timedelta(seconds=30), out=True, chat_id=chat_id, text="другой ответ"
+    )
+    history = AsyncMock(
+        side_effect=[_history_page([unrelated], chat_id), _history_page([], chat_id)]
+    )
+    send_message = AsyncMock()
+    dispatcher = TelegramCommandDispatcher(db, _mock_pool())
+
+    with (
+        _patched_action(send_message, history),
+        pytest.raises(RuntimeError, match="draft_unconfirmed_ambiguous"),
+    ):
+        await dispatcher._dispatch("dm.send_reply", {"draft_id": draft_id})
+
+    send_message.assert_not_awaited()
+    assert (await db.repos.dm_reply_drafts.get(draft_id)).status == "unconfirmed"
+
+
+async def test_handler_unconfirmed_the_matching_reply_wins_over_a_bystander(db):
+    """#2377 review: the reply matching the draft's text is the send even when
+    an unrelated outgoing message of ours shares the window."""
+    draft_id = await _make_unconfirmed_draft(db, incoming_dm_id=62)
+    chat_id = 555 + 62
+    attempt = await _attempt_start(db, draft_id)
+    bystander = _chat_message(
+        6101, attempt + timedelta(seconds=5), out=True, chat_id=chat_id, text="другое сообщение"
+    )
+    reply = _chat_message(
+        6102, attempt + timedelta(seconds=9), out=True, chat_id=chat_id, text="ответ"
+    )
+    history = AsyncMock(
+        side_effect=[_history_page([bystander, reply], chat_id), _history_page([], chat_id)]
+    )
+    send_message = AsyncMock()
+    dispatcher = TelegramCommandDispatcher(db, _mock_pool())
+
+    with _patched_action(send_message, history):
+        result = await dispatcher._dispatch("dm.send_reply", {"draft_id": draft_id})
+
+    assert result == {"draft_id": draft_id, "already_sent": True, "message_id": 6102}
+    send_message.assert_not_awaited()
+
+
+async def test_handler_unconfirmed_two_matching_replies_refuse_as_ambiguous(db):
+    """#2377 review (paging): a candidate on the first page does not end the
+    walk — a second match on the next page is a real double send, and the
+    verdict is ambiguous, never the first one."""
+    draft_id = await _make_unconfirmed_draft(db, incoming_dm_id=63)
+    chat_id = 555 + 63
+    attempt = await _attempt_start(db, draft_id)
+    history = AsyncMock(
+        side_effect=[
+            _history_page(
+                [_chat_message(6201, attempt + timedelta(seconds=9), out=True, chat_id=chat_id, text="ответ")],
+                chat_id,
+            ),
+            _history_page(
+                [_chat_message(6200, attempt + timedelta(seconds=4), out=True, chat_id=chat_id, text="ответ")],
+                chat_id,
+            ),
+            _history_page([], chat_id),
+        ]
+    )
+    send_message = AsyncMock()
+    dispatcher = TelegramCommandDispatcher(db, _mock_pool())
+
+    with (
+        _patched_action(send_message, history),
+        pytest.raises(RuntimeError, match="draft_unconfirmed_ambiguous"),
+    ):
+        await dispatcher._dispatch("dm.send_reply", {"draft_id": draft_id})
+
+    send_message.assert_not_awaited()
+    assert (await db.repos.dm_reply_drafts.get(draft_id)).status == "unconfirmed"
+
+
+async def test_handler_unconfirmed_a_page_of_another_dialog_fails_closed(db):
+    """#2377 review: the chat check resolves channel-first on a cache miss —
+    a page from a dialog that is not the DM the reply sends to says nothing
+    about this reply, populated or empty, and the check fails closed before
+    using any of it."""
+    draft_id = await _make_unconfirmed_draft(db, incoming_dm_id=64)
+    attempt = await _attempt_start(db, draft_id)
+    foreign = _chat_message(
+        6301, attempt + timedelta(seconds=9), out=True, chat_id=-1006301, text="ответ"
+    )
+    send_message = AsyncMock()
+    dispatcher = TelegramCommandDispatcher(db, _mock_pool())
+
+    # A populated page of another dialog.
+    history = AsyncMock(return_value=_history_page([foreign], -1006301))
+    with (
+        _patched_action(send_message, history),
+        pytest.raises(RuntimeError, match="draft_unconfirmed_wrong_chat"),
+    ):
+        await dispatcher._dispatch("dm.send_reply", {"draft_id": draft_id})
+
+    # An empty page of another dialog fails closed the same way.
+    history = AsyncMock(return_value=_history_page([], -1006301))
+    with (
+        _patched_action(send_message, history),
+        pytest.raises(RuntimeError, match="draft_unconfirmed_wrong_chat"),
+    ):
+        await dispatcher._dispatch("dm.send_reply", {"draft_id": draft_id})
+
+    send_message.assert_not_awaited()
+    assert (await db.repos.dm_reply_drafts.get(draft_id)).status == "unconfirmed"
 
 
 async def test_handler_unconfirmed_check_refuses_to_decide_past_its_page_budget(db):
@@ -825,8 +950,10 @@ async def test_handler_unconfirmed_landed_but_left_unconfirmed_meanwhile(db):
     draft_id = await _make_unconfirmed_draft(db, incoming_dm_id=56)
     chat_id = 555 + 56
     attempt = await _attempt_start(db, draft_id)
-    landed = _chat_message(4242, attempt + timedelta(seconds=2), out=True, chat_id=chat_id)
-    history = AsyncMock(return_value=_history_page([landed], chat_id))
+    landed = _chat_message(4242, attempt + timedelta(seconds=2), out=True, chat_id=chat_id, text="ответ")
+    history = AsyncMock(
+        side_effect=[_history_page([landed], chat_id), _history_page([], chat_id)]
+    )
     send_message = AsyncMock()
     dispatcher = TelegramCommandDispatcher(db, _mock_pool())
 
@@ -847,8 +974,10 @@ async def test_handler_unconfirmed_landed_reports_a_draft_settled_as_sent_meanwh
     draft_id = await _make_unconfirmed_draft(db, incoming_dm_id=57)
     chat_id = 555 + 57
     attempt = await _attempt_start(db, draft_id)
-    landed = _chat_message(4242, attempt + timedelta(seconds=2), out=True, chat_id=chat_id)
-    history = AsyncMock(return_value=_history_page([landed], chat_id))
+    landed = _chat_message(4242, attempt + timedelta(seconds=2), out=True, chat_id=chat_id, text="ответ")
+    history = AsyncMock(
+        side_effect=[_history_page([landed], chat_id), _history_page([], chat_id)]
+    )
     send_message = AsyncMock()
     dispatcher = TelegramCommandDispatcher(db, _mock_pool())
 
