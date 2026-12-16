@@ -109,11 +109,20 @@ class EmbeddingService:
         model = (
             await self._search.get_setting(EMBEDDINGS_MODEL_SETTING) or DEFAULT_EMBEDDINGS_MODEL
         ).strip()
-        api_key = (
-            # The stored key is enc:v2-encrypted (#1597); legacy plaintext passes through.
-            await self._search.settings.get_secret(EMBEDDINGS_API_KEY_SETTING)
-            or (self._config.llm.api_key if self._config else "")
-        ).strip()
+        # The stored key is enc:v2-encrypted (#1597); legacy plaintext passes through.
+        try:
+            stored_key = await self._search.settings.get_secret(EMBEDDINGS_API_KEY_SETTING)
+        except RuntimeError as exc:
+            # A secret the runtime cannot read is a configuration gap (#2322
+            # review): an enc:v2 key without SESSION_ENCRYPTION_KEY left the
+            # CLI's refusal arm unreachable — a plain RuntimeError is none of
+            # _EMBEDDING_REFUSALS, and semantic answered with a traceback.
+            # Typed with the original words; EmbeddingsNotConfiguredError IS a
+            # RuntimeError, so the reader of one keeps catching it.
+            raise EmbeddingsNotConfiguredError(
+                f"Semantic search is not configured: {error_text(exc)}. {CONFIGURE_EMBEDDINGS_HINT}"
+            ) from exc
+        api_key = (stored_key or (self._config.llm.api_key if self._config else "")).strip()
         base_url = (await self._search.get_setting(EMBEDDINGS_BASE_URL_SETTING) or "").strip()
         batch_size = parse_int_setting(
             await self._search.get_setting(EMBEDDINGS_BATCH_SIZE_SETTING),

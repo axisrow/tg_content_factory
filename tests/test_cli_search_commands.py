@@ -63,6 +63,33 @@ def test_index_now_with_reset(capsys):
     db.repos.messages.reset_embeddings_index.assert_called_once()
 
 
+def test_index_now_refuses_when_the_secret_cannot_be_read(capsys):
+    """#2322 review: an enc:v2 embeddings key without SESSION_ENCRYPTION_KEY
+    made get_secret raise a plain RuntimeError the refusal arm never caught —
+    semantic, hybrid and --index-now answered with a traceback. The unreadable
+    credential is the same `not configured` refusal (exit 1, the recovery hint
+    on stderr), and the existing index survives: the reset never runs."""
+    db = make_cli_db()
+    config = make_cli_config()
+    db.settings.get_secret = AsyncMock(
+        side_effect=RuntimeError(
+            "Setting 'embeddings.api_key' is stored encrypted but SESSION_ENCRYPTION_KEY is not "
+            "configured; set SESSION_ENCRYPTION_KEY or re-enter the secret."
+        )
+    )
+    with patch("tg_agent.cli.commands.search.runtime.init_db", AsyncMock(return_value=(config, db))), \
+         patch("asyncio.run", fake_asyncio_run), \
+         pytest.raises(typer.Exit) as excinfo:
+        run(_args(index_now=True, reset_index=True, query=""))
+
+    assert excinfo.value.exit_code == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "SESSION_ENCRYPTION_KEY" in captured.err
+    assert "Traceback" not in captured.err
+    db.repos.messages.reset_embeddings_index.assert_not_awaited()
+
+
 # ---------------------------------------------------------------------------
 # no query
 # ---------------------------------------------------------------------------
