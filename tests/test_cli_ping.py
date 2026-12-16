@@ -162,6 +162,7 @@ def test_cli_create_vacant_username_is_a_miss_without_a_traceback(cli_db, capsys
     from tg_agent.telegram.client_pool import ClientPool
 
     pool = ClientPool(MagicMock(api_id=1, api_hash="hash", proxy=None), MagicMock())
+    pool.clients = {"+79000000001": object()}  # #2364: connected in this pool
     pool.get_client_by_phone = AsyncMock(return_value=(MagicMock(), "+79000000001"))
     pool.release_client = AsyncMock()
     pool.disconnect_all = AsyncMock()
@@ -176,6 +177,8 @@ def test_cli_create_vacant_username_is_a_miss_without_a_traceback(cli_db, capsys
         return None, pool
 
     _reopen(cli_db)
+    # #2364: the phone the command pins must be an account of this project.
+    asyncio.run(cli_db.add_account(Account(phone="+79000000001", session_string="sess")))
     with (
         patch("tg_agent.cli.commands.ping.runtime.init_db", side_effect=fake_init_db),
         patch("tg_agent.cli.commands.ping.runtime.init_pool", side_effect=fake_init_pool),
