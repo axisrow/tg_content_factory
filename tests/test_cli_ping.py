@@ -21,7 +21,14 @@ from typer.testing import CliRunner
 from tests.helpers import vacant_username_miss
 from tg_agent.cli.commands import ping as ping_cli
 from tg_agent.cli.typer_app import app
-from tg_agent.models import Account, CollectionTaskType, DialogMessage, MessagesResult
+from tg_agent.database.repositories.accounts import AccountSessionDecryptError
+from tg_agent.models import (
+    Account,
+    AccountSessionStatus,
+    CollectionTaskType,
+    DialogMessage,
+    MessagesResult,
+)
 from tg_agent.services.telegram_actions import TelegramActionService
 
 NOW = datetime(2026, 10, 17, 12, 0, tzinfo=timezone.utc)
@@ -685,7 +692,25 @@ def test_cli_create_username_refuses_a_flood_waited_account_without_a_traceback(
     _reopen(cli_db)
     wait_until = datetime.now(timezone.utc) + timedelta(minutes=7)
     asyncio.run(cli_db.add_account(Account(phone=ACCOUNT, session_string="")))
-    asyncio.run(cli_db.add_account(Account(phone=STRANGER, session_string="unreadable-not-enc")))
+    # The neighbour's session is a genuinely undecryptable value (#2364 review
+    # blocker): add_account would encrypt a plain string into a row its own
+    # key reads, so the corrupted ciphertext is written raw — the pattern of
+    # tests/test_session_string_io_1143. Before the CLI runs, the fixture is
+    # pinned: the summaries judge STRANGER DECRYPT_FAILED without decrypting,
+    # and the strict reader would refuse the store outright.
+    asyncio.run(
+        cli_db.execute_write(
+            "INSERT INTO accounts (phone, session_string, is_active) VALUES (?, ?, 1)"
+            " ON CONFLICT(phone) DO UPDATE SET session_string = excluded.session_string",
+            (STRANGER, "enc:v2:not-decryptable"),
+        )
+    )
+    summaries = asyncio.run(cli_db.get_account_summaries())
+    by_phone = {s.phone: s for s in summaries}
+    assert by_phone[ACCOUNT].session_status == AccountSessionStatus.OK
+    assert by_phone[STRANGER].session_status == AccountSessionStatus.DECRYPT_FAILED
+    with pytest.raises(AccountSessionDecryptError):
+        asyncio.run(cli_db.get_accounts())
     asyncio.run(
         cli_db.execute_write(
             "UPDATE accounts SET flood_wait_until = ? WHERE phone = ?",
