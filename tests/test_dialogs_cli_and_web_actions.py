@@ -2193,19 +2193,36 @@ class TestCliDelete:
         assert captured.err == ""
 
     def test_delete_preview_counts_a_repeated_dialog_once(self, cli_db, capsys):
-        """The confirmation names one dialog, not the token twice (#2354)."""
+        """The confirmation names one dialog, not the token twice (#2354).
+
+        The dialog is a marked-form channel id (the #2391-review family rule
+        reads an unmarked small negative as a basic group's id, never a
+        channel), so the dialog list carries the marked form the input spells."""
         pool, _ = _mock_pool()
-        pool.delete_dialogs = AsyncMock(return_value={-100111: True})
+        channel_id = -1001900000111
+        pool.delete_dialogs = AsyncMock(return_value={channel_id: True})
+        dialogs = [
+            {
+                "channel_id": channel_id,
+                "title": "My Channel",
+                "username": "mychan",
+                "channel_type": "channel",
+                "deactivate": False,
+                "is_own": False,
+            }
+        ]
+        marked = str(channel_id)
         with (
-            patch(_SVC_DIALOGS, new_callable=AsyncMock, return_value=_FAKE_DIALOGS),
+            patch(_SVC_DIALOGS, new_callable=AsyncMock, return_value=dialogs),
             patch("builtins.input", return_value="n"),
         ):
             _run_cli("delete", pool, cli_db, {
-                "phone": _PHONE, "dialog_ids": ["-100111", "-100111"], "yes": False,
+                "phone": _PHONE, "dialog_ids": [marked, marked], "yes": False,
             })
         out = capsys.readouterr().out
         assert "About to PERMANENTLY DELETE 1 dialog(s):" in out
-        assert out.count("-100111") == 1
+        assert out.count(marked) == 1
+        assert "My Channel" in out
         pool.delete_dialogs.assert_not_awaited()
 
 
