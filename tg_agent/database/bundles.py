@@ -468,6 +468,7 @@ class ChannelBundle(_ChannelOps, _CollectionTaskCreateOps, _CollectionTaskReadOp
         close_deferral: bool = False,
         payload: dict[str, Any] | None = None,
         only_from: CollectionTaskStatus | None = None,
+        generation: int | None = None,
     ) -> int:
         """Обновить статус задачи сбора и сопутствующие поля (счётчик, ошибка, заметка, run_after).
 
@@ -475,6 +476,9 @@ class ChannelBundle(_ChannelOps, _CollectionTaskCreateOps, _CollectionTaskReadOp
         ``payload`` заменяет нагрузку задачи (#2130: очередь хранит на ней метку первичного сбора).
         ``only_from`` — гард записи по статусу (#2349 review): клейм dequeued-итема пишет RUNNING
         только по PENDING-строке; возвращает rowcount (0 — строка не клеймится).
+        ``generation`` привязывает клейм к строке, которую итем клеймил (#2349 review):
+        задача, созданная на переиспользованном id, отвечает другой генерацией, и клейм
+        не пишет ничего.
         """
         return await self.tasks.update_collection_task(
             task_id,
@@ -486,6 +490,7 @@ class ChannelBundle(_ChannelOps, _CollectionTaskCreateOps, _CollectionTaskReadOp
             close_deferral=close_deferral,
             payload=payload,
             only_from=only_from,
+            generation=generation,
         )
 
     async def reschedule_collection_task(

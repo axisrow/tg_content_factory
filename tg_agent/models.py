@@ -703,6 +703,11 @@ class CollectionTask(BaseModel):
     # task and since when; a RUNNING task is reclaimable once the lease expires.
     claimed_by: str | None = None
     claimed_at: datetime | None = None
+    # Non-reusable identity of the row's current pending life (#2349 review):
+    # every insert takes MAX(generation)+1, so a task created on a reused id
+    # never shares the generation the queued item carried — the claim is bound
+    # to it atomically.
+    generation: int = 0
 
 
 class ChannelStats(BaseModel):

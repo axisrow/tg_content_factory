@@ -1188,6 +1188,7 @@ class Database:
         close_deferral: bool = False,
         payload: dict[str, Any] | None = None,
         only_from: CollectionTaskStatus | None = None,
+        generation: int | None = None,
     ) -> int:
         self._require()
         assert self._tasks is not None, (
@@ -1203,6 +1204,7 @@ class Database:
             close_deferral=close_deferral,
             payload=payload,
             only_from=only_from,
+            generation=generation,
         )
 
     async def reschedule_collection_task(

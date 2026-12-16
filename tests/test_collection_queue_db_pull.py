@@ -883,13 +883,14 @@ async def test_delayed_requeue_queue_full_releases_known_task_id(tmp_path, monke
         channel = (await db.get_channels(active_only=True))[0]
 
         queue._queue = asyncio.Queue(maxsize=1)
-        queue._queue.put_nowait((999999, channel, False, True))
+        queue._queue.put_nowait((999999, channel, False, True, 0))
         monkeypatch.setattr(queue, "_ensure_worker", lambda: None)
         queue._schedule_requeue_after_delay(
             task_id=task_id,
             channel=channel,
             force=False,
             full=True,
+            generation=0,
             run_after=datetime.fromtimestamp(0, tz=timezone.utc),
         )
         # The requeue task runs immediately (run_after in the past), finds the
@@ -1037,7 +1038,9 @@ async def test_a_drained_row_reused_by_another_task_never_runs_the_queued_item(t
             channel_a.channel_id, "t", channel_username=None, payload=None
         )
         assert task_id is not None
-        queue._queue.put_nowait((task_id, channel_a, False, False))
+        queued = await db.get_collection_task(task_id)
+        assert queued is not None
+        queue._queue.put_nowait((task_id, channel_a, False, False, queued.generation))
 
         await db.repos.tasks.delete_pending_channel_tasks()
         reused_id = await db.repos.tasks.create_collection_task_if_not_active(
@@ -1046,12 +1049,125 @@ async def test_a_drained_row_reused_by_another_task_never_runs_the_queued_item(t
         assert reused_id == task_id  # SQLite handed the drained rowid to the new task
 
         queue._queue.get_nowait()  # the worker's dequeue of the dead item
-        validated = await queue._validate_task_pre_dispatch(task_id, channel_a, False, False)
+        validated = await queue._validate_task_pre_dispatch(task_id, channel_a, False, False, 0)
 
         assert validated is None
         task = await db.get_collection_task(task_id)
         assert task is not None and task.status == CollectionTaskStatus.PENDING
         assert collector.calls == []  # neither channel was collected
+    finally:
+        if queue is not None:
+            await queue.shutdown()
+        await db.close()
+
+
+@pytest.mark.anyio
+async def test_the_generation_is_a_monotonic_non_reusable_identity(tmp_path):
+    """#2349 review: every insert takes MAX(generation)+1, so two rows never
+    share one, and a delete never hands the number out again — a task created
+    on a reused id answers a different generation than the queued item."""
+    db = Database(str(tmp_path / "queue.db"))
+    await db.initialize()
+    try:
+        await _seed_channel(db, -1001)
+        await _seed_channel(db, -1002)
+        first = await _create_pending_task(db, -1001)
+        second = await _create_pending_task(db, -1002)
+        row_first = await db.get_collection_task(first)
+        row_second = await db.get_collection_task(second)
+        assert row_first is not None and row_second is not None
+        assert row_second.generation == row_first.generation + 1
+
+        await db.repos.tasks.delete_pending_channel_tasks()
+        third = await _create_pending_task(db, -1001)
+        row_third = await db.get_collection_task(third)
+        assert row_third is not None
+        assert row_third.generation > row_second.generation
+    finally:
+        await db.close()
+
+
+@pytest.mark.anyio
+async def test_a_replacement_between_the_read_and_the_claim_runs_the_item_down(tmp_path):
+    """#2349 review: the read (validate) saw task A; the drain deleted it and a
+    new pending task B took the id before the claim. The claim is bound to the
+    generation the item carried: it writes nothing, nothing is collected for
+    the item, and B runs on its own turn."""
+    db = Database(str(tmp_path / "queue.db"))
+    await db.initialize()
+    queue: CollectionQueue | None = None
+    try:
+        await _seed_channel(db, -1001)
+        await _seed_channel(db, -1002)
+        channels = await db.get_channels(active_only=True)
+        channel_a, channel_b = channels[0], channels[1]
+        collector = _FakeCollector()
+        queue = _make_queue(collector, db)
+        task_id = await db.repos.tasks.create_collection_task_if_not_active(
+            channel_a.channel_id, "t", channel_username=None, payload=None
+        )
+        assert task_id is not None
+        queued = await db.get_collection_task(task_id)
+        assert queued is not None
+        queue._queue.put_nowait((task_id, channel_a, False, False, queued.generation))
+        queue._ensure_worker()
+
+        original_validate = queue._validate_task_pre_dispatch
+
+        replaced_once = asyncio.Event()
+
+        async def validating_and_replacing(task_id_arg, channel_arg, force, full, generation):
+            validated = await original_validate(task_id_arg, channel_arg, force, full, generation)
+            # The drain and the replacement land between the read and the claim,
+            # once: after that, the replacement must run on its own turn.
+            if not replaced_once.is_set():
+                replaced_once.set()
+                await db.repos.tasks.delete_pending_channel_tasks()
+                reused = await db.repos.tasks.create_collection_task_if_not_active(
+                    channel_b.channel_id, "t2", channel_username=None, payload=None
+                )
+                assert reused == task_id_arg
+            return validated
+
+        queue._validate_task_pre_dispatch = validating_and_replacing  # type: ignore[method-assign]
+
+        # The item claims nothing. The replacement is PENDING: the DB pull — the
+        # very loop the worker runtime starts — hands it to the worker, whose
+        # run collects channel B alone.
+        queue.start_db_pull(interval=0.2)
+        await wait_until(lambda: collector.calls == [channel_b.channel_id], timeout=5)
+
+        # The id now names B's task, and only B was collected for it: the item of
+        # A claimed nothing and collected nothing.
+        task = await db.get_collection_task(task_id)
+        assert task is not None and task.channel_id == channel_b.channel_id
+        assert collector.calls == [channel_b.channel_id]  # channel A was never collected
+    finally:
+        if queue is not None:
+            await queue.shutdown()
+        await db.close()
+
+
+@pytest.mark.anyio
+async def test_the_scoped_drain_drops_the_reconnect_markers_of_the_named_ids(tmp_path):
+    """#2349 review: the CLI and the agent always drain scoped — the ids the
+    command saw leave the memory, and their reconnect markers leave with them.
+    A task created on the reused id must not fail its first connection error as
+    already retried."""
+    db = Database(str(tmp_path / "queue.db"))
+    await db.initialize()
+    queue: CollectionQueue | None = None
+    try:
+        await _seed_channel(db)
+        queue = _make_queue(_FakeCollector(), db)
+        channel = (await db.get_channels(active_only=True))[0]
+        task_id = await queue.enqueue(channel)
+        assert task_id is not None
+        queue._retried_tasks.add(task_id)
+
+        await queue.clear_pending_tasks(task_ids=[task_id])
+
+        assert task_id not in queue._retried_tasks
     finally:
         if queue is not None:
             await queue.shutdown()
@@ -1354,7 +1470,7 @@ async def test_connection_error_queue_full_keeps_task_pending_for_pull_loop(tmp_
 
         # Saturate the in-memory queue so the reconnect requeue hits QueueFull.
         queue._queue = asyncio.Queue(maxsize=1)
-        queue._queue.put_nowait((999999, channel, False, False))
+        queue._queue.put_nowait((999999, channel, False, False, 0))
 
         keep_known, stop_after = await queue._handle_collection_exception(
             ConnectionError("connection reset"),
