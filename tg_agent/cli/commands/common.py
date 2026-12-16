@@ -13,6 +13,7 @@ import typer
 
 from tg_agent.cli.typer_app import apply_startup as _apply_startup
 from tg_agent.cli.typer_app import run_async as _run_async
+from tg_agent.database.connection import DatabasePathError, check_database_path
 from tg_agent.services.telegram_command_service import TelegramCommandService
 from tg_agent.utils.datetime import normalize_utc, parse_date_bound, parse_datetime_bound
 from tg_agent.utils.errors import error_text
@@ -246,6 +247,20 @@ def cli_error(message: str, *, code: int = 1) -> NoReturn:
     """
     print(message, file=sys.stderr)
     raise typer.Exit(code)
+
+
+def refuse_unusable_database_path(db_path: str) -> None:
+    """Refuse a ``database.path`` no database can be opened at (#2352).
+
+    The configuration error's one CLI rendering: :func:`check_database_path`'s
+    reason through :func:`cli_error`. Called before anything is opened, built
+    or stopped for the path — by ``init_db``, and by the daemon entries before
+    the PID file is written and before a restart's stop phase.
+    """
+    try:
+        check_database_path(db_path)
+    except DatabasePathError as exc:
+        cli_error(f"Error: {error_text(exc)}")
 
 
 async def enqueue_scheduler_reconcile(db, requested_by: str) -> None:

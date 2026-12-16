@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import sqlite3
 from pathlib import Path
@@ -316,6 +317,62 @@ async def test_resolve_without_seeds_degrades_loudly(tmp_path, monkeypatch, capl
 
 
 # --------------------------------------------------------------------------- #
+# startup resolution refuses a path no database can be opened at (#2352)
+# --------------------------------------------------------------------------- #
+
+# root writes into any directory: the permission-based cases cannot be built there
+_RUNNING_AS_ROOT = hasattr(os, "geteuid") and os.geteuid() == 0
+
+
+def _raw_config(raw_path: str) -> AppConfig:
+    """A config carrying the raw ``database.path`` value (``""`` is no ``Path``)."""
+    config = AppConfig()
+    config.database.path = raw_path
+    return config
+
+
+async def test_resolve_refuses_an_empty_path(monkeypatch, caplog):
+    """#2352: SQLite reads an empty name as a private temporary database — the
+    schema lands in one connection's copy, the next connection gets another
+    and finds no tables, and every write vanishes with the process. A
+    refusal, and the #1770 fallback never runs for it."""
+    _enable_fallback(monkeypatch)
+    with caplog.at_level(logging.WARNING, logger="tg_agent.test_db"):
+        with pytest.raises(ValueError, match="config database.path is empty"):
+            await resolve_startup_db_path(_raw_config(""))
+    assert caplog.text == ""
+
+
+async def test_resolve_refuses_a_directory(tmp_path, monkeypatch):
+    """The comment's first variant: the path names a directory, not a file in
+    it. Refused before the fallback builds a fixture inside it."""
+    _enable_fallback(monkeypatch)
+    store = tmp_path / "store"
+    store.mkdir()
+    with pytest.raises(ValueError, match="config database.path .* is a directory"):
+        await resolve_startup_db_path(_config(store))
+    assert list(store.iterdir()) == []
+
+
+@pytest.mark.skipif(_RUNNING_AS_ROOT, reason="root writes into any directory: W_OK is reported anyway")
+async def test_resolve_refuses_an_unwritable_directory(tmp_path, monkeypatch, caplog):
+    """The comment's second variant: the directory exists, but nothing can be
+    created in it. Refused with nothing built and nothing attempted."""
+    _enable_fallback(monkeypatch)
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    locked.chmod(0o555)
+    try:
+        with caplog.at_level(logging.WARNING, logger="tg_agent.test_db"):
+            with pytest.raises(ValueError, match="not writable"):
+                await resolve_startup_db_path(_config(locked / "tg_search.db"))
+        assert caplog.text == ""
+        assert list(locked.iterdir()) == []
+    finally:
+        locked.chmod(0o755)
+
+
+# --------------------------------------------------------------------------- #
 # choke points: CLI init_db
 # --------------------------------------------------------------------------- #
 
@@ -352,6 +409,17 @@ async def test_init_db_env_opt_out(tmp_path, monkeypatch, caplog):
         assert "test mode" not in caplog.text
     finally:
         await db.close()
+
+
+async def test_init_db_refuses_a_path_no_database_can_open(tmp_path, cli_startup_databases, capsys):
+    """#2352: the CLI's choke point renders the refusal — the reason on stderr,
+    exit 1 — and builds no database for the path."""
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text('database:\n  path: ""\n', encoding="utf-8")
+    with pytest.raises(typer.Exit):
+        await cli_runtime.init_db(str(cfg))
+    assert "Error: config database.path is empty" in capsys.readouterr().err
+    assert cli_startup_databases == []
 
 
 # --------------------------------------------------------------------------- #
