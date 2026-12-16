@@ -15,6 +15,7 @@ from tg_agent.config import AppConfig
 from tg_agent.database import Database
 from tg_agent.database.bundles import PhotoLoaderBundle
 from tg_agent.models import (
+    Account,
     PhotoAutoUploadJob,
     PhotoBatchStatus,
     PhotoSendMode,
@@ -470,14 +471,17 @@ def test_photo_loader_cli_send_command(tmp_path, cli_init_patch, capsys):
     image.write_bytes(b"x")
     db = Database(str(tmp_path / "cli.db"))
     asyncio.run(db.initialize())
+    # `--phone` must be an account of the project, connected in the pool (#2364).
+    asyncio.run(db.add_account(Account(phone="+7000", session_string="sess")))
 
     fake_pool = AsyncMock()
+    fake_pool.clients = {"+7000": object()}
     fake_pool.disconnect_all = AsyncMock()
     fake_pool.release_client = AsyncMock()
     send_client = SimpleNamespace(send_file=AsyncMock(return_value=SimpleNamespace(id=1)))
     fake_pool.get_client_by_phone = AsyncMock(return_value=(send_client, "+7000"))
 
-    async def fake_init_pool(config, db):
+    async def fake_init_pool(config, db, **_kwargs):
         from tg_shared.auth import TelegramAuth
 
         return TelegramAuth(0, ""), fake_pool

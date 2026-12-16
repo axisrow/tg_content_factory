@@ -49,7 +49,7 @@ from tg_agent.cli.pipeline import crud, generation, graph, moderation, responses
 from tg_agent.cli.pipeline import requests as pipeline_requests
 from tg_agent.config import AppConfig
 from tg_agent.database.bundles import PipelineBundle, SearchQueryBundle
-from tg_agent.models import Message
+from tg_agent.models import Account, Message
 from tg_agent.services.photo_task_service import CancelItemResult
 from tg_agent.services.pipeline_service import PipelineScopeError, PipelineService
 from tg_agent.services.search_query_service import SearchQueryService
@@ -859,7 +859,7 @@ class TestPhotoLoaderExitCodes:
             file_paths=["a.png", "b.png"],
         )
 
-        async def fake_run(config_path, body):
+        async def fake_run(config_path, body, **kwargs):
             services = SimpleNamespace(
                 pool=None, tasks=SimpleNamespace(send_now=AsyncMock(return_value=item))
             )
@@ -882,7 +882,7 @@ class TestPhotoLoaderExitCodes:
 
         item = SimpleNamespace(id=7, status="completed", error=None)
 
-        async def fake_run(config_path, body):
+        async def fake_run(config_path, body, **kwargs):
             services = SimpleNamespace(
                 pool=None, tasks=SimpleNamespace(send_now=AsyncMock(return_value=item))
             )
@@ -1823,7 +1823,11 @@ class TestRefusedArgumentExitCodesWave2:
         _assert_exit_clean(excinfo, capsys, "не найден")
 
     def test_ping_create_names_an_unresolvable_username(self, cli_env, capsys):
-        pool = SimpleNamespace(resolve_any_entity=AsyncMock(return_value=None), disconnect_all=AsyncMock())
+        # The account is checked before the lookup: an account of the project, connected (#2364).
+        asyncio.run(cli_env.add_account(Account(phone=PHONE, session_string="")))
+        pool = SimpleNamespace(
+            clients={PHONE: object()}, resolve_any_entity=AsyncMock(return_value=None), disconnect_all=AsyncMock()
+        )
         with patch(
             "tg_agent.cli.commands.ping.runtime.init_pool",
             new=AsyncMock(return_value=(AppConfig(), pool)),

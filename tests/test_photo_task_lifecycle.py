@@ -1317,7 +1317,7 @@ async def test_batch_create_pins_a_relative_manifest_path_to_the_cli_directory(
         ),
     )
 
-    async def _cli(_config_path, body):
+    async def _cli(_config_path, body, **kwargs):
         await body(SimpleNamespace(tasks=service, pool=None))
 
     with contextlib.chdir(cli_dir), patch.object(photo_loader, "_run_with_services", _cli):

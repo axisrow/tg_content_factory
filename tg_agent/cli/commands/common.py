@@ -13,6 +13,7 @@ import typer
 
 from tg_agent.cli.typer_app import apply_startup as _apply_startup
 from tg_agent.cli.typer_app import run_async as _run_async
+from tg_agent.database.live_accounts import account_row_exists
 from tg_agent.services.telegram_command_service import TelegramCommandService
 from tg_agent.utils.datetime import normalize_utc, parse_date_bound, parse_datetime_bound
 from tg_agent.utils.errors import error_text
@@ -333,6 +334,53 @@ def raise_connect_deferral(pool: object, phone: str | None) -> None:
         deferral = deferrals.get(phone)
         if deferral is not None:
             raise deferral
+
+
+async def require_account_phone(config, db, phone: str) -> None:
+    """A ``--phone`` option must name an account of this project (#2364).
+
+    The number is stored on a row the worker later sends from (a ping monitor,
+    a reply draft, a photo batch or job) or switches a setting to that account,
+    and nothing downstream could ever get a client for a number that is no
+    account: the row failed at its due tick, with exit 0 where it was given.
+    Checked where the reference is given — as ``pipeline add --target`` does —
+    before anything is written and before a pool opens. The row is read without
+    decrypting its session, so an account with an unusable one is still an account.
+
+    A gateway-bound project refreshes its account mirror first (#2364 review):
+    the mirror answers the check, and a grant attached after the last sync made
+    a newly attached phone «not an account of this project» while a stale mirror
+    let a removed one pass a DB-only write. Best effort — the gateway being down
+    leaves the cached copy answering, as before; a project with no gateway
+    section has nothing to refresh and no mirror to judge.
+    """
+    from tg_agent.cli import runtime
+
+    if isinstance(getattr(config, "gateway", None), dict) and bool(config.gateway):
+        # launch=False: this check runs before a phone is judged — starting a
+        # stopped gateway would connect active accounts for a command that may
+        # refuse without touching Telegram at all (#2364 review).
+        await runtime.refresh_gateway_catalog(config, db, launch=False)
+    if not await account_row_exists(db, phone):
+        cli_error(f"Account {phone} is not an account of this project. See `account list`.")
+
+
+def require_connected_phone(pool, phone: str) -> None:
+    """A ``--phone`` option must name an account this process's pool connected (#2364).
+
+    For a command that opens the pool for that account anyway — a lookup, a
+    send — "is an account" also means connected (#2237): a row for an account
+    with no client here is one the worker would fail with ``no_client``. A
+    command that only writes the reference (a setting, a monitor by id) connects
+    for no check: ``require_account_phone`` alone. A connect the flood guard
+    deferred is the wait, not a dead account (#2238): it leaves as itself for
+    main()'s curated ``Refused:`` line before the ``not connected`` line is said.
+    """
+    clients = getattr(pool, "clients", None)
+    if isinstance(clients, dict) and phone in clients:
+        return
+    raise_connect_deferral(pool, phone)
+    cli_error(f"Account {phone} not connected.")
 
 
 def interrupted_collect_advice(*, full: bool, collected: int) -> str:

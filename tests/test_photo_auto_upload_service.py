@@ -940,7 +940,7 @@ async def _pause_from_cli(stand: _AutoStand, job_id: int) -> None:
         await cli_db.initialize()
         return AppConfig(), cli_db
 
-    async def fake_init_pool(_config, _db):
+    async def fake_init_pool(_config, _db, **_kwargs):
         pool = MagicMock()
         pool.disconnect_all = AsyncMock()
         return MagicMock(), pool

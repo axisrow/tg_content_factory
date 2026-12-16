@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import typer
+from telethon_floodgate import TelegramRateLimitedError
 
 from tg_agent.database import Database
 from tg_agent.models import Account, PhotoSendMode
@@ -94,7 +95,7 @@ def test_dialogs_action(tmp_path, cli_init_patch, capsys):
     asyncio.run(db.initialize())
     _setup_photo_db(db)
 
-    async def fake_init_pool(_config, _db):
+    async def fake_init_pool(_config, _db, **_kwargs):
         pool = MagicMock()
         pool.disconnect_all = AsyncMock()
         return MagicMock(), pool
@@ -143,7 +144,7 @@ def test_dialogs_action_with_an_empty_cache_names_the_reason(
     asyncio.run(db.initialize())
     _setup_photo_db(db)
 
-    async def fake_init_pool(_config, _db):
+    async def fake_init_pool(_config, _db, **_kwargs):
         pool = MagicMock()
         pool.clients = clients
         pool.disconnect_all = AsyncMock()
@@ -186,8 +187,9 @@ def test_refresh_action_fails_on_partial_sweep(tmp_path, cli_init_patch, capsys)
     asyncio.run(db.initialize())
     _setup_photo_db(db)
 
-    async def fake_init_pool(_config, _db):
+    async def fake_init_pool(_config, _db, **_kwargs):
         pool = MagicMock()
+        pool.clients = {"+100": object()}  # connected, as --phone must be (#2364)
         pool.disconnect_all = AsyncMock()
         return MagicMock(), pool
 
@@ -230,8 +232,9 @@ def test_refresh_action_reports_success_on_complete_sweep(tmp_path, cli_init_pat
     asyncio.run(db.initialize())
     _setup_photo_db(db)
 
-    async def fake_init_pool(_config, _db):
+    async def fake_init_pool(_config, _db, **_kwargs):
         pool = MagicMock()
+        pool.clients = {"+100": object()}  # connected, as --phone must be (#2364)
         pool.disconnect_all = AsyncMock()
         return MagicMock(), pool
 
@@ -290,8 +293,9 @@ def test_send_action(tmp_path, cli_init_patch, capsys):
     asyncio.run(db.initialize())
     _setup_photo_db(db)
 
-    async def fake_init_pool(_config, _db):
+    async def fake_init_pool(_config, _db, **_kwargs):
         pool = MagicMock()
+        pool.clients = {"+100": object()}  # connected, as --phone must be (#2364)
         pool.resolve_channel = AsyncMock(
             return_value={"channel_id": -100, "title": "Target", "channel_type": "channel"}
         )
@@ -339,8 +343,9 @@ def test_photo_loader_send_reports_a_gate_refusal(tmp_path, cli_init_patch, caps
     asyncio.run(db.initialize())
     _setup_photo_db(db)
 
-    async def fake_init_pool(_config, _db):
+    async def fake_init_pool(_config, _db, **_kwargs):
         pool = MagicMock()
+        pool.clients = {"+100": object()}  # connected, as --phone must be (#2364)
         pool.disconnect_all = AsyncMock()
         return MagicMock(), pool
 
@@ -378,8 +383,9 @@ def test_schedule_send_action(tmp_path, cli_init_patch, capsys):
     asyncio.run(db.initialize())
     _setup_photo_db(db)
 
-    async def fake_init_pool(_config, _db):
+    async def fake_init_pool(_config, _db, **_kwargs):
         pool = MagicMock()
+        pool.clients = {"+100": object()}  # connected, as --phone must be (#2364)
         pool.resolve_channel = AsyncMock(
             return_value={"channel_id": -100, "title": "Target", "channel_type": "channel"}
         )
@@ -426,8 +432,9 @@ def test_schedule_send_action_exits_one_on_a_partial_schedule(tmp_path, cli_init
     asyncio.run(db.initialize())
     _setup_photo_db(db)
 
-    async def fake_init_pool(_config, _db):
+    async def fake_init_pool(_config, _db, **_kwargs):
         pool = MagicMock()
+        pool.clients = {"+100": object()}  # connected, as --phone must be (#2364)
         pool.disconnect_all = AsyncMock()
         return MagicMock(), pool
 
@@ -482,8 +489,9 @@ def _run_schedule_send(tmp_path, db_name: str, cli_init_patch, capsys, side_effe
     asyncio.run(db.initialize())
     _setup_photo_db(db)
 
-    async def fake_init_pool(_config, _db):
+    async def fake_init_pool(_config, _db, **_kwargs):
         pool = MagicMock()
+        pool.clients = {"+100": object()}  # connected, as --phone must be (#2364)
         pool.disconnect_all = AsyncMock()
         return MagicMock(), pool
 
@@ -551,8 +559,9 @@ def test_batch_create_action(tmp_path, cli_init_patch, capsys):
     asyncio.run(db.initialize())
     _setup_photo_db(db)
 
-    async def fake_init_pool(_config, _db):
+    async def fake_init_pool(_config, _db, **_kwargs):
         pool = MagicMock()
+        pool.clients = {"+100": object()}  # connected, as --phone must be (#2364)
         pool.resolve_channel = AsyncMock(
             return_value={"channel_id": -100, "title": "Target", "channel_type": "channel"}
         )
@@ -595,7 +604,7 @@ def test_publish_action(tmp_path, cli_init_patch, capsys):
     asyncio.run(db.initialize())
     _setup_photo_db(db)
 
-    async def fake_init_pool(_config, _db):
+    async def fake_init_pool(_config, _db, **_kwargs):
         pool = MagicMock()
         pool.disconnect_all = AsyncMock()
         return MagicMock(), pool
@@ -632,7 +641,7 @@ def test_batch_list_action(tmp_path, cli_init_patch, capsys):
     asyncio.run(db.initialize())
     _setup_photo_db(db)
 
-    async def fake_init_pool(_config, _db):
+    async def fake_init_pool(_config, _db, **_kwargs):
         pool = MagicMock()
         pool.disconnect_all = AsyncMock()
         return MagicMock(), pool
@@ -670,8 +679,9 @@ def test_auto_create_action(tmp_path, cli_init_patch, capsys):
     asyncio.run(db.initialize())
     _setup_photo_db(db)
 
-    async def fake_init_pool(_config, _db):
+    async def fake_init_pool(_config, _db, **_kwargs):
         pool = MagicMock()
+        pool.clients = {"+100": object()}  # connected, as --phone must be (#2364)
         pool.resolve_channel = AsyncMock(
             return_value={"channel_id": -100, "title": "Target", "channel_type": "channel"}
         )
@@ -714,6 +724,12 @@ def _exit_code(run, args: argparse.Namespace) -> int:
     return 0
 
 
+def _seed_project_account(db: Database, phone: str = "+79000000001") -> None:
+    """Seed the account a test's ``--phone`` names (#2364): the option must
+    name an account of the project, refused before any row is written."""
+    asyncio.run(db.add_account(Account(phone=phone, session_string="sess")))
+
+
 def test_auto_create_refuses_a_second_job_for_the_same_folder(tmp_path, cli_init_patch, capsys):
     """#2367: the setup command run again on the folder of a job of the same
     account and target added a second job — `Created auto job #2`, exit 0 —
@@ -726,12 +742,14 @@ def test_auto_create_refuses_a_second_job_for_the_same_folder(tmp_path, cli_init
     db_path = str(tmp_path / "photo_auto_create_twice.db")
     db = Database(db_path)
     asyncio.run(db.initialize())
+    _seed_project_account(db)
 
-    async def fake_init_pool(_config, _db):
+    async def fake_init_pool(_config, _db, **_kwargs):
         # `--target me` is the account's own Saved Messages (the issue's setup).
         session = MagicMock()
         session.get_me = AsyncMock(return_value=MagicMock(id=1900000107))
         pool = MagicMock()
+        pool.clients = {"+79000000001": object()}  # #2364: connected in this pool
         pool.get_client_by_phone = AsyncMock(return_value=(session, "+79000000001"))
         pool.release_client = AsyncMock()
         pool.disconnect_all = AsyncMock()
@@ -781,9 +799,11 @@ def test_auto_update_refuses_the_folder_of_another_job(tmp_path, cli_init_patch,
     db_path = str(tmp_path / "photo_auto_update_folder.db")
     db = Database(db_path)
     asyncio.run(db.initialize())
+    _seed_project_account(db)
 
-    async def fake_init_pool(_config, _db):
+    async def fake_init_pool(_config, _db, **_kwargs):
         pool = MagicMock()
+        pool.clients = {"+79000000001": object()}  # #2364: connected in this pool
         pool.disconnect_all = AsyncMock()
         return MagicMock(), pool
 
@@ -829,7 +849,7 @@ def test_auto_create_refuses_an_empty_folder(tmp_path, cli_init_patch, capsys, m
     db_path = str(tmp_path / "photo_auto_create_empty_folder.db")
     db = Database(db_path)
 
-    async def fake_init_pool(_config, _db):
+    async def fake_init_pool(_config, _db, **_kwargs):
         pool = MagicMock()
         pool.disconnect_all = AsyncMock()
         return MagicMock(), pool
@@ -873,9 +893,12 @@ def test_auto_update_refuses_an_empty_folder(tmp_path, cli_init_patch, capsys, m
     folder.mkdir()
     db_path = str(tmp_path / "photo_auto_update_empty_folder.db")
     db = Database(db_path)
+    asyncio.run(db.initialize())
+    _seed_project_account(db)
 
-    async def fake_init_pool(_config, _db):
+    async def fake_init_pool(_config, _db, **_kwargs):
         pool = MagicMock()
+        pool.clients = {"+79000000001": object()}  # #2364: connected in this pool
         pool.disconnect_all = AsyncMock()
         return MagicMock(), pool
 
@@ -910,6 +933,190 @@ def test_auto_update_refuses_an_empty_folder(tmp_path, cli_init_patch, capsys, m
     assert "Updated auto job" not in capsys.readouterr().out
 
 
+# --------------------------------------------------------------------------- #
+# #2364: --phone is an account of the project, and connected in this pool
+# --------------------------------------------------------------------------- #
+
+ACCOUNT = "+79000000003"  # the project's one account
+STRANGER = "+79000000009"  # a number that is not an account of the project
+
+#: The commands that act for `--phone` alone (a numeric target never asks the
+#: pool), with the rest of a minimal valid invocation.
+_PINNED_ACTIONS = {
+    "refresh": {},
+    "send": {"target": "-1001900182", "files": ["/tmp/test.jpg"], "mode": "album", "caption": None},
+    "schedule-send": {
+        "target": "-1001900182",
+        "files": ["/tmp/test.jpg"],
+        "at": "2030-12-31T12:00:00",
+        "mode": "album",
+        "caption": None,
+    },
+    "batch-create": {"target": "-1001900182", "manifest": "/tmp/manifest.json", "caption": None},
+    "auto-create": {
+        "target": "-1001900182",
+        "folder": "/tmp/photos",
+        "interval": 60,
+        "mode": "album",
+        "caption": None,
+    },
+}
+
+
+def _photo_cli(tmp_path, *, accounts=(), clients=()):
+    """A photo-loader CLI over a real store holding ``accounts`` and a pool whose
+    connected accounts are ``clients``; the services are fakes that record every write."""
+    db = Database(str(tmp_path / "photo_phone.db"))
+    asyncio.run(db.initialize())
+    for phone in accounts:
+        asyncio.run(db.add_account(Account(phone=phone, session_string="sess")))
+    sent = MagicMock(id=1, status="sent", error=None, file_paths=["/tmp/test.jpg"])
+    scheduled = MagicMock(id=2, status="scheduled", error=None, file_paths=["/tmp/test.jpg"])
+    fake_task, fake_auto = _create_fake_services(
+        task_methods={
+            "send_now": AsyncMock(return_value=sent),
+            "schedule_send": AsyncMock(return_value=scheduled),
+            "load_manifest": lambda self, path: [{"files": ["/tmp/test.jpg"], "at": "2026-12-31T12:00:00"}],
+            "create_batch": AsyncMock(return_value=3),
+        },
+        auto_methods={"create_job": AsyncMock(return_value=4)},
+    )
+    pool = MagicMock()
+    pool.clients = dict.fromkeys(clients, object())
+    pool.disconnect_all = AsyncMock()
+    return db, fake_task, fake_auto, pool, AsyncMock(return_value=(MagicMock(), pool))
+
+
+def _run_photo_cli(action, phone, db, cli_init_patch, fake_task, fake_auto, init_pool):
+    from tg_agent.cli.commands.photo_loader import run
+
+    with (
+        cli_init_patch(db, _PHOTO_LOADER_INIT_DB_TARGET),
+        patch("tg_agent.cli.commands.photo_loader.runtime.init_pool", init_pool),
+        patch("tg_agent.cli.commands.photo_loader.PhotoTaskService", fake_task),
+        patch("tg_agent.cli.commands.photo_loader.PhotoAutoUploadService", fake_auto),
+        patch("tg_agent.cli.commands.photo_loader.ChannelService") as channel_service,
+    ):
+        channel_service.return_value.get_my_dialogs = AsyncMock(
+            return_value=[{"channel_id": 1900182, "channel_type": "channel", "title": "News"}]
+        )
+        run(_ns(photo_loader_action=action, phone=phone, **_PINNED_ACTIONS[action]))
+
+
+def _nothing_written(fake_task, fake_auto):
+    for name in ("send_now", "schedule_send", "create_batch"):
+        getattr(fake_task, name).assert_not_awaited()
+    fake_auto.create_job.assert_not_awaited()
+
+
+@pytest.mark.parametrize("action", sorted(_PINNED_ACTIONS))
+def test_a_phone_that_is_no_account_creates_nothing(tmp_path, cli_init_patch, capsys, action):
+    """#2364, the comment's repro: a batch for a dead phone was `Created` with exit 0
+    and its item failed only at the due tick, taking the PHOTO_DUE task down with
+    it. The number is refused before any account connects and before a row is written."""
+    db, fake_task, fake_auto, _pool, init_pool = _photo_cli(tmp_path)  # no account at all
+
+    with pytest.raises(typer.Exit) as excinfo:
+        _run_photo_cli(action, STRANGER, db, cli_init_patch, fake_task, fake_auto, init_pool)
+
+    assert excinfo.value.exit_code == 1
+    captured = capsys.readouterr()
+    assert captured.err == f"Account {STRANGER} is not an account of this project. See `account list`.\n"
+    assert captured.out == ""
+    init_pool.assert_not_awaited()
+    _nothing_written(fake_task, fake_auto)
+
+
+@pytest.mark.parametrize("action", sorted(_PINNED_ACTIONS))
+def test_an_account_that_is_not_connected_creates_nothing(tmp_path, cli_init_patch, capsys, action):
+    """With a live pool `is an account` is also connected (#2237): an account this
+    process has no client for gets no row the worker would fail with `no_client`."""
+    db, fake_task, fake_auto, pool, init_pool = _photo_cli(tmp_path, accounts=(ACCOUNT,), clients=())
+
+    with pytest.raises(typer.Exit) as excinfo:
+        _run_photo_cli(action, ACCOUNT, db, cli_init_patch, fake_task, fake_auto, init_pool)
+
+    assert excinfo.value.exit_code == 1
+    captured = capsys.readouterr()
+    assert captured.err == f"Account {ACCOUNT} not connected.\n"
+    assert captured.out == ""
+    _nothing_written(fake_task, fake_auto)
+    pool.disconnect_all.assert_awaited_once()
+
+
+def test_a_deferred_connect_is_the_wait_not_a_dead_account(tmp_path, cli_init_patch):
+    """#2238: a connect the flood guard deferred leaves as itself for main()'s
+    `Refused:` line with the deadline — never as `not connected`."""
+    db, fake_task, fake_auto, pool, init_pool = _photo_cli(tmp_path, accounts=(ACCOUNT,), clients=())
+    deferral = TelegramRateLimitedError(ACCOUNT, "default", 497.0)
+    pool._connect_deferrals = {ACCOUNT: deferral}
+
+    with pytest.raises(TelegramRateLimitedError) as excinfo:
+        _run_photo_cli("batch-create", ACCOUNT, db, cli_init_patch, fake_task, fake_auto, init_pool)
+
+    assert excinfo.value is deferral
+    _nothing_written(fake_task, fake_auto)
+
+
+def test_the_requested_account_names_its_own_verdict_over_another_accounts_deadline(
+    tmp_path, cli_init_patch, capsys
+):
+    """#2364 review: with the requested account A inactive and only account B's
+    connect deferred, the unfiltered pool answered with B's `Refused:` deadline.
+    The pinned initialization judges A alone, and A's own `not connected` is
+    the refusal — through the real init_pool logic, two accounts on the store."""
+    from telethon_floodgate import TelegramRpcDeferredError
+
+    dead, deferred_one = "+79000000003", "+79000000009"
+    db = Database(str(tmp_path / "pinned_pool.db"))
+    asyncio.run(db.initialize())
+    asyncio.run(db.add_account(Account(phone=dead, session_string="sess", is_active=False)))
+    asyncio.run(db.add_account(Account(phone=deferred_one, session_string="sess")))
+
+    deferred_b = TelegramRpcDeferredError(deferred_one, "GetStateRequest", 77.0, "GetStateRequest")
+
+    class PinnedPool:
+        """The real initialize contract: only the requested phones are touched,
+        and only their own connects leave deferrals on the record."""
+
+        def __init__(self, *_args, **_kwargs):
+            self.clients = {}
+            self._connect_deferrals = {}
+            self.requested = None
+            self.disconnect_all = AsyncMock()
+
+        async def initialize(self, phones=None):
+            self.requested = list(phones) if phones is not None else None
+            for phone in self.requested or [dead, deferred_one]:
+                if phone == deferred_one:
+                    self._connect_deferrals[deferred_one] = deferred_b
+
+    with (
+        cli_init_patch(db, _PHOTO_LOADER_INIT_DB_TARGET),
+        patch("tg_agent.cli.runtime.ClientPool", PinnedPool),
+        pytest.raises(typer.Exit) as excinfo,
+    ):
+        from tg_agent.cli.commands.photo_loader import run
+
+        run(
+            _ns(
+                photo_loader_action="auto-create",
+                phone=dead,
+                target="-1002000000001",
+                folder=str(tmp_path / "shots"),
+                mode="album",
+                caption=None,
+                interval=60,
+            )
+        )
+
+    assert excinfo.value.exit_code == 1
+    captured = capsys.readouterr()
+    assert f"Account {dead} not connected." in captured.err
+    assert deferred_one not in captured.err
+    assert "77" not in captured.err  # B's deadline never reached the output
+
+
 def test_auto_list_action(tmp_path, cli_init_patch, capsys):
     """Test auto-list action lists auto jobs."""
     db_path = str(tmp_path / "photo_auto_list.db")
@@ -917,7 +1124,7 @@ def test_auto_list_action(tmp_path, cli_init_patch, capsys):
     asyncio.run(db.initialize())
     _setup_photo_db(db)
 
-    async def fake_init_pool(_config, _db):
+    async def fake_init_pool(_config, _db, **_kwargs):
         pool = MagicMock()
         pool.disconnect_all = AsyncMock()
         return MagicMock(), pool
@@ -972,7 +1179,7 @@ def test_auto_toggle_action(tmp_path, cli_init_patch, capsys):
     asyncio.run(db.initialize())
     _setup_photo_db(db)
 
-    async def fake_init_pool(_config, _db):
+    async def fake_init_pool(_config, _db, **_kwargs):
         pool = MagicMock()
         pool.disconnect_all = AsyncMock()
         return MagicMock(), pool
@@ -1005,7 +1212,7 @@ def test_auto_toggle_not_found(tmp_path, cli_init_patch, capsys):
     asyncio.run(db.initialize())
     _setup_photo_db(db)
 
-    async def fake_init_pool(_config, _db):
+    async def fake_init_pool(_config, _db, **_kwargs):
         pool = MagicMock()
         pool.disconnect_all = AsyncMock()
         return MagicMock(), pool
@@ -1033,7 +1240,7 @@ def test_run_due_action(tmp_path, cli_init_patch, capsys):
     asyncio.run(db.initialize())
     _setup_photo_db(db)
 
-    async def fake_init_pool(_config, _db):
+    async def fake_init_pool(_config, _db, **_kwargs):
         pool = MagicMock()
         pool.disconnect_all = AsyncMock()
         return MagicMock(), pool
@@ -1065,7 +1272,7 @@ def test_run_due_action_names_the_items_that_were_not_sent(tmp_path, cli_init_pa
     asyncio.run(db.initialize())
     _setup_photo_db(db)
 
-    async def fake_init_pool(_config, _db):
+    async def fake_init_pool(_config, _db, **_kwargs):
         pool = MagicMock()
         pool.disconnect_all = AsyncMock()
         return MagicMock(), pool
@@ -1103,7 +1310,7 @@ def test_run_due_action_names_the_items_a_flood_left_waiting(tmp_path, cli_init_
     asyncio.run(db.initialize())
     _setup_photo_db(db)
 
-    async def fake_init_pool(_config, _db):
+    async def fake_init_pool(_config, _db, **_kwargs):
         pool = MagicMock()
         pool.disconnect_all = AsyncMock()
         return MagicMock(), pool
@@ -1142,7 +1349,7 @@ def test_run_due_action_names_the_auto_jobs_that_failed(tmp_path, cli_init_patch
     asyncio.run(db.initialize())
     _setup_photo_db(db)
 
-    async def fake_init_pool(_config, _db):
+    async def fake_init_pool(_config, _db, **_kwargs):
         pool = MagicMock()
         pool.disconnect_all = AsyncMock()
         return MagicMock(), pool
@@ -1181,7 +1388,7 @@ def test_run_due_action_prints_progress(tmp_path, cli_init_patch, capsys):
     asyncio.run(db.initialize())
     _setup_photo_db(db)
 
-    async def fake_init_pool(_config, _db):
+    async def fake_init_pool(_config, _db, **_kwargs):
         pool = MagicMock()
         pool.disconnect_all = AsyncMock()
         return MagicMock(), pool
@@ -1229,7 +1436,7 @@ def test_run_due_action_with_item_id_skips_auto_jobs(tmp_path, cli_init_patch, c
     asyncio.run(db.initialize())
     _setup_photo_db(db)
 
-    async def fake_init_pool(_config, _db):
+    async def fake_init_pool(_config, _db, **_kwargs):
         pool = MagicMock()
         pool.disconnect_all = AsyncMock()
         return MagicMock(), pool
@@ -1271,7 +1478,7 @@ def test_run_due_dry_run_previews_without_running_items(tmp_path, cli_init_patch
     asyncio.run(db.initialize())
     _setup_photo_db(db)
 
-    async def fake_init_pool(_config, _db):
+    async def fake_init_pool(_config, _db, **_kwargs):
         pool = MagicMock()
         pool.disconnect_all = AsyncMock()
         return MagicMock(), pool
@@ -1320,7 +1527,7 @@ def test_auto_delete_action(tmp_path, cli_init_patch, capsys):
     asyncio.run(db.initialize())
     _setup_photo_db(db)
 
-    async def fake_init_pool(_config, _db):
+    async def fake_init_pool(_config, _db, **_kwargs):
         pool = MagicMock()
         pool.disconnect_all = AsyncMock()
         return MagicMock(), pool
@@ -1362,7 +1569,7 @@ def test_batch_cancel_action(tmp_path, cli_init_patch, capsys, result, note_on_s
     asyncio.run(db.initialize())
     _setup_photo_db(db)
 
-    async def fake_init_pool(_config, _db):
+    async def fake_init_pool(_config, _db, **_kwargs):
         pool = MagicMock()
         pool.disconnect_all = AsyncMock()
         return MagicMock(), pool
@@ -1393,7 +1600,7 @@ def test_auto_update_action(tmp_path, cli_init_patch, capsys):
     asyncio.run(db.initialize())
     _setup_photo_db(db)
 
-    async def fake_init_pool(_config, _db):
+    async def fake_init_pool(_config, _db, **_kwargs):
         pool = MagicMock()
         pool.disconnect_all = AsyncMock()
         return MagicMock(), pool
@@ -1446,9 +1653,13 @@ def auto_job_stand(tmp_path, cli_init_patch, monkeypatch):
     needs no account: the commands of #2355 take their target as a numeric id."""
     seed = Database(str(tmp_path / _AUTO_JOB_DB))
     asyncio.run(seed.initialize())
+    # #2364: the phone the commands pass must be an account of the project;
+    # the pool stays faked — these commands take their target as a numeric id.
+    _seed_project_account(seed)
 
-    async def fake_init_pool(_config, _db):
+    async def fake_init_pool(_config, _db, **_kwargs):
         pool = MagicMock()
+        pool.clients = {"+79000000001": object()}  # #2364: connected in this pool
         pool.disconnect_all = AsyncMock()
         return MagicMock(), pool
 
