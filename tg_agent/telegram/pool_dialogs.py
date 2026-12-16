@@ -58,7 +58,7 @@ from tg_agent.telegram.backends import (
     TelegramTransportSession,
     adapt_transport_session,
 )
-from tg_agent.telegram.collector_resolve import _dead_username_code
+from tg_agent.telegram.collector_resolve import _dead_username_code, _transient_miss
 from tg_agent.telegram.collector_types import AllCollectionClientsFloodedError
 from tg_agent.telegram.dialog_snapshots import DialogSnapshotWriter
 from tg_agent.telegram.flood_scope import LOOKUP_FAMILIES
@@ -1364,9 +1364,14 @@ class DialogsMixin:
                 # cache-miss (no cached access_hash) and must NOT deactivate a live
                 # channel collected elsewhere (#875 review) — surface it for human review
                 # instead of a silent skip. A username peer always keeps the old None
-                # (transient/parse error).
+                # (transient/parse error). A gone-by-name verdict riding into this
+                # numeric fallback does not lower the bar (#2344/#2317 review): a
+                # ValueError("Request was unsuccessful …") on the owner is an
+                # exhausted transient request, not a peer miss — the collector's
+                # _transient_miss rule — and deactivating on it would kill a live
+                # channel; the uncertain verdict surfaces instead.
                 logger.warning("resolve_channel: could not resolve '%s': %s", identifier, e)
-                if gone_trusted:
+                if gone_trusted and not _transient_miss(e):
                     return gone
                 return review if numeric_peer else None
             except TelegramRateLimitedError as exc:
