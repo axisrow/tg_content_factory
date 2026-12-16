@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import typer
 
+from tests.helpers import vacant_username_miss
 from tg_agent.cli.commands import ping as ping_cli
 from tg_agent.models import CollectionTaskType, DialogMessage, MessagesResult
 from tg_agent.services.telegram_actions import TelegramActionService
@@ -128,6 +129,50 @@ def test_cli_create_resolves_username_via_pool(cli_db, capsys):
     monitors = _monitors(cli_db)
     assert monitors[0].dialog_id == 555
     assert monitors[0].dialog_title == "@friend"
+    pool.disconnect_all.assert_awaited_once()
+
+
+def test_cli_create_vacant_username_is_a_miss_without_a_traceback(cli_db, capsys, caplog):
+    """#2317: `ping create --username` resolves through the same `resolve_any_entity`
+    arm as `dialogs resolve`. A name nobody holds — Telethon's plain ValueError, not
+    the typed error — is the ordinary miss there too: `could not resolve`, exit 1,
+    no monitor, and the log names it in one line instead of a traceback."""
+    from tg_agent.telegram.client_pool import ClientPool
+
+    pool = ClientPool(MagicMock(api_id=1, api_hash="hash", proxy=None), MagicMock())
+    pool.get_client_by_phone = AsyncMock(return_value=(MagicMock(), "+79000000001"))
+    pool.release_client = AsyncMock()
+    pool.disconnect_all = AsyncMock()
+    pool.resolve_entity_with_warm = AsyncMock(  # type: ignore[method-assign]
+        side_effect=vacant_username_miss("nobody_2317")
+    )
+
+    async def fake_init_db(_):
+        return None, cli_db
+
+    async def fake_init_pool(_config, _db):
+        return None, pool
+
+    _reopen(cli_db)
+    with (
+        patch("tg_agent.cli.commands.ping.runtime.init_db", side_effect=fake_init_db),
+        patch("tg_agent.cli.commands.ping.runtime.init_pool", side_effect=fake_init_pool),
+        caplog.at_level("WARNING", logger="tg_agent.telegram.pool_dialogs"),
+        pytest.raises(typer.Exit) as excinfo,
+    ):
+        ping_cli.run_async(
+            ping_cli.create_impl(
+                "cfg", phone="+79000000001", dialog_id=None, username="@nobody_2317",
+                text="ping", days=30, title=None,
+            )
+        )
+
+    assert excinfo.value.exit_code == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == "Error: could not resolve: @nobody_2317\n"
+    assert "Traceback" not in captured.err + caplog.text
+    assert _monitors(cli_db) == []
     pool.disconnect_all.assert_awaited_once()
 
 

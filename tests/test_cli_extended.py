@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 # Pre-import pydantic.root_model to prevent lazy-import conflict
@@ -10,8 +11,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pydantic.root_model  # noqa: F401
 import pytest
 import typer
-from telethon_floodgate import FloodWaitInfo
+from telethon_floodgate import FloodWaitInfo, HandledFloodWaitError
 
+from tests.helpers import telethon_miss, vacant_username_miss
 from tg_agent.config import AppConfig
 from tg_agent.models import Channel, ChannelStats, CollectionTaskStatus, StatsAllTaskPayload
 
@@ -484,7 +486,205 @@ class TestCLIChannelExtended:
         channel = asyncio.run(db.get_channel_by_pk(pk))
         assert channel is not None
         assert channel.is_active is True
+
+    def test_refresh_types_defers_terminal_stamped_rows(self, cli_env_with_mock_pool, capsys):
+        """#2363: the bulk pass honours the terminal stamp like the bulk enqueue
+        and refresh-card --all do — a stamped row is resolved by no run."""
+        db, pool = cli_env_with_mock_pool
+        asyncio.run(
+            db.add_channel(
+                Channel(channel_id=103, title="Live", username="live103", is_active=True)
+            )
+        )
+        dead_pk = asyncio.run(
+            db.add_channel(
+                Channel(channel_id=104, title="Dead", username="dead104", is_active=True)
+            )
+        )
+        asyncio.run(
+            db.repos.channels.set_channel_terminal(
+                dead_pk, "UsernameNotOccupiedError", datetime.now(timezone.utc)
+            )
+        )
+        pool.resolve_channel.side_effect = [_chan(103, "Live", "live103", "channel")]
+
+        from tg_agent.cli.commands.channel import run
+
+        run(_ns(channel_action="refresh-types"))
+        out = capsys.readouterr().out
+        assert "Deferred (terminal stamps): 1" in out
+        assert "OK: Live" in out
+        assert pool.resolve_channel.await_count == 1
+        assert pool.resolve_channel.await_args.args[0] == "live103"
+
+    def test_refresh_types_gone_kept_active_by_an_operator_is_stamped_terminal(
+        self, cli_env_with_mock_pool, capsys
+    ):
+        """#2363: a gone row the operator kept active carries the stamp the pool's
+        answer names — otherwise every pass resolves the dead name again."""
+        db, pool = cli_env_with_mock_pool
+        pk = asyncio.run(
+            db.add_channel(
+                Channel(channel_id=105, title="Kept", username="kept105", is_active=True),
+            )
+        )
+        asyncio.run(db.set_channel_active(pk, False, origin="human"))
+        asyncio.run(db.set_channel_active(pk, True, origin="human"))
+        pool.resolve_channel.return_value = {"gone": True, "code": "UsernameNotOccupiedError"}
+
+        from tg_agent.cli.commands.channel import run
+
+        run(_ns(channel_action="refresh-types"))
+        assert "Skipped: 1" in capsys.readouterr().out
+
+        _ensure_db_open(db)
+        channel = asyncio.run(db.get_channel_by_pk(pk))
+        assert channel is not None
+        assert channel.is_active is True  # the operator's decision stands
+        assert channel.terminal_code == "UsernameNotOccupiedError"
+        assert channel.terminal_at is not None
+
+    def test_refresh_types_quarantine_with_a_dead_username_is_stamped_terminal(
+        self, cli_env_with_mock_pool, capsys
+    ):
+        """#2363: the owner cannot confirm the id, but the stored username is
+        dead — quarantined as before (#875) and stamped, so the next pass defers it."""
+        db, pool = cli_env_with_mock_pool
+        pk = asyncio.run(
+            db.add_channel(
+                Channel(channel_id=106, title="Quarantined", username="dead106", is_active=True),
+            )
+        )
+        pool.resolve_channel.return_value = {
+            "review": True, "reason": "numeric_unresolved", "code": "UsernameNotOccupiedError",
+        }
+
+        from tg_agent.cli.commands.channel import run
+
+        run(_ns(channel_action="refresh-types"))
+        out = capsys.readouterr().out
+        assert "QUARANTINE: Quarantined (@dead106) — numeric_unresolved" in out
+        assert "stamped terminal (UsernameNotOccupiedError)" in out
+
+        _ensure_db_open(db)
+        channel = asyncio.run(db.get_channel_by_pk(pk))
+        assert channel is not None
+        assert channel.needs_review is True
+        assert channel.terminal_code == "UsernameNotOccupiedError"
+
+    def test_refresh_types_gone_without_a_username_verdict_is_not_stamped(
+        self, cli_env_with_mock_pool, capsys
+    ):
+        """A username-less row gone on its owner is one account's answer (#1245):
+        kept active by the operator as before, and never stamped by this pass."""
+        db, pool = cli_env_with_mock_pool
+        pk = asyncio.run(
+            db.add_channel(
+                Channel(channel_id=107, title="Nameless", is_active=True),
+            )
+        )
+        asyncio.run(db.set_channel_active(pk, True, origin="human"))
+        pool.resolve_channel.return_value = {"gone": True}
+
+        from tg_agent.cli.commands.channel import run
+
+        run(_ns(channel_action="refresh-types"))
+        assert "Skipped: 1" in capsys.readouterr().out
+
+        _ensure_db_open(db)
+        channel = asyncio.run(db.get_channel_by_pk(pk))
+        assert channel is not None
+        assert channel.is_active is True
+        assert channel.terminal_code is None
+
+    def test_refresh_types_flood_wait_stamps_nothing(self, cli_env_with_mock_pool, capsys):
+        """A refused lookup is no verdict (#2150): the row is skipped, not stamped."""
+        db, pool = cli_env_with_mock_pool
+        pk = asyncio.run(
+            db.add_channel(
+                Channel(channel_id=108, title="Flooded", username="flooded108", is_active=True),
+            )
+        )
+        pool.resolve_channel.side_effect = HandledFloodWaitError(FloodWaitInfo(
+            operation="resolve_channel", phone="+79000000001", wait_seconds=5,
+            next_available_at_utc=datetime.now(timezone.utc), detail="flood 5s",
+        ))
+
+        from tg_agent.cli.commands.channel import run
+
+        run(_ns(channel_action="refresh-types"))
+        assert "Skipped: 1" in capsys.readouterr().out
+
+        _ensure_db_open(db)
+        channel = asyncio.run(db.get_channel_by_pk(pk))
+        assert channel is not None
+        assert channel.terminal_code is None
         assert channel.channel_type is None
+
+    @pytest.mark.parametrize("numeric_live", [True, False], ids=["live-by-its-id", "gone-by-its-id"])
+    def test_refresh_types_stale_username_is_classified_not_skipped(
+        self, cli_env_with_mock_pool, capsys, numeric_live
+    ):
+        """#2317: a row whose stored @username belongs to nobody printed `SKIP … type
+        still unknown`. Telethon reports the vacated name as a ValueError, the typed arm
+        never matched, and without the gone sentinel the #858 numeric fallback never
+        ran. With the real resolver behind the CLI the row is classified: live by its
+        id (`OK`), or deactivated once the owning account confirms the id is gone."""
+        from tg_agent.telegram.client_pool import ClientPool
+
+        db, _mock_pool = cli_env_with_mock_pool
+        asyncio.run(
+            db.add_channel(
+                Channel(channel_id=1900000131, title="T1", username="nobody_2317", is_active=True)
+            )
+        )
+
+        live = SimpleNamespace(id=1900000131, title="T1", broadcast=True, megagroup=False,
+                               gigagroup=False, forum=False, monoforum=False, scam=False,
+                               fake=False, restricted=False)
+
+        async def resolve_entity_with_warm(_session, _phone, peer, **_kwargs):
+            if isinstance(peer, str):
+                raise vacant_username_miss("nobody_2317")
+            if numeric_live:
+                return live
+            raise telethon_miss(
+                "Could not find the input entity for PeerChannel(channel_id=1900000131)."
+            )
+
+        session = MagicMock()
+        pool = ClientPool(MagicMock(api_id=1, api_hash="hash", proxy=None), MagicMock())
+        pool.clients = {"+79000000001": session}
+        pool.get_available_client = AsyncMock(return_value=(session, "+79000000001"))
+        pool.get_client_by_phone = AsyncMock(return_value=(session, "+79000000001"))
+        pool.release_client = AsyncMock()
+        pool.remember_channel_phone = AsyncMock()
+        pool._owner_phone_for = AsyncMock(return_value="+79000000001")
+        pool.resolve_entity_with_warm = AsyncMock(  # type: ignore[method-assign]
+            side_effect=resolve_entity_with_warm
+        )
+        pool.disconnect_all = AsyncMock()
+
+        async def fake_init_pool(config, db_, **_kwargs):
+            from tg_shared.auth import TelegramAuth
+
+            return TelegramAuth(0, ""), pool
+
+        from tg_agent.cli.commands.channel import run
+
+        with patch("tg_agent.cli.commands.channel.runtime.init_pool", side_effect=fake_init_pool):
+            run(_ns(channel_action="refresh-types"))
+
+        out = capsys.readouterr().out
+        assert "SKIP: T1" not in out
+        _ensure_db_open(db)
+        ch = asyncio.run(db.get_channel_by_channel_id(1900000131))
+        if numeric_live:
+            assert "OK: T1 → channel" in out
+            assert ch.is_active is True
+        else:
+            assert "DEACTIVATED: T1 (@nobody_2317) — not found" in out
+            assert ch.is_active is False
 
     def test_collect_success(self, cli_env_with_mock_pool, capsys):
         db, pool = cli_env_with_mock_pool
