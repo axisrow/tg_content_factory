@@ -8,13 +8,14 @@ from __future__ import annotations
 import asyncio
 import json
 from datetime import datetime, timezone
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import typer
 
 from tests.helpers import cli_add_channel as _add_channel
 from tests.helpers import cli_ns as _ns
+from tests.helpers import fake_asyncio_run, make_cli_config, make_cli_db
 from tg_agent.models import Message
 
 FRESH = datetime(2025, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
@@ -130,3 +131,98 @@ def test_search_batch_requires_json_format(cli_env, capsys):
     captured = capsys.readouterr()
     assert captured.out == ""
     assert "requires --format json" in captured.err
+
+
+# ---------------------------------------------------------------------------
+# #2374 — --channel-id constrains the DB modes, it is not channel-mode-only
+# ---------------------------------------------------------------------------
+
+#: Bare ids as the store keeps them; ``-100<bare>`` is the marked form of CHANNEL.
+CHANNEL = 1234567890
+NEIGHBOUR = 1234567891
+
+
+def _seed_two_channels(db) -> None:
+    """Two channels carrying the word; a run that ignores --channel-id returns both."""
+    _add_channel(db, channel_id=CHANNEL, title="PinnedCh")
+    _add_channel(db, channel_id=NEIGHBOUR, title="OtherCh")
+    for channel_id, text in ((CHANNEL, "нейросети в выбранном канале"), (NEIGHBOUR, "нейросети в соседнем канале")):
+        asyncio.run(
+            db.insert_message(
+                Message(channel_id=channel_id, message_id=channel_id - CHANNEL + 1, text=text, date=FRESH)
+            )
+        )
+
+
+def test_search_channel_id_constrains_local_mode(cli_env, capsys):
+    # The default mode took --channel-id and answered with every channel's posts
+    # (#2374): the option must reach the repository's channel filter.
+    _seed_two_channels(cli_env)
+
+    _run_search(channel_id=CHANNEL, output_format="json")
+
+    data = json.loads(capsys.readouterr().out)
+    assert data["error"] is None
+    assert data["total"] == 1
+    assert [hit["channel_id"] for hit in data["messages"]] == [CHANNEL]
+    assert data["messages"][0]["channel_title"] == "PinnedCh"
+
+
+def test_search_batch_channel_id_constrains_every_query(cli_env, capsys):
+    # Batch runs the same dispatch per keyword — the filter holds for each envelope.
+    _seed_two_channels(cli_env)
+
+    _run_search(query=["нейросети", "соседнем"], channel_id=CHANNEL, output_format="json")
+
+    data = json.loads(capsys.readouterr().out)
+    first, second = data["queries"]
+    assert [hit["channel_id"] for hit in first["messages"]] == [CHANNEL]
+    assert second["total"] == 0
+    assert second["messages"] == []
+
+
+def test_search_channel_id_normalises_marked_form(cli_env, capsys):
+    # The marked ``-100<bare>`` spelling names the same channel as the bare
+    # ``channel_id`` column (#2374): it must not filter to nothing.
+    _seed_two_channels(cli_env)
+
+    _run_search(channel_id=-(CHANNEL + 1000000000000), output_format="json")
+
+    data = json.loads(capsys.readouterr().out)
+    assert data["error"] is None
+    assert [hit["channel_id"] for hit in data["messages"]] == [CHANNEL]
+
+
+def test_search_channel_id_zero_names_no_channel(cli_env, capsys):
+    """#2321 review: ``--channel-id 0`` names no peer. Left in, it fell through
+    the repository's ``if channel_id`` as falsy and the "selection" answered
+    every channel — the unrelated matching post went out as the chosen one's."""
+    _seed_two_channels(cli_env)
+
+    with pytest.raises(typer.Exit) as excinfo:
+        _run_search(channel_id=0, output_format="json")
+
+    assert excinfo.value.exit_code == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""  # the matching posts of both channels stayed back
+    assert "--channel-id" in captured.err
+
+
+@pytest.mark.parametrize("mode", ["semantic", "hybrid"])
+def test_search_channel_id_reaches_semantic_and_hybrid_engines(mode):
+    # semantic/hybrid took the option the same way and dropped it (#2374): the
+    # engines already take channel_id — the CLI has to hand it over.
+    from tg_agent.cli.commands.search import run
+
+    result = MagicMock(total=0, query="test", messages=[], has_more=False, error=None)
+    engine = MagicMock()
+    engine.search_semantic = AsyncMock(return_value=result)
+    engine.search_hybrid = AsyncMock(return_value=result)
+    db, config = make_cli_db(), make_cli_config()
+    with patch("tg_agent.cli.commands.search.runtime.init_db", AsyncMock(return_value=(config, db))), \
+         patch("tg_agent.cli.commands.search.SearchEngine", return_value=engine), \
+         patch("asyncio.run", fake_asyncio_run):
+        run(_ns(query="test", mode=mode, channel_id=CHANNEL))
+
+    called = engine.search_semantic if mode == "semantic" else engine.search_hybrid
+    assert called.await_args.kwargs["channel_id"] == CHANNEL

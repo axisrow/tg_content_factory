@@ -337,7 +337,7 @@ messages wait --message-id N [--phone PHONE] [--chat CHAT_ID] [--timeout S]
 messages wait --chat ID|@USER|PHONE|any [--settle-ms MS] [--timeout S] [--json] [--phone P]
 messages sent [--phone PHONE] [--chat CHAT_ID] [--source SRC] [--date-from DATE]
               [--date-to DATE] [--limit N] [--format text|json|csv]
-search "query" ["query2" ...] [--limit N] [--mode MODE] [--date-from DATE]
+search "query" ["query2" ...] [--limit N] [--mode MODE] [--channel-id ID] [--date-from DATE]
        [--date-to DATE] [--format text|json|csv]
 search-query list | get | add | edit | delete | toggle | run | stats
 ```
@@ -820,7 +820,17 @@ search-query list | get | add | edit | delete | toggle | run | stats
   converted to the same instant `2026-10-20T10:00:00+00:00`; naive datetimes
   are treated as UTC), so equivalent bounds match regardless of notation, and
   anything else is a usage error with exit 2, never a silently empty/oversized
-  window (#1593, #1666);
+  window (#1593, #1666). A window that ends before it starts is such a usage
+  error too (#2321): `--date-from` after `--date-to` — across days, or across
+  instants — is refused with exit 2, the reason naming both bounds on stderr,
+  nothing on stdout, and no store or account is opened for it. It used to come
+  back as a fact ("No messages found.", `"total": 0`, exit 0), which a program
+  swapping the two arguments read as an empty project. The same day, a day and
+  the next, and `--date-from` later on a day than a whole-day `--date-to` are
+  real windows and stay accepted (a date-only `--date-to` covers its whole day).
+  This is one rule for every command taking the pair: `search`, `messages read`,
+  `messages sent`, `dialogs sent-list`, `analytics top|content-types|hourly`,
+  `export telegram`;
   **telegram-mode window is a client-side filter, not server-side (#1750)**: the
   premium global-search RPC (`channels.searchPosts`, schema layer 225) carries no
   date parameters, so out-of-window hits are dropped after retrieval and the page
@@ -831,6 +841,11 @@ search-query list | get | add | edit | delete | toggle | run | stats
   indicative for the rest), and the Premium daily search quota still applies.
   `--format json|csv` renders the hits with `@username`/title attribution —
   the AI digest workflow ([digest.md](digest.md)) is built on these.
+- **`--channel-id` scopes every mode that accepts it (#2374):** on the DB modes
+  (`local`/`semantic`/`hybrid`) it constrains the hits to that one stored channel —
+  the answer never carries other channels' posts — and it is the channel of
+  `--mode channel`. The id may be bare (`1234567890`) or marked (`-1001234567890`):
+  both name the same channel. (`--mode telegram` and `my_chats` take no channel.)
 - **Batch mode (#1668):** 2+ positional queries — `search "нейросети" "LLM" "OpenAI" …`
   — run every keyword against the same shared filters in ONE call and print a
   single JSON object `{"queries": [<envelope>, ...]}`; each envelope carries the

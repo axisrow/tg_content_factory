@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock, patch
 
@@ -101,6 +102,18 @@ def _ids(cli_env, *argv) -> list[int]:
 
 def _by_id(items: list[dict], message_id: int) -> dict:
     return next(item for item in items if item["message_id"] == message_id)
+
+
+def _flat(rendered: str) -> str:
+    """A usage error as a person reads it: no colour, the box drawn as spaces, one line.
+
+    Typer renders the error as a Rich panel: wrapped at the console's width and
+    coloured under CI, a phrase is split across two lines with a border and ANSI
+    resets between its words — a raw ``in`` on the rendering holds at one width
+    and fails at another (#2321).
+    """
+    text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", rendered)  # any CSI escape
+    return " ".join(re.sub(r"[\u2500-\u257f]", " ", text).split())  # box drawing
 
 
 # --------------------------------------------------------------------------- #
@@ -375,6 +388,26 @@ def test_a_garbage_date_or_format_is_a_usage_error(cli_env):
     assert _run(cli_env, "--date-from", "yesterday").exit_code == 2
     assert _run(cli_env, "--format", "xml").exit_code == 2
     assert _run(cli_env, "--limit", "0").exit_code == 2
+
+
+def test_a_reversed_date_window_is_a_usage_error_not_an_empty_registry(cli_env):
+    """The sends are in the store; a window that ends before it starts used to
+    answer "No sent messages." with exit 0 — an empty project to the program that
+    swapped the two arguments. It is refused like a malformed date (#2321)."""
+    _seed(cli_env)
+
+    # The control: the two days in order list every send.
+    assert _ids(cli_env, "--date-from", "2026-12-3", "--date-to", "2026-12-4") == [700684, 77, 910, 5, 6, 7]
+
+    reversed_window = _run(cli_env, "--date-from", "2026-12-4", "--date-to", "2026-12-3")
+
+    assert reversed_window.exit_code == 2, reversed_window.output
+    assert reversed_window.stdout == "", ascii(reversed_window.stdout)
+    shown = _flat(reversed_window.output)
+    assert "No sent messages." not in shown
+    # Both bounds as the command would have read them: the canonical spelling.
+    assert "--date-from 2026-12-04" in shown, ascii(shown)
+    assert "--date-to 2026-12-03" in shown, ascii(shown)
 
 
 def test_a_deleted_send_still_carries_its_link_and_the_deletion(cli_env):

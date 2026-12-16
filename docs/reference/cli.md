@@ -89,7 +89,9 @@ Modes (`--mode`): `local` (default), `semantic`, `hybrid`, `telegram`, `my_chats
 `telegram`; `my_chats`/`channel` reject them. On `telegram` the window is a
 **client-side filter** over the premium global search output — the RPC itself
 carries no date bounds (schema layer 225), so period coverage is best-effort,
-not exhaustive (#1750).
+not exhaustive (#1750). A window that ends before it starts (`--date-from`
+after `--date-to`) is a usage error, exit 2 with the reason on stderr, on every
+command that takes the pair — it is not an empty result (#2321).
 
 `my_chats` searches the default account's own dialogs and stays on that
 account: a FloodWait on username lookups does not move it to another account,
