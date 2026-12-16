@@ -534,7 +534,7 @@ CREATE INDEX IF NOT EXISTS idx_dialog_cache_phone
 
 
 CREATE TABLE IF NOT EXISTS content_pipelines (
-    id INTEGER PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,
     prompt_template TEXT NOT NULL,
     llm_model TEXT,
@@ -557,7 +557,7 @@ CREATE INDEX IF NOT EXISTS idx_content_pipelines_active
     ON content_pipelines(is_active, id);
 
 CREATE TABLE IF NOT EXISTS generation_runs (
-    id INTEGER PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     pipeline_id INTEGER,
     status TEXT NOT NULL DEFAULT 'pending',
     prompt TEXT,

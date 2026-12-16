@@ -1034,6 +1034,47 @@ class TestPipelineDeleteRW:
             _close_db(db)
         assert claimed is None
 
+    def test_deleted_pipeline_and_run_ids_are_never_handed_out_again(self, tmp_path, cli_init_patch, capsys):
+        """#2350 review: both ids are a plain INTEGER PRIMARY KEY — deleting the
+        highest row handed its id to the next insert. A legacy orphan run kept
+        pointing at a deleted pipeline reappeared as the new pipeline's
+        moderation queue, and a generation coroutine saving by run id after its
+        pipeline was deleted overwrote a stranger's run. AUTOINCREMENT retires
+        the highest id ever used: create-after-delete lands above it, and an
+        orphan of the old id stays invisible to the new pipeline."""
+        db_path = _empty_db_path(tmp_path, "pipeline_id_reuse.db")
+        pid = _seed_minimal_pipeline(db_path)
+        run_id = _seed_generation_run(db_path, pid)
+
+        _pipeline_cli_run(db_path, cli_init_patch, _pipeline_ns("delete", id=pid))
+        assert _count_pipelines(db_path) == 0
+
+        # A legacy orphan run of the dead pipeline (an older build deleted the
+        # pipeline without its runs), and a fresh pipeline created after it.
+        db = _open_db(db_path)
+        try:
+            asyncio.run(
+                db.execute_write(
+                    "INSERT INTO generation_runs (pipeline_id, status) VALUES (?, 'approved')",
+                    (pid,),
+                )
+            )
+        finally:
+            _close_db(db)
+        new_pid = _seed_minimal_pipeline(db_path)
+        new_run_id = _seed_generation_run(db_path, new_pid)
+
+        assert new_pid > pid  # the deleted id is retired, not handed out again
+        assert new_run_id > run_id
+        # The orphan does not reappear in the new pipeline's queues.
+        db = _open_db(db_path)
+        try:
+            runs = db.repos.generation_runs
+            pending = asyncio.run(runs.list_pending_moderation(pipeline_id=new_pid))
+            assert [r.id for r in pending] == [new_run_id]
+        finally:
+            _close_db(db)
+
     def test_delete_is_refused_while_a_run_is_publishing(self, tmp_path, cli_init_patch, capsys):
         """#2350: a claimed run's send may already be out — nothing is deleted until its record is in."""
         db_path = _empty_db_path(tmp_path, "pipeline_delete_publishing.db")
