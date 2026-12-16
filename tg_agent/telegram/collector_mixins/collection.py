@@ -852,6 +852,22 @@ class CollectionMixin:
             )
             _unwritten(state, "messages", exc, unsaved=len(batch))
             return False
+        except Exception as exc:
+            # Any other write failure is the same unwritten batch (#2149): the
+            # reason names it, the cursor stays, and the pass verdict is not a
+            # success. A cached-only batch whose tag clear rolled back must
+            # not read as stored — its rows exist (a live search cached them),
+            # so the ID verification alone would pass while `--purge-cache`
+            # could still delete the posts the cursor then covered (#2415
+            # review).
+            logger.warning(
+                "Channel %d (%s): the batch write failed (%s); the batch is retried when the stream ends",
+                state.channel_id,
+                state.channel_log_name,
+                exc,
+            )
+            _unwritten(state, "messages", exc, unsaved=len(batch))
+            return False
         persisted_ids = await self._verify_persisted_ids(state.channel_id, expected_ids)
         missing_ids = expected_ids - persisted_ids
         if missing_ids:

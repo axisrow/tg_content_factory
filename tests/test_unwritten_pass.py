@@ -227,6 +227,56 @@ async def test_a_pass_that_idled_and_could_not_write_reports_the_write(db, monke
     assert refreshed.last_collected_id == 0
 
 
+@pytest.mark.anyio
+async def test_a_failed_tag_clear_keeps_the_cursor_off_cached_rows(db, monkeypatch):
+    """#2415 review: a cached-only batch's only write effect is the tag clear.
+    When that clear fails, the rows exist — a live search cached them — so the
+    collector's ID verification would pass while the clear rolled back, and
+    the cursor would advance over rows `--purge-cache` then deletes. The
+    failed write is the #2149 unwritten batch: the pass reports it, and the
+    cursor stays."""
+    stored = await _seed_channel(db, -100407)
+    # The five posts the feed will read are already in the store — as a live
+    # search's cache hits, tagged for the purge.
+    from datetime import datetime, timezone
+
+    from tg_agent.models import Message
+
+    await db.repos.messages.insert_messages_batch(
+        [
+            Message(
+                channel_id=-100407,
+                message_id=n,
+                text=f"cached post {n}",
+                date=datetime(2025, 1, 1, tzinfo=timezone.utc),
+            )
+            for n in range(1, 6)
+        ],
+        premium_search_query="тест",
+    )
+    collector, _pool, _requests = _stalling_collector(db, _five_then_silence)
+
+    async def _failing_clear(_conn, _messages):
+        raise OSError("synthetic clear failure")
+
+    monkeypatch.setattr(db.repos.messages, "_clear_batch_search_tags", _failing_clear)
+
+    with pytest.raises(CollectionPersistenceError) as unwritten:
+        await collector.collect_single_channel(stored, force=True)
+
+    assert "5 message(s) read by this pass were not stored" in str(unwritten.value)
+    refreshed = await db.get_channel_by_channel_id(-100407)
+    assert refreshed is not None
+    assert refreshed.last_collected_id == 0
+    # The rollback put the tag back: a purge is still the operator's verb, and
+    # the retry reads the same posts from the unmoved cursor.
+    cur = await db.execute(
+        "SELECT COUNT(*) FROM messages WHERE channel_id = ? AND premium_search_query = 'тест'",
+        (-100407,),
+    )
+    assert (await cur.fetchone())[0] == 5
+
+
 # === a busy database is waited for, not failed ===
 
 

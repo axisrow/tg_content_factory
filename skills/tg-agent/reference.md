@@ -283,7 +283,8 @@ filter analyze | apply | reset | precheck | suspects | toggle | flag | purge | p
   before it any more (#2104): the worker's task queue takes the oldest ready task
   first.
 - `channel candidates [--json] [--limit N] [--query TEXT]` — read-only list of channels discovered by
-  premium search (`search --mode telegram`): pending-approval rows whose cached messages carry the
+  a live search (`search --mode telegram`; `my_chats` marks its hits the same way, #2333):
+  pending-approval rows whose cached messages carry the
   search-query tag. `--query` filters by case-insensitive substring on title/username
   BEFORE `--limit` is applied (#1753) — without it fresh one-post candidates get pushed
   out of the limit by old high-volume channels. Pick ones worth collecting, then
@@ -916,6 +917,16 @@ search-query list | get | add | edit | delete | toggle | run | stats
   stderr and prints nothing on stdout; no Telegram request is made. A search that ran
   and found nothing is an answer: exit 0 and a JSON envelope with `total: 0`,
   `messages: []`, `error: null`.
+- **The hits of a live search are a purgeable cache (#2333):** every live mode —
+  `telegram`, `my_chats`, `channel` — stores its hits in `messages` marked with the
+  query, and `search "<query>" --purge-cache` removes exactly the rows marked with
+  that query (no `--mode`: one call serves every mode) and prints
+  `Purged N cached message(s) from live search for '<query>'.`, exit 0. Until a
+  collection pass reads them the hits count as stored posts in `channel list`,
+  analytics and the filters — purge the query after a search that was a lookup.
+  A collected post is never taken: one stored before the search stays unmarked, and
+  a collection pass over a search's hit clears its mark. A chat a `my_chats` search
+  discovered stays in the approval queue (`channel pending-list`, `channel reject`).
 - **A search of an account's own dialogs stays on that account (#2071):**
   `--mode my_chats` — and `--mode channel` without `--channel-id`, the same
   read — runs on the default account (the primary; the first connected one
