@@ -419,7 +419,7 @@ def test_photo_loader_cli_send_command(tmp_path, cli_init_patch, capsys):
     send_client = SimpleNamespace(send_file=AsyncMock(return_value=SimpleNamespace(id=1)))
     fake_pool.get_client_by_phone = AsyncMock(return_value=(send_client, "+7000"))
 
-    async def fake_init_pool(config, db):
+    async def fake_init_pool(config, db, **_kwargs):
         from tg_shared.auth import TelegramAuth
 
         return TelegramAuth(0, ""), fake_pool
