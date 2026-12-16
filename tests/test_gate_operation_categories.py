@@ -9,20 +9,25 @@ deliberate category fails here instead of surfacing as a production log line.
 """
 
 import ast
+import importlib
+import inspect
 import logging
 import re
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from telethon import functions, types
-from telethon_floodgate import RpcDispatchPolicy, TelegramRateLimitGate
+from telethon.tl.tlobject import TLRequest
+from telethon_floodgate import DEFAULT_RPC_OPERATIONS, RpcDispatchPolicy, TelegramRateLimitGate
 from telethon_floodgate import rate_limit_gate as _fg_rate_limit_gate
 
 from tg_agent.telegram.backends import (
     _GATE_OPERATION_CATEGORIES,
     TelegramTransportSession,
 )
+from tg_agent.telegram.rpc_guard import _RPC_OPERATION_TAGS, GAP_RPC_POLICY
 
 BACKENDS_PATH = (
     Path(__file__).resolve().parents[1] / "tg_agent" / "telegram" / "backends.py"
@@ -208,3 +213,145 @@ def test_spent_upload_hour_leaves_the_connect_path_admitted() -> None:
 
     assert gate.try_acquire("+15551230001", "upload") > 60.0
     assert gate.try_acquire("+15551230001", "default") == 0.0
+
+
+# --- RPC dispatch boundary: every request class the package sends is registered (#2342) ----
+
+PACKAGE_DIR = BACKENDS_PATH.parents[1]
+
+#: ``from telethon import functions`` / ``types`` name the ``tl`` package's modules.
+_TELETHON_SHORT_MODULES = {"telethon.functions": "telethon.tl.functions", "telethon.types": "telethon.tl.types"}
+
+#: Request classes the package sends whose boundary tag is still the dynamic
+#: ``rpc:<Name>`` fallback: a warn-once line and the permissive ``default`` price,
+#: whatever the request is. Each row says why it is left; the set only shrinks —
+#: a class that gains a row, here or in a floodgate release, fails below until
+#: its row here is dropped.
+_UNREGISTERED_REQUESTS = {
+    "DeleteChatRequest": "delete_chat: a write priced as a read until it takes the lifecycle row",
+    "TranscribeAudioRequest": "dialogs transcribe (#1545): a Premium read",
+    "SearchPostsRequest": "the premium search (#2101): its flood family is the guard's own",
+    "CheckSearchPostsFloodRequest": "the premium search (#2101): its flood family is the guard's own",
+}
+
+#: Sent by Telethon's own wrapper for a transport call and never built by the
+#: package, so the scan cannot see them: class name -> (dotted path under
+#: ``telethon.tl.``, the ``client.<method>`` the transport calls).
+_WRAPPER_SENT = {"UnpinAllMessagesRequest": ("functions.messages.UnpinAllMessagesRequest", "unpin_message")}
+
+
+def _telethon_imports(tree: ast.AST) -> dict[str, str]:
+    """Local name -> dotted path, for every name a module imports from ``telethon``."""
+    imported: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imported[alias.asname or alias.name] = alias.name
+        elif isinstance(node, ast.ImportFrom) and node.module and node.module.split(".")[0] == "telethon":
+            for alias in node.names:
+                imported[alias.asname or alias.name] = f"{node.module}.{alias.name}"
+    return imported
+
+
+def _dotted_path(node: ast.AST, imported: dict[str, str]) -> str | None:
+    """The dotted path a name or an attribute chain stands for through ``imported``."""
+    parts: list[str] = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if isinstance(node, ast.Name) and node.id in imported:
+        return ".".join([imported[node.id], *reversed(parts)])
+    return None
+
+
+def _request_class(dotted: str | None) -> type | None:
+    """The TL request constructor a dotted path names, if it is one."""
+    if not dotted:
+        return None
+    for short, full in _TELETHON_SHORT_MODULES.items():
+        if dotted == short or dotted.startswith(short + "."):
+            dotted = full + dotted[len(short):]
+    module_path, _, name = dotted.rpartition(".")
+    if not module_path.startswith("telethon.tl."):
+        return None
+    try:
+        attribute = getattr(importlib.import_module(module_path), name, None)
+    except ImportError:
+        return None
+    return attribute if isinstance(attribute, type) and issubclass(attribute, TLRequest) else None
+
+
+def _request_classes_the_package_builds() -> dict[str, tuple[type, str]]:
+    """Every ``<Request>(...)`` the package builds: class name -> (the class, ``file:line``).
+
+    A class the package only names — a relay refusal list, a classification
+    tuple — is not sent by it. The import map is per file, so a constructor a
+    method imports lazily counts the same as a top-level one.
+    """
+    built: dict[str, tuple[type, str]] = {}
+    for path in sorted(PACKAGE_DIR.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        imported = _telethon_imports(tree)
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            cls = _request_class(_dotted_path(node.func, imported))
+            if cls is not None:
+                built.setdefault(cls.__name__, (cls, f"{path.relative_to(PACKAGE_DIR.parent)}:{node.lineno}"))
+    return built
+
+
+def _blank_request(cls: type) -> Any:
+    """An instance with every required argument left blank: the boundary reads the class alone."""
+    required = [
+        parameter for parameter in list(inspect.signature(cls.__init__).parameters.values())[1:]
+        if parameter.default is inspect.Parameter.empty
+        and parameter.kind in (parameter.POSITIONAL_ONLY, parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    return cls(*[None] * len(required))
+
+
+def test_every_request_class_the_package_sends_is_registered_at_the_boundary() -> None:
+    """The boundary twin of the access-layer audit above (#2342): a TL request the
+    package dispatches with no row in ``_RPC_OPERATION_TAGS`` and none in floodgate's
+    table takes the ``rpc:<Name>`` tag — a warn-once line, and the permissive
+    ``default`` price whatever the request is. What is left is listed with its
+    reason; a class that gains a row leaves a stale row here."""
+    sent = _request_classes_the_package_builds()
+    assert sent, "scan found no request constructor — did the telegram layer move?"
+    # The issue's subject stays under the guard even if the scan is refactored.
+    assert "GetFullChannelRequest" in sent
+    transport = BACKENDS_PATH.read_text(encoding="utf-8")
+    for name, (dotted, method) in _WRAPPER_SENT.items():
+        assert f"self._client.{method}(" in transport, (
+            f"{name}: the transport no longer calls {method}() — drop the row")
+        cls = _request_class("telethon.tl." + dotted)
+        assert cls is not None, dotted
+        sent.setdefault(name, (cls, f"client.{method}"))
+    strict = TelegramRateLimitGate(strict_categories=True)
+    unregistered: set[str] = set()
+    for name, (cls, _) in sent.items():
+        operation = GAP_RPC_POLICY.operation_for(_blank_request(cls))
+        if operation is None:
+            continue  # the access layer prices the page itself (telegram_stream_messages)
+        try:
+            strict.category_for(operation)
+        except _fg_rate_limit_gate.TelegramUnregisteredOperationError:
+            unregistered.add(name)
+    stale = sorted(set(_UNREGISTERED_REQUESTS) - unregistered)
+    assert not stale, f"registered now — drop the allowlist rows: {stale}"
+    uncovered = sorted(unregistered - set(_UNREGISTERED_REQUESTS))
+    assert not uncovered, (
+        "request classes the package sends without a boundary row — add one to "
+        "_RPC_OPERATION_TAGS (tg_agent/telegram/rpc_guard.py), or to the allowlist with its "
+        f"reason: {[(name, sent[name][1]) for name in uncovered]}"
+    )
+
+
+def test_boundary_gap_rows_still_fill_gaps() -> None:
+    """``_RPC_OPERATION_TAGS`` merges under floodgate's table, so a constructor a
+    floodgate release registers is served by that row and the gap row here is dead
+    weight — the no-drift rule of the access-layer rows above."""
+    registered = {key.__name__ if isinstance(key, type) else key for key in DEFAULT_RPC_OPERATIONS}
+    absorbed = sorted(set(_RPC_OPERATION_TAGS) & registered)
+    assert not absorbed, f"floodgate registers these now — drop the gap rows: {absorbed}"
