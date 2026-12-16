@@ -1210,7 +1210,7 @@ seeding stats <chat-id> [--days N] [--live] [--phone P] [--limit N]
 seeding validate <scenario.json> --chat <chat-id> [--days N] [--start-at ISO] [--transcript]
 seeding thread-create --chat <chat-id> --personas personas.json [--ref REF]
 seeding add <scenario.json> --thread <thread-id> --start-at ISO [--days N]
-seeding list [--status draft|scheduled|active|done|cancelled] [--limit N]
+seeding list [--status draft|scheduled|active|done|failed|cancelled] [--limit N]
 seeding show <thread-id> [--transcript]
 seeding approve <thread-id>
 seeding schedule <thread-id> [--days N]
@@ -1262,7 +1262,10 @@ Scenario writes are accepted only while the thread is in `draft`.
 Publisher half (#1757), each publish run gated on explicit owner consent:
 
 - `seeding approve <thread-id>` — the owner's YES: thread `draft→scheduled`,
-  messages `draft→approved` (atomic). Not sending yet.
+  messages `draft→approved` (atomic). Not sending yet. A thread without
+  replicas is refused before any write (`Тред #<id> без реплик — нечего
+  утверждать (запиши сценарий: seeding add).`, exit 1) and stays `draft`, so
+  the advice it gives holds (#2356).
 - `seeding schedule <thread-id>` — safety rails, then messages
   `approved→scheduled` and a SEED_DUE worker task of its own, armed at the
   earliest `planned_at` across threads (a task already pending for a later time
@@ -1282,6 +1285,15 @@ Publisher half (#1757), each publish run gated on explicit owner consent:
   planned gap — at least 20 s, at most 10 min — so an overdue schedule is never
   sent as one burst (#2357). The startup reconcile counts pending tasks alone
   as coverage: a SEED_DUE row the dead worker left `running` hides nothing.
+- A thread ends by itself once none of its replicas will send any more
+  (#2356): when every replica is terminal (`sent`/`failed`/`cancelled`) the
+  thread closes `done` if at least one was sent, `failed` if none was — after
+  the run that ended the last replica, and at the worker start that fails the
+  replicas a dead worker left `sending`. Both are terminal (`seeding cancel`
+  answers `терминальный`, exit 1) and the thread is no longer among `seeding
+  list --status scheduled`. Before, a thread whose every send failed stayed
+  `scheduled` for ever — no task, nothing to run; `seeding cancel` was the
+  only exit.
 - `seeding cancel <thread-id>` — thread → `cancelled`, unsent messages →
   `cancelled` (in-flight `sending`/already `sent` untouched); a pending SEED_DUE
   task no scheduled replica waits for any more is cancelled in the same

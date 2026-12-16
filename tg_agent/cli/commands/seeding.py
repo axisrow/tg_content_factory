@@ -519,10 +519,8 @@ async def list_impl(config_path: str, *, status: str | None, limit: int) -> None
         try:
             status_enum = SeedingThreadStatus(status)
         except ValueError:
-            cli_error(
-                f"--status: неизвестный статус {status!r} "
-                "(допустимо: draft|scheduled|active|done|cancelled)"
-            )
+            allowed = "|".join(s.value for s in SeedingThreadStatus)
+            cli_error(f"--status: неизвестный статус {status!r} (допустимо: {allowed})")
     _, db = await runtime.init_db(config_path)
     try:
         threads = await db.repos.seeding.list_threads(limit=limit, status=status_enum)
@@ -614,7 +612,9 @@ async def approve_impl(config_path: str, *, thread_id: int) -> int:
     """Явное «да» владельца: тред draft→scheduled, реплики draft→approved.
 
     Атомарно (репозиторий): наполовину апрувнутого треда не бывает. Отправка
-    ещё НЕ включается — расписание ставит отдельный ``schedule``.
+    ещё НЕ включается — расписание ставит отдельный ``schedule``. Тред без
+    реплик отказывается ДО записи (#2356): он остаётся draft, и совет отказа
+    (``seeding add``) осуществим.
     """
     _, db = await runtime.init_db(config_path)
     try:

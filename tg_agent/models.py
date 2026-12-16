@@ -1286,13 +1286,16 @@ class SeedingThreadStatus(StrEnum):
 
     `draft` — сценарий сочинён композером, но не подтверждён; `scheduled` —
     подтверждён и ждёт запуска; `active` — публикатор рассылает реплики;
-    `done`/`cancelled` — терминальные.
+    `done` — все реплики терминальны и хоть одна отправлена; `failed` — все
+    терминальны, ни одна не отправлена (#2356); `cancelled` — отменён
+    владельцем. `done`/`failed`/`cancelled` — терминальные.
     """
 
     DRAFT = "draft"
     SCHEDULED = "scheduled"
     ACTIVE = "active"
     DONE = "done"
+    FAILED = "failed"
     CANCELLED = "cancelled"
 
 

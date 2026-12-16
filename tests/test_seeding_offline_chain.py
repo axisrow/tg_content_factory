@@ -227,6 +227,11 @@ def _rows(stand, thread_id: int):
     return asyncio.run(stand.db.repos.seeding.list_messages_for_thread(thread_id))
 
 
+def _thread_status(stand, thread_id: int) -> str:
+    """The thread's status as the store holds it."""
+    return asyncio.run(stand.db.repos.seeding.get_thread(thread_id)).status.value
+
+
 def _seed_due_tasks(stand) -> list[dict]:
     async def _go() -> list[dict]:
         cur = await stand.db.db.execute(
@@ -382,6 +387,25 @@ def test_nothing_moves_before_approve_and_schedule(stand):
     assert "SEED_DUE-задача: нет" in status
 
 
+def test_approve_of_a_thread_without_a_scenario_is_refused_before_the_write(stand):
+    """The comment's variant (#2356): `seeding approve` on a thread with no replicas refused only
+    after its transaction — the thread turned `scheduled` with zero replicas, the refusal's own
+    advice (`seeding add`) was refused in its turn, and `seeding cancel` was the only way out."""
+    thread_id = _create(stand)
+
+    refused = _refused(_cli(stand, "seeding", "approve", str(thread_id)))
+
+    assert "нечего утверждать (запиши сценарий: seeding add)." in refused
+    assert _thread_status(stand, thread_id) == "draft"
+
+    # The advice the refusal gives holds: the scenario goes in, and the approve passes.
+    _ok(_add(stand, thread_id, _next_utc(10)))
+    approved = _ok(_cli(stand, "seeding", "approve", str(thread_id)))
+
+    assert approved.startswith(f"Тред #{thread_id} апрувнут: 8 реплик approved, тред scheduled.")
+    assert _thread_status(stand, thread_id) == "scheduled"
+
+
 def _approved_rows_past_the_composer(stand, replicas: list[tuple], *, chat: int = BARE_CHAT_ID) -> int:
     """An approved thread whose ``(persona, text, planned_at)`` rows went straight to the store — the
     only way a set the composer refuses can reach the schedule rails."""
@@ -504,6 +528,41 @@ def test_cancel_stops_what_is_not_sent(stand):
     assert [(r.position, r.status.value) for r in _rows(stand, thread_id)] == [
         (1, "sent"), *((position, "cancelled") for position in range(2, 9)),
     ]
+
+
+def test_a_dialogue_nobody_could_send_ends_the_thread_failed(stand, monkeypatch):
+    """The issue's steps (#2356): the worker runs the thread at its time and every send is
+    refused. The thread used to stay `scheduled` for ever — all its replicas terminal, no task,
+    nothing to run — until `seeding cancel`."""
+    start = _next_utc(10)
+    planned = _planned(start)
+    thread_id = _approved(stand, start)
+    _ok(_schedule(stand, thread_id))
+    attempts: list[str] = []
+
+    async def refused(**kwargs):
+        attempts.append(kwargs["text"])
+        raise RuntimeError("CHAT_WRITE_FORBIDDEN")
+
+    monkeypatch.setattr(stand.transport, "send_message", refused)
+
+    _drain(stand, planned[7] + timedelta(minutes=1))
+
+    assert attempts == TEXTS  # every replica had its one attempt, in the dialogue's order
+    assert [(r.status.value, r.error_text) for r in _rows(stand, thread_id)] == [
+        ("failed", "CHAT_WRITE_FORBIDDEN")
+    ] * 8
+    status = _ok(_cli(stand, "seeding", "status", str(thread_id)))
+
+    assert "status=failed" in status
+    assert "прогресс: 0/8 sent, 8 failed" in status
+    assert "статусы реплик: failed: 8" in status
+    assert "SEED_DUE-задача: нет" in status
+    # It is not among the threads that are going to post, and nothing is left to cancel.
+    assert "No seeding threads." in _ok(_cli(stand, "seeding", "list", "--status", "scheduled"))
+    listed = _ok(_cli(stand, "seeding", "list", "--status", "failed"))
+    assert str(thread_id) in listed and "0/8" in listed
+    assert "терминальный" in _refused(_cli(stand, "seeding", "cancel", str(thread_id)))
 
 
 def test_schedule_arms_its_own_run_next_to_a_thread_waiting_longer(stand):
@@ -758,8 +817,7 @@ def test_a_cancel_landing_after_the_sent_write_keeps_the_thread_scheduled(stand)
     assert [(r.position, r.status.value) for r in _rows(stand, thread_id)] == [
         (1, "sent"), *((position, "scheduled") for position in range(2, 9)),
     ]
-    thread = asyncio.run(stand.db.repos.seeding.get_thread(thread_id))
-    assert thread.status.value == "active"
+    assert _thread_status(stand, thread_id) == "active"
 
     # The dialogue continues: the run's own tail re-arms the next run on the planned gap.
     assert [(t["status"], t["run_after"]) for t in _seed_due_tasks(stand) if t["status"] == "pending"] == [
