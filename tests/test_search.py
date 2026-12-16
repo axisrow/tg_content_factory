@@ -1726,6 +1726,20 @@ async def _store_one_embedding(db_path: str) -> None:
         await db.close()
 
 
+async def _store_one_message(db_path: str) -> int:
+    """One collected post — something for ``--index-now`` to embed. Its row id."""
+    db = Database(db_path, session_encryption_secret=_CLI_SECRET)
+    await db.initialize()
+    try:
+        await db.insert_messages_batch(
+            [Message(channel_id=1001900182, message_id=1, text="collected post", date=datetime.now(timezone.utc))]
+        )
+        cur = await db.execute("SELECT id FROM messages")
+        return int((await cur.fetchone())["id"])
+    finally:
+        await db.close()
+
+
 async def _store_one_embedding(db_path: str) -> None:
     """One collected post with its indexed embedding — what a configured project has."""
     message_id = await _store_one_message(db_path)
