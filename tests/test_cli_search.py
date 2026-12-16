@@ -218,9 +218,14 @@ def test_search_channel_id_reaches_semantic_and_hybrid_engines(mode):
     engine = MagicMock()
     engine.search_semantic = AsyncMock(return_value=result)
     engine.search_hybrid = AsyncMock(return_value=result)
+    # #2322: semantic/hybrid ask for the embeddings provider first; the mock
+    # engine here must not drag the real service over a MagicMock store.
+    embeddings = MagicMock()
+    embeddings.require_provider = AsyncMock()
     db, config = make_cli_db(), make_cli_config()
     with patch("tg_agent.cli.commands.search.runtime.init_db", AsyncMock(return_value=(config, db))), \
          patch("tg_agent.cli.commands.search.SearchEngine", return_value=engine), \
+         patch("tg_agent.cli.commands.search.EmbeddingService", return_value=embeddings), \
          patch("asyncio.run", fake_asyncio_run):
         run(_ns(query="test", mode=mode, channel_id=CHANNEL))
 
