@@ -30,6 +30,10 @@ async def _pipeline_queue(args: requests.PipelineQueueCommand, db, config, svc: 
 async def _pipeline_moderation_list(
     args: requests.PipelineModerationListCommand, db, config, svc: PipelineService
 ) -> None:
+    if args.pipeline_id is not None and await svc.get(args.pipeline_id) is None:
+        # The lookup its sibling ``queue`` makes (#2347): an id that is no pipeline
+        # is a refusal, not «No pending moderation runs.» over every other pipeline's.
+        cli_error(f"Pipeline id={args.pipeline_id} not found")
     runs = await db.repos.generation_runs.list_pending_moderation(
         pipeline_id=args.pipeline_id,
         limit=args.limit,

@@ -14,6 +14,8 @@ from unittest.mock import AsyncMock, patch
 
 from typer.testing import CliRunner
 
+from tests.helpers import plain_terminal_text
+
 # The link builder is reached through its module: before the command existed, each
 # test below went red on its own, not with one import error at collection.
 from tg_agent.cli.commands import dialogs
@@ -418,3 +420,19 @@ def test_a_deleted_send_still_carries_its_link_and_the_deletion(cli_env):
 
     assert item["url"] == "https://t.me/somenews/77"
     assert item["deleted_at"] is not None
+
+
+def test_a_mistyped_source_is_a_usage_error_not_an_empty_report(cli_env):
+    """#2347: ``--source foobar`` is refused (exit 2) — an empty table with exit 0 read
+    as "nothing was sent through that feature"."""
+    _seed(cli_env)
+
+    assert _ids(cli_env, "--source", "dm_draft") == [7]
+    typo = _run(cli_env, "--source", "foobar")
+
+    assert typo.exit_code == 2
+    # Rich draws the usage error — on CI with every dash of the flag styled apart and
+    # wrapped in a box: the refusal is read without the rendering (#2347).
+    shown = plain_terminal_text(typo.output)
+    assert "--source" in shown and "foobar" in shown
+    assert "No sent messages." not in typo.stdout

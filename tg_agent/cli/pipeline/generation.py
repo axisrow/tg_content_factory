@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 import typer
 
 from tg_agent.cli import runtime
-from tg_agent.cli.commands.common import cli_error
+from tg_agent.cli.commands.common import GenerationRunStatus, cli_error
 
 if TYPE_CHECKING:
     from tg_agent.telegram.client_pool import ClientPool
@@ -257,11 +257,35 @@ async def _pipeline_generate_stream(
 
 
 async def _pipeline_runs(args: requests.PipelineRunsCommand, db, config, svc: PipelineService) -> None:
+    # Before the pipeline is looked up and before any row is read (#2347): a
+    # typo in ``--status`` is a usage error on every entry point, never «No
+    # generation runs found.» over runs that exist.
+    status = _run_status_filter(args.status)
     pipeline = await svc.get(args.id)
     if pipeline is None:
         cli_error(f"Pipeline id={args.id} not found")
-    runs = await db.repos.generation_runs.list_by_pipeline(args.id, limit=args.limit)
+    # The filter belongs in the SQL, ahead of ``LIMIT`` (#2347): a failed run
+    # outside the newest N is one of the runs the caller asked ``--limit`` to count.
+    runs = await db.repos.generation_runs.list_by_pipeline(args.id, limit=args.limit, status=status)
     return responses.render_pipeline_runs(args, runs)
+
+
+def _run_status_filter(status: str | None) -> str | None:
+    """``--status`` as the repository compares it, or a usage error for an unknown value.
+
+    The Typer command already refuses a value outside ``GenerationRunStatus``;
+    the argparse ``run(args)`` wrapper hands the typed request the raw string,
+    so the rule is applied here, where both entry points meet (#2347).
+    """
+    if status is None:
+        return None
+    try:
+        return GenerationRunStatus(status).value
+    except ValueError:
+        allowed = "|".join(member.value for member in GenerationRunStatus)
+        raise typer.BadParameter(
+            f"must be one of {allowed}, got {status!r}", param_hint="--status"
+        ) from None
 
 
 async def _pipeline_run_show(args: requests.PipelineRunShowCommand, db, config, svc: PipelineService) -> None:

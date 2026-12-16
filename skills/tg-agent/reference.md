@@ -425,7 +425,8 @@ search-query list | get | add | edit | delete | toggle | run | stats
   account, through which feature (`--source`: `dialogs_send`, `dialogs_queue`,
   `dialogs_forward`, `dialogs_queue_forward`, `dm_draft`, `seeding`, `ping`,
   `agent`, `agent_forward`, `pipeline_publish`, `pipeline_forward`,
-  `photo_publish`) — with the deletion status joined from the same local store
+  `photo_publish`; another value is a usage error, exit 2 — #2347) — with the
+  deletion status joined from the same local store
   (`status=deleted=…` / `alive`). `alive` only means the store holds no
   deletion for the row: a delete requested on the connection of the session
   owner in Saved Messages or a private chat is not pushed to the update loop
@@ -1048,7 +1049,9 @@ catalog, else from any account's dialog cache: a chat in neither gets no link, a
 `--chat @username` for it exits 1 (use the numeric id). A comment is linked only through
 the channel recorded as the owner of its discussion group. `--chat` names channels and
 groups alone — a DM send has no chat id: find it with `--phone`/`--source` and read
-`recipient`. The topic comes from the collected
+`recipient`. `--source` is one of the feature names `messages sent` lists (the registry's
+own values); a value nothing writes is a usage error (exit 2), not an empty table (#2347).
+The topic comes from the collected
 copy of the message — a fresh forum reply carries its topic once the chat's next collection
 has stored it, until then its link names the chat and the message alone.
 `dialogs read` supports history reads with limits. A page that filled `--limit` is reported as
@@ -1128,6 +1131,9 @@ dm drafts approve <id>
 dm drafts reject <id>
 dm drafts send <id>
 ```
+
+`dm drafts list --status` takes exactly the six statuses above; another value is a usage
+error (exit 2), never «No reply drafts found.» (#2347).
 
 `dm status` shows the DM listener/catch-up state the worker publishes in the
 `dm_listener_status` snapshot (liveness, per-account update counts, unprocessed
@@ -1293,7 +1299,12 @@ photo-loader batch-cancel | auto-create | auto-list | auto-update | auto-toggle 
 
 Flow: `pipeline generate` produces text (optionally an image) → run lands in moderation →
 `pipeline approve` + `publish` post to the target channel. Generated runs are tracked and
-inspectable via `pipeline runs` / `run-show`. A MODERATED draft's alert that did not go
+inspectable via `pipeline runs` / `run-show`. `pipeline runs --status` takes
+`pending|running|completed|failed` and is applied before `--limit` (#2347): `--limit 1
+--status failed` answers the newest failed run even when newer completed ones exist. A
+typo in `--status` is a usage error (exit 2), never «No generation runs found.»;
+`pipeline moderation-list --pipeline-id ID` refuses an id that is no pipeline with
+`Pipeline id=… not found` (exit 1), as `pipeline queue` does. A MODERATED draft's alert that did not go
 out is retried by the worker as a `draft_notify` task: sent once the notification path
 recovers, or not at all once the run is moderated (#2061).
 

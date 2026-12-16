@@ -10,6 +10,7 @@ import typer
 from tg_agent.cli import runtime
 from tg_agent.cli.commands.common import (
     GenerationBackend,
+    GenerationRunStatus,
     PublishMode,
     SinceUnit,
     TriBool,
@@ -325,10 +326,12 @@ def pipeline_runs(
     ctx: typer.Context,
     id: int = typer.Argument(..., help="Pipeline id"),
     limit: int = typer.Option(20, "--limit"),
-    status: str | None = typer.Option(None, "--status"),
+    status: GenerationRunStatus | None = typer.Option(None, "--status"),
 ) -> None:
     """List generation runs."""
-    _run_pipeline(ctx, requests.PipelineRunsCommand(id=id, limit=limit, status=status))
+    _run_pipeline(
+        ctx, requests.PipelineRunsCommand(id=id, limit=limit, status=status.value if status else None)
+    )
 
 
 @pipeline_app.command("run-show")

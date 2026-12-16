@@ -21,6 +21,7 @@ import pytest
 import typer
 from telethon_floodgate import TelegramRateLimitedError
 
+from tests.helpers import plain_terminal_text
 from tg_agent.cli.commands import dm as dm_cli
 from tg_agent.config import AppConfig
 from tg_agent.models import Account, IncomingDm, TelegramCommand, TelegramCommandStatus
@@ -583,6 +584,45 @@ def test_cli_list_prints_drafts(cli_db, capsys):
 
     out = _run_dm_impl(lambda: dm_cli.list_impl("cfg", status=None, limit=100), cli_db, capsys)
     assert "draft" in out
+
+
+def _drafts_list(cli_db, *argv):
+    """The Typer command's result: exit 2 for a usage error is decided at that layer (#2347)."""
+    from typer.testing import CliRunner
+
+    from tg_agent.cli.typer_app import app
+
+    _reopen(cli_db)
+    config = AppConfig()
+
+    async def fake_init_db(_):
+        return config, cli_db
+
+    # The command body closes the DB in its ``finally``; one DB for every call of a test.
+    with (
+        patch("tg_agent.cli.commands.dm.runtime.init_db", side_effect=fake_init_db),
+        patch.object(cli_db, "close", new=AsyncMock()),
+    ):
+        return CliRunner().invoke(app, ["dm", "drafts", "list", *argv])
+
+
+def test_cli_list_mistyped_status_is_a_usage_error_not_an_empty_list(cli_db):
+    """#2347: ``--status aproved`` is refused with exit 2; the declared name still filters."""
+    draft_id = asyncio.run(_make_draft(cli_db))
+
+    listed = _drafts_list(cli_db, "--status", "draft")
+    assert listed.exit_code == 0, listed.output
+    # The table's first column is the draft id.
+    assert {int(line.split()[0]) for line in listed.stdout.splitlines() if line[:1].isdigit()} == {draft_id}
+
+    typo = _drafts_list(cli_db, "--status", "aproved")
+
+    assert typo.exit_code == 2
+    # Rich draws the usage error — on CI with every dash of the flag styled apart and
+    # wrapped in a box: the refusal is read without the rendering (#2347).
+    shown = plain_terminal_text(typo.output)
+    assert "--status" in shown and "aproved" in shown
+    assert "No reply drafts found." not in typo.stdout
 
 
 # --------------------------------------------------------------------------- #
