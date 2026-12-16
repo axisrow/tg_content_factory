@@ -122,6 +122,7 @@ def test_cli_create_resolves_username_via_pool(cli_db, capsys):
     pool = MagicMock()
     # With a live pool the account must be connected too (#2364).
     pool.clients = {"+1234": object()}
+    pool.get_client_by_phone = AsyncMock(return_value=(MagicMock(), "+1234"))
     pool.resolve_any_entity = AsyncMock(
         return_value={"channel_id": 555, "title": "@friend", "channel_type": "dm"}
     )
@@ -208,7 +209,9 @@ def test_cli_create_username_refused_is_not_could_not_resolve(cli_db, capsys):
     from telethon_floodgate import TelegramRateLimitedError
 
     pool = MagicMock()
-    pool.clients = {"+1234": object()}  # connected: the refusal below is the lookup's own
+    pool.clients = {"+1234": object()}
+    # connected: the refusal below is the lookup's own
+    pool.get_client_by_phone = AsyncMock(return_value=(MagicMock(), "+1234"))
     pool.resolve_any_entity = AsyncMock(side_effect=TelegramRateLimitedError("+1234", "default", 497.0))
     pool.disconnect_all = AsyncMock()
 
@@ -252,7 +255,9 @@ def test_cli_create_username_transport_failure_is_curated(cli_db, capsys, failur
     uses), exit 1, no traceback, no monitor. A refusal keeps its own receipt
     (the test above); a miss stays `could not resolve`."""
     pool = MagicMock()
-    pool.clients = {"+1234": object()}  # connected: the failure below is the lookup's own
+    pool.clients = {"+1234": object()}
+    # connected: the failure below is the lookup's own
+    pool.get_client_by_phone = AsyncMock(return_value=(MagicMock(), "+1234"))
     pool.resolve_any_entity = AsyncMock(side_effect=failure)
     pool.disconnect_all = AsyncMock()
 
@@ -518,6 +523,8 @@ def _pool(*phones, resolve=None):
     pool.clients = dict.fromkeys(phones, object())
     pool.disconnect_all = AsyncMock()
     pool.resolve_any_entity = AsyncMock(return_value=resolve)
+    # A connected account with no flood wait leases normally (#2364 review).
+    pool.get_client_by_phone = AsyncMock(return_value=(MagicMock(), phones[0] if phones else None))
     return pool
 
 
@@ -663,6 +670,44 @@ def test_cli_create_username_names_a_deferred_connect_as_the_wait(cli_db, capsys
 
     assert excinfo.value is deferral
     assert "not connected" not in capsys.readouterr().err
+    assert _monitors(cli_db) == []
+    pool.disconnect_all.assert_awaited_once()
+
+
+def test_cli_create_username_refuses_a_flood_waited_account_without_a_traceback(cli_db, capsys):
+    """#2364 review: ACCOUNT is connected but its account-wide flood wait is
+    active — the pinned pool has no client to lease and the resolve used to
+    leave as a bare RuntimeError("no_client") traceback. The wait of the
+    pinned account is the refusal, with its deadline; the healthy STRANGER is
+    never taken and no monitor row is created."""
+    _reopen(cli_db)
+    wait_until = datetime.now(timezone.utc) + timedelta(minutes=7)
+    asyncio.run(cli_db.add_account(Account(phone=ACCOUNT, session_string="")))
+    asyncio.run(cli_db.add_account(Account(phone=STRANGER, session_string="")))
+    # add_account writes no flood state: the wait is what the lease judge reads.
+    asyncio.run(
+        cli_db.execute_write(
+            "UPDATE accounts SET flood_wait_until = ? WHERE phone = ?",
+            (wait_until.isoformat(), ACCOUNT),
+        )
+    )
+
+    pool = _pool(ACCOUNT)  # connected in this pool
+    pool.get_client_by_phone = AsyncMock(return_value=None)  # the flood wait: no lease to take
+    pool.get_available_client = AsyncMock(side_effect=AssertionError("must not fall back to B"))
+    pool.resolve_any_entity = AsyncMock(side_effect=AssertionError("must not resolve"))
+
+    with pytest.raises(typer.Exit) as excinfo:
+        _run(_create(username="@nobody_2317"), cli_db, pool=pool)
+
+    assert excinfo.value.exit_code == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert f"Account {ACCOUNT} is in a flood wait until" in captured.err
+    assert "Traceback" not in captured.err
+    assert STRANGER not in captured.err
+    pool.get_available_client.assert_not_awaited()
+    pool.resolve_any_entity.assert_not_awaited()
     assert _monitors(cli_db) == []
     pool.disconnect_all.assert_awaited_once()
 

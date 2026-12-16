@@ -95,6 +95,27 @@ async def create_impl(
             # for this one's own `not connected`.
             _, pool = await runtime.init_pool(config, db, phones=[phone])
             require_connected_phone(pool, phone)
+            # Connected is not leaseable: an account-wide flood wait leaves the
+            # pinned pool with no client to take, and the resolve would leave as
+            # a bare RuntimeError("no_client") — a traceback (#2364 review).
+            # The wait of this very account is the refusal, with its deadline;
+            # the phone stays pinned, no other account is taken.
+            if await pool.get_client_by_phone(phone) is None:
+                accounts = await db.repos.accounts.get_accounts()
+                wait_until = next(
+                    (acc.flood_wait_until for acc in accounts if acc.phone == phone), None
+                )
+                if wait_until:
+                    shown = (
+                        wait_until
+                        if isinstance(wait_until, str)
+                        else wait_until.strftime("%Y-%m-%d %H:%M:%S")
+                    )
+                    cli_error(
+                        f"Account {phone} is in a flood wait until {shown} UTC; "
+                        "retry after it lifts."
+                    )
+                cli_error(f"Account {phone} is not connected/available.")
             try:
                 info = await pool.resolve_any_entity(username, phone=phone)
             except (asyncio.TimeoutError, ConnectionError) as exc:
