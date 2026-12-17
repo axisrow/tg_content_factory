@@ -647,6 +647,77 @@ class TestCLIChannelRefusals:
         assert "Added: 0, Skipped: 0, Failed: 1" in captured.out
         assert "1 of 1 dialog id(s) are not in this account's dialogs." in captured.err
 
+    def test_add_bulk_takes_a_marked_channel_id(
+        self, cli_env, pool_with_client, capsys
+    ):
+        """#2336: a marked ``-100<bare>`` dialog id — the form `dialogs join-status`
+        prints — finds the bare-positive dialog cache row and is added."""
+        from tg_agent.cli.commands.channel import add_bulk_impl
+
+        pool_with_client.fetch_channel_meta = AsyncMock(return_value=None)
+        asyncio.run(
+            cli_env.repos.dialog_cache.replace_dialogs(
+                "+70001112233",
+                [{"channel_id": 1900182000, "title": "Marked", "username": None, "channel_type": "channel"}],
+            )
+        )
+        asyncio.run(add_bulk_impl("config.yaml", phone="+70001112233", dialog_ids="-1001900182000"))
+        captured = capsys.readouterr()
+        assert "OK: Marked (1900182000)" in captured.out
+        assert "Added: 1, Skipped: 0, Failed: 0" in captured.out
+        assert captured.err == ""
+
+    @pytest.mark.parametrize(
+        ("channel_type", "title"),
+        [("dm", "A Person"), ("group", "A Chat")],
+    )
+    def test_add_bulk_refuses_a_marked_id_whose_number_is_another_peer(
+        self, cli_env, pool_with_client, capsys, channel_type, title
+    ):
+        """#2337 review: a marked ``-100…`` id is always a channel/supergroup. With
+        only a DM — or a legacy basic group — numbered the same in the cache, the
+        marked id names a channel the cache does not hold: that row is a
+        different peer, nothing is imported and no stats are queued."""
+        from tg_agent.cli.commands.channel import add_bulk_impl
+
+        pool_with_client.fetch_channel_meta = AsyncMock(return_value=None)
+        asyncio.run(
+            cli_env.repos.dialog_cache.replace_dialogs(
+                "+70001112233",
+                [{"channel_id": 107, "title": title, "username": None, "channel_type": channel_type}],
+            )
+        )
+        with pytest.raises(typer.Exit) as excinfo:
+            asyncio.run(
+                add_bulk_impl("config.yaml", phone="+70001112233", dialog_ids="-1000000000107")
+            )
+        assert excinfo.value.exit_code == 1
+        captured = capsys.readouterr()
+        assert "SKIP: -1000000000107 — not found in dialogs" in captured.out
+        assert "Added: 0, Skipped: 0, Failed: 1" in captured.out
+        # Nothing was written: the persist path (its metadata fetch) never ran.
+        pool_with_client.fetch_channel_meta.assert_not_awaited()
+
+    def test_add_bulk_takes_a_basic_group_by_its_own_negative_id(
+        self, cli_env, pool_with_client, capsys
+    ):
+        """#2337 review, the control: a basic group's own ``-<n>`` id is not a
+        marked one — it names the group the cache holds, and the group is added."""
+        from tg_agent.cli.commands.channel import add_bulk_impl
+
+        pool_with_client.fetch_channel_meta = AsyncMock(return_value=None)
+        asyncio.run(
+            cli_env.repos.dialog_cache.replace_dialogs(
+                "+70001112233",
+                [{"channel_id": 107, "title": "A Chat", "username": None, "channel_type": "group"}],
+            )
+        )
+        asyncio.run(add_bulk_impl("config.yaml", phone="+70001112233", dialog_ids="-107"))
+        captured = capsys.readouterr()
+        assert "OK: A Chat (107)" in captured.out
+        assert "Added: 1, Skipped: 0, Failed: 0" in captured.out
+        assert captured.err == ""
+
     @pytest.mark.parametrize(
         ("task", "fragment"),
         [

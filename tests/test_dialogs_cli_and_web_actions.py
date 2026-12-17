@@ -8,7 +8,7 @@ import re
 from datetime import datetime, timedelta, timezone
 from itertools import islice
 from pathlib import Path
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -1715,6 +1715,278 @@ class TestCliLeave:
         out = capsys.readouterr().out
         assert "1 left" in out
 
+    def test_leave_marked_channel_id_resolves_bare_peer_and_uses_cached_type(self, cli_db, capsys):
+        """#2336: a marked ``-100<bare>`` channel/supergroup id (≥ 10^12) matches the
+        bare-positive dialog cache for the preview title/type, resolves ``PeerChannel(bare)``
+        in the pool, and reports the id the user typed."""
+        bare_id = 1900182000
+        marked_id = -1001900182000
+        cached = [
+            {
+                "channel_id": bare_id,
+                "title": "Marked Supergroup",
+                "username": None,
+                "channel_type": "supergroup",
+                "deactivate": False,
+                "is_own": False,
+            }
+        ]
+        pool, mock_client = _mock_pool()
+        mock_client.delete_dialog = AsyncMock()
+        pool.get_client_by_phone = AsyncMock(return_value=(mock_client, _PHONE))
+        pool.release_client = AsyncMock()
+        pool._db = cli_db
+        entity = SimpleNamespace(id=bare_id, creator=False)
+        resolved_peers: list[object] = []
+
+        async def _resolve(session, phone, peer, *, operation, use_input_entity):
+            resolved_peers.append(peer)
+            if peer != PeerChannel(bare_id):
+                raise ValueError(f"Could not find the input entity for {peer!r}")
+            return entity
+
+        pool.resolve_entity_with_warm = _resolve
+        pool.leave_channels = MethodType(ClientPool.leave_channels, pool)
+
+        with (
+            patch(_SVC_DIALOGS, new_callable=AsyncMock, return_value=cached),
+            patch("tg_agent.telegram.pool_dialogs.asyncio.sleep", AsyncMock()),
+            patch("builtins.input", return_value="y"),
+        ):
+            _run_cli("leave", pool, cli_db, {
+                "phone": _PHONE, "dialog_ids": [str(marked_id)], "yes": False,
+            })
+
+        out = capsys.readouterr().out
+        assert f"{marked_id}  Marked Supergroup  (supergroup)" in out
+        assert f"{marked_id}: left" in out
+        assert "Done: 1 left, 0 failed." in out
+        assert resolved_peers == [PeerChannel(bare_id)]
+        mock_client.delete_dialog.assert_awaited_once_with(entity)
+
+    def test_leave_unmarked_negative_id_misses_a_cached_channel_row(self, cli_db, capsys):
+        """#2391 review: ``-107`` (an unmarked negative) does not ADDRESS a cached
+        CHANNEL row under the same number — the row is excluded from the match
+        and the #2336 fallback resolves PeerChannel. The deeper question —
+        whether an unmarked negative may resolve a channel at all — stays with
+        the owner: the fallback contract predates this campaign."""
+        pool, _ = _mock_pool()
+        cached_channel = {
+            "channel_id": 107,
+            "title": "Channel 107",
+            "username": None,
+            "channel_type": "channel",
+            "deactivate": False,
+            "is_own": False,
+        }
+        pool.leave_channels = AsyncMock(return_value={-107: True})
+        with patch(_SVC_DIALOGS, new_callable=AsyncMock, return_value=[cached_channel]):
+            _run_cli("leave", pool, cli_db, {
+                "phone": _PHONE, "dialog_ids": ["-107"], "yes": True,
+            })
+        pool.leave_channels.assert_awaited_once_with(_PHONE, [(-107, "channel")])
+        assert "Done: 1 left, 0 failed." in capsys.readouterr().out
+
+    def test_leave_marked_own_channel_refused_before_the_prompt(self, cli_db, capsys):
+        """#2336 + #2341 review: a marked id of an own channel is normalized to the
+        bare key the preflight judges — the whole list is refused before the prompt
+        and before any request, never half-run with the pool refusing its item."""
+        marked_own = -(1_000_000_000_000 + _OWN_ID)
+        pool, mock_client = _mock_pool()
+        mock_client.delete_dialog = AsyncMock()
+
+        with (
+            patch(_SVC_DIALOGS, new_callable=AsyncMock, return_value=[_OWN_DIALOG]),
+            pytest.raises(typer.Exit) as excinfo,
+        ):
+            _run_cli("leave", pool, cli_db, {
+                "phone": _PHONE, "dialog_ids": [str(marked_own)], "yes": True,
+            })
+
+        assert excinfo.value.exit_code == 1
+        mock_client.delete_dialog.assert_not_awaited()
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert f"{marked_own} Own Channel" in captured.err
+        assert "the creator does not leave" in captured.err
+
+    def test_leave_deferred_by_the_local_gate_prints_the_deadline(self, cli_db, capsys, caplog):
+        """#2337: the issue's own steps — the gate's window closed, the leave is
+        refused before anything leaves. The result line says so with the
+        deadline, the command exits 1 with the id and the reason on stderr, and
+        no traceback is logged."""
+        pool, mock_client = _mock_pool()
+        pool.get_client_by_phone = AsyncMock(return_value=(mock_client, _PHONE))
+        pool.release_client = AsyncMock()
+        pool._db = cli_db
+        pool.resolve_entity_with_warm = AsyncMock(return_value=SimpleNamespace(id=_OWN_ID, creator=False))
+        mock_client.delete_dialog = AsyncMock(
+            side_effect=TelegramRpcDeferredError(
+                _PHONE, "rpc_channel_lifecycle", 90.7, "LeaveChannelRequest",
+                category="channel_lifecycle", budget="gate",
+            )
+        )
+        pool.leave_channels = MethodType(ClientPool.leave_channels, pool)
+        cached = [_OWN_DIALOG | {"is_own": False, "title": "Joined Channel"}]
+
+        with (
+            patch(_SVC_DIALOGS, new_callable=AsyncMock, return_value=cached),
+            patch("tg_agent.telegram.pool_dialogs.asyncio.sleep", AsyncMock()),
+            caplog.at_level("WARNING", logger="tg_agent.telegram.pool_dialogs"),
+            pytest.raises(typer.Exit) as excinfo,
+        ):
+            _run_cli("leave", pool, cli_db, {
+                "phone": _PHONE, "dialog_ids": [str(_OWN_ID)], "yes": True,
+            })
+
+        assert excinfo.value.exit_code == 1
+        mock_client.delete_dialog.assert_awaited_once()
+        captured = capsys.readouterr()
+        out = captured.out.splitlines()
+        assert f"  {_OWN_ID}: deferred by gate: channel_lifecycle, retry in 91 s" in out
+        assert "Done: 0 left, 0 failed." in out
+        assert not [line for line in out if line.strip().endswith(": failed")]
+        assert captured.err.strip() == (
+            f"1 of 1 dialog(s) not left: {_OWN_ID} (deferred by gate: channel_lifecycle, retry in 91 s)"
+        )
+        # The log carries the same line and no traceback under it.
+        pool_records = [r for r in caplog.records if r.name == "tg_agent.telegram.pool_dialogs"]
+        assert [r.getMessage() for r in pool_records] == [
+            f"leave_channels: {_OWN_ID} deferred by gate: channel_lifecycle, retry in 91 s"
+        ]
+        assert [r.getMessage() for r in pool_records if r.exc_info is not None] == []
+
+    def test_leave_a_chat_the_account_is_already_out_of_exits_0(self, cli_db, capsys, caplog):
+        """#2337 (comment): `dialogs leave <a chat the account already left>`
+        answered `UserNotParticipantError` as `failed`, exit 1; the account is
+        not in the chat, which is the goal — `already not a member`, exit 0."""
+        from telethon.errors import UserNotParticipantError
+
+        pool, mock_client = _mock_pool()
+        pool.get_client_by_phone = AsyncMock(return_value=(mock_client, _PHONE))
+        pool.release_client = AsyncMock()
+        pool._db = cli_db
+        pool.resolve_entity_with_warm = AsyncMock(return_value=SimpleNamespace(id=_OWN_ID, creator=False))
+        mock_client.delete_dialog = AsyncMock(side_effect=UserNotParticipantError(request=None))
+        pool.leave_channels = MethodType(ClientPool.leave_channels, pool)
+        cached = [_OWN_DIALOG | {"is_own": False}]
+
+        with (
+            patch(_SVC_DIALOGS, new_callable=AsyncMock, return_value=cached),
+            patch("tg_agent.telegram.pool_dialogs.asyncio.sleep", AsyncMock()),
+            caplog.at_level("WARNING", logger="tg_agent.telegram.pool_dialogs"),
+        ):
+            _run_cli("leave", pool, cli_db, {
+                "phone": _PHONE, "dialog_ids": [str(_OWN_ID)], "yes": True,
+            })
+
+        captured = capsys.readouterr()
+        out = captured.out.splitlines()
+        assert f"  {_OWN_ID}: already not a member" in out
+        assert "Done: 0 left, 0 failed." in out
+        assert captured.err == ""
+        assert not [r.getMessage() for r in caplog.records if r.exc_info is not None]
+
+    def test_leave_an_id_that_names_nothing_is_not_found(self, cli_db, capsys):
+        """#2337 (comment): `dialogs leave <an id that names nothing>` answered
+        `Could not find the input entity` as `failed`, exit 1; it is `not
+        found`, exit 0."""
+        pool, mock_client = _mock_pool()
+        pool.get_client_by_phone = AsyncMock(return_value=(mock_client, _PHONE))
+        pool.release_client = AsyncMock()
+        pool._db = cli_db
+        unknown_id = _OWN_ID + 3
+
+        async def _resolve(session, phone, peer, *, operation, use_input_entity):
+            raise ValueError(f"Could not find the input entity for {peer!r}")
+
+        pool.resolve_entity_with_warm = _resolve
+        pool.leave_channels = MethodType(ClientPool.leave_channels, pool)
+
+        with (
+            patch(_SVC_DIALOGS, new_callable=AsyncMock, return_value=[]),
+            patch("tg_agent.telegram.pool_dialogs.asyncio.sleep", AsyncMock()),
+        ):
+            _run_cli("leave", pool, cli_db, {
+                "phone": _PHONE, "dialog_ids": [str(unknown_id)], "yes": True,
+            })
+
+        captured = capsys.readouterr()
+        out = captured.out.splitlines()
+        assert f"  {unknown_id}: not found" in out
+        assert "Done: 0 left, 0 failed." in out
+        assert captured.err == ""
+        mock_client.delete_dialog.assert_not_awaited()
+
+    def test_delete_deferred_by_the_local_gate_prints_the_deadline(self, cli_db, capsys, caplog):
+        """#2337 (comment): `dialogs delete` met the same local deferral on
+        `DeleteChannelRequest` and printed `failed`; it prints the deferral with
+        its deadline and exits 1."""
+        pool, mock_client = _mock_pool()
+        invoked: list[object] = []
+
+        async def _invoke(request):
+            invoked.append(request)
+            raise TelegramRpcDeferredError(
+                _PHONE, "rpc_channel_lifecycle", 190.9, "DeleteChannelRequest",
+                category="channel_lifecycle", budget="gate",
+            )
+
+        mock_client.side_effect = _invoke
+        pool.get_client_by_phone = AsyncMock(return_value=(mock_client, _PHONE))
+        pool.release_client = AsyncMock()
+        pool._db = cli_db
+        pool.resolve_entity_with_warm = AsyncMock(return_value=SimpleNamespace(id=_OWN_ID, creator=True))
+        pool.delete_dialogs = MethodType(ClientPool.delete_dialogs, pool)
+        cached = [_OWN_DIALOG]
+
+        with (
+            patch(_SVC_DIALOGS, new_callable=AsyncMock, return_value=cached),
+            patch("tg_agent.telegram.pool_dialogs.asyncio.sleep", AsyncMock()),
+            caplog.at_level("WARNING", logger="tg_agent.telegram.pool_dialogs"),
+            pytest.raises(typer.Exit) as excinfo,
+        ):
+            _run_cli("delete", pool, cli_db, {
+                "phone": _PHONE, "dialog_ids": [str(_OWN_ID)], "yes": True,
+            })
+
+        assert excinfo.value.exit_code == 1
+        assert len(invoked) == 1  # not retried in place (#2117: nothing was dispatched)
+        captured = capsys.readouterr()
+        out = captured.out.splitlines()
+        assert f"  {_OWN_ID}: deferred by gate: channel_lifecycle, retry in 191 s" in out
+        assert "Done: 0 deleted, 0 failed." in out
+        assert not [line for line in out if line.strip().endswith(": failed")]
+        assert captured.err.strip() == (
+            f"1 of 1 dialog(s) not deleted: {_OWN_ID} (deferred by gate: channel_lifecycle, retry in 191 s)"
+        )
+        assert not [r.getMessage() for r in caplog.records if r.exc_info is not None]
+
+    def test_leave_marked_channel_id_ignores_dm_cache_collision(self, cli_db, capsys):
+        """#2336: a marked ``-100<bare>`` channel id must not inherit ``dm`` from a
+        cached user dialog that happens to share the same bare number."""
+        bare_id = 1900182000
+        marked_id = -1001900182000
+        cached = [
+            {
+                "channel_id": bare_id,
+                "title": "Alice",
+                "username": None,
+                "channel_type": "dm",
+                "deactivate": False,
+                "is_own": False,
+            }
+        ]
+        pool, _ = _mock_pool()
+        pool.leave_channels = AsyncMock(return_value={marked_id: True})
+
+        with patch(_SVC_DIALOGS, new_callable=AsyncMock, return_value=cached):
+            _run_cli("leave", pool, cli_db, {
+                "phone": _PHONE, "dialog_ids": [str(marked_id)], "yes": True,
+            })
+
+        pool.leave_channels.assert_awaited_once_with(_PHONE, [(marked_id, "channel")])
+
     def test_leave_abort(self, cli_db, capsys):
         pool, _ = _mock_pool()
         with (
@@ -1842,6 +2114,30 @@ class TestCliLeave:
             })
         assert "No connected accounts." in capsys.readouterr().err
 
+    def test_leave_a_cached_group_created_by_the_account_passes_the_preflight(self, cli_db, capsys):
+        """#2337 review: the sweep records ``is_own`` from ``entity.creator`` for a
+        legacy basic ``group`` too. Its creator the pool addresses as a
+        ``PeerChat`` and can simply leave — no ownership to transfer — so the
+        preflight does not block the list over it and the live path runs."""
+        pool, _ = _mock_pool()
+        own_group = {
+            "channel_id": 1900000107,
+            "title": "Own Basic Group",
+            "username": None,
+            "channel_type": "group",
+            "deactivate": False,
+            "is_own": True,
+        }
+        pool.leave_channels = AsyncMock(return_value={1900000107: True, -100222: True})
+        with patch(_SVC_DIALOGS, new_callable=AsyncMock, return_value=[own_group, _FAKE_DIALOGS[1]]):
+            _run_cli("leave", pool, cli_db, {
+                "phone": _PHONE, "dialog_ids": ["1900000107", "-100222"], "yes": True,
+            })
+        captured = capsys.readouterr()
+        assert "created it" not in captured.err
+        pool.leave_channels.assert_awaited_once()
+        assert "1900000107: left" in captured.out
+
 
 class TestCliDelete:
     """CLI dialogs delete — a dialog named twice is one deletion (#2354)."""
@@ -1897,19 +2193,36 @@ class TestCliDelete:
         assert captured.err == ""
 
     def test_delete_preview_counts_a_repeated_dialog_once(self, cli_db, capsys):
-        """The confirmation names one dialog, not the token twice (#2354)."""
+        """The confirmation names one dialog, not the token twice (#2354).
+
+        The dialog is a marked-form channel id (the #2391-review family rule
+        reads an unmarked small negative as a basic group's id, never a
+        channel), so the dialog list carries the marked form the input spells."""
         pool, _ = _mock_pool()
-        pool.delete_dialogs = AsyncMock(return_value={-100111: True})
+        channel_id = -1001900000111
+        pool.delete_dialogs = AsyncMock(return_value={channel_id: True})
+        dialogs = [
+            {
+                "channel_id": channel_id,
+                "title": "My Channel",
+                "username": "mychan",
+                "channel_type": "channel",
+                "deactivate": False,
+                "is_own": False,
+            }
+        ]
+        marked = str(channel_id)
         with (
-            patch(_SVC_DIALOGS, new_callable=AsyncMock, return_value=_FAKE_DIALOGS),
+            patch(_SVC_DIALOGS, new_callable=AsyncMock, return_value=dialogs),
             patch("builtins.input", return_value="n"),
         ):
             _run_cli("delete", pool, cli_db, {
-                "phone": _PHONE, "dialog_ids": ["-100111", "-100111"], "yes": False,
+                "phone": _PHONE, "dialog_ids": [marked, marked], "yes": False,
             })
         out = capsys.readouterr().out
         assert "About to PERMANENTLY DELETE 1 dialog(s):" in out
-        assert out.count("-100111") == 1
+        assert out.count(marked) == 1
+        assert "My Channel" in out
         pool.delete_dialogs.assert_not_awaited()
 
 

@@ -21,6 +21,7 @@ from tg_agent.cli.commands.common import (
     apply_startup,
     caller_path,
     cli_error,
+    marked_id_misses_cached_peer,
     parse_bool,
     positive_id,
     raise_connect_deferral,
@@ -49,6 +50,7 @@ from tg_agent.services.telegram_actions import (
 )
 from tg_agent.services.telegram_command_service import TelegramCommandService
 from tg_agent.telegram.backends import CHANNEL_ADMIN_RIGHTS, UnsupportedBackendOperationError
+from tg_agent.telegram.dialog_removal import outcomes_of
 from tg_agent.telegram.dm_archive import NotPersonalDialogError, backfill_account
 from tg_agent.telegram.pool_dialogs import ForumTopicsError
 from tg_agent.telegram.reactions import (
@@ -94,26 +96,50 @@ def _parse_message_ids(args) -> list[int]:
     return requested_ids(args.message_ids, cast=positive_id, what="message ID")
 
 
+def _dialog_outcomes(result) -> dict:
+    """Each dialog's typed outcome of a leave/delete result (#2337).
+
+    The service's result carries them; a result without them (an older caller,
+    a double) is read off its booleans — ``True`` went out, ``False`` failed.
+    """
+    outcomes = getattr(result, "outcomes", None)
+    return outcomes if isinstance(outcomes, dict) else outcomes_of(result.results)
+
+
 def _print_dialog_results(result, *, verb: str) -> None:
-    """The per-dialog table on stdout; the dialogs that failed fail the command."""
-    failed = [channel_id for channel_id, ok in result.results.items() if not ok]
-    for channel_id, ok in result.results.items():
-        print(f"  {channel_id}: {verb if ok else 'failed'}")
+    """The per-dialog table on stdout; the dialogs the command did not finish fail it.
+
+    A dialog that was left / deleted is the verb alone. Every other outcome is
+    its own word with its reason — a deferral by the local gate names its
+    deadline, a chat the account is not in is a miss (#2337) — never the bare
+    ``failed`` of an answer that says more. The summary counts the failures
+    alone; the command exits 1 whenever a dialog is still there to do something
+    about (a deferral, an own channel, a refusal, a failure) and 0 for the two
+    misses: the account is not in the chat, which is the goal.
+    """
+    outcomes = _dialog_outcomes(result)
+    for channel_id in result.results:
+        print(f"  {channel_id}: {outcomes[channel_id].line(verb)}")
     print(f"\nDone: {result.success_count} {verb}, {result.failed_count} failed.")
-    if failed:
+    undone = [(channel_id, removal) for channel_id, removal in outcomes.items() if removal.unfinished]
+    if undone:
         # The rule pipeline bulk-approve follows (#1953): the table stays on
-        # stdout, the undone ids go to stderr, the command exits 1 (#1965).
+        # stdout, the undone ids and their reasons go to stderr, the command
+        # exits 1 (#1965).
         cli_error(
-            f"{len(failed)} of {len(result.results)} dialog(s) failed: "
-            + ", ".join(str(channel_id) for channel_id in failed)
+            f"{len(undone)} of {len(outcomes)} dialog(s) not {verb}: "
+            + ", ".join(f"{channel_id} ({removal.line(verb)})" for channel_id, removal in undone)
         )
 
 
 def _refuse_own_dialogs(dialog_ids: list[int], dialogs_info: list[dict]) -> None:
     """Refuse a leave list holding a channel this account created (#2341).
 
-    The dialog cache records ``is_own`` from ``entity.creator`` at the sweep. One
-    own channel refuses the whole request — a destructive dialog command never
+    The dialog cache records ``is_own`` from ``entity.creator`` at the sweep —
+    for a legacy basic ``group`` too, whose creator the pool still addresses as
+    a ``PeerChat`` and who can simply leave; the preflight is for the marked
+    peers the advice fits and leaves a basic group to the live path. One own
+    channel refuses the whole request — a destructive dialog command never
     runs half of a list (#1965) — before the prompt and before any request. The
     cache is not the last word (a leave clears it, a newer channel is not in it
     yet): the pool's ``leave_channels`` refuses by the live entity as well.
@@ -125,12 +151,19 @@ def _refuse_own_dialogs(dialog_ids: list[int], dialogs_info: list[dict]) -> None
     is refused by the pool alone, item by item, after the confirmation.
     """
     own = {
-        dialog["channel_id"]: str(dialog.get("title") or dialog["channel_id"])
+        bare_channel_id(dialog["channel_id"]): str(dialog.get("title") or dialog["channel_id"])
         for dialog in dialogs_info
         if dialog.get("is_own")
         and dialog.get("channel_type") not in ("group", "dm", "bot", "saved")
     }
-    named = [f"{channel_id} {own[channel_id]}" for channel_id in dialog_ids if channel_id in own]
+    named = [
+        f"{channel_id} {own[bare]}"
+        for channel_id, bare in ((channel_id, bare_channel_id(channel_id)) for channel_id in dialog_ids)
+        # An unmarked negative id is a basic group's own id: bare_channel_id
+        # strips its sign, so without this guard `-107` would hit an own
+        # CHANNEL cached at 107 and refuse a PeerChat leave (#2382 review).
+        if bare in own and not (channel_id < 0 and bare == abs(channel_id))
+    ]
     if not named:
         return
     it_them = "it" if len(named) == 1 else "them"
@@ -232,6 +265,43 @@ async def _dialogs_resolve(args, db, pool) -> None:
         print(f"Username: @{entity['username']}")
 
 
+def _resolve_dialog_targets(
+    dialog_ids: list[int], dialogs_info: list[dict]
+) -> tuple[list[tuple[int, str]], dict[int, str]]:
+    """Pair each requested dialog id with its cached type and title (#2336).
+
+    ``dialog_cache`` stores bare-positive ids while callers may pass Telegram's
+    marked ``-100…`` form. Lookups normalise via ``bare_channel_id``, keeping
+    the id as typed for the preview and per-dialog outcomes. Unknown ids fall
+    back to ``"channel"`` → ``PeerChannel``, never a guessed ``"dm"``.
+    """
+    by_bare = {bare_channel_id(dialog["channel_id"]): dialog for dialog in dialogs_info}
+    dialogs: list[tuple[int, str]] = []
+    titles: dict[int, str] = {}
+    for channel_id in dialog_ids:
+        bare = bare_channel_id(channel_id)
+        cached = by_bare.get(bare)
+        ctype = cached["channel_type"] if cached else None
+        # A negative id whose bare number carries a different peer family is a
+        # miss (#2336, #2391 review): the marked ``-100…`` form is a channel —
+        # never a cached DM/bot/Saved Messages or a legacy group under the same
+        # number; an unmarked ``-<n>`` is a basic group's id — never a cached
+        # channel under it.
+        if cached is not None and marked_id_misses_cached_peer(channel_id, ctype):
+            cached, ctype = None, None
+        if ctype is None:
+            # The #2336 fallback stands: an id the cache does not hold resolves
+            # a channel → PeerChannel, never a guessed ``"dm"``. (Whether an
+            # unmarked negative id may resolve a channel at all is the owner's
+            # #2382-review call — the matched-row exclusion above is what the
+            # campaign pinned.)
+            ctype = "channel"
+        dialogs.append((channel_id, ctype))
+        if cached is not None:
+            titles[channel_id] = cached["title"]
+    return dialogs, titles
+
+
 async def _dialogs_leave(args, db, pool, *, channel_service_cls) -> None:
     phone = await _resolve_phone(db, pool, args)
     if phone is None:
@@ -241,20 +311,11 @@ async def _dialogs_leave(args, db, pool, *, channel_service_cls) -> None:
 
     svc = channel_service_cls(db, pool, None)  # type: ignore[arg-type]
     dialogs_info = await svc.get_my_dialogs(phone)
-    type_map = {dialog["channel_id"]: dialog["channel_type"] for dialog in dialogs_info}
-    title_map = {dialog["channel_id"]: dialog["title"] for dialog in dialogs_info}
     # The creator of a channel does not leave it (#2341): refused whole, before
     # the prompt and before any request.
     _refuse_own_dialogs(dialog_ids, dialogs_info)
 
-    # Unknown ids (not in the dialog cache) fall back to "channel" -> PeerChannel,
-    # not a guessed "dm" -> PeerUser. Channel ids here are bare-positive, so guessing
-    # an unknown positive id as "dm" would target the wrong peer (parity with the
-    # agent leave_dialogs tool).
-    dialogs = [
-        (channel_id, type_map.get(channel_id, "channel"))
-        for channel_id in dialog_ids
-    ]
+    dialogs, title_map = _resolve_dialog_targets(dialog_ids, dialogs_info)
 
     if not args.yes:
         print(f"About to leave {len(dialogs)} dialog(s):")
@@ -280,15 +341,7 @@ async def _dialogs_delete(args, db, pool, *, channel_service_cls) -> None:
 
     svc = channel_service_cls(db, pool, None)  # type: ignore[arg-type]
     dialogs_info = await svc.get_my_dialogs(phone)
-    type_map = {dialog["channel_id"]: dialog["channel_type"] for dialog in dialogs_info}
-    title_map = {dialog["channel_id"]: dialog["title"] for dialog in dialogs_info}
-
-    # Unknown ids fall back to "channel" -> PeerChannel (parity with leave / the
-    # agent delete_dialogs tool).
-    dialogs = [
-        (channel_id, type_map.get(channel_id, "channel"))
-        for channel_id in dialog_ids
-    ]
+    dialogs, title_map = _resolve_dialog_targets(dialog_ids, dialogs_info)
 
     if not args.yes:
         print(f"About to PERMANENTLY DELETE {len(dialogs)} dialog(s):")
