@@ -112,13 +112,16 @@ class EmbeddingService:
         # The stored key is enc:v2-encrypted (#1597); legacy plaintext passes through.
         try:
             stored_key = await self._search.settings.get_secret(EMBEDDINGS_API_KEY_SETTING)
-        except RuntimeError as exc:
+        except (RuntimeError, ValueError) as exc:
             # A secret the runtime cannot read is a configuration gap (#2322
             # review): an enc:v2 key without SESSION_ENCRYPTION_KEY left the
             # CLI's refusal arm unreachable — a plain RuntimeError is none of
-            # _EMBEDDING_REFUSALS, and semantic answered with a traceback.
-            # Typed with the original words; EmbeddingsNotConfiguredError IS a
-            # RuntimeError, so the reader of one keeps catching it.
+            # _EMBEDDING_REFUSALS, and semantic answered with a traceback. The
+            # same gap under a DIFFERENT configured key raises
+            # EncryptedPayloadError — a ValueError (key_mismatch) — and that
+            # is no more readable. Typed with the original words;
+            # EmbeddingsNotConfiguredError IS a RuntimeError, so the reader of
+            # one keeps catching it.
             raise EmbeddingsNotConfiguredError(
                 f"Semantic search is not configured: {error_text(exc)}. {CONFIGURE_EMBEDDINGS_HINT}"
             ) from exc

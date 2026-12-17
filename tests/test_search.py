@@ -1712,20 +1712,6 @@ def test_cli_live_search_keeps_the_mark_an_earlier_search_left(tmp_path, teletho
     assert asyncio.run(_stored_marks(db_path)) == {}
 
 
-async def _store_one_embedding(db_path: str) -> None:
-    """One collected post with its indexed embedding — what a configured project has."""
-    db = Database(db_path, session_encryption_secret=_CLI_SECRET)
-    await db.initialize()
-    try:
-        await db.insert_messages_batch(
-            [Message(channel_id=1001900182, message_id=1, text="collected post", date=datetime.now(timezone.utc))]
-        )
-        cur = await db.execute("SELECT id FROM messages")
-        return int((await cur.fetchone())["id"])
-    finally:
-        await db.close()
-
-
 async def _store_one_message(db_path: str) -> int:
     """One collected post — something for ``--index-now`` to embed. Its row id."""
     db = Database(db_path, session_encryption_secret=_CLI_SECRET)
@@ -2328,6 +2314,34 @@ async def test_runtime_config_encrypted_key_without_cipher_raises(tmp_path):
         )
         service = EmbeddingService(database)
         with pytest.raises(RuntimeError, match="SESSION_ENCRYPTION_KEY"):
+            await service._runtime_config()
+    finally:
+        await database.close()
+
+
+@pytest.mark.anyio
+async def test_runtime_config_key_mismatch_is_the_same_configured_gap(tmp_path):
+    """#2322 review: an embeddings key stored under a DIFFERENT configured key
+    decrypts to a key_mismatch payload error — a ValueError, which the wrap
+    must translate the same way as the missing-key RuntimeError, or the CLI
+    answers a traceback."""
+    from tg_agent.database import Database
+    from tg_agent.security import SessionCipher
+    from tg_agent.services.embedding_service import (
+        EMBEDDINGS_API_KEY_SETTING,
+        EmbeddingsNotConfiguredError,
+    )
+
+    writer = SessionCipher("test-session-encryption-key")
+    database = Database(
+        str(tmp_path / "mismatch.db"), session_encryption_secret="another-key-entirely"
+    )
+    try:
+        await database.initialize()
+        # The row was written under one key; the runtime runs with another.
+        await database.set_setting(EMBEDDINGS_API_KEY_SETTING, writer.encrypt("sk-plain-123"))
+        service = EmbeddingService(database)
+        with pytest.raises(EmbeddingsNotConfiguredError, match="not configured"):
             await service._runtime_config()
     finally:
         await database.close()
