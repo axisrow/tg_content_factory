@@ -1253,14 +1253,14 @@ async def run_migrations(db: aiosqlite.Connection) -> bool:
 
     # The generation counter (#2349 review): seeded above the highest generation
     # the existing rows carry, so the next insert never hands a number out twice.
-    # The INSERT opens this connection's implicit transaction; COMMIT closes it,
-    # so the manual BEGIN/COMMIT migrations below start clean.
+    # Production connections autocommit the INSERT. Use commit() to also
+    # finish an implicit transaction when a caller supplies such a connection.
     await db.execute(
         "INSERT INTO collection_task_generation (id, value) "
         "SELECT 1, COALESCE((SELECT MAX(generation) FROM collection_tasks), 0) "
         "WHERE NOT EXISTS (SELECT 1 FROM collection_task_generation)"
     )
-    await db.execute("COMMIT")
+    await db.commit()
 
     # Drop the obsolete v1 ``pipelines`` table left behind in older databases.
     await _drop_legacy_pipelines_table_if_empty(db)
