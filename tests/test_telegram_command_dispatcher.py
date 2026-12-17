@@ -566,7 +566,7 @@ async def test_collection_clear_pending_drains_real_queue_memory():
     channels = MagicMock()
     channels.delete_pending_channel_tasks = AsyncMock(return_value=[1, 2])
     q = CollectionQueue(MagicMock(), channels)
-    q._queue.put_nowait((1, Channel(channel_id=-8001, title="queued"), False, False))
+    q._queue.put_nowait((1, Channel(channel_id=-8001, title="queued"), False, False, 0))
     q._known_task_ids.add(1)
     d = _dispatcher(collection_queue=q)
     r = await d._handle_collection_clear_pending({})

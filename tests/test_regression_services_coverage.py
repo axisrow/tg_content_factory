@@ -169,7 +169,7 @@ class TestCollectionQueueExtraCoverage:
 
         queue = CollectionQueue(collector, channels)
         ch = Channel(id=1, channel_id=100, title="test")
-        queue._queue.put_nowait((1, ch, False, True))
+        queue._queue.put_nowait((1, ch, False, True, task.generation))
 
         # Run worker for a short time
         worker = asyncio.create_task(queue._run_worker())
@@ -201,7 +201,7 @@ class TestCollectionQueueExtraCoverage:
 
         queue = CollectionQueue(collector, channels)
         ch = Channel(id=1, channel_id=100, title="test")
-        queue._queue.put_nowait((1, ch, False, True))
+        queue._queue.put_nowait((1, ch, False, True, task.generation))
 
         worker = asyncio.create_task(queue._run_worker())
         await asyncio.sleep(0.2)
@@ -234,7 +234,7 @@ class TestCollectionQueueExtraCoverage:
 
         queue = CollectionQueue(collector, channels)
         ch = Channel(id=1, channel_id=100, title="test")
-        queue._queue.put_nowait((1, ch, False, True))  # force=False
+        queue._queue.put_nowait((1, ch, False, True, task.generation))  # force=False
 
         worker = asyncio.create_task(queue._run_worker())
         await asyncio.sleep(0.2)
@@ -268,7 +268,7 @@ class TestCollectionQueueExtraCoverage:
 
         queue = CollectionQueue(collector, channels)
         ch = Channel(id=1, channel_id=100, title="test")
-        queue._queue.put_nowait((1, ch, False, True))
+        queue._queue.put_nowait((1, ch, False, True, task.generation))
 
         worker = asyncio.create_task(queue._run_worker())
         await asyncio.sleep(0.3)
@@ -303,7 +303,7 @@ class TestCollectionQueueExtraCoverage:
 
         queue = CollectionQueue(collector, channels)
         ch = Channel(id=1, channel_id=100, title="test")
-        queue._queue.put_nowait((1, ch, False, True))
+        queue._queue.put_nowait((1, ch, False, True, task.generation))
 
         worker = asyncio.create_task(queue._run_worker())
         await asyncio.sleep(0.3)
@@ -354,7 +354,7 @@ class TestCollectionQueueExtraCoverage:
 
         queue = CollectionQueue(collector, channels)
         ch = Channel(id=1, channel_id=100, title="test")
-        queue._queue.put_nowait((1, ch, False, True))
+        queue._queue.put_nowait((1, ch, False, True, running_task.generation))
 
         worker = asyncio.create_task(queue._run_worker())
         await asyncio.sleep(0.3)
@@ -407,7 +407,8 @@ class TestCollectionQueueExtraCoverage:
             return 7
 
         collector.collect_single_channel = AsyncMock(side_effect=collect_then_shutdown)
-        queue._queue.put_nowait((1, Channel(id=1, channel_id=100, title="test"), False, True))
+        channel = Channel(id=1, channel_id=100, title="test")
+        queue._queue.put_nowait((1, channel, False, True, running_task.generation))
 
         worker = asyncio.create_task(queue._run_worker())
         await asyncio.sleep(0.3)
@@ -452,7 +453,7 @@ class TestCollectionQueueExtraCoverage:
 
         queue = CollectionQueue(collector, channels)
         ch = Channel(id=1, channel_id=100, title="test")
-        queue._queue.put_nowait((1, ch, False, True))
+        queue._queue.put_nowait((1, ch, False, True, task.generation))
 
         worker = asyncio.create_task(queue._run_worker())
         await asyncio.sleep(0.3)
