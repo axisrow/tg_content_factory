@@ -927,6 +927,16 @@ search-query list | get | add | edit | delete | toggle | run | stats
   A collected post is never taken: one stored before the search stays unmarked, and
   a collection pass over a search's hit clears its mark. A chat a `my_chats` search
   discovered stays in the approval queue (`channel pending-list`, `channel reject`).
+- **No embeddings provider is a refusal, not a traceback (#2322):** every fresh project
+  is in this state (`settings semantic` never run). `--mode semantic`, `--mode hybrid`
+  and `--index-now` embed through a provider; when none can be built — no credentials,
+  an unknown provider, a model string it cannot read, an integration package not
+  installed — the command exits 1 with one line on stderr saying semantic search is
+  not configured and naming `settings semantic --provider … --model … --api-key …`,
+  nothing on stdout, nothing indexed: the check runs before `--reset-index`, so an
+  existing index is kept. A provider that is configured but fails the request (a
+  rejected key) is refused the same way with the provider's own reason. `--mode local`
+  needs no provider.
 - **A search of an account's own dialogs stays on that account (#2071):**
   `--mode my_chats` — and `--mode channel` without `--channel-id`, the same
   read — runs on the default account (the primary; the first connected one

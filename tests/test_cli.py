@@ -994,6 +994,8 @@ class TestCLISearch:
             "embed_query",
             AsyncMock(return_value=[1.0, 0.0]),
         )
+        # The command asks for a built provider first (#2322): this store has none.
+        monkeypatch.setattr(EmbeddingService, "require_provider", AsyncMock(return_value=None))
 
         ns = _ns(
             query="bitcoin",
@@ -1018,6 +1020,8 @@ class TestCLISearch:
             "index_pending_messages",
             AsyncMock(return_value=3),
         )
+        # The command asks for a built provider first (#2322): this store has none.
+        monkeypatch.setattr(EmbeddingService, "require_provider", AsyncMock(return_value=None))
 
         ns = _ns(query="", limit=20, mode="local", index_now=True, reset_index=False)
         run(ns)

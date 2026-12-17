@@ -1526,6 +1526,36 @@ async def _seed_search_store(
         await db.close()
 
 
+# ---------------------------------------------------------------------------
+# A semantic search with no embeddings provider is a refusal (#2322)
+#
+# "No embeddings provider" is the state of every fresh project: the embedding
+# client cannot be built, and that failure is local — no request leaves. The
+# command says so and exits 1; it does not print a traceback (#2240's shape).
+# ---------------------------------------------------------------------------
+
+#: No key anywhere: the store has none, the config carries none, the provider
+#: package reads none from the environment.
+_PROVIDER_KEYS = ("OPENAI_API_KEY", "OPENAI_ADMIN_KEY", "LLM_API_KEY")
+
+
+def _no_embeddings_provider(monkeypatch) -> None:
+    for name in _PROVIDER_KEYS:
+        monkeypatch.delenv(name, raising=False)
+
+
+async def _embeddings_stored(db_path: str) -> int:
+    """How many embeddings the disposable store holds."""
+    db = Database(db_path, session_encryption_secret=_CLI_SECRET)
+    await db.initialize()
+    try:
+        cur = await db.execute("SELECT COUNT(*) AS cnt FROM message_embeddings_json")
+        row = await cur.fetchone()
+        return int(row["cnt"]) if row else 0
+    finally:
+        await db.close()
+
+
 async def _stored_marks(db_path: str) -> dict[int, str | None]:
     """``{message_id: search mark}`` of every stored row of the channel."""
     db = Database(db_path, session_encryption_secret=_CLI_SECRET)
@@ -1680,6 +1710,120 @@ def test_cli_live_search_keeps_the_mark_an_earlier_search_left(tmp_path, teletho
     assert code == 0
     assert "Purged 1 cached message(s)" in out
     assert asyncio.run(_stored_marks(db_path)) == {}
+
+
+async def _store_one_message(db_path: str) -> int:
+    """One collected post — something for ``--index-now`` to embed. Its row id."""
+    db = Database(db_path, session_encryption_secret=_CLI_SECRET)
+    await db.initialize()
+    try:
+        await db.insert_messages_batch(
+            [Message(channel_id=1001900182, message_id=1, text="collected post", date=datetime.now(timezone.utc))]
+        )
+        cur = await db.execute("SELECT id FROM messages")
+        return int((await cur.fetchone())["id"])
+    finally:
+        await db.close()
+
+
+async def _store_one_embedding(db_path: str) -> None:
+    """One collected post with its indexed embedding — what a configured project has."""
+    message_id = await _store_one_message(db_path)
+    db = Database(db_path, session_encryption_secret=_CLI_SECRET)
+    await db.initialize()
+    try:
+        await db.repos.messages.upsert_message_embedding_json([(message_id, [0.1, 0.2])])
+    finally:
+        await db.close()
+
+
+#: The three ways the issue asks for an embedding with no provider to make one.
+_NO_PROVIDER_ARGV = {
+    "semantic": ("word", "--mode", "semantic", "--format", "json"),
+    "hybrid": ("word", "--mode", "hybrid", "--format", "json"),
+    "index-now": ("--index-now",),
+}
+
+
+@pytest.mark.parametrize("argv", list(_NO_PROVIDER_ARGV.values()), ids=list(_NO_PROVIDER_ARGV))
+def test_cli_semantic_without_an_embeddings_provider_is_a_refusal(argv, tmp_path, monkeypatch, capsys):
+    """semantic, hybrid and --index-now on a project with no provider: one line on stderr, exit 1,
+    empty stdout, no traceback — and nothing indexed."""
+    _no_embeddings_provider(monkeypatch)
+    db_path = str(tmp_path / "cli.db")
+    asyncio.run(_seed_cli_db(db_path))
+
+    code = _run_search_command(db_path, _cli_config(tmp_path), *argv)
+
+    captured = capsys.readouterr()
+    assert code == 1
+    assert captured.out == ""
+    assert "Traceback" not in captured.err
+    assert len(captured.err.strip().splitlines()) == 1
+    assert "Semantic search is not configured" in captured.err
+    assert "settings semantic" in captured.err
+    assert asyncio.run(_embeddings_stored(db_path)) == 0
+
+
+def test_cli_index_now_with_reset_keeps_the_index_without_a_provider(tmp_path, monkeypatch, capsys):
+    """The refusal comes before --reset-index drops what the project already has."""
+    _no_embeddings_provider(monkeypatch)
+    db_path = str(tmp_path / "cli.db")
+    asyncio.run(_seed_cli_db(db_path))
+    asyncio.run(_store_one_embedding(db_path))
+
+    code = _run_search_command(db_path, _cli_config(tmp_path), "--index-now", "--reset-index")
+
+    captured = capsys.readouterr()
+    assert code == 1
+    assert captured.out == ""
+    assert "Semantic search is not configured" in captured.err
+    assert asyncio.run(_embeddings_stored(db_path)) == 1
+
+
+class _RefusingEmbeddings:
+    """A built client whose every request is refused — a key the provider rejects."""
+
+    async def aembed_query(self, query: str) -> list[float]:
+        raise RuntimeError("401 invalid api key")
+
+    async def aembed_documents(self, texts: list[str]) -> list[list[float]]:
+        raise RuntimeError("401 invalid api key")
+
+
+@pytest.mark.parametrize("argv", list(_NO_PROVIDER_ARGV.values()), ids=list(_NO_PROVIDER_ARGV))
+def test_cli_semantic_with_a_failing_provider_is_a_refusal(argv, tmp_path, monkeypatch, capsys):
+    """The same path with a provider that is configured and fails the request: the provider's
+    reason on stderr, exit 1, empty stdout — not the SDK's traceback."""
+    db_path = str(tmp_path / "cli.db")
+    asyncio.run(_seed_cli_db(db_path))
+    asyncio.run(_store_one_message(db_path))  # --index-now embeds only what is pending
+    monkeypatch.setattr(EmbeddingService, "_get_embeddings", AsyncMock(return_value=_RefusingEmbeddings()))
+
+    code = _run_search_command(db_path, _cli_config(tmp_path), *argv)
+
+    captured = capsys.readouterr()
+    assert code == 1
+    assert captured.out == ""
+    assert "Traceback" not in captured.err
+    assert len(captured.err.strip().splitlines()) == 1
+    assert "invalid api key" in captured.err
+    assert "not configured" not in captured.err
+    assert asyncio.run(_embeddings_stored(db_path)) == 0
+
+
+def test_cli_local_search_needs_no_embeddings_provider(tmp_path, monkeypatch, capsys):
+    """The control: the keyword mode is untouched by the missing provider — exit 0 and its envelope."""
+    _no_embeddings_provider(monkeypatch)
+    db_path = str(tmp_path / "cli.db")
+    asyncio.run(_seed_cli_db(db_path))
+
+    code = _run_search_command(db_path, _cli_config(tmp_path), "word", "--mode", "local", "--format", "json")
+
+    captured = capsys.readouterr()
+    assert code == 0
+    assert captured.err == ""
+    assert json.loads(captured.out)["error"] is None
 
 
 @pytest.mark.anyio
@@ -2056,6 +2200,48 @@ async def test_search_hybrid_unavailable_returns_friendly_error(db):
     assert result.error and "Семантический поиск недоступен" in result.error
 
 
+@pytest.mark.anyio
+async def test_require_provider_with_both_backends_disabled_is_the_typed_refusal(db):
+    """#2322 review: with neither backend available, `_get_embeddings` raised a
+    bare RuntimeError — it escaped the CLI's refusal arm, which catches the
+    typed errors alone, and the preflight answered with a traceback. The typed
+    refusal is raised (and stays a RuntimeError, so the callers that catch one
+    keep catching it)."""
+    from tg_agent.services.embedding_service import EmbeddingsNotConfiguredError
+
+    service = EmbeddingService(db)
+    service._search = SimpleNamespace(vec_available=False, numpy_available=False)
+    with pytest.raises(EmbeddingsNotConfiguredError) as excinfo:
+        await service.require_provider()
+    assert isinstance(excinfo.value, RuntimeError)
+    assert "Semantic search is unavailable" in str(excinfo.value)
+
+
+def test_cli_semantic_refusal_is_one_line_and_keeps_the_hint(tmp_path, telethon_cli_spy, capsys, monkeypatch):
+    """#2322 review: the provider's words go into the refusal flattened and
+    bounded — ``error_text`` kept internal newlines and truncated the whole
+    message at 500 characters, which broke the one-line diagnostic and could
+    cut the `settings semantic` guidance off its end."""
+    from tg_agent.services.embedding_service import CONFIGURE_EMBEDDINGS_HINT
+
+    def _boom(model_ref, **_kwargs):
+        raise ValueError("provider exploded:\n" + "inner traceback line\n" * 40)
+
+    monkeypatch.setattr("langchain.embeddings.init_embeddings", _boom)
+    db_path = str(tmp_path / "cli.db")
+    asyncio.run(_seed_cli_db(db_path))
+
+    code = _run_search_command(db_path, _cli_config(tmp_path), "needle", "--mode", "semantic", "--format", "json")
+
+    captured = capsys.readouterr()
+    assert code == 1
+    assert captured.out == ""
+    err = captured.err
+    assert "Traceback" not in err and "provider exploded" in err
+    assert err.strip().count("\n") == 0  # one line, however multiline the details were
+    assert CONFIGURE_EMBEDDINGS_HINT in err  # the guidance survives the bound
+
+
 def _set_semantic_backend(engine, *, vec=False, numpy=False):
     # SearchBundle is a frozen dataclass — rebuild it with the desired availability flags
     # instead of mutating in place.
@@ -2128,6 +2314,34 @@ async def test_runtime_config_encrypted_key_without_cipher_raises(tmp_path):
         )
         service = EmbeddingService(database)
         with pytest.raises(RuntimeError, match="SESSION_ENCRYPTION_KEY"):
+            await service._runtime_config()
+    finally:
+        await database.close()
+
+
+@pytest.mark.anyio
+async def test_runtime_config_key_mismatch_is_the_same_configured_gap(tmp_path):
+    """#2322 review: an embeddings key stored under a DIFFERENT configured key
+    decrypts to a key_mismatch payload error — a ValueError, which the wrap
+    must translate the same way as the missing-key RuntimeError, or the CLI
+    answers a traceback."""
+    from tg_agent.database import Database
+    from tg_agent.security import SessionCipher
+    from tg_agent.services.embedding_service import (
+        EMBEDDINGS_API_KEY_SETTING,
+        EmbeddingsNotConfiguredError,
+    )
+
+    writer = SessionCipher("test-session-encryption-key")
+    database = Database(
+        str(tmp_path / "mismatch.db"), session_encryption_secret="another-key-entirely"
+    )
+    try:
+        await database.initialize()
+        # The row was written under one key; the runtime runs with another.
+        await database.set_setting(EMBEDDINGS_API_KEY_SETTING, writer.encrypt("sk-plain-123"))
+        service = EmbeddingService(database)
+        with pytest.raises(EmbeddingsNotConfiguredError, match="not configured"):
             await service._runtime_config()
     finally:
         await database.close()

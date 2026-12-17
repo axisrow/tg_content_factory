@@ -30,6 +30,8 @@ python -m tg_agent.main search --index-now            # проиндексиро
 python -m tg_agent.main search "запрос" --mode hybrid  # FTS5 + семантика
 ```
 
+Пока провайдер не настроен, `--mode semantic`, `--mode hybrid` и `--index-now` — отказ: одна строка с причиной на stderr, exit 1, ничего на stdout и ничего не переиндексировано (#2322); `--index-now --reset-index` не трогает уже существующий индекс. Локальный поиск (`--mode local`) работает без провайдера.
+
 ### Живой поиск в Telegram
 Через Telegram API, без локальной БД. Пока работает воркер-демон, запрос идёт на его подключении через локальный relay.
 
