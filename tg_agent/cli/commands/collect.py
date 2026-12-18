@@ -14,6 +14,7 @@ from tg_agent.cli.commands.common import (
     apply_startup,
     cli_error,
     interrupted_collect_advice,
+    positive_count,
     run_async,
     stop_on_termination,
     stopped_collect_error,
@@ -205,6 +206,7 @@ async def collect_sample_impl(config_path: str, *, channel_id: int, limit: int =
     Shared async body for the ``collect sample`` sub-command (both CLI entry
     points). Driven through ``run_async`` by its callers.
     """
+    limit = positive_count(limit, "--limit")
     config, db = await runtime.init_db(config_path)
     _, pool = await runtime.init_pool(config, db)
     try:
@@ -285,7 +287,7 @@ def collect(
 def collect_sample(
     ctx: typer.Context,
     channel_id: int = typer.Argument(..., help="Channel ID (numeric)"),
-    limit: int = typer.Option(10, "--limit", help="Number of messages to preview (default: 10)"),
+    limit: int = typer.Option(10, "--limit", min=1, help="Number of messages to preview (default: 10)"),
 ) -> None:
     """Preview last N messages without saving to DB."""
     apply_startup(ctx)

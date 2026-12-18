@@ -254,7 +254,7 @@ def search(
     query: list[str] = typer.Argument(
         None, help="Search query (repeat positionally for batch mode: search \"q1\" \"q2\")"
     ),
-    limit: int = typer.Option(20, "--limit", help="Max results"),
+    limit: int = typer.Option(20, "--limit", min=1, help="Max results"),
     mode: SearchMode = typer.Option(
         SearchMode.local,
         "--mode",

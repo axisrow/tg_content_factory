@@ -36,6 +36,7 @@ from tg_agent.cli.commands.common import (
     apply_startup,
     caller_path,
     cli_error,
+    positive_count,
     raise_connect_deferral,
     run_async,
 )
@@ -514,6 +515,7 @@ async def add_impl(
 
 
 async def list_impl(config_path: str, *, status: str | None, limit: int) -> None:
+    limit = positive_count(limit, "--limit")
     status_enum: SeedingThreadStatus | None = None
     if status is not None:
         try:
@@ -925,7 +927,7 @@ def add_command(
 def list_command(
     ctx: typer.Context,
     status: str | None = typer.Option(None, "--status", help="Filter by thread status"),
-    limit: int = typer.Option(50, "--limit", help="Max rows"),
+    limit: int = typer.Option(50, "--limit", min=1, help="Max rows"),
 ) -> None:
     """List seeding threads with sent/total progress (fresh first)."""
     apply_startup(ctx)

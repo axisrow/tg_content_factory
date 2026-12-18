@@ -18,6 +18,7 @@ from tg_agent.cli.commands.common import (
     DmDraftStatus,
     apply_startup,
     cli_error,
+    positive_count,
     require_account_phone,
     run_async,
 )
@@ -30,6 +31,7 @@ from tg_agent.utils.errors import error_text
 
 
 async def list_impl(config_path: str, *, status: str | None, limit: int) -> None:
+    limit = positive_count(limit, "--limit")
     _, db = await runtime.init_db(config_path)
     try:
         drafts = await db.repos.dm_reply_drafts.list_drafts(status=status, limit=limit)
@@ -244,6 +246,7 @@ async def status_impl(config_path: str) -> None:
 
 async def journal_list_impl(config_path: str, *, limit: int, offset: int) -> None:
     """Журнал входящих DM (окно TTL 24ч), свежие первыми (#1580)."""
+    limit = positive_count(limit, "--limit")
     _, db = await runtime.init_db(config_path)
     try:
         rows = await db.repos.incoming_dms.list(limit=limit, offset=offset)
@@ -278,6 +281,7 @@ async def archive_list_impl(
     limit: int,
 ) -> None:
     """Постоянный архив DM (обе стороны, без TTL), свежие первыми (#1580)."""
+    limit = positive_count(limit, "--limit")
     _, db = await runtime.init_db(config_path)
     try:
         rows = await db.repos.dm_messages.list(
@@ -326,7 +330,7 @@ def dm_status(ctx: typer.Context) -> None:
 def drafts_list(
     ctx: typer.Context,
     status: DmDraftStatus | None = typer.Option(None, "--status", help="Filter by status"),
-    limit: int = typer.Option(100, "--limit", help="Max rows"),
+    limit: int = typer.Option(100, "--limit", min=1, help="Max rows"),
 ) -> None:
     """List reply drafts (fresh first)."""
     apply_startup(ctx)
@@ -395,8 +399,8 @@ def drafts_send(
 @journal_app.command("list")
 def journal_list(
     ctx: typer.Context,
-    limit: int = typer.Option(100, "--limit", help="Max rows"),
-    offset: int = typer.Option(0, "--offset", help="Page offset"),
+    limit: int = typer.Option(100, "--limit", min=1, help="Max rows"),
+    offset: int = typer.Option(0, "--offset", min=0, help="Page offset"),
 ) -> None:
     """List the incoming-DM journal (fresh first, 24h TTL window)."""
     apply_startup(ctx)
@@ -408,7 +412,7 @@ def archive_list(
     ctx: typer.Context,
     phone: str | None = typer.Option(None, "--phone", help="Filter by account phone"),
     chat_id: int | None = typer.Option(None, "--chat-id", help="Filter by dialog chat id"),
-    limit: int = typer.Option(100, "--limit", help="Max rows"),
+    limit: int = typer.Option(100, "--limit", min=1, help="Max rows"),
 ) -> None:
     """List the persistent DM archive (both directions, fresh first)."""
     apply_startup(ctx)

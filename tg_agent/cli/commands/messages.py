@@ -23,6 +23,7 @@ from tg_agent.cli.commands.common import (
     SentMessageSource,
     apply_startup,
     cli_error,
+    positive_count,
     raise_connect_deferral,
     resolve_channel,
     resolve_date_bounds,
@@ -352,6 +353,7 @@ async def messages_read_impl(
     above the message-id range is answered without the history request
     (#2319, ``_read_live_page``).
     """
+    limit = positive_count(limit, "--limit")
     config, db = await runtime.init_db(config_path)
     pool = None
     try:
@@ -786,6 +788,7 @@ async def messages_sent_impl(
     once the deletion-capture pipeline records the message; NULL means the
     message is alive or the deletion fell out of the 7-day window.
     """
+    limit = positive_count(limit, "--limit")
     _, db = await runtime.init_db(config_path)
     try:
         # Both id forms are accepted (#1926): the store keeps -100… rows.
@@ -838,7 +841,7 @@ messages_app = typer.Typer(no_args_is_help=True, help="Read messages from DB or 
 def messages_read(
     ctx: typer.Context,
     identifier: str = typer.Argument(..., help="Channel pk, channel_id, @username, or dialog ID"),
-    limit: int = typer.Option(50, "--limit", help="Max messages (default: 50)"),
+    limit: int = typer.Option(50, "--limit", min=1, help="Max messages (default: 50)"),
     live: bool = typer.Option(False, "--live", help="Read from Telegram instead of DB"),
     phone: str | None = typer.Option(
         None, "--phone", help="Account phone for --live (default: primary account)"
@@ -977,7 +980,7 @@ def messages_sent(
     ),
     date_from: str | None = typer.Option(None, "--date-from", help="Start date YYYY-MM-DD"),
     date_to: str | None = typer.Option(None, "--date-to", help="End date YYYY-MM-DD"),
-    limit: int = typer.Option(200, "--limit", help="Max rows (newest first)"),
+    limit: int = typer.Option(200, "--limit", min=1, help="Max rows (newest first)"),
     output_format: OutputFormat = typer.Option(
         OutputFormat.text, "--format", help="Output format (default: text)"
     ),

@@ -25,6 +25,7 @@ from tg_agent.cli.commands.common import (
     apply_startup,
     cli_error,
     enqueue_scheduler_reconcile,
+    positive_count,
     run_async,
 )
 from tg_agent.database.bundles import SearchQueryBundle
@@ -132,6 +133,8 @@ async def add_impl(
     chats: str = "",
 ) -> None:
     """Add a new search query."""
+    interval = positive_count(interval, "--interval")
+    max_length = positive_count(max_length, "--max-length")
     _, db = await runtime.init_db(config_path)
     try:
         svc = SearchQueryService(SearchQueryBundle.from_database(db))
@@ -179,6 +182,12 @@ async def edit_impl(
     chats: str | None = None,
 ) -> None:
     """Edit an existing search query; unset flags keep their current value."""
+    interval = positive_count(interval, "--interval")
+    # ``-1`` is the clear sentinel of ``--no-max-length``; any other count below
+    # 1 is the usage error the add path raises — here, before the store is
+    # opened (#2369 review).
+    if max_length is not None and max_length != -1:
+        max_length = positive_count(max_length, "--max-length")
     _, db = await runtime.init_db(config_path)
     try:
         svc = SearchQueryService(SearchQueryBundle.from_database(db))
@@ -284,6 +293,7 @@ async def run_impl(config_path: str, *, query_id: int) -> None:
 
 async def stats_impl(config_path: str, *, query_id: int, days: int = 30) -> None:
     """Show a daily match-count histogram for a search query."""
+    days = positive_count(days, "--days")
     _, db = await runtime.init_db(config_path)
     try:
         svc = SearchQueryService(SearchQueryBundle.from_database(db))
@@ -385,7 +395,7 @@ def search_query_get(
 def search_query_add(
     ctx: typer.Context,
     query: str = typer.Argument(..., help="FTS5 search query text"),
-    interval: int = typer.Option(60, "--interval", help="Run interval in minutes"),
+    interval: int = typer.Option(60, "--interval", min=1, help="Run interval in minutes"),
     regex: bool = typer.Option(False, "--regex", help="Use regex matching"),
     fts: bool = typer.Option(False, "--fts", help="Use FTS5 boolean syntax (no quoting)"),
     notify: bool = typer.Option(False, "--notify", help="Notify on collect"),
@@ -395,7 +405,7 @@ def search_query_add(
     exclude_patterns: str = typer.Option(
         "", "--exclude-patterns", help="Exclude patterns, one per line (use \\n)"
     ),
-    max_length: int | None = typer.Option(None, "--max-length", help="Max message text length"),
+    max_length: int | None = typer.Option(None, "--max-length", min=1, help="Max message text length"),
     chats: str = typer.Option("", "--chats", help="Chat filter: IDs, usernames or t.me links"),
 ) -> None:
     """Add search query."""
@@ -424,7 +434,7 @@ def search_query_edit(
     ctx: typer.Context,
     query_id: int = typer.Argument(..., metavar="id", help="Search query id"),
     query: str | None = typer.Option(None, "--query", help="New query text"),
-    interval: int | None = typer.Option(None, "--interval", help="New interval in minutes"),
+    interval: int | None = typer.Option(None, "--interval", min=1, help="New interval in minutes"),
     regex: bool | None = typer.Option(None, "--regex/--no-regex", help="Toggle regex matching"),
     fts: bool | None = typer.Option(None, "--fts/--no-fts", help="Toggle FTS5 syntax"),
     notify: bool | None = typer.Option(None, "--notify/--no-notify", help="Toggle notify on collect"),
@@ -434,7 +444,7 @@ def search_query_edit(
     exclude_patterns: str | None = typer.Option(
         None, "--exclude-patterns", help="Exclude patterns (use \\n)"
     ),
-    max_length: int | None = typer.Option(None, "--max-length", help="Max message text length"),
+    max_length: int | None = typer.Option(None, "--max-length", min=1, help="Max message text length"),
     clear_max_length: bool = typer.Option(
         False, "--no-max-length", help="Clear the max-length limit"
     ),
@@ -500,7 +510,7 @@ def search_query_run(
 def search_query_stats(
     ctx: typer.Context,
     query_id: int = typer.Argument(..., metavar="id", help="Search query id"),
-    days: int = typer.Option(30, "--days", help="Number of days"),
+    days: int = typer.Option(30, "--days", min=1, help="Number of days"),
 ) -> None:
     """Show daily stats for a search query."""
     apply_startup(ctx)
