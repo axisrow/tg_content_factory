@@ -144,6 +144,18 @@ def _invoke(cli_env, argv, *, pool=None):
         return CliRunner().invoke(app, argv)
 
 
+def _invoke_without_a_store(argv, cwd):
+    """A run of the production ``app`` that must end on the parse.
+
+    Nothing is opened for it — no store, no pool: a usage error is the
+    parse's, raised before the command, its ``apply_startup`` and its database
+    are reached. *cwd* is the test's own directory, as in ``_invoke``.
+    """
+    os.chdir(cwd)
+    with patch("tg_agent.cli.runtime.init_pool", AsyncMock(side_effect=RuntimeError(_NO_POOL))):
+        return CliRunner().invoke(app, argv)
+
+
 def _assert_usage_error(result, option: str) -> None:
     """Exit 2, nothing on stdout, the option named — read without the rendering."""
     assert result.exit_code == 2, result.output
@@ -153,17 +165,27 @@ def _assert_usage_error(result, option: str) -> None:
     assert f"Invalid value for '{option}'" in plain_terminal_text(result.output)
 
 
-@pytest.mark.parametrize(("argv", "option", "values"), COUNT_OPTIONS, ids=_ROW_IDS)
-def test_a_count_option_refuses_a_value_below_its_bound(cli_env, argv, option, values):
-    """Every count option: a value below its bound is exit 2, on the parse."""
-    # The control: the same command line with a value inside the bound is not a
-    # usage error — the exit 2 below is the option's, not another parse failure.
+@pytest.mark.parametrize(("argv", "option", "_values"), COUNT_OPTIONS, ids=_ROW_IDS)
+def test_a_count_option_takes_a_value_inside_its_bound(cli_env, argv, option, _values):
+    """The control of the refusal rows below: the same command line with a value
+    inside the bound is not a usage error — the exit 2 there is the option's,
+    not another parse failure."""
     control = _invoke(cli_env, [*argv, option, "1"])
 
     assert control.exit_code != 2, control.output
 
+
+@pytest.mark.parametrize(("argv", "option", "values"), COUNT_OPTIONS, ids=_ROW_IDS)
+def test_a_count_option_refuses_a_value_below_its_bound(tmp_path, argv, option, values):
+    """Every count option: a value below its bound is exit 2, on the parse.
+
+    No store stands behind these rows — the refusal is the parse's — so they
+    take no ``cli_env``: that fixture (``cli_db`` under it) is what files a
+    test under ``aiosqlite_serial``, where the refused runs cost about a
+    second each. The control above keeps the store.
+    """
     for value in values:
-        _assert_usage_error(_invoke(cli_env, [*argv, option, value]), option)
+        _assert_usage_error(_invoke_without_a_store([*argv, option, value], tmp_path), option)
 
 
 # --------------------------------------------------------------------------- #
