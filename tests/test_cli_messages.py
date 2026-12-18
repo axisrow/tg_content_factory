@@ -433,14 +433,18 @@ def test_live_channel_pk_stops_before_history(cli_db, capsys, responses):
     calls[0].iter_messages.assert_not_called()
 
 
-def test_messages_read_live_channel_id_targets_the_channel(cli_db, capsys):
-    """#2249 control: the channel_id spelling resolves to the same peer."""
+@pytest.mark.parametrize("identifier", ["9001", "-1000000009001"])
+def test_messages_read_live_channel_id_targets_the_channel(cli_db, capsys, identifier):
+    """#2249 control: the channel_id spelling resolves to the same peer. #2358: so
+    does Telegram's marked ``-100<bare>`` spelling — the row is found, and the
+    peer carries the stored bare id, never the marked number sent raw."""
     _add_channel(cli_db, channel_id=9001, title="PkCh")
 
-    pool, out = _run_live(cli_db, "9001", capsys=capsys)
+    pool, out = _run_live(cli_db, identifier, capsys=capsys)
 
     target = pool.resolve_entity_with_warm.await_args.args[2]
-    assert getattr(target, "channel_id", None) == 9001
+    assert isinstance(target, PeerChannel)
+    assert target.channel_id == 9001
     assert getattr(target, "user_id", None) is None
 
 
