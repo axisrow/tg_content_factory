@@ -33,7 +33,7 @@ PHONE, OTHER = "+7001", "+7999"
 #: The JSON schema: every item carries exactly these keys, in this order.
 FIELDS = (
     "message_id", "chat_id", "chat_type", "username", "title", "topic_id", "url",
-    "phone", "source", "ref", "recipient", "sent_at", "deleted_at", "text",
+    "phone", "source", "ref", "recipient", "sent_at", "deleted_at", "text", "text_truncated",
 )
 
 
@@ -220,6 +220,7 @@ def test_json_is_one_stable_schema(cli_env):
         "sent_at": "2026-12-04T12:00:00+00:00",
         "deleted_at": None,
         "text": "Thanks, that cleared it up!",
+        "text_truncated": False,
     }
 
 
@@ -265,6 +266,29 @@ def test_the_text_is_cut_to_100_characters(cli_env):
     assert item["text"] == text[:100]
     cut = text[:100] + "…"
     assert cut in result.stdout and cut[:-1] + "о" not in result.stdout
+
+
+def test_json_says_when_the_text_was_cut(cli_env):
+    """#2345: the table appends `…`; the JSON item keeps the cut text as it was and says it."""
+    text = "слово " * 60
+    _send(cli_env, NEWS, 77, text=text)
+    _send(cli_env, NEWS, 78, text="x" * 100, sent_at=datetime(2026, 12, 5, 12, tzinfo=timezone.utc))
+
+    items = _items(cli_env)
+
+    cut = _by_id(items, 77)
+    assert (cut["text"], cut["text_truncated"]) == (text[:100], True)
+    whole = _by_id(items, 78)
+    assert (whole["text"], whole["text_truncated"]) == ("x" * 100, False)
+
+
+def test_json_text_without_a_text_is_not_a_cut(cli_env):
+    """A DM row carries no text: an empty preview is whole, not a cut one."""
+    _send(cli_env, None, 8, chat_type="dm", recipient="@friend", text=None)
+
+    item = _by_id(_items(cli_env), 8)
+
+    assert (item["text"], item["text_truncated"]) == ("", False)
 
 
 def test_a_multiline_text_stays_on_one_table_line(cli_env):

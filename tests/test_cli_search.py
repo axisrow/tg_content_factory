@@ -231,3 +231,40 @@ def test_search_channel_id_reaches_semantic_and_hybrid_engines(mode):
 
     called = engine.search_semantic if mode == "semantic" else engine.search_hybrid
     assert called.await_args.kwargs["channel_id"] == CHANNEL
+# issue #2345: --format csv has no envelope for `has_more`, so a cut says so on stderr
+# ---------------------------------------------------------------------------
+
+
+def test_search_csv_cut_by_limit_says_so_on_stderr(cli_env, capsys):
+    """The JSON envelope carries `has_more`; a CSV grid cannot — one stderr line instead."""
+    _seed(cli_env)
+
+    _run_search(output_format="csv", limit=1)
+
+    captured = capsys.readouterr()
+    assert len(captured.out.splitlines()) == 2  # the header and the one row
+    assert "нейросети" in captured.out
+    assert captured.err.splitlines() == [
+        "Warning: truncated at --limit 1: 1 of 1+ messages included (raise --limit for the rest)."
+    ]
+
+
+def test_search_csv_within_the_limit_says_nothing(cli_env, capsys):
+    _seed(cli_env)
+
+    _run_search(output_format="csv")
+
+    captured = capsys.readouterr()
+    assert len(captured.out.splitlines()) == 3
+    assert captured.err == ""
+
+
+def test_search_json_cut_keeps_it_in_the_envelope_and_adds_no_stderr_line(cli_env, capsys):
+    """`has_more` is the JSON contract; the stderr line is for the formats that cannot carry it."""
+    _seed(cli_env)
+
+    _run_search(output_format="json", limit=1)
+
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["has_more"] is True
+    assert captured.err == ""

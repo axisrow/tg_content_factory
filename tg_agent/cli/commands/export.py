@@ -21,6 +21,7 @@ from tg_agent.cli.commands.common import (
     cli_error,
     resolve_date_bounds,
     run_async,
+    warn_truncated_page,
 )
 from tg_agent.parsers import bare_channel_id
 from tg_agent.utils.errors import error_text
@@ -28,6 +29,10 @@ from tg_agent.utils.files import DirectoryHeldError, replace_files
 from tg_agent.utils.text_safety import csv_safe_cell, escape_xml_text
 
 ExportMediaFormat = Literal["json", "html", "both"]
+
+#: The most messages one flat export reads. A larger ``--limit`` is clamped to
+#: it — announced, not applied silently (#2345).
+EXPORT_MAX_LIMIT = 10000
 
 
 def _rfc822(dt: datetime | None) -> str:
@@ -49,7 +54,6 @@ async def export_impl(
     """Export messages from the local DB as ``fmt`` (json/csv/rss)."""
     _, db = await runtime.init_db(config_path)
     try:
-        capped_limit = max(1, min(limit, 10000))
         include_filtered = False
         if channel_id is not None:
             # An export that names a channel is a read of that channel: the filter
@@ -62,6 +66,14 @@ async def export_impl(
                 cli_error(f"Error: channel {channel_id} not found.")
             channel_id = stored_id
             include_filtered = True
+
+        if limit > EXPORT_MAX_LIMIT:
+            # #2345: the clamp is said, not applied silently.
+            print(
+                f"Warning: --limit {limit} is above the export maximum; {EXPORT_MAX_LIMIT} was used.",
+                file=sys.stderr,
+            )
+        capped_limit = max(1, min(limit, EXPORT_MAX_LIMIT))
 
         page = await db.search_messages(
             channel_id=channel_id,
@@ -86,12 +98,27 @@ async def export_impl(
         else:
             cli_error(f"Unknown format: {fmt}")
 
+        written, left_out = _written_records(fmt, messages)
         if output:
             target = Path(output)
             replace_files(target.parent, [(target.name, content)])
-            print(f"Exported {len(messages)} messages to {output}", file=sys.stderr)
+            print(f"Exported {written} messages to {output}", file=sys.stderr)
         else:
             print(content, end="")
+        if left_out:
+            print(
+                f"Warning: {left_out} of {len(messages)} messages without text were left out of the feed.",
+                file=sys.stderr,
+            )
+        if page.has_more:
+            # The page was cut by --limit and the format cannot say it (#2345).
+            warn_truncated_page(
+                limit=capped_limit,
+                shown=written,
+                bound=page.total,
+                cap=EXPORT_MAX_LIMIT,
+                what="export",
+            )
     finally:
         await db.close()
 
@@ -262,10 +289,27 @@ def _export_csv(messages) -> str:
     return buf.getvalue()
 
 
+def _rss_text(msg) -> str:
+    """The text an RSS item is built from — empty for a record the feed leaves out."""
+    return (msg.text or "").strip()
+
+
+def _written_records(fmt: str, messages) -> tuple[int, int]:
+    """How many records the export carries, and how many the format leaves out (#2345).
+
+    The RSS feed is built from text alone: a record without text is no item,
+    and the summary says so instead of counting the page it was handed.
+    """
+    if fmt != "rss":
+        return len(messages), 0
+    left_out = sum(1 for msg in messages if not _rss_text(msg))
+    return len(messages) - left_out, left_out
+
+
 def _export_rss(messages) -> str:
     items: list[str] = []
     for msg in messages:
-        text = (msg.text or "").strip()
+        text = _rss_text(msg)
         if not text:
             continue
         msg_id = msg.message_id or ""
@@ -361,7 +405,7 @@ def _export_flat(
 def export_json(
     ctx: typer.Context,
     channel_id: int | None = typer.Option(None, "--channel-id", help="Filter by channel ID"),
-    limit: int = typer.Option(200, "--limit", help="Max messages (default: 200)"),
+    limit: int = typer.Option(200, "--limit", help="Max messages (default: 200; at most 10000)"),
     output: str | None = typer.Option(None, "--output", "-o", help="Output file (default: stdout)"),
 ) -> None:
     """Export as JSON."""
@@ -372,7 +416,7 @@ def export_json(
 def export_csv(
     ctx: typer.Context,
     channel_id: int | None = typer.Option(None, "--channel-id", help="Filter by channel ID"),
-    limit: int = typer.Option(200, "--limit", help="Max messages (default: 200)"),
+    limit: int = typer.Option(200, "--limit", help="Max messages (default: 200; at most 10000)"),
     output: str | None = typer.Option(None, "--output", "-o", help="Output file (default: stdout)"),
 ) -> None:
     """Export as CSV."""
@@ -383,7 +427,7 @@ def export_csv(
 def export_rss(
     ctx: typer.Context,
     channel_id: int | None = typer.Option(None, "--channel-id", help="Filter by channel ID"),
-    limit: int = typer.Option(200, "--limit", help="Max messages (default: 200)"),
+    limit: int = typer.Option(200, "--limit", help="Max messages (default: 200; at most 10000)"),
     output: str | None = typer.Option(None, "--output", "-o", help="Output file (default: stdout)"),
 ) -> None:
     """Export as RSS."""

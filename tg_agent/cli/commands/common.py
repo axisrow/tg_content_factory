@@ -302,6 +302,29 @@ def cli_error(message: str, *, code: int = 1) -> NoReturn:
     raise typer.Exit(code)
 
 
+def warn_truncated_page(
+    *, limit: int, shown: int, bound: int, cap: int | None = None, what: str = "run"
+) -> None:
+    """Say on stderr that ``--limit`` cut a result whose stdout cannot say it (#2345).
+
+    A JSON array, a CSV grid and an RSS feed have no envelope for ``has_more``,
+    so the text modes' ``Total: N+ messages (showing N)`` is said here instead:
+    one stderr line, exit 0, the stdout schema untouched. ``bound`` is the lower
+    bound the page established (``page.total`` with ``has_more`` set — the
+    ``N+`` of the text modes) and ``shown`` what the output carries. At ``cap``
+    there is no ``--limit`` left to raise, and the line does not offer it: it
+    names the cap as the most one ``what`` (an export, a read) carries.
+    """
+    if cap is not None and limit >= cap:
+        advice = f"{cap} is the most one {what} carries"
+    else:
+        advice = "raise --limit for the rest"
+    print(
+        f"Warning: truncated at --limit {limit}: {shown} of {bound}+ messages included ({advice}).",
+        file=sys.stderr,
+    )
+
+
 async def enqueue_scheduler_reconcile(db, requested_by: str) -> None:
     """Tell the live worker to re-read scheduler state after a CLI mutation.
 

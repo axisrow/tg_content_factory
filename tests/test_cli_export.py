@@ -7,6 +7,7 @@ import io
 import json
 import os
 import xml.etree.ElementTree as ET
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -41,10 +42,10 @@ def _add_channel(db, channel_id=100, title="TestCh"):
     )
 
 
-def _export(action="json", channel_id=None, output=None):
+def _export(action="json", channel_id=None, output=None, limit=10):
     from tg_agent.cli.commands.export import run
 
-    run(_ns(export_action=action, limit=10, channel_id=channel_id, output=output))
+    run(_ns(export_action=action, limit=limit, channel_id=channel_id, output=output))
 
 
 def _export_telegram(channel_id, output, fmt="html"):
@@ -323,6 +324,130 @@ def test_export_without_a_channel_leaves_a_filtered_channel_out(export_db, capsy
     out = capsys.readouterr().out
     assert "kept channel" in out
     assert "filtered channel" not in out
+
+
+# ── a cut export says so (#2345) ───────────────────────────────────────────
+
+#: A channel of the rule's id shape (#1453).
+CUT_CHANNEL = 1900000107
+
+#: The one stderr line of a page that `--limit` cut.
+CUT_LINE = "Warning: truncated at --limit 1: 1 of 1+ messages included (raise --limit for the rest)."
+
+
+def _post(db, message_id: int, text: str, minutes: int) -> None:
+    """One stored post of CUT_CHANNEL, ``minutes`` after NOW (a page lists the newest first)."""
+    asyncio.run(
+        db.insert_message(
+            Message(
+                channel_id=CUT_CHANNEL,
+                message_id=message_id,
+                text=text,
+                date=NOW + timedelta(minutes=minutes),
+            )
+        )
+    )
+
+
+def _seed_three_posts(db, *, textless: int = 0) -> None:
+    """Three posts, the newest ``textless`` of them without a text."""
+    _add_channel(db, channel_id=CUT_CHANNEL)
+    for n in (1, 2, 3):
+        _post(db, n, "" if n > 3 - textless else f"post {n}", minutes=n)
+
+
+@pytest.mark.parametrize("action", ["json", "csv", "rss"])
+@pytest.mark.parametrize("channel_id", [CUT_CHANNEL, None], ids=["named-channel", "every-channel"])
+def test_export_cut_by_limit_says_so_on_stderr(export_db, capsys, action, channel_id):
+    """#2345: a page that `--limit` cut is one stderr line; stdout stays the bare format."""
+    _seed_three_posts(export_db)
+
+    _export(action, channel_id=channel_id, limit=1)
+
+    captured = capsys.readouterr()
+    assert "post" in captured.out
+    assert captured.err.splitlines() == [CUT_LINE]
+
+
+@pytest.mark.parametrize("action", ["json", "csv", "rss"])
+def test_export_within_the_limit_says_nothing(export_db, capsys, action):
+    """A page that holds the whole selection is not announced as a cut."""
+    _seed_three_posts(export_db)
+
+    _export(action, channel_id=CUT_CHANNEL, limit=3)
+
+    captured = capsys.readouterr()
+    assert all(f"post {n}" in captured.out for n in (1, 2, 3))
+    assert captured.err == ""
+
+
+def test_export_cut_to_a_file_says_so_after_its_summary(export_db, tmp_path, capsys):
+    """With --output the line follows the summary; the file is the cut page as before."""
+    _seed_three_posts(export_db)
+    output_path = str(tmp_path / "export.json")
+
+    _export("json", channel_id=CUT_CHANNEL, limit=1, output=output_path)
+
+    assert len(json.loads(Path(output_path).read_text(encoding="utf-8"))) == 1
+    assert capsys.readouterr().err.splitlines() == [
+        f"Exported 1 messages to {output_path}",
+        CUT_LINE,
+    ]
+
+
+def test_export_rss_summary_counts_the_items_it_wrote(export_db, tmp_path, capsys):
+    """#2345: the summary named the page length while records without text never reach the feed."""
+    _seed_three_posts(export_db, textless=1)
+    output_path = str(tmp_path / "feed.xml")
+
+    _export("rss", channel_id=CUT_CHANNEL, limit=3, output=output_path)
+
+    assert Path(output_path).read_text(encoding="utf-8").count("<item>") == 2
+    assert capsys.readouterr().err.splitlines() == [
+        f"Exported 2 messages to {output_path}",
+        "Warning: 1 of 3 messages without text were left out of the feed.",
+    ]
+
+
+def test_export_limit_above_the_maximum_announces_the_clamp(export_db, capsys):
+    """#2345: `--limit` above the export maximum was clamped to 10000 silently."""
+    _seed_three_posts(export_db)
+
+    _export("json", channel_id=CUT_CHANNEL, limit=50000)
+
+    captured = capsys.readouterr()
+    assert len(json.loads(captured.out)) == 3  # the whole channel: not a cut
+    assert captured.err.splitlines() == [
+        "Warning: --limit 50000 is above the export maximum; 10000 was used."
+    ]
+
+
+def test_export_limit_at_the_maximum_is_not_announced(export_db, capsys):
+    """The clamp is announced when a larger --limit was asked, not at the maximum itself."""
+    _seed_three_posts(export_db)
+
+    _export("json", channel_id=CUT_CHANNEL, limit=10000)
+
+    captured = capsys.readouterr()
+    assert len(json.loads(captured.out)) == 3
+    assert captured.err == ""
+
+
+def test_export_json_through_the_typer_command_says_so_on_stderr(export_db):
+    """The issue's own step on the production Typer command: the line reaches the operator."""
+    from typer.testing import CliRunner
+
+    from tg_agent.cli.typer_app import app
+
+    _seed_three_posts(export_db)
+
+    result = CliRunner().invoke(
+        app, ["export", "json", "--channel-id", str(CUT_CHANNEL), "--limit", "1"]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert len(json.loads(result.stdout)) == 1
+    assert result.stderr.splitlines() == [CUT_LINE]
 
 
 # ── a failed write keeps the previous export (#2026) ───────────────────────

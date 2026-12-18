@@ -5,6 +5,7 @@ import asyncio
 import csv
 import io
 import json
+import sys
 import time
 from collections.abc import Awaitable, Callable
 from datetime import datetime
@@ -908,6 +909,11 @@ async def _dialogs_transcribe(args, db, pool) -> None:
         cli_error(result.get("error") or "Transcription failed.")
 
 
+def _page_is_full(messages: list, limit: int | None) -> bool:
+    """A page that filled ``--limit`` says nothing about the chat's size (#1923)."""
+    return limit is not None and len(messages) >= limit
+
+
 def _print_dm_messages(messages: list[DialogMessage], fmt: str, *, limit: int | None = None) -> None:
     """Render live dialog history (`DialogMessage`, not the collector's `Message`).
 
@@ -947,7 +953,7 @@ def _print_dm_messages(messages: list[DialogMessage], fmt: str, *, limit: int | 
     else:
         # "Total" only when the page came back short of the limit — a full page
         # says nothing about the chat's size (#1923).
-        label = "Total" if limit is not None and len(messages) < limit else "Read"
+        label = "Read" if limit is None or _page_is_full(messages, limit) else "Total"
         print(f"{label}: {len(messages)} messages\n")
         for m in messages:
             date_str = m.date.strftime("%Y-%m-%d %H:%M") if m.date else "—"
@@ -963,6 +969,21 @@ def _print_dm_messages(messages: list[DialogMessage], fmt: str, *, limit: int | 
             print()
 
 
+def _warn_full_page(messages: list, fmt: str, limit: int | None) -> None:
+    """The JSON and CSV of a live read carry no ``Read:``/``Total:`` header (#2345).
+
+    A full page is the text mode's ``Read: N messages`` — a page, not the
+    chat's count — and that fact is one stderr line here, worded as
+    ``dialogs participants`` words its full page: the chat may have more.
+    """
+    if fmt in ("json", "csv") and _page_is_full(messages, limit):
+        print(
+            f"Warning: --limit {limit} reached; the chat may have more messages "
+            "(older ones: --offset-id <the oldest id shown>, or raise --limit).",
+            file=sys.stderr,
+        )
+
+
 async def _dialogs_read(args, db, pool) -> None:
     phone = await _resolve_phone(db, pool, args)
     if phone is None:
@@ -975,6 +996,7 @@ async def _dialogs_read(args, db, pool) -> None:
             offset_id=args.offset_id,
         )
         _print_dm_messages(result.messages, args.format, limit=args.limit)
+        _warn_full_page(result.messages, args.format, args.limit)
     except TelegramActionClientUnavailableError:
         cli_error(f"Client for {phone} unavailable.")
     except Exception as exc:
@@ -1513,6 +1535,7 @@ def sent_message_url(row: dict) -> str | None:
 
 def _sent_list_item(row: dict) -> dict:
     """One registry row in the stable JSON shape of ``dialogs sent-list`` (#2122)."""
+    text = row.get("text") or ""
     return {
         "message_id": row["message_id"],
         "chat_id": row["chat_id"],
@@ -1527,7 +1550,9 @@ def _sent_list_item(row: dict) -> dict:
         "recipient": row["recipient"],
         "sent_at": row["sent_at"],
         "deleted_at": row["deleted_at"],
-        "text": (row.get("text") or "")[:_SENT_TEXT_PREVIEW],
+        "text": text[:_SENT_TEXT_PREVIEW],
+        # The preview is cut at _SENT_TEXT_PREVIEW: said, as the table's `…` says it (#2345).
+        "text_truncated": len(text) > _SENT_TEXT_PREVIEW,
     }
 
 
@@ -1543,7 +1568,7 @@ def _print_sent_list(rows: list[dict], fmt: str) -> None:
     print(f"Sent messages: {len(items)}\n")
     columns = "{:<20} {:<28} {:>9} {:>8} {:<14} {:<18}"
     print(columns.format("Date", "Chat", "Message", "Topic", "Phone", "Source") + "URL   Text")
-    for row, item in zip(rows, items, strict=True):
+    for _row, item in zip(rows, items, strict=True):
         if item["username"]:
             chat = "@" + item["username"]
         elif item["chat_id"] is None:
@@ -1555,7 +1580,7 @@ def _print_sent_list(rows: list[dict], fmt: str) -> None:
             str(bare_channel_id(item["chat_id"])) if item["chat_id"] is not None else "—"
         )
         text = " ".join(item["text"].split())
-        if len(row.get("text") or "") > _SENT_TEXT_PREVIEW:
+        if item["text_truncated"]:
             text += "…"
         print(
             columns.format(

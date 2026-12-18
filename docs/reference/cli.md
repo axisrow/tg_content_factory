@@ -103,11 +103,19 @@ groups — a hit of a private chat files no row for the user id — and a row th
 project already tracks keeps its `channel_type`, `is_active` and approval
 state through a search (#2362).
 
+A CSV page that `--limit` cut is announced with one `Warning: truncated at
+--limit N …` line on stderr (exit 0); the JSON envelope carries `has_more`
+instead and prints no such line (#2345).
+
 ## messages
 
 ```bash
 python -m tg_agent.main messages read IDENTIFIER [--limit N] [--live] [--phone PHONE] [--query TEXT] [--date-from YYYY-MM-DD] [--date-to YYYY-MM-DD] [--topic-id ID] [--offset-id ID] [--format text|json|csv]
 ```
+
+`--format json|csv` of a DB read has no `Total:` header, so a page that
+`--limit` cut is announced with one `Warning: truncated at --limit N …` line
+on stderr — exit 0, stdout unchanged (#2345).
 
 ## channel
 
@@ -369,6 +377,10 @@ python -m tg_agent.main export json [--channel-id ID] [--limit N] [--output FILE
 python -m tg_agent.main export csv [--channel-id ID] [--limit N] [--output FILE]
 python -m tg_agent.main export rss [--channel-id ID] [--limit N] [--output FILE]
 ```
+
+A page that `--limit` cut is announced with one `Warning: truncated at
+--limit N …` line on stderr — exit 0, stdout and the file hold the cut page
+(#2345). `--limit` above 10000 is clamped to 10000 and says so on stderr.
 
 ## translate
 
