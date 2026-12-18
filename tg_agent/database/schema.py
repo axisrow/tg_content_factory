@@ -130,7 +130,17 @@ CREATE TABLE IF NOT EXISTS collection_tasks (
     result_payload TEXT,
     idempotency_key TEXT,
     claimed_by TEXT,
-    claimed_at TEXT
+    claimed_at TEXT,
+    generation INTEGER NOT NULL DEFAULT 0
+);
+
+-- The generation counter (#2349 review): one row, advanced by
+-- CollectionTasksRepository._next_generation with UPDATE … RETURNING — a
+-- monotonic, never-reused identity for every insert into collection_tasks,
+-- unlike the plain rowid SQLite hands out again after a delete.
+CREATE TABLE IF NOT EXISTS collection_task_generation (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    value INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_collection_tasks_idempotency_key

@@ -88,14 +88,23 @@ class SchedulerCommandsMixin(_Base):
     async def _handle_collection_clear_pending(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Drain the live worker's in-memory queue, not just the DB rows (#1568).
 
-        ``CollectionQueue.clear_pending_tasks`` deletes the PENDING rows AND the
-        in-memory ``_queue`` / flood-timer requeues / ``_known_task_ids``; the
-        DB-only fallback covers the no-queue caller.
+        ``CollectionQueue.clear_pending_tasks`` without ids deletes the PENDING
+        rows AND the in-memory ``_queue`` / flood-timer requeues /
+        ``_known_task_ids``; the DB-only fallback covers the no-queue caller.
+
+        ``task_ids`` (#2349) are the rows the ``scheduler clear-pending``
+        command saw and deleted before it enqueued this one. They narrow the
+        drain to themselves, and no row is deleted here: a task enqueued after
+        the command keeps its row and its turn. Only a command an older CLI
+        enqueued carries no ids and still drains everything pending.
         """
+        task_ids = payload.get("task_ids")
         if self._collection_queue is not None:
-            deleted = await self._collection_queue.clear_pending_tasks()
+            deleted = await self._collection_queue.clear_pending_tasks(task_ids=task_ids)
             return {"deleted": deleted}
-        deleted = await self._db.repos.tasks.delete_pending_channel_tasks()
+        if task_ids is not None:
+            return {"deleted": 0}
+        deleted = len(await self._db.repos.tasks.delete_pending_channel_tasks())
         return {"deleted": deleted}
 
     async def _handle_collection_pause(self, payload: dict[str, Any]) -> dict[str, Any]:

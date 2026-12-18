@@ -122,6 +122,11 @@ SCHEMA_REPAIR_COLUMNS: Mapping[str, ColumnSpec] = {
         # since when; a RUNNING task is reclaimable once the lease expires.
         "claimed_by": "claimed_by TEXT",
         "claimed_at": "claimed_at TEXT",
+        # Non-reusable identity of the row's pending life (#2349 review): every
+        # insert takes MAX(generation)+1 — a task created on a reused id never
+        # shares the generation a queued item carried, and the claim is bound to
+        # it atomically.
+        "generation": "generation INTEGER NOT NULL DEFAULT 0",
     },
     "telegram_commands": {
         "run_after": "run_after TEXT",
@@ -1245,6 +1250,17 @@ async def run_migrations(db: aiosqlite.Connection) -> bool:
     await _dedupe_primary_accounts(db)
 
     await db.executescript(SCHEMA_SQL)
+
+    # The generation counter (#2349 review): seeded above the highest generation
+    # the existing rows carry, so the next insert never hands a number out twice.
+    # Production connections autocommit the INSERT. Use commit() to also
+    # finish an implicit transaction when a caller supplies such a connection.
+    await db.execute(
+        "INSERT INTO collection_task_generation (id, value) "
+        "SELECT 1, COALESCE((SELECT MAX(generation) FROM collection_tasks), 0) "
+        "WHERE NOT EXISTS (SELECT 1 FROM collection_task_generation)"
+    )
+    await db.commit()
 
     # Drop the obsolete v1 ``pipelines`` table left behind in older databases.
     await _drop_legacy_pipelines_table_if_empty(db)
