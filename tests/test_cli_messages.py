@@ -67,6 +67,32 @@ def test_messages_read_text_format(cli_env, capsys):
     assert "reactions:" not in out
 
 
+def test_messages_read_store_accepts_the_marked_channel_id(cli_env, capsys):
+    """#2358: the store read resolves the marked ``-100<bare>`` spelling to the
+    row stored bare — the same channel ``channel add -100…`` stored a moment ago."""
+    _add_channel(cli_env, channel_id=1001900185, title="MarkedCh")
+    _add_message(cli_env, channel_id=1001900185, message_id=1, text="stored post")
+
+    from tg_agent.cli.commands.messages import run
+
+    run(_ns(
+        messages_action="read",
+        identifier="-1001001900185",
+        limit=50,
+        live=False,
+        phone=None,
+        query="",
+        date_from=None,
+        date_to=None,
+        topic_id=None,
+        offset_id=None,
+        output_format="text",
+    ))
+    captured = capsys.readouterr()
+    assert "stored post" in captured.out
+    assert captured.err == ""
+
+
 def test_messages_read_text_format_with_reactions(cli_env, capsys):
     _add_channel(cli_env, channel_id=100, title="MsgCh")
     _add_message(
@@ -407,14 +433,18 @@ def test_live_channel_pk_stops_before_history(cli_db, capsys, responses):
     calls[0].iter_messages.assert_not_called()
 
 
-def test_messages_read_live_channel_id_targets_the_channel(cli_db, capsys):
-    """#2249 control: the channel_id spelling resolves to the same peer."""
+@pytest.mark.parametrize("identifier", ["9001", "-1000000009001"])
+def test_messages_read_live_channel_id_targets_the_channel(cli_db, capsys, identifier):
+    """#2249 control: the channel_id spelling resolves to the same peer. #2358: so
+    does Telegram's marked ``-100<bare>`` spelling — the row is found, and the
+    peer carries the stored bare id, never the marked number sent raw."""
     _add_channel(cli_db, channel_id=9001, title="PkCh")
 
-    pool, out = _run_live(cli_db, "9001", capsys=capsys)
+    pool, out = _run_live(cli_db, identifier, capsys=capsys)
 
     target = pool.resolve_entity_with_warm.await_args.args[2]
-    assert getattr(target, "channel_id", None) == 9001
+    assert isinstance(target, PeerChannel)
+    assert target.channel_id == 9001
     assert getattr(target, "user_id", None) is None
 
 

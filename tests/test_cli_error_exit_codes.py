@@ -2109,6 +2109,34 @@ class TestFilterMissExitCodes:
 
         assert "Deleted 1 messages for channel Discovered (4242)." in capsys.readouterr().out
 
+    def test_purge_messages_marked_id_reaches_the_bare_channel(self, cli_env, capsys):
+        """#2358: ``--channel-id -100<bare>`` is the row stored bare — found before the
+        prompt, and the messages deleted are that channel's."""
+        from tg_agent.models import Channel
+
+        asyncio.run(cli_env.add_channel(Channel(channel_id=1001900191, title="MarkedPurge")))
+        asyncio.run(
+            cli_env.insert_message(
+                Message(channel_id=1001900191, message_id=1, text="cached", date=datetime.now(timezone.utc))
+            )
+        )
+        with patch(f"{_FILTER}.sync_prompt", side_effect=AssertionError("--yes given")) as prompt:
+            asyncio.run(filter_commands.purge_messages_impl("c", channel_id=-1001001900191, yes=True))
+        prompt.assert_not_called()
+        assert "Deleted 1 messages for channel MarkedPurge (1001900191)." in capsys.readouterr().out
+
+    def test_purge_messages_marked_id_of_a_missing_channel_is_refused_before_the_prompt(
+        self, cli_env, capsys
+    ):
+        """The refusal of an unknown id stays ahead of the prompt, in the marked spelling too."""
+        with patch(f"{_FILTER}.sync_prompt", side_effect=AssertionError("prompted")) as prompt:
+            with pytest.raises(typer.Exit) as excinfo:
+                asyncio.run(
+                    filter_commands.purge_messages_impl("c", channel_id=-1001001999999, yes=False)
+                )
+        _assert_exit_clean(excinfo, capsys, "Channel -1001001999999 not found")
+        prompt.assert_not_called()
+
     def test_hard_delete_without_developer_mode_exits_1(self, cli_env, capsys):
         with pytest.raises(typer.Exit) as excinfo:
             asyncio.run(filter_commands.hard_delete_impl("c", pks=None, yes=True))
