@@ -290,7 +290,9 @@ def _run_status_filter(status: str | None) -> str | None:
 
 async def _pipeline_run_show(args: requests.PipelineRunShowCommand, db, config, svc: PipelineService) -> None:
     run = await db.repos.generation_runs.get(args.run_id)
-    return responses.render_pipeline_run_show(args, run)
+    # A run that outlived its pipeline is shown as orphaned, never as live work (#2350).
+    orphaned = run is not None and await db.repos.generation_runs.orphaned(run)
+    return responses.render_pipeline_run_show(args, run, orphaned=orphaned)
 
 
 async def _pipeline_variants(args: requests.PipelineVariantsCommand, db, config, svc: PipelineService) -> None:

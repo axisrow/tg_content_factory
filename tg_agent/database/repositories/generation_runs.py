@@ -620,6 +620,9 @@ class GenerationRunsRepository:
         ``"created_at_asc"`` — по ``created_at ASC, id ASC`` (календарь
         предстоящих, #1619: усечение страницы не должно менять начало
         отсортированной очереди, поэтому порядок задаётся до LIMIT).
+
+        Запуск, чей пайплайн уже не существует, ни в какую очередь не входит
+        (#2350): его нельзя ни одобрить, ни опубликовать — см. :meth:`orphaned`.
         """
         if order == "newest":
             order_sql = "ORDER BY id DESC"
@@ -627,16 +630,20 @@ class GenerationRunsRepository:
             order_sql = "ORDER BY created_at ASC, id ASC"
         else:
             raise ValueError(f"Invalid order: {order!r}")
+        live_work_sql = (
+            " AND (pipeline_id IS NULL OR EXISTS ("
+            "SELECT 1 FROM content_pipelines cp WHERE cp.id = generation_runs.pipeline_id))"
+        )
         if pipeline_id is None:
             cur = await self._db.execute(
                 "SELECT * FROM generation_runs WHERE moderation_status IN ('pending', 'approved')"
-                f" {order_sql} LIMIT ? OFFSET ?",
+                f"{live_work_sql} {order_sql} LIMIT ? OFFSET ?",
                 (limit, offset),
             )
         else:
             cur = await self._db.execute(
                 "SELECT * FROM generation_runs WHERE moderation_status IN ('pending', 'approved')"
-                f" AND pipeline_id = ? {order_sql} LIMIT ? OFFSET ?",
+                f" AND pipeline_id = ?{live_work_sql} {order_sql} LIMIT ? OFFSET ?",
                 (pipeline_id, limit, offset),
             )
         rows = await cur.fetchall()
@@ -777,6 +784,61 @@ class GenerationRunsRepository:
         if not row:
             return None
         return self._to_generation_run(row)
+
+    async def orphaned(self, run: GenerationRun) -> bool:
+        """The run names a pipeline that no longer exists — an orphan (#2350).
+
+        Such a run outlived its pipeline: deleted before #2350 cleaned up after
+        itself, or written by a generation that ended after the delete. It is no
+        live work — reported as orphaned, in no moderation queue, neither
+        approved nor published. A run without a pipeline is not an orphan.
+        """
+        if run.pipeline_id is None:
+            return False
+        cur = await self._db.execute("SELECT 1 FROM content_pipelines WHERE id = ?", (run.pipeline_id,))
+        return await cur.fetchone() is None
+
+    async def generating_run_id(self, pipeline_id: int, *, conn: aiosqlite.Connection) -> int | None:
+        """A run of the pipeline a generation still owns (#2350 review): ``running`` —
+        the call was claimed and its LLM answer has not come back yet.
+
+        Runs on the caller's transaction connection. The delete refuses it: removed
+        under the call, the run's rowid lands in the next run that table hands out,
+        and the stale save_result/set_status of the interrupted call would overwrite
+        a foreign run. A ``pending`` run is not owned yet — it has no call, and the
+        delete cancels the task that would start one.
+        """
+        cur = await conn.execute(
+            "SELECT id FROM generation_runs WHERE pipeline_id = ? AND status = 'running' "
+            "ORDER BY id LIMIT 1",
+            (pipeline_id,),
+        )
+        row = await cur.fetchone()
+        return int(row["id"]) if row else None
+
+    async def publishing_run_id(self, pipeline_id: int, *, conn: aiosqlite.Connection) -> int | None:
+        """A run of the pipeline claimed for publishing right now, the oldest first (#2350).
+
+        Runs on the caller's transaction connection — the delete of the pipeline
+        asks before it takes anything (:class:`PipelineDeleteRefusedError`).
+        """
+        cur = await conn.execute(
+            "SELECT id FROM generation_runs WHERE pipeline_id = ? AND moderation_status = 'publishing' "
+            "ORDER BY id LIMIT 1",
+            (pipeline_id,),
+        )
+        row = await cur.fetchone()
+        return int(row["id"]) if row else None
+
+    async def delete_for_pipeline(self, pipeline_id: int, *, conn: aiosqlite.Connection) -> int:
+        """Удалить запуски пайплайна; вернуть число. Внутри транзакции вызывающего (#2350).
+
+        ``conn`` — соединение открытой ``Database.transaction()`` того, кто удаляет
+        пайплайн (``ContentPipelinesRepository.delete``): запуски уходят вместе с
+        ним или не уходят вовсе.
+        """
+        cur = await conn.execute("DELETE FROM generation_runs WHERE pipeline_id = ?", (pipeline_id,))
+        return cur.rowcount or 0
 
     async def list_runs_for_calendar(self, days: int = 30) -> list[GenerationRun]:
         """Запуски за последние ``days`` дней (для календаря контента), новые первыми."""

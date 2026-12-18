@@ -176,7 +176,28 @@ def render_pipeline_queue(args: requests.PipelineQueueCommand, runs: Any) -> Non
         print(f"{run.id or 0:<8} {run.moderation_status:<12} {created_at:<19} {_preview_text(run.generated_text)}")
 
 
-def render_pipeline_moderation_view(args: requests.PipelineModerationViewCommand, run: Any) -> None:
+def orphaned_run_reason(run: Any, *, subject: str = "Run") -> str:
+    """Why a run is no live work: its pipeline no longer exists (#2350).
+
+    ``subject`` is the run's name at the start of the sentence — the bulk
+    summary lists its reasons in lower case, one per run.
+    """
+    return f"{subject} id={run.id} is orphaned: pipeline id={run.pipeline_id} not found"
+
+
+def _report_orphaned(run: Any) -> None:
+    """A run that outlived its pipeline is shown, said to be orphaned, and fails the command.
+
+    The text stays readable on stdout — a deleted pipeline's draft may still be
+    worth salvaging — and the exit code says it is no work to continue (#2350).
+    """
+    print("orphaned: its pipeline no longer exists; it can be neither approved nor published")
+    cli_error(orphaned_run_reason(run))
+
+
+def render_pipeline_moderation_view(
+    args: requests.PipelineModerationViewCommand, run: Any, *, orphaned: bool = False
+) -> None:
     """Render the retrieved result without service or database operations."""
     if run is None:
         cli_error(f"Run id={args.run_id} not found")
@@ -187,6 +208,8 @@ def render_pipeline_moderation_view(args: requests.PipelineModerationViewCommand
     print("")
     print("Generated text:")
     print(run.generated_text or "(empty)")
+    if orphaned:
+        _report_orphaned(run)
 
 
 def render_pipeline_graph(graph: Any) -> None:
@@ -196,7 +219,7 @@ def render_pipeline_graph(graph: Any) -> None:
     print(render_ascii(graph))
 
 
-def render_pipeline_run_show(args: requests.PipelineRunShowCommand, run: Any) -> None:
+def render_pipeline_run_show(args: requests.PipelineRunShowCommand, run: Any, *, orphaned: bool = False) -> None:
     """Render the retrieved result without service or database operations."""
     if run is None:
         cli_error(f"Run id={args.run_id} not found")
@@ -238,6 +261,8 @@ def render_pipeline_run_show(args: requests.PipelineRunShowCommand, run: Any) ->
             if err.get("retry_after") is not None:
                 line += f" retry_after={err['retry_after']}"
             print(line)
+    if orphaned:
+        _report_orphaned(run)
 
 
 def emit_json_line(payload: dict[str, Any]) -> None:

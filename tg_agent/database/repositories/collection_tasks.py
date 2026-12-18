@@ -40,6 +40,14 @@ from tg_agent.utils.json import safe_json_dumps, safe_json_loads_dict
 
 _ALLOWED_PAYLOAD_FILTER_KEYS = frozenset({"sq_id", "pipeline_id"})
 
+#: The task types whose payload names a pipeline in ``$.pipeline_id`` — the rows
+#: a pipeline's delete cancels (#2350). DRAFT_NOTIFY names a run instead.
+_PIPELINE_TASK_TYPES = (
+    CollectionTaskType.PIPELINE_RUN.value,
+    CollectionTaskType.CONTENT_GENERATE.value,
+    CollectionTaskType.CONTENT_PUBLISH.value,
+)
+
 #: The count a task's saved place covers (#2055) — the stored posts at or below
 #: its ``resume_from``. Both PENDING-writers of a task with a place reset the
 #: count to this: the pass they interrupt is read again from the place, so what
@@ -1423,6 +1431,42 @@ class CollectionTasksRepository:
         else:
             cur = await self._database.execute_write(sql, tuple(params))
         return cur.rowcount > 0
+
+    async def cancel_pipeline_tasks(self, pipeline_id: int, *, conn: aiosqlite.Connection) -> int:
+        """Отменить активные задачи удаляемого пайплайна; вернуть число. Внутри транзакции вызывающего (#2350).
+
+        Берутся PENDING и RUNNING задачи, которые называют пайплайн
+        (:data:`_PIPELINE_TASK_TYPES`, ``$.pipeline_id``), и DRAFT_NOTIFY задачи
+        его запусков (``$.run_id``) — поэтому вызов идёт до того, как запуски
+        удалены. Причина остаётся в ``note``; терминальный CANCELLED не даёт
+        воркеру записать свой вердикт поверх отмены (#633), и
+        :meth:`claim_next_due_generic_task` такую строку не берёт — на старте
+        воркера задачи завершаются сами, а не с «Pipeline id=… not found».
+
+        ``conn`` — соединение открытой ``Database.transaction()`` удаляющего
+        (``ContentPipelinesRepository.delete``): ``execute_write`` внутри неё
+        дедлочил бы нереентерабельный write-lock.
+        """
+        now = datetime.now(tz=timezone.utc).isoformat()
+        placeholders = ", ".join("?" for _ in _PIPELINE_TASK_TYPES)
+        cur = await conn.execute(
+            "UPDATE collection_tasks SET status = 'cancelled', completed_at = ?, note = ? "
+            "WHERE status IN (?, ?) AND ("
+            f"(task_type IN ({placeholders}) AND json_extract(payload, '$.pipeline_id') = ?) "
+            "OR (task_type = ? AND json_extract(payload, '$.run_id') IN "
+            "(SELECT id FROM generation_runs WHERE pipeline_id = ?)))",
+            (
+                now,
+                f"Pipeline id={pipeline_id} deleted",
+                CollectionTaskStatus.PENDING.value,
+                CollectionTaskStatus.RUNNING.value,
+                *_PIPELINE_TASK_TYPES,
+                pipeline_id,
+                CollectionTaskType.DRAFT_NOTIFY.value,
+                pipeline_id,
+            ),
+        )
+        return cur.rowcount or 0
 
     async def get_last_completed_collect_task(self) -> CollectionTask | None:
         """Return the most recently completed channel_collect task."""
