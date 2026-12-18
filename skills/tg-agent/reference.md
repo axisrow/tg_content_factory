@@ -588,7 +588,10 @@ search-query list | get | add | edit | delete | toggle | run | stats
   `--output`, a valid empty export (#2018). In `export json|csv` a record's
   `id` is the Telegram message id and `row_id` the store key (#2320) — the
   contract of `messages read` and `search`, and the id `export telegram`
-  always wrote; it used to be the row primary key. `export json|csv|rss
+  always wrote; it used to be the row primary key. `id` is unique within one
+  channel only: an export that spans channels keys a record by `row_id`, or by
+  `channel_id` with `id` — the row primary key used to make `id` unique there.
+  `export json|csv|rss
   --channel-id` is a read of the channel it names: its stored posts are
   exported whatever its filter flag, as `messages read` answers it (#1917,
   #2375), and the id is taken bare or marked `-100…`; without `--channel-id`
@@ -938,7 +941,10 @@ search-query list | get | add | edit | delete | toggle | run | stats
   the AI digest workflow ([digest.md](digest.md)) is built on these. A hit's
   `id` is the Telegram message id in both formats, as in `messages read`
   (#2320): `message_id` beside it, the store key in `row_id` (`null` for a hit
-  the store did not keep) — it used to be the row primary key. The JSON
+  the store did not keep) — it used to be the row primary key. `id` is unique
+  within one channel only: a search that spans channels keys a hit by `row_id`,
+  or by `channel_id` with `id` — the row primary key used to make `id` unique
+  there. The JSON
   envelope carries `has_more`; a CSV page that `--limit` cut says so with one
   stderr line instead (`Warning: truncated at --limit N: …`, #2345).
 - **`--channel-id` scopes every mode that accepts it (#2374):** on the DB modes
