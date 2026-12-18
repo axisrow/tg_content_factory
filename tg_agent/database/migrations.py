@@ -137,6 +137,12 @@ SCHEMA_REPAIR_COLUMNS: Mapping[str, ColumnSpec] = {
     "notified_messages": {
         "confirmed_at": "confirmed_at TEXT",
     },
+    # The attempt version (#2377 review): the claim of an unconfirmed draft is
+    # bound to the attempt the chat check inspected — two checks that both saw
+    # no reply cannot both send.
+    "dm_reply_drafts": {
+        "attempt_version": "attempt_version INTEGER NOT NULL DEFAULT 0",
+    },
     # Nullable on purpose: ADD COLUMN ... NOT NULL is rejected on the existing
     # 6.8M-row table. Existing rows are filled by _backfill_message_reactions_date.
     "message_reactions": {

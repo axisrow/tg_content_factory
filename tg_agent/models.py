@@ -428,6 +428,9 @@ class DmReplyDraft(BaseModel):
     created_at: datetime | None = None
     updated_at: datetime | None = None
     sent_message_id: int | None = None
+    # Версия попытки (#2377 review): клейм неподтверждённого черновика продвигает
+    # её; сверка чата привязывает клейм и подтверждение к прочитанной версии.
+    attempt_version: int = 0
 
 
 # Входящее старше порога не получает автоматического черновика — защита от

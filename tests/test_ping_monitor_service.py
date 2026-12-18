@@ -6,6 +6,7 @@ TelegramActionService (никакой живой Telegram).
 
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -354,6 +355,60 @@ async def test_next_check_does_not_ping_twice_when_the_nudge_had_landed():
     assert [kwargs["cycle_count"] for kwargs in delivered] == [1]
     assert delivered[0]["last_nudge_sent_at"] == landed_at
     assert _marker_cleared(repo)
+
+
+async def test_several_outgoing_messages_in_the_window_confirm_nothing():
+    """#2377 review: the unconfirmed window holds several of our outgoing messages
+    (another one on each side of the attempt) — the check cannot name the nudge:
+    it confirms neither, sends nothing, and the flag stays for the next check."""
+    monitor = _monitor(nudge_unconfirmed_at=NOW - timedelta(hours=1))
+    repo = _repo([monitor])
+    actions = _history(
+        _actions(None),
+        _msg(out=True, minutes_ago=31 * 24 * 60),
+        _own(61, message_id=11),  # a minute after the attempt: inside the window
+        _own(59, message_id=12),  # a minute before it: inside the clock slack
+    )
+
+    checked = await PingMonitorService(repo, actions).run_due()
+
+    assert checked == 1
+    actions.read_history.assert_awaited_once_with(phone="+1234", chat_id=777, limit=_LOOKBACK)
+    actions.send_message.assert_not_awaited()
+    assert not _marker_cleared(repo)
+    assert _delivered_state(repo) == []
+
+
+async def test_our_message_sent_long_after_the_attempt_does_not_blur_the_nudge(caplog):
+    """#2429 review: the window has a ceiling — the send timeout. The nudge landed
+    a minute after the attempt; our later outgoing (the owner's manual reply) is
+    not part of the attempt: the nudge is confirmed by its timestamp, no warning
+    is written, and the flag is cleared. Before the ceiling such a message made
+    every later check ambiguous forever."""
+    landed_at = NOW - timedelta(minutes=59)
+    monitor = _monitor(nudge_unconfirmed_at=NOW - timedelta(hours=1))
+    repo = _repo([monitor])
+    actions = _history(
+        _actions(None),
+        _msg(out=True, minutes_ago=31 * 24 * 60),
+        _own(59, message_id=13),  # a minute after the attempt: the nudge
+        _own(5, message_id=14),  # an hour later: outside the send-timeout ceiling
+    )
+
+    with caplog.at_level("WARNING", logger="tg_agent.services.ping_monitor_service"):
+        checked = await PingMonitorService(repo, actions).run_due()
+
+    assert checked == 1
+    actions.send_message.assert_not_awaited()
+    delivered = _delivered_state(repo)
+    assert [kwargs["cycle_count"] for kwargs in delivered] == [1]
+    assert delivered[0]["last_nudge_sent_at"] == landed_at
+    assert _marker_cleared(repo)
+    assert not [
+        r
+        for r in caplog.records
+        if r.name == "tg_agent.services.ping_monitor_service" and r.levelno >= logging.WARNING
+    ]
 
 
 async def test_reply_after_a_landed_unconfirmed_nudge_resets_the_cycle():

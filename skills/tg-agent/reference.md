@@ -1225,7 +1225,7 @@ replaces the media attachment of a sent message without reposting (views/reactio
 Omit `--text` to keep the current caption and its formatting; `--text ""` clears the caption.
 The file is read on this machine.
 
-## dm — incoming-DM journal, archive, reply drafts (#1429, #1580)
+## dm — incoming-DM journal, archive, reply drafts (#1429, #1580, #2377)
 
 ```
 dm status
@@ -1269,11 +1269,19 @@ journal row processed. An explicit `--phone` must be an account of the project
 (the `--phone` rule under *reading & search*, #2364): a number that is no
 account gets no draft. A journal id is never handed out twice: a draft outlives
 its 24h journal row and points at it by id (#2078). Approve after send is a no-op
-— a delivered draft
-cannot be re-queued. A send Telegram answered without a message id ends in
-`unconfirmed`, not `sent`: the command fails with the reason, the draft is
-never sent again, and `dm drafts send` on it exits 1 asking you to check the
-chat (#1981).
+— a delivered draft cannot be re-queued. A send Telegram answered without a
+message id ends in `unconfirmed`, not `sent`, and the command fails with the
+reason (#1981). That state has the verbs that settle it (#2377): `dm drafts
+send` on it queues the same command, and the worker reads the chat's history
+first — a reply already there closes the draft as `sent` with that message id
+(and takes its row in `messages sent`), nothing is sent twice; one that never
+landed is sent, once. `dm drafts reject` closes it without sending (a send
+queued for it is cancelled). `dm drafts approve` on it exits 1 naming those two
+verbs: an approval would hand the worker an ordinary approved draft to send
+without the check. A history read a guard refuses defers the command to the
+guard's deadline; a chat too busy to reach the attempt within ten pages fails
+the command saying so — in both cases nothing is sent and the draft stays
+`unconfirmed`.
 
 ## seeding — chat seeding composer + publisher (epic #1751; composer #1756, publisher #1757)
 
