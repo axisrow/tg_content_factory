@@ -90,7 +90,15 @@ async def _dispatch(args: requests.PipelineCommand) -> None:
     """Own one DB/pool lifecycle for the typed command execution."""
     if isinstance(
         args,
-        (requests.PipelineRunsCommand, requests.PipelineQueueCommand, requests.PipelineModerationListCommand),
+        (
+            requests.PipelineRunsCommand,
+            requests.PipelineQueueCommand,
+            requests.PipelineModerationListCommand,
+            # The source window of a generation is a count too (#2369 review): 0
+            # generated without a context, -1 read as no limit at all.
+            requests.PipelineRunCommand,
+            requests.PipelineGenerateStreamCommand,
+        ),
     ):
         # The Typer options refuse a count below 1 while parsing; the argparse adapter
         # builds the request directly, so the body asks the same question (#2369).
@@ -272,7 +280,7 @@ def pipeline_run(
     id: int = typer.Argument(..., help="Pipeline id"),
     preview: bool = typer.Option(False, "--preview"),
     publish: bool = typer.Option(False, "--publish"),
-    limit: int = typer.Option(8, "--limit"),
+    limit: int = typer.Option(8, "--limit", min=1),
     max_tokens: int = typer.Option(256, "--max-tokens"),
     temperature: float = typer.Option(0.0, "--temperature"),
 ) -> None:
@@ -318,7 +326,7 @@ def pipeline_generate_stream(
     model: str | None = typer.Option(None, "--model"),
     max_tokens: int = typer.Option(256, "--max-tokens"),
     temperature: float = typer.Option(0.0, "--temperature"),
-    limit: int = typer.Option(8, "--limit"),
+    limit: int = typer.Option(8, "--limit", min=1),
 ) -> None:
     """Generate content for a pipeline, streaming JSON-Lines updates."""
     _run_pipeline(

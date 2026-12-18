@@ -557,9 +557,8 @@ search-query list | get | add | edit | delete | toggle | run | stats
   exit 2 with nothing on stdout wherever the option counts rows, messages or
   days — never an empty answer (`No messages found.`, `Read: 0 messages`,
   `{"total": 0, "has_more": true, "messages": []}`), never a cut one (`-1` read
-  as unlimited) and never a 0 silently raised to 1. Outside the rule:
-  `pipeline run|generate-stream --limit` (the source window of a generation)
-  and the legacy `agent messages|context --limit`.
+  as unlimited) and never a 0 silently raised to 1. Outside the rule: the
+  legacy `agent messages|context --limit`.
   `image generate` exits 1 — no provider configured, an empty prompt or a failed
   generation, with the reason on stderr; `image models` refuses an unknown
   provider by name and exits 1 with the reason when the catalog could not be

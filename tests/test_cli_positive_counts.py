@@ -70,6 +70,8 @@ COUNT_OPTIONS = [
     (["pipeline", "runs", "1"], "--limit", ("0", "-1")),
     (["pipeline", "queue", "1"], "--limit", ("0", "-1")),
     (["pipeline", "moderation-list"], "--limit", ("0", "-1")),
+    (["pipeline", "run", "1"], "--limit", ("0", "-1")),
+    (["pipeline", "generate-stream", "1"], "--limit", ("0", "-1")),
     (["dm", "drafts", "list"], "--limit", ("0", "-1")),
     (["dm", "journal", "list"], "--limit", ("0", "-1")),
     (["dm", "journal", "list"], "--offset", ("-1",)),
@@ -363,6 +365,10 @@ ADAPTERS = [
     ("pipeline", {"pipeline_action": "runs", "id": 1, "limit": 0, "status": None}),
     ("pipeline", {"pipeline_action": "queue", "id": 1, "limit": 0}),
     ("pipeline", {"pipeline_action": "moderation-list", "pipeline_id": None, "limit": 0}),
+    # The source window of a generation (#2369 review): 0 generated without context,
+    # -1 read as no limit (the whole history of the channel).
+    ("pipeline", {"pipeline_action": "run", "id": 1, "limit": 0}),
+    ("pipeline", {"pipeline_action": "generate-stream", "id": 1, "limit": -1}),
 ]
 
 
