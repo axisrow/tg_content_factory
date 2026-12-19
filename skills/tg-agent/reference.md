@@ -1284,13 +1284,21 @@ exports live chat history to a structured JSON file ({"chats": {...}} keyed by d
 read-only: walks newest→oldest in pages of up to 100 messages through the established read
 path. `--limit` bounds messages per chat (default: full history) and sizes each history
 request to what it still lacks; `--offset-date` keeps only messages before an ISO date; the
-output file doubles as resume state — a re-run skips already-exported chats (disable with
-`--no-resume`) without a request when they are given by numeric id, and a write the disk
-refuses leaves the exported chats in place.
+output file doubles as resume state, and every entry records what its chat was read with
+(`limit`, `offset_date` beside `messages_exported`). A re-run skips a chat only when the
+file holds it read with a scope that covers the request — a stored `--limit` at least the
+requested one and a stored `--offset-date` at or before it (#2346) — without a request when
+it is given by numeric id; a chat exported under a smaller limit, under an earlier
+`--offset-date`, to zero messages, or by an older build (no scope on record) is read again.
+`--no-resume` reads every listed chat again and replaces its entry — the other chats of the
+file and its `topics` map stay. A chat that yields nothing (empty, or a cutoff older than
+every message) is reported as `N empty` and not among the `Exported N chat(s)`, exit 0; a
+write the disk refuses leaves the exported chats in place.
 `--topic-id ID` exports one forum topic of each chat instead of the chat (#2284): only that
 topic's thread is read, page by page (`1` is the General topic), and it lands under
 `{"topics": {"<dialog id>": {"<topic id>": {chat_id, topic_id, chat_title, messages_exported,
-messages}}}}`. The resume key is the pair (chat, topic): one finished topic skips neither its
+messages}}}}`. The resume key is the pair (chat, topic), judged by the same scope rule: one
+finished topic skips neither its
 chat's other topics nor the chat itself. A topic that is absent or deleted, or a chat that is
 no forum, is an error — exit 1, the reason on stderr, nothing exported for it; the summary
 line of a topic run says `topic(s)`.
