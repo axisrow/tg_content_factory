@@ -19,14 +19,17 @@ _CHANNEL_ID_RE = re.compile(r"\bCreated channel id=(-?\d+)\b")
 
 @pytest.mark.timeout(180)
 def test_dialogs_create_channel_and_cleanup(run_cli, assert_cli_ok, cli_real_cli_env, live_phone):
-    """Create a scratch broadcast channel and leave (delete) it as cleanup.
+    """Create a scratch broadcast channel and delete it as cleanup.
+
+    The account created the channel, and `dialogs leave` refuses the creator
+    (#2341): only `dialogs delete` removes it.
 
     Manual check after running: if the test fails or reports a cleanup leak,
     inspect Telegram and remove only the temporary channel with this test title.
 
     Gate: RUN_CLI_REAL_TG_LIVE=1 RUN_REAL_TELEGRAM_MANUAL=1
     """
-    # Unique title so cleanup can prove the channel it is about to leave is the one
+    # Unique title so cleanup can prove the channel it is about to delete is the one
     # this test created (verified via `dialogs resolve`) — never an unrelated chat.
     title = f"sbx-tmp-test-{make_cli_nonce()}"
     channel_id: str | None = None
@@ -55,7 +58,7 @@ def test_dialogs_create_channel_and_cleanup(run_cli, assert_cli_ok, cli_real_cli
                 expected_title=title,
             )
             if not verdict.ok:
-                # Not provably the channel we created — do not leave/delete it.
+                # Not provably the channel we created — do not delete it.
                 if sys.exc_info()[0] is None:
                     leak_msg = f"channel {channel_id} left in place: {verdict.reason}"
             else:
@@ -63,7 +66,7 @@ def test_dialogs_create_channel_and_cleanup(run_cli, assert_cli_ok, cli_real_cli
                     cleanup = cli_run_direct(
                         cli_real_cli_env,
                         "dialogs",
-                        "leave",
+                        "delete",
                         channel_id,
                         "--phone",
                         live_phone,
@@ -71,12 +74,12 @@ def test_dialogs_create_channel_and_cleanup(run_cli, assert_cli_ok, cli_real_cli
                         timeout=60,
                     )
                 except subprocess.TimeoutExpired:
-                    leak_msg = f"channel {channel_id} may still exist: cleanup leave timed out"
+                    leak_msg = f"channel {channel_id} may still exist: cleanup delete timed out"
                 else:
                     if cleanup.returncode != 0:
                         leak_msg = (
                             f"channel {channel_id} may still exist: "
-                            f"cleanup leave stderr={cleanup.stderr!r}"
+                            f"cleanup delete stderr={cleanup.stderr!r}"
                         )
 
         if leak_msg and sys.exc_info()[0] is None:

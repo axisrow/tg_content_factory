@@ -444,6 +444,62 @@ def test_an_unresolvable_chat_whose_failure_has_no_message_names_the_class(cli_e
     assert "Cannot resolve '@nobody' via account +10000000001: RuntimeError." in capsys.readouterr().err
 
 
+def _refused_incoming_wait(cli_db, *, json_output, unconnected=False):
+    """An incoming wait refused before any window opens; its exit code."""
+    from tg_agent.cli.commands.messages import messages_wait_incoming_impl
+
+    pool, wait_client, fake_init_db, fake_init_pool = _wait_incoming_pool(cli_db)
+    if unconnected:
+        pool.clients = {}
+    else:
+        pool.resolve_entity_with_warm = AsyncMock(side_effect=RuntimeError("peer not found"))
+
+    async def scenario():
+        await messages_wait_incoming_impl(
+            "config.yaml", chat="@nobody", phone=PHONE, timeout=1, settle_ms=50,
+            json_output=json_output,
+        )
+
+    with patch("tg_agent.cli.runtime.init_db", side_effect=fake_init_db), \
+         patch("tg_agent.cli.runtime.init_pool", side_effect=fake_init_pool):
+        with pytest.raises(typer.Exit) as excinfo:
+            asyncio.run(scenario())
+    return excinfo.value.exit_code
+
+
+@pytest.mark.parametrize(
+    ("unconnected", "fragment"),
+    [
+        pytest.param(False, "Cannot resolve '@nobody' via account +10000000001: peer not found.", id="chat"),
+        pytest.param(True, "Account +10000000001 not connected.", id="account"),
+    ],
+)
+def test_a_refused_wait_answers_in_json_under_the_json_flag(
+    cli_env, cli_db, capsys, unconnected, fragment
+):
+    """#2348: a ``--json`` run answers in JSON whatever happened — a refusal is a
+    record with the timeout's keys and the reason inside, on stdout; the reason
+    itself stays on stderr and the exit code is 1."""
+    assert _refused_incoming_wait(cli_db, json_output=True, unconnected=unconnected) == 1
+
+    captured = capsys.readouterr()
+    reason = captured.err.strip()
+    assert fragment in reason
+    assert json.loads(captured.out) == {"event": False, "reason": reason}
+
+
+@pytest.mark.parametrize("unconnected", [False, True])
+def test_a_refused_wait_keeps_stdout_empty_without_the_json_flag(
+    cli_env, cli_db, capsys, unconnected
+):
+    """The plain-text run is refused as before: the reason on stderr alone."""
+    assert _refused_incoming_wait(cli_db, json_output=False, unconnected=unconnected) == 1
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.strip()
+
+
 # --- burst collector unit level ------------------------------------------- #
 
 def _item(message_id, text="x"):

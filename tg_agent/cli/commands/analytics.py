@@ -522,7 +522,9 @@ async def usefulness_impl(config_path: str, *, limit: int, as_json: bool) -> Non
         samples = await db.filter_repo.fetch_recent_post_samples(
             sample_size=USEFULNESS_SAMPLE_SIZE
         )
-        if not samples:
+        # The notice is for the text report alone: under --json an empty report
+        # is the JSON document of no rows, printed below (#2348).
+        if not samples and not as_json:
             print("No channels with collected posts found.")
             return
         meta = {
@@ -586,7 +588,10 @@ async def authority_impl(
     _, db = await runtime.init_db(config_path)
     try:
         posts = await collect_window_posts(db, days=days)
-        if not posts:
+        # The notice is for the text report alone: under --json an empty window
+        # is the envelope with zero counts and no rows (#2348), and --apply
+        # writes no tag over it.
+        if not posts and not as_json:
             print(f"No posts found in the last {days} days.")
             return
         ratings = compute_authority(posts)

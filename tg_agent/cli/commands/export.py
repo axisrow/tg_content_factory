@@ -138,6 +138,26 @@ async def export_impl(
         await db.close()
 
 
+def _refuse_media_options_without_media(wait: bool, max_file_size: int | None) -> None:
+    """Refuse ``--wait`` / ``--max-file-size`` on an export without ``--with-media`` (#2348).
+
+    Both are read by the media export alone (``_enqueue_media_export``); the
+    offline export ignores them. Called before the store is opened, so a
+    command whose flags do not hold reads, writes and queues nothing — the
+    shape of ``_refuse_db_only_filters_live`` (#2252).
+    """
+    ignored = [
+        flag
+        for flag, given in (("--wait", wait), ("--max-file-size", max_file_size is not None))
+        if given
+    ]
+    if ignored:
+        cli_error(
+            f"Media-export options: {' '.join(ignored)} — read only with --with-media "
+            "(the offline export downloads nothing). Add --with-media or drop them."
+        )
+
+
 async def telegram_impl(
     config_path: str,
     *,
@@ -155,6 +175,10 @@ async def telegram_impl(
     from tg_agent.services.export_service import run_offline_export
 
     limit = positive_count(limit, "--limit")
+    # The guard is for the export without --with-media (#2348): a media export
+    # is exactly where both options are read.
+    if not with_media:
+        _refuse_media_options_without_media(wait, max_file_size)
     _, db = await runtime.init_db(config_path)
     try:
         if not channel_id:
@@ -477,7 +501,9 @@ def export_telegram(
         False, "--wait", help="With --with-media: poll the enqueued task until it finishes"
     ),
     max_file_size: int | None = typer.Option(
-        None, "--max-file-size", help="Skip files larger than N MB (default: from settings or 3)"
+        None,
+        "--max-file-size",
+        help="Skip files larger than N MB (with --with-media; default: from settings or 3)",
     ),
     date_from: str | None = typer.Option(None, "--date-from", help="Start date YYYY-MM-DD"),
     date_to: str | None = typer.Option(None, "--date-to", help="End date YYYY-MM-DD"),
