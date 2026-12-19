@@ -825,10 +825,10 @@ async def _dialogs_press(args, db, pool) -> None:
         cli_error(f"Error pressing button: {type(exc).__name__}: {error_text(exc)}")
     # The miss's refusal is raised outside the broad handler: cli_error's Exit is
     # itself a RuntimeError, and a refusal swallowed here would print a press that
-    # never happened (the policy test keeps it honest).
+    # never happened (the policy test keeps it honest). The error already names
+    # the offered buttons.
     if result.error is not None:
-        buttons = ", ".join(result.button_texts) if result.button_texts else "none"
-        cli_error(f"{result.error}; the message's buttons: {buttons}")
+        cli_error(result.error)
     print(
         f"Pressed {result.pressed_text!r} on message #{args.message_id} "
         f"in {args.chat_id} (account {result.phone})."

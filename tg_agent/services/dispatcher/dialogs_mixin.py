@@ -382,9 +382,8 @@ class DialogsCommandsMixin(_Base):
         )
         if result.error is not None:
             # A miss is a refusal, not a success the queue would mark done: the
-            # offered buttons travel on the failure's reason.
-            buttons = ", ".join(result.button_texts) if result.button_texts else "none"
-            raise RuntimeError(f"{result.error}; the message's buttons: {buttons}")
+            # error already names the offered buttons.
+            raise RuntimeError(result.error)
         return {"phone": result.phone, "pressed_text": result.pressed_text or ""}
 
     async def _handle_dialogs_unpin_message(self, payload: dict[str, Any]) -> dict[str, Any]:

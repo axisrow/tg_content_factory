@@ -977,7 +977,8 @@ async def test_dialogs_press_without_a_match_is_a_failed_command():
     pool = _mock_pool()
     d = _dispatcher(pool=pool)
     miss = PressCallbackResult(
-        phone="+1", button_texts=("Подтвердить",), error="no callback button matching 'не бот'",
+        phone="+1", button_texts=("Подтвердить",),
+        error="no callback button matching 'не бот'; the message's buttons: Подтвердить",
     )
     with patch.object(dialogs_mixin, "TelegramActionService") as svc_cls:
         svc_cls.return_value.press_callback_button = AsyncMock(return_value=miss)
