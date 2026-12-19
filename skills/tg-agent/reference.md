@@ -1105,7 +1105,18 @@ preflight does not stop on it (#2337 review). Both `dialogs leave` and
 `dialogs delete` accept either a bare positive id or Telegram's marked `-100…`
 channel/supergroup form (as `dialogs join-status` prints) (#2336) — both
 spellings are normalized to the bare key before every check, so the own-channel
-preflight judges them identically.
+preflight judges them identically. An unmarked negative id (`-123456789`) is a
+basic group's own id: when the account's dialog cache holds a channel/supergroup
+under the same number, the id is ambiguous — `dialogs leave` and `dialogs delete`
+refuse the whole list before the prompt and before any request (exit 1, nothing
+on stdout, one stderr line: `-123456789 (bare 123456789, marked -100123456789):
+a basic group's id that shares its number with a channel/supergroup of this
+account — ambiguous, nothing was done. Name the channel by its bare id or the
+marked form.`), and the `leave_dialogs` / `delete_dialogs` tools answer with the
+same reason and send nothing. A basic group the cache keeps under that number is
+left by that id. A queued `dialogs.leave` / `dialogs.delete` item takes a marked
+`-100…` id for a channel whatever `channel_type` the payload carries — a stale
+`group` type never routes it to a basic group.
 `dialogs add-member CHAT USER [--yes]` adds one user or bot to a basic group, a supergroup
 or a channel (the account needs the right to add members there); a chat that is none of them,
 or a member that is not a user, exits 1 with nothing sent. A member is named by a positive id
@@ -1273,13 +1284,21 @@ exports live chat history to a structured JSON file ({"chats": {...}} keyed by d
 read-only: walks newest→oldest in pages of up to 100 messages through the established read
 path. `--limit` bounds messages per chat (default: full history) and sizes each history
 request to what it still lacks; `--offset-date` keeps only messages before an ISO date; the
-output file doubles as resume state — a re-run skips already-exported chats (disable with
-`--no-resume`) without a request when they are given by numeric id, and a write the disk
-refuses leaves the exported chats in place.
+output file doubles as resume state, and every entry records what its chat was read with
+(`limit`, `offset_date` beside `messages_exported`). A re-run skips a chat only when the
+file holds it read with a scope that covers the request — a stored `--limit` at least the
+requested one and a stored `--offset-date` at or before it (#2346) — without a request when
+it is given by numeric id; a chat exported under a smaller limit, under an earlier
+`--offset-date`, to zero messages, or by an older build (no scope on record) is read again.
+`--no-resume` reads every listed chat again and replaces its entry — the other chats of the
+file and its `topics` map stay. A chat that yields nothing (empty, or a cutoff older than
+every message) is reported as `N empty` and not among the `Exported N chat(s)`, exit 0; a
+write the disk refuses leaves the exported chats in place.
 `--topic-id ID` exports one forum topic of each chat instead of the chat (#2284): only that
 topic's thread is read, page by page (`1` is the General topic), and it lands under
 `{"topics": {"<dialog id>": {"<topic id>": {chat_id, topic_id, chat_title, messages_exported,
-messages}}}}`. The resume key is the pair (chat, topic): one finished topic skips neither its
+messages}}}}`. The resume key is the pair (chat, topic), judged by the same scope rule: one
+finished topic skips neither its
 chat's other topics nor the chat itself. A topic that is absent or deleted, or a chat that is
 no forum, is an error — exit 1, the reason on stderr, nothing exported for it; the summary
 line of a topic run says `topic(s)`.

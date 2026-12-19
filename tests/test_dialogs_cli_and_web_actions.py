@@ -1137,6 +1137,26 @@ class TestCliExportHistory:
         assert offsets == [0]
         assert "skipped 1 (already exported), 0 messages" in capsys.readouterr().out
 
+    def test_a_wider_limit_reads_the_chat_again(self, cli_db, tmp_path, capsys):
+        """#2346: the file holds the chat read with `--limit 5`; `--limit 100`
+        asks for what that entry does not cover — the chat is read again and
+        the file holds the whole history. The same request once more is
+        skipped without a page."""
+        pool, offsets = self._pool_over_history(12)
+        out = tmp_path / "history.json"
+
+        self._export(pool, cli_db, out, limit=5, chat="777")
+        self._export(pool, cli_db, out, limit=100, chat="777")
+
+        assert offsets == [0, 0]
+        assert self._exported_ids(out) == list(range(12, 0, -1))
+        assert "Exported 1 chat(s), skipped 0 (already exported), 12 messages" in capsys.readouterr().out
+
+        self._export(pool, cli_db, out, limit=100, chat="777")
+
+        assert offsets == [0, 0]
+        assert "skipped 1 (already exported), 0 messages" in capsys.readouterr().out
+
     def test_blocking_flood_on_a_later_page_fails_the_export(self, cli_db, tmp_path, capsys):
         """A 68 s FloodWait ends the export with exit 1 after the refused
         request — nothing is retried or worked around, and the chat is not
@@ -1811,13 +1831,16 @@ class TestCliLeave:
         assert resolved_peers == [PeerChannel(bare_id)]
         mock_client.delete_dialog.assert_awaited_once_with(entity)
 
-    def test_leave_unmarked_negative_id_misses_a_cached_channel_row(self, cli_db, capsys):
-        """#2391 review: ``-107`` (an unmarked negative) does not ADDRESS a cached
-        CHANNEL row under the same number — the row is excluded from the match
-        and the #2336 fallback resolves PeerChannel. The deeper question —
-        whether an unmarked negative may resolve a channel at all — stays with
-        the owner: the fallback contract predates this campaign."""
-        pool, _ = _mock_pool()
+    @pytest.mark.parametrize("action", ["leave", "delete"])
+    def test_unmarked_negative_id_over_a_cached_channel_refuses_the_list(self, action, cli_db, capsys):
+        """#2382 review: ``-107`` is a basic group's id — a CHANNEL cached under the
+        same number is not what it names, and the #2336 fallback would hand the
+        pool ``PeerChannel(107)``, that very channel (``dialogs delete`` would
+        delete it). The list is refused whole before the prompt and before any
+        request, as an own channel is (#1965). An id the cache does not hold at
+        all keeps the fallback — whether an unmarked negative may name a channel
+        then is the owner's call; so does a channel row kept under the very id
+        typed (``test_leave_of_a_repeated_dialog_leaves_once``)."""
         cached_channel = {
             "channel_id": 107,
             "title": "Channel 107",
@@ -1826,13 +1849,55 @@ class TestCliLeave:
             "deactivate": False,
             "is_own": False,
         }
-        pool.leave_channels = AsyncMock(return_value={-107: True})
-        with patch(_SVC_DIALOGS, new_callable=AsyncMock, return_value=[cached_channel]):
-            _run_cli("leave", pool, cli_db, {
-                "phone": _PHONE, "dialog_ids": ["-107"], "yes": True,
+        pool, _ = _mock_pool()
+        pool.leave_channels = AsyncMock(return_value={})
+        pool.delete_dialogs = AsyncMock(return_value={})
+        with (
+            patch(_SVC_DIALOGS, new_callable=AsyncMock, return_value=[cached_channel, _FAKE_DIALOGS[1]]),
+            patch("builtins.input", return_value="y") as prompt,
+            pytest.raises(typer.Exit) as excinfo,
+        ):
+            _run_cli(action, pool, cli_db, {
+                "phone": _PHONE, "dialog_ids": ["-107", "-100222"], "yes": False,
             })
-        pool.leave_channels.assert_awaited_once_with(_PHONE, [(-107, "channel")])
-        assert "Done: 1 left, 0 failed." in capsys.readouterr().out
+
+        assert excinfo.value.exit_code == 1
+        prompt.assert_not_called()
+        pool.leave_channels.assert_not_awaited()
+        pool.delete_dialogs.assert_not_awaited()
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert captured.err.strip() == (
+            "-107 (bare 107, marked -1000000000107): a basic group's id that shares its number "
+            "with a channel/supergroup of this account — ambiguous, nothing was done. "
+            "Name the channel by its bare id or the marked form."
+        )
+
+    def test_leave_unmarked_negative_id_is_never_read_as_the_own_channel(self, cli_db, capsys):
+        """#2382 review: an unmarked ``-<n>`` is a basic group's id — the own-channel
+        preflight does not take it for the channel cached under that number, so the
+        refusal never advises deleting "the channel the account created" over it.
+        The list is still refused before the prompt and before any request: over
+        the cached own channel the id is ambiguous."""
+        unmarked = -_OWN_ID
+        pool, _ = _mock_pool()
+        with (
+            patch(_SVC_DIALOGS, new_callable=AsyncMock, return_value=[_OWN_DIALOG]),
+            pytest.raises(typer.Exit) as excinfo,
+        ):
+            _run_cli("leave", pool, cli_db, {
+                "phone": _PHONE, "dialog_ids": [str(unmarked)], "yes": True,
+            })
+
+        assert excinfo.value.exit_code == 1
+        pool.leave_channels.assert_not_awaited()
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert "created it" not in captured.err
+        assert (
+            f"{unmarked} (bare {_OWN_ID}, marked -1001900000107): a basic group's id that shares "
+            "its number with a channel/supergroup of this account — ambiguous, nothing was done."
+        ) in captured.err
 
     def test_leave_marked_own_channel_refused_before_the_prompt(self, cli_db, capsys):
         """#2336 + #2341 review: a marked id of an own channel is normalized to the
