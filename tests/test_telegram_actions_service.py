@@ -12,6 +12,7 @@ from telethon.errors import ChatWriteForbiddenError, MessageIdInvalidError, Mess
 from telethon.tl.functions.messages import EditMessageRequest
 from telethon.tl.types import Channel, ChatPhotoEmpty, InputPeerChannel, InputPeerUser
 
+from tests.helpers import cached_dialog_lookup
 from tg_agent.services.telegram_actions import (
     DeleteDialogsResult,
     LeaveDialogsResult,
@@ -1335,3 +1336,28 @@ async def test_read_history_keeps_the_ids_class_and_the_peers_name_when_no_dialo
     result = await _read_history(pool)
 
     assert (result.dialog_type, result.dialog_title) == (dialog_type, dialog_title)
+
+
+@pytest.mark.anyio
+async def test_read_history_keeps_the_resolved_chat_where_the_cache_holds_another_peer_family():
+    """#2360 review: the cache lookup strips the marker, so the account's DM under
+    1900000107 answered for the channel ``-1001900000107`` — a well-shaped row named
+    that read a private chat. A row of another peer family is not the chat read: the
+    class the marked id names and the resolved peer's own name stand."""
+    pool = _history_pool(
+        _history_client(
+            Channel(
+                id=1900000107, title="Probe Room", photo=ChatPhotoEmpty(),
+                date=datetime(2025, 1, 1, tzinfo=timezone.utc),
+            )
+        )
+    )
+    pool._get_cached_dialog = cached_dialog_lookup(
+        READ_PHONE, {"channel_id": 1900000107, "channel_type": "dm", "title": "Ann"}
+    )
+
+    result = await _read_history(pool)
+
+    assert (result.dialog_id, result.dialog_type, result.dialog_title) == (
+        READ_MARKED_ID, "channel", "Probe Room"
+    )

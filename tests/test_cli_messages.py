@@ -17,7 +17,7 @@ from telethon.tl.types import Channel as TLChannel
 from telethon.tl.types import ChatPhotoEmpty, InputPeerChannel, PeerChannel
 from telethon.tl.types import User as TLUser
 
-from tests.helpers import AsyncIterMessages, FakeCliTelethonClient, make_mock_message
+from tests.helpers import AsyncIterMessages, FakeCliTelethonClient, cached_dialog_lookup, make_mock_message
 from tests.helpers import cli_add_channel as _add_channel
 from tests.helpers import cli_ns as _ns
 from tg_agent.cli.main import main
@@ -658,7 +658,8 @@ def _live_msg(i, *, text="m", out=False, mentioned=False, sender=None, reply_to=
 
 
 def _run_live_read(cli_db, identifier, *, capsys, messages, entity, output_format="json",
-                   after_id=None, offset_id=None, limit=10, cached_dialog=None):
+                   after_id=None, offset_id=None, limit=10, cached_lookup=None):
+    """One live read; ``cached_lookup`` is what the pool's dialog-cache lookup answers."""
     from tg_agent.cli.commands.messages import messages_read_impl
 
     pool = MagicMock()
@@ -668,8 +669,8 @@ def _run_live_read(cli_db, identifier, *, capsys, messages, entity, output_forma
     pool.get_native_client_by_phone = AsyncMock(return_value=(fake_client, "+90000000009"))
     pool.resolve_entity_with_warm = AsyncMock(return_value=entity)
     pool.disconnect_all = AsyncMock()
-    if cached_dialog is not None:
-        pool._get_cached_dialog = AsyncMock(return_value=cached_dialog)
+    if cached_lookup is not None:
+        pool._get_cached_dialog = cached_lookup
 
     async def fake_init_db(_):
         return AppConfig(), cli_db
@@ -1405,15 +1406,36 @@ def test_messages_read_live_json_names_the_chat_it_read(
 def test_messages_read_live_json_takes_the_chat_from_the_dialog_cache(cli_db, capsys):
     """#2360: the dialog cache of the account that read names the chat the way
     `dialogs list` does — a user id the cache holds as Saved Messages reads
-    `saved`, not one more private chat."""
+    `saved`, not one more private chat. The lookup is the pool's own."""
     _, captured = _run_live_read(
         cli_db, "@room", capsys=capsys, messages=[_live_msg(5)],
         entity=TLUser(id=9000000042, first_name="Ann"),
-        cached_dialog={
-            "channel_id": 9000000042, "channel_type": "saved", "title": "Saved Messages",
-        },
+        cached_lookup=cached_dialog_lookup(
+            "+90000000009",
+            {"channel_id": 9000000042, "channel_type": "saved", "title": "Saved Messages"},
+        ),
     )
 
     envelope = json.loads(captured.out)
     named = (envelope["dialog_id"], envelope["dialog_type"], envelope["dialog_title"])
     assert named == (9000000042, "saved", "Saved Messages")
+
+
+def test_messages_read_live_json_keeps_the_resolved_chat_where_the_cache_holds_another_peer_family(
+    cli_db, capsys
+):
+    """#2360 review: the pool's lookup strips the marker, so the account's DM cached under
+    1900000107 answered for the channel ``-1001900000107`` — the envelope named that read a
+    private chat. A row of another peer family is not the chat read: the class the marked id
+    names and the resolved peer's own title stand."""
+    _, captured = _run_live_read(
+        cli_db, "@room", capsys=capsys, messages=[_live_msg(5)],
+        entity=TLChannel(id=1900000107, title="Room", photo=ChatPhotoEmpty(), date=NOW),
+        cached_lookup=cached_dialog_lookup(
+            "+90000000009", {"channel_id": 1900000107, "channel_type": "dm", "title": "Ann"},
+        ),
+    )
+
+    envelope = json.loads(captured.out)
+    named = (envelope["dialog_id"], envelope["dialog_type"], envelope["dialog_title"])
+    assert named == (-1001900000107, "channel", "Room")
