@@ -129,13 +129,20 @@ Sending a wrong message or kicking a wrong member is not reversible by you.
 - **Destructive / hard to undo** (`delete`, `kick`, `leave`, `edit-admin`, `edit-permissions`,
   `add-member`, `create-channel`, `create-group`, `channel delete`, `filter purge*`/`hard-delete`): always ask
   an explicit yes/no confirmation naming the exact target before running, even if the user
-  described the intent. `dialogs delete` is permanent (DeleteChannel/DeleteChat): on an owned
-  channel it deletes the channel itself for all members, not just a local entry. `dialogs leave`
-  never leaves a channel/supergroup this account created (#2341): refused whole before the prompt
+  described the intent. `dialogs delete` is permanent (DeleteChannel/DeleteChat/DeleteHistory): on
+  an owned channel it deletes the channel itself for all members, not just a local entry; on a
+  private dialog (`dm`, `bot`) it clears the conversation history for this account, not just the
+  list entry; on Saved Messages (`saved`) it clears the whole Saved Messages history. `dialogs
+  leave` never leaves a channel/supergroup this account created (#2341): refused whole before the prompt
   when the dialog cache knows it (exit 1, nothing sent), otherwise that channel's line is
   `not left: the account created this channel — …` with no leave request — transfer ownership
-  first, or `dialogs delete` when the channel should go. Read the table per dialog and by the
-  exit code, not by the word `failed` (#2337): `deferred by gate: channel_lifecycle, retry in 91 s`
+  first, or `dialogs delete` when the channel should go. On a private dialog or Saved Messages
+  `dialogs leave` sends that same DeleteHistory (#2372): the chat is not merely "left" — its
+  history goes for this account, all of Saved Messages for `saved`. The type decides, not the
+  verb: read it in the preview before answering, or in `dialogs list` before `--yes` (it skips
+  the preview). A chat the user only wants out of the way takes `dialogs archive`, which touches
+  no history. Read the table per dialog and by the exit code, not by the word `failed` (#2337):
+  `deferred by gate: channel_lifecycle, retry in 91 s`
   is a request the local rate guard held back — nothing was sent, wait out the deadline and run
   the command again; `already not a member` and `not found` are misses and exit 0 (the account is
   not in the chat); `refused: …` / `failed: …` exit 1 with the reason. Every outcome but the verb
