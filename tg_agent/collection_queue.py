@@ -681,7 +681,9 @@ class CollectionQueue:
             # paths inside _validate_task_pre_dispatch already call it before
             # returning None (and we `continue`, skipping the try/finally below),
             # while the dispatch path below calls it once in the finally block.
-            # Exactly one task_done() per dequeued item, never two.
+            # Exactly one task_done() per dequeued item, never two. The skip paths
+            # release the item's id with its slot (#2449), as the finally below does
+            # for a dispatched item.
             try:
                 validated = await self._validate_task_pre_dispatch(
                     task_id, channel, force, full, queued_generation
@@ -932,13 +934,22 @@ class CollectionQueue:
         together with the task row's stored payload — this is the read the
         dispatch already makes of that row — or ``None`` when the task must be
         skipped — in which case this method has already marked the queue item
-        done and cancelled/requeued as needed.
+        done, released its id and cancelled/requeued as needed.
         Split out of ``_run_single_worker`` (#922).
         """
+
+        def _skip() -> None:
+            # The item ends here, and its id with it (#2449): a skipped item owns nothing,
+            # so the DB pull reads the row behind that id again — a task created on a reused
+            # id is picked up by the next tick instead of being passed by until a restart.
+            # A delayed requeue is the one skip that keeps the id: its timer owns the task.
+            self._known_task_ids.discard(task_id)
+            self._queue.task_done()
+
         task = await self._channels.get_collection_task(task_id)
         if task is None:
             logger.info("Task %d skipped: task was deleted before collection", task_id)
-            self._queue.task_done()
+            _skip()
             return None
         if task.generation != generation:
             # The row this item was queued for is gone: clear-pending deleted it
@@ -953,7 +964,7 @@ class CollectionQueue:
                 generation,
                 task.generation,
             )
-            self._queue.task_done()
+            _skip()
             return None
         if task.channel_id != channel.channel_id:
             # The row this item was queued for is gone: clear-pending deleted it
@@ -967,10 +978,10 @@ class CollectionQueue:
                 channel.channel_id,
                 task.channel_id,
             )
-            self._queue.task_done()
+            _skip()
             return None
         if task and task.status == CollectionTaskStatus.CANCELLED:
-            self._queue.task_done()
+            _skip()
             return None
         if task.run_after is not None:
             remaining = task.run_after.timestamp() - time.time()
@@ -999,7 +1010,7 @@ class CollectionQueue:
                     task_id,
                     channel.channel_id,
                 )
-                self._queue.task_done()
+                _skip()
                 return None
         if fresh_channel is not None:
             channel = fresh_channel
@@ -1013,12 +1024,11 @@ class CollectionQueue:
                 task_id,
                 channel.channel_id,
             )
-            self._queue.task_done()
+            _skip()
             return None
 
         if self._shutdown_requested:
-            self._known_task_ids.discard(task_id)
-            self._queue.task_done()
+            _skip()
             return None
         if not channel.is_active:
             await self._channels.cancel_collection_task(
@@ -1030,7 +1040,7 @@ class CollectionQueue:
                 task_id,
                 channel.channel_id,
             )
-            self._queue.task_done()
+            _skip()
             return None
         return channel, dict(cast("dict[str, Any]", task.payload or {}))
 
@@ -1759,7 +1769,15 @@ class CollectionQueue:
             # completed run gets collected a second time (CI PR #1885,
             # test_db_pull_does_not_double_ingest: assert 2 == 1).
             task_now = await self._channels.get_collection_task(task.id)
-            if task_now is None or task_now.status != CollectionTaskStatus.PENDING:
+            # The row is queued as this tick read it whole (#2449): one replaced between
+            # the two reads — drained, its id handed to another task — is left to the next
+            # tick, never queued as the old row's channel with the new row's generation.
+            if (
+                task_now is None
+                or task_now.status != CollectionTaskStatus.PENDING
+                or task_now.channel_id != task.channel_id
+                or task_now.generation != task.generation
+            ):
                 continue
             payload = cast(dict[str, Any], task.payload or {})
             force = bool(payload.get("force", False))
