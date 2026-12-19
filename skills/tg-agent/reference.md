@@ -1416,11 +1416,17 @@ persona's `account_phone` must be an ACTIVE account of this project, spelled
 as `account list` stores it (with the `+`) — the worker sends each replica
 from its persona's account: `thread-create` and `add` refuse another number
 before any write (exit 1, `Personas: … аккаунт <phone> (<name>) — не аккаунт
-этого проекта` / `… — аккаунт проекта выключен (Active=No; включи: account
-toggle)`, then `аккаунты проекта: <phones>`; for an account that differs only
+этого проекта` / `… — аккаунт проекта выключен (Active=No; сверь account list:
+…)`, then `аккаунты проекта: <phones>`; for an account that differs only
 by the `+` the line adds `в проекте есть <phone> — пиши номер так, как его
 хранит account list`), and `approve` refuses a thread whose personas do
-(#2339).
+(#2339). The advice of a switched-off account goes by the switches: in a
+gateway project an account has two (#2242) and `account toggle` flips this
+project's own switch alone — under a switched-off shared switch it would
+switch that one off too — so the line sends the operator to `account list`
+first (`Project=No` → `account toggle`; `Shared=No` → the gateway
+administrator's `gateway account enable --shared`; no `Project`/`Shared`
+columns, a project without a gateway → `account toggle`).
 
 Publisher half (#1757), each publish run gated on explicit owner consent:
 
@@ -1446,7 +1452,11 @@ Publisher half (#1757), each publish run gated on explicit owner consent:
   burst — the machine pattern the rails exist to prevent; re-record the
   scenario with a future `--start-at`), a per-account daily total > 12 replicas
   (UTC day, all threads), or any message landing in the chat's learned quiet
-  hours. There is NO scheduler automation: SEED_DUE is created only by `seeding schedule`, by the resume chain of an already
+  hours. The account rail runs twice: the rails judge the accounts before they
+  load the daily counts and the chat history, so the schedule's own transaction
+  reads them again under its `BEGIN IMMEDIATE` — an account another CLI
+  switched off or removed in between refuses the write, the replicas stay
+  `approved` and nothing is armed. There is NO scheduler automation: SEED_DUE is created only by `seeding schedule`, by the resume chain of an already
   approved schedule, or by worker-startup reconcile (stuck `sending` replicas
   fail with an error instead of re-sending — a restart mid-send never
   duplicates; sent replicas are idempotent by `tg_message_id`). A replica the
@@ -1456,7 +1466,9 @@ Publisher half (#1757), each publish run gated on explicit owner consent:
   воркера (client unavailable)` for an account the project does hold — in
   `error_text` and in the `Seeding send failed for message #N (thread T,
   account <phone>): …` log line; `seeding show` prints a failed replica's
-  stored reason on its line (#2339). One SEED_DUE
+  stored reason on its line (#2339). That account lookup is a diagnostic:
+  when the store read fails, the reason still names the phone and the original
+  refusal and the run goes on — the replica is `failed`, the tail is armed. One SEED_DUE
   run sends one replica and arms the next on the remaining `planned_at`; when
   the run came back late (downtime, a restart), the next run is armed on the
   planned gap — at least 20 s, at most 10 min — so an overdue schedule is never

@@ -71,6 +71,7 @@ from tg_agent.services.seeding_composer import (
 from tg_agent.services.seeding_publisher import (
     check_persona_accounts,
     describe_project_accounts,
+    thread_account_violations,
     validate_schedule_rails,
 )
 from tg_agent.telegram.collector_message_parse import build_message_from_telethon
@@ -723,6 +724,11 @@ async def schedule_impl(config_path: str, *, thread_id: int, days: int) -> int:
     (дедуп по активной задаче более позднего срока) не восстанавливали.
     Теперь отказ откатывает обе записи — чистый ретрай проходит как обычный
     schedule; уже персистентный разрыв закрывает reconcile старта воркера.
+
+    Аккаунты реплик судятся дважды (#2339): рельсой — до дневных счётчиков и
+    загрузки истории чата, — и ещё раз под той же транзакцией, что и записи:
+    за время рельсов другой CLI мог выключить аккаунт или удалить его, и тогда
+    постановка откатывается целиком — реплики остаются approved, задачи нет.
     """
     _, db = await runtime.init_db(config_path)
     try:
@@ -730,6 +736,8 @@ async def schedule_impl(config_path: str, *, thread_id: int, days: int) -> int:
         if violations:
             _violations_error(violations)
         async with db.transaction() as conn:
+            if violations := await thread_account_violations(db, thread_id):
+                _violations_error(violations)
             scheduled = await db.repos.seeding.schedule_thread_messages(thread_id, conn=conn)
             if scheduled == 0:
                 cli_error(
