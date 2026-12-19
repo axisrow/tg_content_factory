@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import TypeVar
 
 import typer
+from pydantic import ValidationError
 
 from tg_agent.cli import runtime
 from tg_agent.cli.commands.common import (
@@ -29,7 +30,10 @@ from tg_agent.cli.commands.common import (
     apply_startup,
     caller_path,
     cli_error,
+    positive_count,
     raise_connect_deferral,
+    require_account_phone,
+    require_connected_phone,
     run_async,
 )
 from tg_agent.database.bundles import PhotoLoaderBundle
@@ -57,28 +61,44 @@ class _Services:
         self.channel_service = channel_service
 
 
-async def _run_with_services(config_path: str, body: Callable[[_Services], Awaitable[T]]) -> T | None:
+async def _run_with_services(
+    config_path: str, body: Callable[[_Services], Awaitable[T]], *, phone: str | None = None
+) -> T | None:
     """Build the photo-loader service stack, run ``body``, then tear the pool down.
 
     A ``ValueError`` from an unresolvable target (bad username, "me" without a
     connected account, …) is reported cleanly and exits 1 — matching the pre-Typer
     behaviour, not a raw traceback.
+
+    ``phone`` is the account a command acts for (#2364). It is checked where it is
+    given: an account of the project, named before any account connects, and
+    connected in this pool — a row for an account with no client here (a batch, an
+    item, a job) is one the worker would fail with ``no_client`` at its due tick.
     """
     config, db = await runtime.init_db(config_path)
-    _, pool = await runtime.init_pool(config, db)
-    bundle = PhotoLoaderBundle.from_database(db)
-    publish = PhotoPublishService(pool, db=db)
-    tasks = PhotoTaskService(bundle, publish)
-    auto = PhotoAutoUploadService(bundle, publish)
-    channel_service = ChannelService(db, pool, None)  # type: ignore[arg-type]
-    services = _Services(db, pool, bundle, publish, tasks, auto, channel_service)
+    pool = None
     try:
+        if phone is not None:
+            await require_account_phone(config, db, phone)
+        # A pinned read initializes only the requested account (#2237): an
+        # unrelated account's flood deferral must not stand in for this one's
+        # own `not connected` (#2364 review).
+        _, pool = await runtime.init_pool(config, db, phones=[phone] if phone is not None else None)
+        bundle = PhotoLoaderBundle.from_database(db)
+        publish = PhotoPublishService(pool, db=db)
+        tasks = PhotoTaskService(bundle, publish)
+        auto = PhotoAutoUploadService(bundle, publish)
+        channel_service = ChannelService(db, pool, None)  # type: ignore[arg-type]
+        services = _Services(db, pool, bundle, publish, tasks, auto, channel_service)
+        if phone is not None:
+            require_connected_phone(pool, phone)
         return await body(services)
     except ValueError as exc:
         print(f"Error: {error_text(exc)}", file=sys.stderr)
         sys.exit(1)
     finally:
-        await pool.disconnect_all()
+        if pool is not None:
+            await pool.disconnect_all()
         await db.close()
 
 
@@ -216,7 +236,7 @@ async def refresh_impl(config_path: str, *, phone: str) -> None:
                 "saved to dialog_cache, stale entries were kept. Run the refresh again to continue."
             )
         print(f"Dialogs refreshed: {len(dialogs)} total.")
-    await _run_with_services(config_path, _body)
+    await _run_with_services(config_path, _body, phone=phone)
 
 
 async def send_impl(
@@ -242,7 +262,7 @@ async def send_impl(
                 "The published files are live — rerun only the failed ones."
             )
         print(f"Sent photo item #{item.id} status={item.status}")
-    await _run_with_services(config_path, _body)
+    await _run_with_services(config_path, _body, phone=phone)
 
 
 async def schedule_send_impl(
@@ -282,7 +302,7 @@ async def schedule_send_impl(
                 "before retrying them."
             )
         print(f"Scheduled photo item #{item.id} status={item.status}")
-    await _run_with_services(config_path, _body)
+    await _run_with_services(config_path, _body, phone=phone)
 
 
 def _anchor_manifest_entries(entries: list[dict], manifest: str) -> list[dict]:
@@ -320,7 +340,7 @@ async def batch_create_impl(
             caption=caption,
         )
         print(f"Created photo batch #{batch_id}")
-    await _run_with_services(config_path, _body)
+    await _run_with_services(config_path, _body, phone=phone)
 
 
 async def _auto_job_or_missing(s: _Services, job_id: int):
@@ -329,6 +349,55 @@ async def _auto_job_or_missing(s: _Services, job_id: int):
     if not job:
         cli_error(f"Auto job #{job_id} not found.")
     return job
+
+
+async def _auto_job_id_or_missing(s: _Services, job_id: int) -> int:
+    """``job_id`` once a job of that id is stored, or a refusal that names it.
+
+    For a command that needs the job's id and not the job (#1965's refusal
+    kept). The answer is read off the one job read every caller makes, which
+    tells all three cases apart (#2355): ``None`` is a job that is not there —
+    refused by name; a ``ValidationError`` is a row the model does not accept,
+    stored all the same — it is no job to read, but it is changed and deleted
+    by its id, and reading it first would lock it out of its own fix."""
+    try:
+        job = await s.auto.get_job(job_id)
+    except ValidationError:
+        return job_id
+    if job is None:
+        cli_error(f"Auto job #{job_id} not found.")
+    return job_id
+
+
+def _folder_option(value: str) -> str:
+    """``--folder`` as the caller spelled it, or a usage error for an empty one (#2376).
+
+    Called BEFORE ``caller_path``: that resolves ``""`` to the working directory
+    of the command, and a job armed on it uploads whatever lies there on its
+    next due pass — a project folder, a downloads folder. A blank value names
+    nothing; ``.`` names the directory the caller is in."""
+    if not value.strip():
+        raise typer.BadParameter(
+            "an empty value is the working directory of the command — the job would upload "
+            "whatever lies there; name the folder",
+            param_hint="--folder",
+        )
+    return value
+
+
+def _interval_option(value: int | None) -> int | None:
+    """``--interval`` in minutes, or a usage error for one below 1 (#2355).
+
+    ``PhotoAutoUploadJob.interval_minutes`` is ``ge=1``; ``auto-update <id>
+    --interval 0`` wrote the column past the model and left a row no command
+    could read. The service refuses it for every caller; at the surface it is
+    what it is — a value the option does not take."""
+    if value is not None and value < 1:
+        raise typer.BadParameter(
+            "an interval is a whole number of minutes, 1 or more",
+            param_hint="--interval",
+        )
+    return value
 
 
 async def publish_impl(config_path: str, *, batch_id: int) -> None:
@@ -357,6 +426,8 @@ async def batch_list_impl(config_path: str) -> None:
 
 async def items_impl(config_path: str, *, batch_id: int | None = None, limit: int = 100) -> None:
     """List photo batch items."""
+    limit = positive_count(limit, "--limit")
+
     async def _body(s: _Services) -> None:
         if batch_id is not None:
             items = await s.bundle.list_items_for_batch(batch_id, limit=limit)
@@ -418,7 +489,7 @@ async def auto_create_impl(
             )
         )
         print(f"Created auto job #{job_id}")
-    await _run_with_services(config_path, _body)
+    await _run_with_services(config_path, _body, phone=phone)
 
 
 async def auto_list_impl(config_path: str) -> None:
@@ -433,6 +504,11 @@ async def auto_list_impl(config_path: str) -> None:
                 f"#{job.id} target={job.target_dialog_id} folder={job.folder_path} "
                 f"interval={job.interval_minutes} active={job.is_active}{error}"
             )
+        # A row the model does not accept is no job to print, but it is stored
+        # (#2355): named by id with its reason, so the operator sees what to
+        # repair (`auto-update <id> …`) or delete (`auto-delete <id>`).
+        for job_id, reason in await s.auto.unreadable_jobs():
+            print(f"#{job_id} unreadable: its row does not read ({reason})")
     await _run_with_services(config_path, _body)
 
 
@@ -449,7 +525,11 @@ async def auto_update_impl(
 ) -> None:
     """Update an auto-upload job."""
     async def _body(s: _Services) -> None:
-        await _auto_job_or_missing(s, job_id)
+        # The job's id, not the job: a row the model does not accept is changed
+        # through here — the repair — and could not be if it were read first
+        # (#2355). The service judges the new values through the model before
+        # anything is written; its refusal leaves as `Error: …`, exit 1.
+        await _auto_job_id_or_missing(s, job_id)
         kwargs = {
             "folder_path": folder,
             "send_mode": PhotoSendMode(mode) if mode else None,
@@ -478,7 +558,9 @@ async def auto_toggle_impl(config_path: str, *, job_id: int) -> None:
 async def auto_delete_impl(config_path: str, *, job_id: int) -> None:
     """Delete an auto-upload job."""
     async def _body(s: _Services) -> None:
-        await _auto_job_or_missing(s, job_id)
+        # Not read first: a row no command can read is removed by its id, and
+        # this is the way out of it (#2355).
+        await _auto_job_id_or_missing(s, job_id)
         await s.auto.delete_job(job_id)
         print(f"Deleted auto job #{job_id}")
     await _run_with_services(config_path, _body)
@@ -528,6 +610,15 @@ async def run_due_impl(config_path: str, *, item_id: int | None = None, dry_run:
             return
         item_progress, item_state = _make_progress_printer("photo item")
         items = await s.tasks.run_due(item_id=item_id, on_progress=item_progress)
+        if item_id is not None and not items and not s.tasks.last_run_settled:
+            # The named item was not claimed: nothing was sent for it, whatever
+            # "not due", "already done" and "no such item" looked like in a count
+            # of 0 (#2370). Nothing is printed as processed. A scheduled item
+            # whose post the run found in the chat and completed (#2330) was run
+            # as asked: its line below says so.
+            cli_error(
+                s.tasks.last_run_unclaimed or f"Photo item #{item_id} was not run: it is not a due pending item."
+            )
         _print_progress_summary("photo items", items, item_state)
         # A claimed item whose send failed is FAILED on its row; it is counted
         # in `items`, so the count of those is printed and fails the command (#1969).
@@ -627,7 +718,7 @@ def run(args: argparse.Namespace) -> None:
                 args.config,
                 phone=args.phone,
                 target=args.target,
-                folder=args.folder,
+                folder=_folder_option(args.folder),
                 interval=args.interval,
                 mode=getattr(args, "mode", "album"),
                 caption=getattr(args, "caption", None),
@@ -636,11 +727,14 @@ def run(args: argparse.Namespace) -> None:
     elif action == "auto-list":
         asyncio.run(auto_list_impl(args.config))
     elif action == "auto-update":
+        folder = getattr(args, "folder", None)
         asyncio.run(
             auto_update_impl(
                 args.config,
                 job_id=args.id,
-                folder=getattr(args, "folder", None),
+                folder=_folder_option(folder) if folder is not None else None,
+                # The interval is not checked here: the service refuses one the
+                # model forbids (`Error: …`, exit 1), as `auto-create` does.
                 interval=getattr(args, "interval", None),
                 mode=getattr(args, "mode", None),
                 caption=getattr(args, "caption", None),
@@ -781,7 +875,7 @@ def photo_loader_publish(
 def photo_loader_items(
     ctx: typer.Context,
     batch_id: int | None = typer.Option(None, "--batch-id", help="Filter by batch id"),
-    limit: int = typer.Option(100, "--limit", help="Max items to show"),
+    limit: int = typer.Option(100, "--limit", min=1, help="Max items to show"),
 ) -> None:
     """List photo batch items."""
     apply_startup(ctx)
@@ -814,7 +908,7 @@ def photo_loader_auto_create(
     caption: str | None = typer.Option(None, "--caption", help="Caption"),
 ) -> None:
     """Create auto-upload job."""
-    folder = caller_path(folder)  # caller-relative, pre-chdir (#1959)
+    folder = caller_path(_folder_option(folder))  # caller-relative, pre-chdir (#1959)
     apply_startup(ctx)
     run_async(
         auto_create_impl(
@@ -849,7 +943,8 @@ def photo_loader_auto_update(
 ) -> None:
     """Update auto-upload job."""
     if folder is not None:
-        folder = caller_path(folder)  # caller-relative, pre-chdir (#1959)
+        folder = caller_path(_folder_option(folder))  # caller-relative, pre-chdir (#1959)
+    interval = _interval_option(interval)  # a value the model forbids, refused here (#2355)
     apply_startup(ctx)
     run_async(
         auto_update_impl(

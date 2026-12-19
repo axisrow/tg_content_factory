@@ -171,6 +171,51 @@ async def test_thread_missing_row_returns_false(db):
 
 
 @pytest.mark.anyio
+async def test_thread_failed_reachable_from_scheduled_alone(db):
+    """``failed`` (#2356): все реплики терминальны, ни одной не отправлено. Достижим только из
+    ``scheduled`` — тред, который уже отправлял (``active``), закрывается в ``done``; сам —
+    терминальный: ни одного исхода."""
+    repo = db.repos.seeding
+    thread_id = await _make_thread(db)
+    assert await repo.set_thread_status(thread_id, SeedingThreadStatus.FAILED) is False  # draft → failed
+    assert (await repo.get_thread(thread_id)).status is SeedingThreadStatus.DRAFT
+    assert await repo.set_thread_status(thread_id, SeedingThreadStatus.SCHEDULED) is True
+    assert await repo.set_thread_status(thread_id, SeedingThreadStatus.FAILED) is True
+    for status in (
+        SeedingThreadStatus.SCHEDULED,
+        SeedingThreadStatus.ACTIVE,
+        SeedingThreadStatus.DONE,
+        SeedingThreadStatus.CANCELLED,
+    ):
+        assert await repo.set_thread_status(thread_id, status) is False
+    assert (await repo.get_thread(thread_id)).status is SeedingThreadStatus.FAILED
+
+    active = await _make_thread(db)
+    await repo.set_thread_status(active, SeedingThreadStatus.SCHEDULED)
+    await repo.set_thread_status(active, SeedingThreadStatus.ACTIVE)
+    assert await repo.set_thread_status(active, SeedingThreadStatus.FAILED) is False
+    assert (await repo.get_thread(active)).status is SeedingThreadStatus.ACTIVE
+
+
+@pytest.mark.anyio
+async def test_approve_thread_without_draft_replicas_writes_nothing(db):
+    """Апрув треда без реплик (#2356): ``0`` и ни одной записи. Переход писался первым — тред
+    оказывался ``scheduled`` с нулём реплик, и завершить его мог лишь ``seeding cancel``."""
+    repo = db.repos.seeding
+    thread_id = await _make_thread(db)
+
+    assert await repo.approve_thread(thread_id) == 0
+
+    assert (await repo.get_thread(thread_id)).status.value == "draft"
+    assert await repo.approve_thread(thread_id) == 0  # still a draft, still nothing to approve
+
+    # Тред не в draft — как прежде ``None``, а не «без реплик»: отменённый тред пуст по-своему.
+    cancelled = await _make_thread(db)
+    await repo.set_thread_status(cancelled, SeedingThreadStatus.CANCELLED)
+    assert await repo.approve_thread(cancelled) is None
+
+
+@pytest.mark.anyio
 async def test_message_full_lifecycle_sent_requires_tg_id(db):
     thread_id = await _make_thread(db)
     (msg_id,) = await db.repos.seeding.create_messages(

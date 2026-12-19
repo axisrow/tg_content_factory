@@ -168,13 +168,21 @@ class PhotoTaskService:
         # Scheduled items past their time whose post the last run_due() found
         # in the chat and completed (#2330): no due work, and no send of this run.
         self.last_run_settled = 0
+        # The item ``run_due(item_id=…)`` named and could not claim, and why
+        # (#2370): "no such item", "already done" and "not due yet" are one
+        # answer of 0 otherwise.
+        self.last_run_unclaimed: str | None = None
 
     def validate_files(self, file_paths: list[str]) -> list[str]:
         # Absolute: a relative path reads from the cwd of the process that
         # stores it, and a due item is sent from the worker's (#2090).
-        cleaned = [str(Path(path).resolve()) for path in file_paths if str(path).strip()]
-        if not cleaned:
+        resolved = [str(Path(path).resolve()) for path in file_paths if str(path).strip()]
+        if not resolved:
             raise ValueError("No files provided")
+        # A file named twice is one file (#2354) — spelled again, or by another
+        # relative spelling of the same path: the item carries it once and
+        # sends it once.
+        cleaned = list(dict.fromkeys(resolved))
         for path_str in cleaned:
             path = Path(path_str)
             if not path.exists() or not path.is_file():
@@ -567,11 +575,14 @@ class PhotoTaskService:
         ``scheduled`` item past its time is no due work: the chat is read for
         its post instead (:meth:`settle_published`), and ``last_run_settled``
         counts the ones that were completed (#2330) — they are not among the
-        returned due items.
+        returned due items. The item ``item_id`` names, when the claim does not
+        take it and its post is not found either, is said by
+        ``last_run_unclaimed`` (#2370).
         """
         self.last_run_failed = 0
         self.last_run_errors = []
         self.last_run_deferred = 0
+        self.last_run_unclaimed = None
         now = datetime.now(timezone.utc)
         self.last_run_settled = 0 if item_id is not None else await self.settle_published(now)
         due_total = await self._bundle.count_due_items(now, item_id=item_id)
@@ -579,8 +590,12 @@ class PhotoTaskService:
             item = await self._bundle.claim_next_due_item(now, item_id=item_id)
             if item is None:
                 # Nothing of it is due to send: a scheduled item past its time
-                # is read for instead (#2330).
+                # is read for instead (#2330). Completed by that read, the run
+                # did what it was asked for; not found, the row says why the
+                # claim did not take it (#2370) — it is still scheduled.
                 self.last_run_settled = await self.settle_published(now, item_id=item_id)
+                if not self.last_run_settled:
+                    self.last_run_unclaimed = await self._unclaimed_reason(item_id)
                 return 0
             await self._run_claimed_item(item)
             if on_progress is not None:
@@ -754,6 +769,22 @@ class PhotoTaskService:
             f"{SETTLE_ENDED_NOTE_PREFIX}: {what}. The item stays scheduled — check the chat before "
             "scheduling these files again; nothing was sent again"
         )
+
+    async def _unclaimed_reason(self, item_id: int) -> str:
+        """Why the item ``run_due(item_id=…)`` named was not run (#2370).
+
+        The claim takes a row that is pending and due; it answers ``None`` for a
+        row that is not there, one that is no longer pending and one that is not
+        due yet alike. The row is read to tell them apart.
+        """
+        item = await self._bundle.get_item(item_id)
+        if item is None:
+            return f"Photo item #{item_id} was not run: there is no such item."
+        if item.status != PhotoBatchStatus.PENDING:
+            stored = f" (row: {str(item.error).splitlines()[0]})" if item.error else ""
+            return f"Photo item #{item_id} was not run: it is {item.status.value} already{stored}."
+        due = item.schedule_at.isoformat() if item.schedule_at else "its schedule time"
+        return f"Photo item #{item_id} was not run: it is pending and not due before {due}."
 
     async def _item_journal(self, item_id: int) -> StepJournal:
         """The item's step journal: a confirmed group reaches the row together

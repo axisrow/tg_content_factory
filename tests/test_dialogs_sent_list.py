@@ -8,10 +8,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock, patch
 
 from typer.testing import CliRunner
+
+from tests.helpers import plain_terminal_text
 
 # The link builder is reached through its module: before the command existed, each
 # test below went red on its own, not with one import error at collection.
@@ -30,7 +33,7 @@ PHONE, OTHER = "+7001", "+7999"
 #: The JSON schema: every item carries exactly these keys, in this order.
 FIELDS = (
     "message_id", "chat_id", "chat_type", "username", "title", "topic_id", "url",
-    "phone", "source", "ref", "recipient", "sent_at", "deleted_at", "text",
+    "phone", "source", "ref", "recipient", "sent_at", "deleted_at", "text", "text_truncated",
 )
 
 
@@ -101,6 +104,18 @@ def _ids(cli_env, *argv) -> list[int]:
 
 def _by_id(items: list[dict], message_id: int) -> dict:
     return next(item for item in items if item["message_id"] == message_id)
+
+
+def _flat(rendered: str) -> str:
+    """A usage error as a person reads it: no colour, the box drawn as spaces, one line.
+
+    Typer renders the error as a Rich panel: wrapped at the console's width and
+    coloured under CI, a phrase is split across two lines with a border and ANSI
+    resets between its words — a raw ``in`` on the rendering holds at one width
+    and fails at another (#2321).
+    """
+    text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", rendered)  # any CSI escape
+    return " ".join(re.sub(r"[\u2500-\u257f]", " ", text).split())  # box drawing
 
 
 # --------------------------------------------------------------------------- #
@@ -205,6 +220,7 @@ def test_json_is_one_stable_schema(cli_env):
         "sent_at": "2026-12-04T12:00:00+00:00",
         "deleted_at": None,
         "text": "Thanks, that cleared it up!",
+        "text_truncated": False,
     }
 
 
@@ -250,6 +266,29 @@ def test_the_text_is_cut_to_100_characters(cli_env):
     assert item["text"] == text[:100]
     cut = text[:100] + "…"
     assert cut in result.stdout and cut[:-1] + "о" not in result.stdout
+
+
+def test_json_says_when_the_text_was_cut(cli_env):
+    """#2345: the table appends `…`; the JSON item keeps the cut text as it was and says it."""
+    text = "слово " * 60
+    _send(cli_env, NEWS, 77, text=text)
+    _send(cli_env, NEWS, 78, text="x" * 100, sent_at=datetime(2026, 12, 5, 12, tzinfo=timezone.utc))
+
+    items = _items(cli_env)
+
+    cut = _by_id(items, 77)
+    assert (cut["text"], cut["text_truncated"]) == (text[:100], True)
+    whole = _by_id(items, 78)
+    assert (whole["text"], whole["text_truncated"]) == ("x" * 100, False)
+
+
+def test_json_text_without_a_text_is_not_a_cut(cli_env):
+    """A DM row carries no text: an empty preview is whole, not a cut one."""
+    _send(cli_env, None, 8, chat_type="dm", recipient="@friend", text=None)
+
+    item = _by_id(_items(cli_env), 8)
+
+    assert (item["text"], item["text_truncated"]) == ("", False)
 
 
 def test_a_multiline_text_stays_on_one_table_line(cli_env):
@@ -377,6 +416,26 @@ def test_a_garbage_date_or_format_is_a_usage_error(cli_env):
     assert _run(cli_env, "--limit", "0").exit_code == 2
 
 
+def test_a_reversed_date_window_is_a_usage_error_not_an_empty_registry(cli_env):
+    """The sends are in the store; a window that ends before it starts used to
+    answer "No sent messages." with exit 0 — an empty project to the program that
+    swapped the two arguments. It is refused like a malformed date (#2321)."""
+    _seed(cli_env)
+
+    # The control: the two days in order list every send.
+    assert _ids(cli_env, "--date-from", "2026-12-3", "--date-to", "2026-12-4") == [700684, 77, 910, 5, 6, 7]
+
+    reversed_window = _run(cli_env, "--date-from", "2026-12-4", "--date-to", "2026-12-3")
+
+    assert reversed_window.exit_code == 2, reversed_window.output
+    assert reversed_window.stdout == "", ascii(reversed_window.stdout)
+    shown = _flat(reversed_window.output)
+    assert "No sent messages." not in shown
+    # Both bounds as the command would have read them: the canonical spelling.
+    assert "--date-from 2026-12-04" in shown, ascii(shown)
+    assert "--date-to 2026-12-03" in shown, ascii(shown)
+
+
 def test_a_deleted_send_still_carries_its_link_and_the_deletion(cli_env):
     _seed(cli_env)
     asyncio.run(cli_env.repos.observed_deletions.record_many(PHONE, _mark(NEWS), [77]))
@@ -385,3 +444,19 @@ def test_a_deleted_send_still_carries_its_link_and_the_deletion(cli_env):
 
     assert item["url"] == "https://t.me/somenews/77"
     assert item["deleted_at"] is not None
+
+
+def test_a_mistyped_source_is_a_usage_error_not_an_empty_report(cli_env):
+    """#2347: ``--source foobar`` is refused (exit 2) — an empty table with exit 0 read
+    as "nothing was sent through that feature"."""
+    _seed(cli_env)
+
+    assert _ids(cli_env, "--source", "dm_draft") == [7]
+    typo = _run(cli_env, "--source", "foobar")
+
+    assert typo.exit_code == 2
+    # Rich draws the usage error — on CI with every dash of the flag styled apart and
+    # wrapped in a box: the refusal is read without the rendering (#2347).
+    shown = plain_terminal_text(typo.output)
+    assert "--source" in shown and "foobar" in shown
+    assert "No sent messages." not in typo.stdout

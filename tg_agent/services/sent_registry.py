@@ -10,6 +10,7 @@ process makes itself (:func:`record_deletion`, #1950).
 from __future__ import annotations
 
 import logging
+from datetime import datetime
 from typing import Any
 
 from tg_agent.telegram.utils import chat_id_and_type
@@ -29,6 +30,7 @@ async def record_send(
     ref: str | None = None,
     chat_type: str | None = None,
     checked: bool = False,
+    sent_at: datetime | None = None,
 ) -> None:
     """Registry rows for delivered messages; never fails the caller.
 
@@ -36,10 +38,13 @@ async def record_send(
     confirmed id — relay/timeout uncertainty) records nothing: an id-less
     row could neither dedupe nor join the deletion store. ``chat_type``
     overrides the class read off the entity — a comment lands in a
-    discussion group but is recorded as what it is (#1946). ``checked``
-    raises instead: the caller cannot vouch for what the write was to
-    record — a confirmed photo is not confirmed until its row landed
-    (#2330) — and retries on its next run.
+    discussion group but is recorded as what it is (#1946). ``sent_at`` is
+    when the message went out, where the caller knows it — a send the
+    history read answered for later carries its own date, not the read's
+    (#2377); a send that just returned is stamped now. ``checked`` raises
+    instead: the caller cannot vouch for what the write was to record — a
+    confirmed photo is not confirmed until its row landed (#2330) — and
+    retries on its next run.
     """
     if db is None or not message_ids:
         return
@@ -54,6 +59,7 @@ async def record_send(
             recipient=str(recipient) if recipient is not None else None,
             text=text,
             ref=ref,
+            sent_at=sent_at,
         )
     except Exception:
         if checked:

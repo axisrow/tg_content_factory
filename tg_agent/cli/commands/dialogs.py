@@ -5,8 +5,10 @@ import asyncio
 import csv
 import io
 import json
+import sys
 import time
 from collections.abc import Awaitable, Callable
+from datetime import datetime
 from enum import Enum
 
 import typer
@@ -16,10 +18,13 @@ from tg_agent.cli import runtime
 from tg_agent.cli.commands.common import (
     _NEG_ID_POSITIONAL,
     OutputFormat,
+    SentMessageSource,
     apply_startup,
     caller_path,
     cli_error,
+    marked_id_misses_cached_peer,
     parse_bool,
+    positive_count,
     positive_id,
     raise_connect_deferral,
     requested_ids,
@@ -36,15 +41,18 @@ from tg_agent.services.join_watch import DEFAULT_WATCH_SEC, refresh_join_status
 from tg_agent.services.telegram_actions import (
     BROADCAST_STAT_FIELDS,
     AdminRightsError,
+    InviteLimitError,
     JoinLimitExceededError,
     TelegramActionClientUnavailableError,
     TelegramActionMessageNotFoundError,
     TelegramActionNoMediaError,
     TelegramActionService,
+    checked_invite_limits,
     enabled_admin_rights,
 )
 from tg_agent.services.telegram_command_service import TelegramCommandService
 from tg_agent.telegram.backends import CHANNEL_ADMIN_RIGHTS, UnsupportedBackendOperationError
+from tg_agent.telegram.dialog_removal import outcomes_of
 from tg_agent.telegram.dm_archive import NotPersonalDialogError, backfill_account
 from tg_agent.telegram.pool_dialogs import ForumTopicsError
 from tg_agent.telegram.reactions import (
@@ -90,19 +98,81 @@ def _parse_message_ids(args) -> list[int]:
     return requested_ids(args.message_ids, cast=positive_id, what="message ID")
 
 
+def _dialog_outcomes(result) -> dict:
+    """Each dialog's typed outcome of a leave/delete result (#2337).
+
+    The service's result carries them; a result without them (an older caller,
+    a double) is read off its booleans — ``True`` went out, ``False`` failed.
+    """
+    outcomes = getattr(result, "outcomes", None)
+    return outcomes if isinstance(outcomes, dict) else outcomes_of(result.results)
+
+
 def _print_dialog_results(result, *, verb: str) -> None:
-    """The per-dialog table on stdout; the dialogs that failed fail the command."""
-    failed = [channel_id for channel_id, ok in result.results.items() if not ok]
-    for channel_id, ok in result.results.items():
-        print(f"  {channel_id}: {verb if ok else 'failed'}")
+    """The per-dialog table on stdout; the dialogs the command did not finish fail it.
+
+    A dialog that was left / deleted is the verb alone. Every other outcome is
+    its own word with its reason — a deferral by the local gate names its
+    deadline, a chat the account is not in is a miss (#2337) — never the bare
+    ``failed`` of an answer that says more. The summary counts the failures
+    alone; the command exits 1 whenever a dialog is still there to do something
+    about (a deferral, an own channel, a refusal, a failure) and 0 for the two
+    misses: the account is not in the chat, which is the goal.
+    """
+    outcomes = _dialog_outcomes(result)
+    for channel_id in result.results:
+        print(f"  {channel_id}: {outcomes[channel_id].line(verb)}")
     print(f"\nDone: {result.success_count} {verb}, {result.failed_count} failed.")
-    if failed:
+    undone = [(channel_id, removal) for channel_id, removal in outcomes.items() if removal.unfinished]
+    if undone:
         # The rule pipeline bulk-approve follows (#1953): the table stays on
-        # stdout, the undone ids go to stderr, the command exits 1 (#1965).
+        # stdout, the undone ids and their reasons go to stderr, the command
+        # exits 1 (#1965).
         cli_error(
-            f"{len(failed)} of {len(result.results)} dialog(s) failed: "
-            + ", ".join(str(channel_id) for channel_id in failed)
+            f"{len(undone)} of {len(outcomes)} dialog(s) not {verb}: "
+            + ", ".join(f"{channel_id} ({removal.line(verb)})" for channel_id, removal in undone)
         )
+
+
+def _refuse_own_dialogs(dialog_ids: list[int], dialogs_info: list[dict]) -> None:
+    """Refuse a leave list holding a channel this account created (#2341).
+
+    The dialog cache records ``is_own`` from ``entity.creator`` at the sweep —
+    for a legacy basic ``group`` too, whose creator the pool still addresses as
+    a ``PeerChat`` and who can simply leave; the preflight is for the marked
+    peers the advice fits and leaves a basic group to the live path. One own
+    channel refuses the whole request — a destructive dialog command never
+    runs half of a list (#1965) — before the prompt and before any request. The
+    cache is not the last word (a leave clears it, a newer channel is not in it
+    yet): the pool's ``leave_channels`` refuses by the live entity as well.
+
+    The preflight matches the pool's refusal set: a legacy ``group`` is a
+    ``PeerChat`` — its creator may leave, so an ``is_own`` row of that type
+    blocks nothing — and user-like rows carry no ``creator`` at all. Only a
+    channel-like cache match stops the list; an owned channel the cache misses
+    is refused by the pool alone, item by item, after the confirmation.
+    """
+    own = {
+        bare_channel_id(dialog["channel_id"]): str(dialog.get("title") or dialog["channel_id"])
+        for dialog in dialogs_info
+        if dialog.get("is_own")
+        and dialog.get("channel_type") not in ("group", "dm", "bot", "saved")
+    }
+    named = [
+        f"{channel_id} {own[bare]}"
+        for channel_id, bare in ((channel_id, bare_channel_id(channel_id)) for channel_id in dialog_ids)
+        # An unmarked negative id is a basic group's own id: bare_channel_id
+        # strips its sign, so without this guard `-107` would hit an own
+        # CHANNEL cached at 107 and refuse a PeerChat leave (#2382 review).
+        if bare in own and not (channel_id < 0 and bare == abs(channel_id))
+    ]
+    if not named:
+        return
+    it_them = "it" if len(named) == 1 else "them"
+    cli_error(
+        f"{', '.join(named)}: this account created {it_them} — the creator does not leave. "
+        f"Transfer ownership first, or delete {it_them} with `dialogs delete`. Nothing was done."
+    )
 
 
 def _confirm_or_abort(args, *lines: str) -> bool:
@@ -197,6 +267,43 @@ async def _dialogs_resolve(args, db, pool) -> None:
         print(f"Username: @{entity['username']}")
 
 
+def _resolve_dialog_targets(
+    dialog_ids: list[int], dialogs_info: list[dict]
+) -> tuple[list[tuple[int, str]], dict[int, str]]:
+    """Pair each requested dialog id with its cached type and title (#2336).
+
+    ``dialog_cache`` stores bare-positive ids while callers may pass Telegram's
+    marked ``-100…`` form. Lookups normalise via ``bare_channel_id``, keeping
+    the id as typed for the preview and per-dialog outcomes. Unknown ids fall
+    back to ``"channel"`` → ``PeerChannel``, never a guessed ``"dm"``.
+    """
+    by_bare = {bare_channel_id(dialog["channel_id"]): dialog for dialog in dialogs_info}
+    dialogs: list[tuple[int, str]] = []
+    titles: dict[int, str] = {}
+    for channel_id in dialog_ids:
+        bare = bare_channel_id(channel_id)
+        cached = by_bare.get(bare)
+        ctype = cached["channel_type"] if cached else None
+        # A negative id whose bare number carries a different peer family is a
+        # miss (#2336, #2391 review): the marked ``-100…`` form is a channel —
+        # never a cached DM/bot/Saved Messages or a legacy group under the same
+        # number; an unmarked ``-<n>`` is a basic group's id — never a cached
+        # channel under it.
+        if cached is not None and marked_id_misses_cached_peer(channel_id, ctype):
+            cached, ctype = None, None
+        if ctype is None:
+            # The #2336 fallback stands: an id the cache does not hold resolves
+            # a channel → PeerChannel, never a guessed ``"dm"``. (Whether an
+            # unmarked negative id may resolve a channel at all is the owner's
+            # #2382-review call — the matched-row exclusion above is what the
+            # campaign pinned.)
+            ctype = "channel"
+        dialogs.append((channel_id, ctype))
+        if cached is not None:
+            titles[channel_id] = cached["title"]
+    return dialogs, titles
+
+
 async def _dialogs_leave(args, db, pool, *, channel_service_cls) -> None:
     phone = await _resolve_phone(db, pool, args)
     if phone is None:
@@ -206,17 +313,11 @@ async def _dialogs_leave(args, db, pool, *, channel_service_cls) -> None:
 
     svc = channel_service_cls(db, pool, None)  # type: ignore[arg-type]
     dialogs_info = await svc.get_my_dialogs(phone)
-    type_map = {dialog["channel_id"]: dialog["channel_type"] for dialog in dialogs_info}
-    title_map = {dialog["channel_id"]: dialog["title"] for dialog in dialogs_info}
+    # The creator of a channel does not leave it (#2341): refused whole, before
+    # the prompt and before any request.
+    _refuse_own_dialogs(dialog_ids, dialogs_info)
 
-    # Unknown ids (not in the dialog cache) fall back to "channel" -> PeerChannel,
-    # not a guessed "dm" -> PeerUser. Channel ids here are bare-positive, so guessing
-    # an unknown positive id as "dm" would target the wrong peer (parity with the
-    # agent leave_dialogs tool).
-    dialogs = [
-        (channel_id, type_map.get(channel_id, "channel"))
-        for channel_id in dialog_ids
-    ]
+    dialogs, title_map = _resolve_dialog_targets(dialog_ids, dialogs_info)
 
     if not args.yes:
         print(f"About to leave {len(dialogs)} dialog(s):")
@@ -242,15 +343,7 @@ async def _dialogs_delete(args, db, pool, *, channel_service_cls) -> None:
 
     svc = channel_service_cls(db, pool, None)  # type: ignore[arg-type]
     dialogs_info = await svc.get_my_dialogs(phone)
-    type_map = {dialog["channel_id"]: dialog["channel_type"] for dialog in dialogs_info}
-    title_map = {dialog["channel_id"]: dialog["title"] for dialog in dialogs_info}
-
-    # Unknown ids fall back to "channel" -> PeerChannel (parity with leave / the
-    # agent delete_dialogs tool).
-    dialogs = [
-        (channel_id, type_map.get(channel_id, "channel"))
-        for channel_id in dialog_ids
-    ]
+    dialogs, title_map = _resolve_dialog_targets(dialog_ids, dialogs_info)
 
     if not args.yes:
         print(f"About to PERMANENTLY DELETE {len(dialogs)} dialog(s):")
@@ -752,7 +845,8 @@ async def _dialogs_download_media(args, db, pool) -> None:
     except TelegramActionMessageNotFoundError:
         cli_error(f"Message #{args.message_id} not found.")
     except TelegramActionNoMediaError:
-        print("No media in this message.")
+        # Not an empty-but-valid answer (#2334): nothing was downloaded.
+        cli_error("No media in this message.")
     except HandledFloodWaitError as exc:
         cli_error(f"Flood wait: {exc.info.detail}")
     except Exception as exc:
@@ -784,13 +878,18 @@ async def _dialogs_transcribe(args, db, pool) -> None:
     except TelegramActionMessageNotFoundError:
         cli_error(f"Message #{args.message_id} not found.")
     except TelegramActionNoMediaError:
-        print("No media in this message.")
-        return
+        cli_error("No media in this message.")
     except HandledFloodWaitError as exc:
         cli_error(f"Flood wait: {exc.info.detail}")
     except Exception as exc:
         cli_error(f"Error transcribing: {error_text(exc)}")
 
+    # Only a produced transcript is exit 0 (#2334). The service answers every
+    # other outcome as a status — no voice note at the id, an engine unknown or
+    # not configured, Premium required, a transcript Telegram still holds as
+    # pending, a failure — and each is a failed command: the reason on stderr,
+    # exit 1, nothing on stdout. Printed with exit 0 they read as successful
+    # transcriptions that happen to have no text.
     status = result.get("status")
     if status == "ok":
         meta = result.get("source") or engine
@@ -801,11 +900,19 @@ async def _dialogs_transcribe(args, db, pool) -> None:
         print(f"[{meta}, not verbatim]")
         print(result.get("text") or "")
     elif status == "premium_required":
-        print(result.get("error") or "Нужен Telegram Premium для движка telegram (или --engine groq|openai|whisper).")
+        cli_error(
+            result.get("error")
+            or "Нужен Telegram Premium для движка telegram (или --engine groq|openai|whisper)."
+        )
     elif status == "pending":
-        print("Telegram ещё не готов транскрипт (pending) — повторите вызов позже.")
+        cli_error("Telegram ещё не готов транскрипт (pending) — повторите вызов позже.")
     else:
-        print(result.get("error") or "Transcription failed.")
+        cli_error(result.get("error") or "Transcription failed.")
+
+
+def _page_is_full(messages: list, limit: int | None) -> bool:
+    """A page that filled ``--limit`` says nothing about the chat's size (#1923)."""
+    return limit is not None and len(messages) >= limit
 
 
 def _print_dm_messages(messages: list[DialogMessage], fmt: str, *, limit: int | None = None) -> None:
@@ -847,7 +954,7 @@ def _print_dm_messages(messages: list[DialogMessage], fmt: str, *, limit: int | 
     else:
         # "Total" only when the page came back short of the limit — a full page
         # says nothing about the chat's size (#1923).
-        label = "Total" if limit is not None and len(messages) < limit else "Read"
+        label = "Read" if limit is None or _page_is_full(messages, limit) else "Total"
         print(f"{label}: {len(messages)} messages\n")
         for m in messages:
             date_str = m.date.strftime("%Y-%m-%d %H:%M") if m.date else "—"
@@ -863,6 +970,21 @@ def _print_dm_messages(messages: list[DialogMessage], fmt: str, *, limit: int | 
             print()
 
 
+def _warn_full_page(messages: list, fmt: str, limit: int | None) -> None:
+    """The JSON and CSV of a live read carry no ``Read:``/``Total:`` header (#2345).
+
+    A full page is the text mode's ``Read: N messages`` — a page, not the
+    chat's count — and that fact is one stderr line here, worded as
+    ``dialogs participants`` words its full page: the chat may have more.
+    """
+    if fmt in ("json", "csv") and _page_is_full(messages, limit):
+        print(
+            f"Warning: --limit {limit} reached; the chat may have more messages "
+            "(older ones: --offset-id <the oldest id shown>, or raise --limit).",
+            file=sys.stderr,
+        )
+
+
 async def _dialogs_read(args, db, pool) -> None:
     phone = await _resolve_phone(db, pool, args)
     if phone is None:
@@ -875,6 +997,7 @@ async def _dialogs_read(args, db, pool) -> None:
             offset_id=args.offset_id,
         )
         _print_dm_messages(result.messages, args.format, limit=args.limit)
+        _warn_full_page(result.messages, args.format, args.limit)
     except TelegramActionClientUnavailableError:
         cli_error(f"Client for {phone} unavailable.")
     except Exception as exc:
@@ -1021,6 +1144,17 @@ def _explicit_rights(value: str | None, *, is_admin: bool) -> dict[str, bool] | 
     return {name: True for name in named}
 
 
+def _invite_limits(expire_date: str | None, usage_limit: int | None) -> tuple[datetime | None, int | None]:
+    """The limits of an invite link as the service takes them (#2301). Checked here with the
+    service's own check, so that a limit Telegram cannot take is a usage error before the command
+    opens anything; the service runs the same check again for a queued command."""
+    try:
+        return checked_invite_limits(expire_date, usage_limit)
+    except InviteLimitError as exc:
+        option = "--" + exc.field.replace("_", "-")
+        raise typer.BadParameter(f"{exc.reason}; nothing was sent", param_hint=option) from None
+
+
 async def _grant_admin_rights(args, pool, phone: str, rights: dict[str, bool]) -> None:
     """The explicit grant of ``--rights`` (#2282): Telegram's own record answers the command."""
     asked = f"Grant {args.user_id} in {args.chat_id} the right to {', '.join(sorted(rights))} alone"
@@ -1059,14 +1193,14 @@ async def _dialogs_edit_admin(args, db, pool) -> None:
     if not _confirm_or_abort(args, f"Edit admin rights for {args.user_id} in {args.chat_id}"):
         return
     try:
-        await TelegramActionService(pool).edit_admin(
+        result = await TelegramActionService(pool).edit_admin(
             phone=phone,
             chat_id=args.chat_id,
             user_id=args.user_id,
             is_admin=args.is_admin,
             title=args.title or None,
         )
-        print(f"Admin rights updated for {args.user_id}.")
+        _print_edited_or_note(args, result, f"Admin rights updated for {args.user_id}.")
     except TelegramActionClientUnavailableError:
         cli_error(f"Client for {phone} unavailable.")
     except Exception as exc:
@@ -1099,7 +1233,7 @@ async def _dialogs_edit_permissions(args, db, pool) -> None:
         until_date = None
         if args.until_date:
             until_date = parse_required_datetime(args.until_date)
-        await TelegramActionService(pool).edit_permissions(
+        result = await TelegramActionService(pool).edit_permissions(
             phone=phone,
             chat_id=args.chat_id,
             user_id=args.user_id,
@@ -1107,7 +1241,7 @@ async def _dialogs_edit_permissions(args, db, pool) -> None:
             send_messages=send_messages,
             send_media=send_media,
         )
-        print(f"Permissions updated for {args.user_id}.")
+        _print_edited_or_note(args, result, f"Permissions updated for {args.user_id}.")
     except TelegramActionClientUnavailableError:
         cli_error(f"Client for {phone} unavailable.")
     except Exception as exc:
@@ -1121,16 +1255,64 @@ async def _dialogs_kick(args, db, pool) -> None:
     if not _confirm_or_abort(args, f"Kick {args.user_id} from {args.chat_id}"):
         return
     try:
-        await TelegramActionService(pool).kick_participant(
+        result = await TelegramActionService(pool).kick_participant(
             phone=phone,
             chat_id=args.chat_id,
             user_id=args.user_id,
         )
-        print(f"{args.user_id} kicked from {args.chat_id}.")
+        _print_edited_or_note(args, result, f"{args.user_id} kicked from {args.chat_id}.")
     except TelegramActionClientUnavailableError:
         cli_error(f"Client for {phone} unavailable.")
     except Exception as exc:
         cli_error(f"Error kicking participant: {error_text(exc)}")
+
+
+async def _dialogs_add_member(args, db, pool) -> None:
+    phone = await _resolve_phone(db, pool, args)
+    if phone is None:
+        return
+    if not _confirm_or_abort(args, f"Add {args.user_id} to {args.chat_id}"):
+        return
+    try:
+        await TelegramActionService(pool).add_member(
+            phone=phone,
+            chat_id=args.chat_id,
+            user_id=args.user_id,
+        )
+        print(f"{args.user_id} added to {args.chat_id}.")
+    except TelegramActionClientUnavailableError:
+        cli_error(f"Client for {phone} unavailable.")
+    except Exception as exc:
+        cli_error(f"Error adding member: {error_text(exc)}")
+
+
+async def _dialogs_export_invite(args, db, pool) -> None:
+    phone = await _resolve_phone(db, pool, args)
+    if phone is None:
+        return
+    try:
+        result = await TelegramActionService(pool).export_invite(
+            phone=phone,
+            chat_id=args.chat_id,
+            title=args.title or None,
+            expire_date=args.expire_date,
+            usage_limit=args.usage_limit,
+        )
+        print(f"Invite link for {args.chat_id}: {result.link}")
+    except TelegramActionClientUnavailableError:
+        cli_error(f"Client for {phone} unavailable.")
+    except Exception as exc:
+        cli_error(f"Error exporting invite link: {error_text(exc)}")
+
+
+def _print_edited_or_note(args, result, success: str) -> None:
+    """The success line of a member edit — or, when the service had nothing to do (#2325: the
+    target is not in the chat, or is no admin to demote), its note in its place. Nothing was
+    sent then, and the line says so where the success line would have claimed the edit."""
+    if result.note:
+        print(f"{args.user_id} {result.note}.")
+    else:
+        print(success)
 
 
 async def _dialogs_broadcast_stats(args, db, pool) -> None:
@@ -1236,7 +1418,11 @@ async def _dialogs_create_channel(args, db, pool) -> None:
         return
     is_group = args.dialogs_action == "create-group"
     noun = "group" if is_group else "channel"
-    username = "" if is_group else args.username or ""
+    # Normalized once (#2370 review): the service strips the name it assigns and
+    # answers the stripped value — the comparison below against the untrimmed
+    # option would exit 1 over a name Telegram did set, and a caller would retry
+    # an already completed creation.
+    username = "" if is_group else (args.username or "").strip()
     try:
         result = await TelegramActionService(pool).create_channel(
             phone=phone,
@@ -1256,8 +1442,15 @@ async def _dialogs_create_channel(args, db, pool) -> None:
     if username:
         if result.channel_username == username:
             print(f"Username set: @{result.channel_username}")
-        elif result.username_error:
-            print(f"Could not set username: {result.username_error}")
+        else:
+            # The channel exists without the name it was asked for: a partial success
+            # is not a full one (#2370). What was created stays on stdout — a retry
+            # would create a second one — and the reason names its id as well.
+            cli_error(
+                f"Could not set username @{username} for the {noun} id={result.channel_id}: "
+                f"{result.username_error or 'Telegram did not confirm the name'} — "
+                f"the {noun} was created without it."
+            )
     if result.channel_username:
         print(f"Channel link: {result.invite_link}")
 
@@ -1310,6 +1503,13 @@ class JoinStatusFormat(str, Enum):
     json = "json"
 
 
+class DraftListFormat(str, Enum):
+    """``dialogs draft-list --format`` choices (#2327)."""
+
+    text = "text"
+    json = "json"
+
+
 #: The keys of one ``dialogs join-status`` JSON item, in order.
 _JOIN_STATUS_FIELDS = (
     "at", "phone", "chat_id", "target", "username", "title", "event",
@@ -1346,6 +1546,7 @@ def sent_message_url(row: dict) -> str | None:
 
 def _sent_list_item(row: dict) -> dict:
     """One registry row in the stable JSON shape of ``dialogs sent-list`` (#2122)."""
+    text = row.get("text") or ""
     return {
         "message_id": row["message_id"],
         "chat_id": row["chat_id"],
@@ -1360,7 +1561,9 @@ def _sent_list_item(row: dict) -> dict:
         "recipient": row["recipient"],
         "sent_at": row["sent_at"],
         "deleted_at": row["deleted_at"],
-        "text": (row.get("text") or "")[:_SENT_TEXT_PREVIEW],
+        "text": text[:_SENT_TEXT_PREVIEW],
+        # The preview is cut at _SENT_TEXT_PREVIEW: said, as the table's `…` says it (#2345).
+        "text_truncated": len(text) > _SENT_TEXT_PREVIEW,
     }
 
 
@@ -1376,7 +1579,7 @@ def _print_sent_list(rows: list[dict], fmt: str) -> None:
     print(f"Sent messages: {len(items)}\n")
     columns = "{:<20} {:<28} {:>9} {:>8} {:<14} {:<18}"
     print(columns.format("Date", "Chat", "Message", "Topic", "Phone", "Source") + "URL   Text")
-    for row, item in zip(rows, items, strict=True):
+    for _row, item in zip(rows, items, strict=True):
         if item["username"]:
             chat = "@" + item["username"]
         elif item["chat_id"] is None:
@@ -1388,7 +1591,7 @@ def _print_sent_list(rows: list[dict], fmt: str) -> None:
             str(bare_channel_id(item["chat_id"])) if item["chat_id"] is not None else "—"
         )
         text = " ".join(item["text"].split())
-        if len(row.get("text") or "") > _SENT_TEXT_PREVIEW:
+        if item["text_truncated"]:
             text += "…"
         print(
             columns.format(
@@ -1521,7 +1724,9 @@ async def _dialogs_queue(args, db, pool) -> None:
             f"failed: {summary.get(TelegramCommandStatus.FAILED, 0)} | "
             f"cancelled: {summary.get(TelegramCommandStatus.CANCELLED, 0)}"
         )
-        limit = max(1, min(int(args.limit or 20), 100))
+        # A count below 1 was refused before anything was opened (#2369); the top
+        # of the range (100) stays where it was.
+        limit = min(int(args.limit or 20), 100)
         commands = await service.list(
             command_type=args.command_type or None,
             phone=args.phone or None,
@@ -1579,6 +1784,10 @@ _PERMISSION_BOOL_FIELDS = frozenset({"send_messages", "send_media"})
 # DB-only views: never worth a Telegram connection. ``join-status`` is one of them
 # without ``--refresh``; the refresh re-checks the chats on Telegram.
 _POOL_FREE_ACTIONS = frozenset({"queue", "cache-status", "sent-list", "join-status"})
+# Actions whose ``--limit`` is a count (``queue status`` too — asked in ``_dispatch``,
+# where the queue action is known): below 1 is a usage error on the argparse path as
+# well (#2369).
+_LIMIT_COUNT_ACTIONS = frozenset({"read", "participants", "export-history"})
 
 
 # action -> (handler, needs_channel_service_cls). Depth-2 `queue` dispatches on
@@ -1610,6 +1819,8 @@ _DIALOGS_HANDLERS: dict[str, tuple[Callable[..., Awaitable[None]], bool]] = {
     "edit-admin": (_dialogs_edit_admin, False),
     "edit-permissions": (_dialogs_edit_permissions, False),
     "kick": (_dialogs_kick, False),
+    "add-member": (_dialogs_add_member, False),
+    "export-invite": (_dialogs_export_invite, False),
     "broadcast-stats": (_dialogs_broadcast_stats, False),
     "archive": (_dialogs_archive, False),
     "unarchive": (_dialogs_unarchive, False),
@@ -1639,6 +1850,12 @@ async def _dispatch(
     via ``run_async``, by the Typer command bodies in ``typer_commands.py`` —
     so the two entry points execute byte-identical logic.
     """
+    if args.dialogs_action in _LIMIT_COUNT_ACTIONS or (
+        args.dialogs_action == "queue" and args.queue_action == "status"
+    ):
+        # The Typer options refuse a count below 1 while parsing; a Namespace
+        # reaches the body directly, so the body asks the same question (#2369).
+        positive_count(args.limit, "--limit")
     if args.dialogs_action == "edit-permissions":
         for field in _PERMISSION_BOOL_FIELDS:
             _parse_permission_bool(getattr(args, field, None), "--" + field.replace("_", "-"))
@@ -1703,8 +1920,8 @@ def run(args: argparse.Namespace) -> None:
 # dialogs → list / refresh / resolve / leave / join / topics / cache-clear /
 #   cache-status / sent-list / join-status / send / forward / edit-message / delete-message /
 #   create-channel / create-group / pin-message / react / unpin-message /
-#   download-media / participants / edit-admin / edit-permissions / kick /
-#   broadcast-stats / archive / unarchive / mark-read /
+#   download-media / participants / edit-admin / edit-permissions / kick / add-member /
+#   export-invite / broadcast-stats / archive / unarchive / mark-read /
 #   queue (NESTED depth-2: status/cancel/clear-pending)
 #
 # Every dialogs leaf reuses the shared async ``_dispatch`` body by
@@ -1844,7 +2061,7 @@ def dialogs_sent_list(
         "a DM send has no chat id",
     ),
     phone: str | None = typer.Option(None, "--phone", help="Filter by sending account"),
-    source: str | None = typer.Option(
+    source: SentMessageSource | None = typer.Option(
         None, "--source", help="Sending feature, e.g. dialogs_send, pipeline_publish, photo_publish"
     ),
     date_from: str | None = typer.Option(None, "--date-from", help="Start date YYYY-MM-DD"),
@@ -1861,7 +2078,7 @@ def dialogs_sent_list(
         "sent-list",
         chat=chat,
         phone=phone,
-        source=source,
+        source=source.value if source else None,
         date_from=date_from,
         date_to=date_to,
         limit=limit,
@@ -1987,7 +2204,9 @@ def dialogs_draft_save(
 def dialogs_draft_list(
     ctx: typer.Context,
     phone: str | None = typer.Option(None, "--phone", help="Account phone (default: primary account)"),
-    output_format: OutputFormat = typer.Option(OutputFormat.text, "--format", help="Output format (default: text)"),
+    output_format: DraftListFormat = typer.Option(
+        DraftListFormat.text, "--format", help="Output format (default: text)"
+    ),
 ) -> None:
     """List all drafts for the account (formatted drafts include message_html)."""
     _run_dialogs(ctx, "draft-list", phone=phone, format=output_format.value)
@@ -2075,7 +2294,11 @@ def dialogs_download_media(
     phone: str | None = typer.Option(None, "--phone", help="Account phone (default: primary account)"),
     output_dir: str = typer.Option(".", "--output-dir", help="Directory to save file (default: current dir)"),
 ) -> None:
-    """Download media from a message."""
+    """Download media from a message.
+
+    Exit 0 prints the saved path; a message that is missing or carries no
+    media exits 1 with the reason on stderr.
+    """
     output_dir = caller_path(output_dir)  # caller-relative, pre-chdir (#1959)
     _run_dialogs(ctx, "download-media", chat_id=chat_id, message_id=message_id, phone=phone, output_dir=output_dir)
 
@@ -2094,7 +2317,13 @@ def dialogs_transcribe(
         None, "--phone", help="Account phone (default: primary; telegram engine: premium lease)"
     ),
 ) -> None:
-    """Transcribe a voice note or video note into text (cached in the DB)."""
+    """Transcribe a voice note or video note into text (cached in the DB).
+
+    Exit 0 prints the transcript. A message with no voice or video note, an
+    engine that is unknown or not configured, no Premium account for the
+    telegram engine, or a transcript Telegram still holds as pending exits 1
+    with the reason on stderr.
+    """
     _run_dialogs(ctx, "transcribe", chat_id=chat_id, message_id=message_id, engine=engine, phone=phone)
 
 
@@ -2103,7 +2332,7 @@ def dialogs_read(
     ctx: typer.Context,
     chat_id: str = typer.Argument(..., help="Chat ID or @username"),
     phone: str | None = typer.Option(None, "--phone", help="Account phone (default: primary account)"),
-    limit: int = typer.Option(50, "--limit", help="Max messages to fetch (default: 50)"),
+    limit: int = typer.Option(50, "--limit", min=1, help="Max messages to fetch (default: 50)"),
     offset_id: int = typer.Option(0, "--offset-id", help="Fetch messages older than this message ID"),
     output_format: OutputFormat = typer.Option(OutputFormat.text, "--format", help="Output format (default: text)"),
 ) -> None:
@@ -2143,7 +2372,7 @@ def dialogs_export_history(
     chat_ids: str = typer.Argument(..., help="Chat ID(s)/@username/t.me link — several separated by comma"),
     output: str = typer.Option(..., "--output", "-o", help="Output JSON file path"),
     phone: str | None = typer.Option(None, "--phone", help="Account phone (default: primary account)"),
-    limit: int | None = typer.Option(None, "--limit", help="Max messages per chat (default: full history)"),
+    limit: int | None = typer.Option(None, "--limit", min=1, help="Max messages per chat (default: full history)"),
     offset_date: str | None = typer.Option(
         None, "--offset-date", help="Only messages before this ISO date (YYYY-MM-DD[THH:MM:SS])"
     ),
@@ -2181,7 +2410,7 @@ def dialogs_participants(
     ctx: typer.Context,
     chat_id: str = typer.Argument(..., help="Chat ID or @username"),
     phone: str | None = typer.Option(None, "--phone", help="Account phone (default: primary account)"),
-    limit: int = typer.Option(200, "--limit", help="Max participants to fetch (default: 200)"),
+    limit: int = typer.Option(200, "--limit", min=1, help="Max participants to fetch (default: 200)"),
     search: str = typer.Option("", "--search", help="Search query to filter participants"),
 ) -> None:
     """List participants of a channel/group."""
@@ -2254,6 +2483,43 @@ def dialogs_kick(
     _run_dialogs(ctx, "kick", chat_id=chat_id, user_id=user_id, phone=phone, yes=yes)
 
 
+@dialogs_app.command("add-member", context_settings=_NEG_ID_POSITIONAL)
+def dialogs_add_member(
+    ctx: typer.Context,
+    chat_id: str = typer.Argument(..., help="Chat ID or @username"),
+    user_id: str = typer.Argument(..., help="User ID or @username to add"),
+    phone: str | None = typer.Option(None, "--phone", help="Account phone (default: primary account)"),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt"),
+) -> None:
+    """Add a user or a bot to a group or a channel (the account needs the right to add members)."""
+    _run_dialogs(ctx, "add-member", chat_id=chat_id, user_id=user_id, phone=phone, yes=yes)
+
+
+@dialogs_app.command("export-invite", context_settings=_NEG_ID_POSITIONAL)
+def dialogs_export_invite(
+    ctx: typer.Context,
+    chat_id: str = typer.Argument(..., help="Chat ID or @username"),
+    phone: str | None = typer.Option(None, "--phone", help="Account phone (default: primary account)"),
+    title: str | None = typer.Option(None, "--title", help="Name of the link"),
+    expire_date: str | None = typer.Option(
+        None,
+        "--expire-date",
+        help="When the link stops working: an ISO datetime, e.g. 2026-12-31T12:00+03:00 (a naive one is UTC)",
+    ),
+    usage_limit: int | None = typer.Option(
+        None,
+        "--usage-limit",
+        help="How many accounts can join through the link (an integer in 1…2147483647)",
+    ),
+) -> None:
+    """Export a new invite link of a group or channel. Every run exports a new link."""
+    moment, limit = _invite_limits(expire_date, usage_limit)
+    _run_dialogs(
+        ctx, "export-invite", chat_id=chat_id, phone=phone, title=title,
+        expire_date=moment, usage_limit=limit,
+    )
+
+
 @dialogs_app.command("broadcast-stats", context_settings=_NEG_ID_POSITIONAL)
 def dialogs_broadcast_stats(
     ctx: typer.Context,
@@ -2312,7 +2578,7 @@ def dialogs_queue_status(
     ctx: typer.Context,
     command_type: str | None = typer.Option(None, "--command-type", help="Filter by command type, e.g. dialogs.react"),
     phone: str | None = typer.Option(None, "--phone", help="Filter by account phone"),
-    limit: int = typer.Option(20, "--limit", help="Recent entries to show (1-100)"),
+    limit: int = typer.Option(20, "--limit", min=1, help="Recent entries to show (1-100)"),
 ) -> None:
     """Show pending/running queue status."""
     _run_dialogs_queue(ctx, "status", command_type=command_type, phone=phone, limit=limit)

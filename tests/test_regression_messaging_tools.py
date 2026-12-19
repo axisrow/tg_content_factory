@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from tests.helpers import channel_member
 from tg_agent.database import Database
 
 
@@ -177,6 +178,7 @@ class TestMessagingTools:
     async def test_edit_permissions_success(self, messaging_setup):
         handlers, pool, db = messaging_setup
         mock_client = AsyncMock()
+        mock_client.get_participant = AsyncMock(return_value=channel_member(111))  # a member (#2325)
         pool.get_native_client_by_phone = AsyncMock(return_value=(mock_client, "+1111"))
         result = await handlers["edit_permissions"]({
             "phone": "+1111", "chat_id": "@ch", "user_id": "@u",
@@ -187,6 +189,7 @@ class TestMessagingTools:
     async def test_kick_participant_success(self, messaging_setup):
         handlers, pool, db = messaging_setup
         mock_client = AsyncMock()
+        mock_client.get_participant = AsyncMock(return_value=channel_member(111))  # a member (#2325)
         pool.get_native_client_by_phone = AsyncMock(return_value=(mock_client, "+1111"))
         result = await handlers["kick_participant"]({
             "phone": "+1111", "chat_id": "@ch", "user_id": "@u", "confirm": True,
@@ -982,6 +985,7 @@ class TestMessagingFinalEdgeCases:
         """edit_permissions with send_media not None."""
         handlers, pool, _ = handlers_with_pool
         mock_client = AsyncMock()
+        mock_client.get_participant = AsyncMock(return_value=channel_member(111))  # a member (#2325)
         pool.get_native_client_by_phone = AsyncMock(return_value=(mock_client, "+1111"))
         result = await handlers["edit_permissions"]({
             "phone": "+1111", "chat_id": "@ch", "user_id": "@u",
@@ -994,6 +998,7 @@ class TestMessagingFinalEdgeCases:
         """edit_permissions with until_date set."""
         handlers, pool, _ = handlers_with_pool
         mock_client = AsyncMock()
+        mock_client.get_participant = AsyncMock(return_value=channel_member(111))  # a member (#2325)
         pool.get_native_client_by_phone = AsyncMock(return_value=(mock_client, "+1111"))
         result = await handlers["edit_permissions"]({
             "phone": "+1111", "chat_id": "@ch", "user_id": "@u",
