@@ -4,6 +4,7 @@ import os
 import re
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 _NUMBERS = re.compile(r"\d+")
@@ -56,6 +57,32 @@ def same_start_identity(recorded: object, current: str | None) -> bool:
         return False
     numbers = _NUMBERS.findall(str(recorded))
     return bool(numbers) and _year_last(numbers) == _year_last(_NUMBERS.findall(current))
+
+
+def holder_alive(
+    pid: int | None,
+    start_identity: str | None,
+    *,
+    current: Callable[[int], str | None] = process_start_identity,
+) -> bool:
+    """Whether a recorded holder is a process running now.
+
+    The holder is the #2125 pair — ``pid`` and the start identity read when it
+    took its claim — and it is the liveness token of every claim this project
+    writes (photo items, auto-upload files, publish claims): a pid alone is
+    taken by the next process, and the start identity tells that new occupant
+    from the holder. A pair that names nothing — no pid, nothing recorded, or
+    nothing to read the identity with (``OSError``) — answers ``False``: the
+    holder is gone, as a row from before the holder was written is.
+    ``current`` reads the identity observed now.
+    """
+    if pid is None:
+        return False
+    try:
+        observed = current(pid)
+    except OSError:
+        return False
+    return same_start_identity(start_identity, observed)
 
 
 def _year_last(numbers: list[str]) -> list[str]:

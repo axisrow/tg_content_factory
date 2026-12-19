@@ -144,6 +144,16 @@ TELEGRAM_ACTION_INVENTORY: tuple[TelegramActionInventoryItem, ...] = (
         backend_method="kick_participant",
     ),
     TelegramActionInventoryItem(
+        action="add_member",
+        cli="dialogs add-member",
+        backend_method="add_member",
+    ),
+    TelegramActionInventoryItem(
+        action="export_invite",
+        cli="dialogs export-invite",
+        backend_method="export_invite",
+    ),
+    TelegramActionInventoryItem(
         action="mark_read",
         cli="dialogs mark-read",
         web_command="dialogs.mark_read",

@@ -19,7 +19,10 @@ _GROUP_ID_RE = re.compile(r"\bCreated group id=(-?\d+)\b")
 
 @pytest.mark.timeout(180)
 def test_dialogs_create_group_and_cleanup(run_cli, assert_cli_ok, cli_real_cli_env, live_phone):
-    """Create a scratch group and leave it as cleanup.
+    """Create a scratch group (a supergroup) and delete it as cleanup.
+
+    The account created the group, and `dialogs leave` refuses the creator
+    (#2341): only `dialogs delete` removes it.
 
     Manual check after running: if the test fails or reports a cleanup leak,
     inspect Telegram and remove only the temporary group with this test title.
@@ -60,7 +63,7 @@ def test_dialogs_create_group_and_cleanup(run_cli, assert_cli_ok, cli_real_cli_e
                     cleanup = cli_run_direct(
                         cli_real_cli_env,
                         "dialogs",
-                        "leave",
+                        "delete",
                         group_id,
                         "--phone",
                         live_phone,
@@ -68,12 +71,12 @@ def test_dialogs_create_group_and_cleanup(run_cli, assert_cli_ok, cli_real_cli_e
                         timeout=60,
                     )
                 except subprocess.TimeoutExpired:
-                    leak_msg = f"group {group_id} may still exist: cleanup leave timed out"
+                    leak_msg = f"group {group_id} may still exist: cleanup delete timed out"
                 else:
                     if cleanup.returncode != 0:
                         leak_msg = (
                             f"group {group_id} may still exist: "
-                            f"cleanup leave stderr={cleanup.stderr!r}"
+                            f"cleanup delete stderr={cleanup.stderr!r}"
                         )
 
         if leak_msg and sys.exc_info()[0] is None:

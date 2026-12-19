@@ -5,6 +5,8 @@ import asyncio
 import csv
 import io
 import json
+import re
+import struct
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -12,11 +14,13 @@ import pytest
 import typer
 from telethon.errors import ChannelInvalidError, ChannelPrivateError
 from telethon.tl.types import Channel as TLChannel
-from telethon.tl.types import ChatPhotoEmpty, PeerChannel
+from telethon.tl.types import ChatPhotoEmpty, InputPeerChannel, PeerChannel
 from telethon.tl.types import User as TLUser
 
+from tests.helpers import AsyncIterMessages, FakeCliTelethonClient, cached_dialog_lookup, make_mock_message
 from tests.helpers import cli_add_channel as _add_channel
 from tests.helpers import cli_ns as _ns
+from tg_agent.cli.main import main
 from tg_agent.config import AppConfig
 from tg_agent.database import Database
 from tg_agent.models import Account, Channel, Message
@@ -65,6 +69,32 @@ def test_messages_read_text_format(cli_env, capsys):
     assert "test message" in out
     assert "Total:" in out
     assert "reactions:" not in out
+
+
+def test_messages_read_store_accepts_the_marked_channel_id(cli_env, capsys):
+    """#2358: the store read resolves the marked ``-100<bare>`` spelling to the
+    row stored bare — the same channel ``channel add -100…`` stored a moment ago."""
+    _add_channel(cli_env, channel_id=1001900185, title="MarkedCh")
+    _add_message(cli_env, channel_id=1001900185, message_id=1, text="stored post")
+
+    from tg_agent.cli.commands.messages import run
+
+    run(_ns(
+        messages_action="read",
+        identifier="-1001001900185",
+        limit=50,
+        live=False,
+        phone=None,
+        query="",
+        date_from=None,
+        date_to=None,
+        topic_id=None,
+        offset_id=None,
+        output_format="text",
+    ))
+    captured = capsys.readouterr()
+    assert "stored post" in captured.out
+    assert captured.err == ""
 
 
 def test_messages_read_text_format_with_reactions(cli_env, capsys):
@@ -407,14 +437,18 @@ def test_live_channel_pk_stops_before_history(cli_db, capsys, responses):
     calls[0].iter_messages.assert_not_called()
 
 
-def test_messages_read_live_channel_id_targets_the_channel(cli_db, capsys):
-    """#2249 control: the channel_id spelling resolves to the same peer."""
+@pytest.mark.parametrize("identifier", ["9001", "-1000000009001"])
+def test_messages_read_live_channel_id_targets_the_channel(cli_db, capsys, identifier):
+    """#2249 control: the channel_id spelling resolves to the same peer. #2358: so
+    does Telegram's marked ``-100<bare>`` spelling — the row is found, and the
+    peer carries the stored bare id, never the marked number sent raw."""
     _add_channel(cli_db, channel_id=9001, title="PkCh")
 
-    pool, out = _run_live(cli_db, "9001", capsys=capsys)
+    pool, out = _run_live(cli_db, identifier, capsys=capsys)
 
     target = pool.resolve_entity_with_warm.await_args.args[2]
-    assert getattr(target, "channel_id", None) == 9001
+    assert isinstance(target, PeerChannel)
+    assert target.channel_id == 9001
     assert getattr(target, "user_id", None) is None
 
 
@@ -625,7 +659,8 @@ def _live_msg(i, *, text="m", out=False, mentioned=False, sender=None, reply_to=
 
 
 def _run_live_read(cli_db, identifier, *, capsys, messages, entity, output_format="json",
-                   after_id=None, offset_id=None, limit=10, cached_dialog=None):
+                   after_id=None, offset_id=None, limit=10, cached_lookup=None):
+    """One live read; ``cached_lookup`` is what the pool's dialog-cache lookup answers."""
     from tg_agent.cli.commands.messages import messages_read_impl
 
     pool = MagicMock()
@@ -635,8 +670,8 @@ def _run_live_read(cli_db, identifier, *, capsys, messages, entity, output_forma
     pool.get_native_client_by_phone = AsyncMock(return_value=(fake_client, "+90000000009"))
     pool.resolve_entity_with_warm = AsyncMock(return_value=entity)
     pool.disconnect_all = AsyncMock()
-    if cached_dialog is not None:
-        pool._get_cached_dialog = AsyncMock(return_value=cached_dialog)
+    if cached_lookup is not None:
+        pool._get_cached_dialog = cached_lookup
 
     async def fake_init_db(_):
         return AppConfig(), cli_db
@@ -930,6 +965,309 @@ def test_messages_read_live_names_every_db_only_filter(cli_env, capsys):
 
 
 # ---------------------------------------------------------------------------
+# issue #2319: an id option at or above the message-id range never reaches the
+# wire — it names no message, and the page it asks for needs no request.
+# ---------------------------------------------------------------------------
+
+#: The CSI escape sequences Rich draws with: every styled span opens and closes
+#: with one.
+_CSI_ESCAPES = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+#: Box drawing and block elements — the frame of a Rich panel (│ ─ ╭ ╰ and the like).
+_BOX_CHARACTERS = re.compile(r"[─-▟]")
+
+
+def plain_terminal_text(text: str) -> str:
+    """*text* as one line with its terminal rendering taken out (#2347).
+
+    Typer shows a usage error through Rich, and on CI the console is forced to
+    a terminal (``GITHUB_ACTIONS``, like ``FORCE_COLOR``): the flag is drawn
+    with every dash styled apart — a reset lands between the two of
+    ``--status`` — and the message is wrapped inside a box at the console
+    width, so no phrase of it is a substring of the raw output. Escape
+    sequences are dropped, the box characters removed and the whitespace
+    collapsed; what is left reads as the plain message, whatever the width or
+    the colour it was drawn with. The exit code stays the assertion that does
+    not depend on the rendering at all.
+    """
+    unframed = _BOX_CHARACTERS.sub("", _CSI_ESCAPES.sub("", text))
+    return " ".join(unframed.split())
+
+
+_WIRE_PHONE = "+79000000001"
+_WIRE_PEER = InputPeerChannel(channel_id=1900000107, access_hash=1)
+_WIRE_USERNAME = "@cursor_chat"
+#: The clean empty page: the #1872 envelope, which names the chat it addressed
+#: even empty (#2360) — the marked id of ``_WIRE_PEER`` and the class that id
+#: names; an input peer carries no title and the account caches no dialog.
+_EMPTY_ENVELOPE = {
+    "messages": [], "newest_id": None, "has_more": False,
+    "dialog_id": -1001900000107, "dialog_type": "channel", "dialog_title": None,
+}
+#: The issue's two values: a future id, and the top of the 32-bit range.
+_ABOVE_THE_RANGE = [
+    pytest.param(2**40, id="future-id"),
+    pytest.param(2**31 - 1, id="range-top"),
+]
+
+
+def _wire_iter_messages(_entity, **kwargs):
+    """``iter_messages`` as the wire sees it (#2319).
+
+    Telethon sends a forward cursor as ``min_id + 1`` in ``offset_id`` and a
+    topic as the reply request's ``msg_id``, and its serializer packs both as
+    32-bit integers — a wider one fails there, before any request leaves. The
+    double refuses the same values with the serializer's own error, so a test
+    reads what the live command printed in the issue.
+    """
+    offset_id = kwargs.get("offset_id", 0)
+    if kwargs.get("reverse"):
+        offset_id = max(offset_id, kwargs.get("min_id", 0)) + 1
+    for value in (offset_id, kwargs.get("reply_to", 0)):
+        struct.pack("i", value)
+    return AsyncIterMessages([make_mock_message(7, text="stored post")])
+
+
+def _wire_account(cli_env, telethon_cli_spy) -> FakeCliTelethonClient:
+    """One account whose client refuses on the wire what the serializer refuses."""
+    asyncio.run(
+        cli_env.add_account(Account(phone=_WIRE_PHONE, session_string="session-a", is_primary=True))
+    )
+    client = FakeCliTelethonClient(
+        entity_resolver=lambda _peer: _WIRE_PEER,
+        iter_messages_factory=_wire_iter_messages,
+    )
+    return telethon_cli_spy.bind(_WIRE_PHONE, client)
+
+
+def _run_cli(argv: list[str]) -> int:
+    """``main()`` with *argv* as the process argv: the exit code (0 for a clean return)."""
+    with patch("sys.argv", ["tg-agent", *argv]):
+        try:
+            main()
+        except SystemExit as exc:
+            return exc.code if isinstance(exc.code, int) else 1
+    return 0
+
+
+def _read_live(*options: str) -> int:
+    return _run_cli([
+        "messages", "read", _WIRE_USERNAME, "--live", "--format", "json", "--phone", _WIRE_PHONE,
+        *options,
+    ])
+
+
+@pytest.mark.parametrize("output_format", ["json", "text"])
+@pytest.mark.parametrize("above_range", _ABOVE_THE_RANGE)
+def test_messages_read_live_after_id_above_the_range_is_a_clean_empty_page(
+    cli_env, telethon_cli_spy, capsys, above_range, output_format
+):
+    """#2319: a forward cursor at or above the message-id range names no message —
+    the clean empty page of #1872, exit 0, no history request. It used to leave
+    for the serializer and end with ``'i' format requires …`` on stderr."""
+    client = _wire_account(cli_env, telethon_cli_spy)
+
+    code = _run_cli([
+        "messages", "read", _WIRE_USERNAME, "--live", "--limit", "3",
+        "--after-id", str(above_range), "--format", output_format, "--phone", _WIRE_PHONE,
+    ])
+
+    captured = capsys.readouterr()
+    assert code == 0
+    assert plain_terminal_text(captured.err) == ""
+    if output_format == "json":
+        assert json.loads(captured.out) == _EMPTY_ENVELOPE
+    else:
+        assert plain_terminal_text(captured.out) == "No messages found."
+    client.iter_messages.assert_not_called()
+
+
+@pytest.mark.parametrize("above_range", _ABOVE_THE_RANGE)
+def test_messages_read_live_topic_id_above_the_range_is_a_clean_empty_page(
+    cli_env, telethon_cli_spy, capsys, above_range
+):
+    """#2319: a topic id at or above the range is no topic — the clean empty page,
+    exit 0, no request (the same ``iter_messages`` seam as the forward cursor)."""
+    client = _wire_account(cli_env, telethon_cli_spy)
+
+    code = _read_live("--topic-id", str(above_range))
+
+    captured = capsys.readouterr()
+    assert code == 0
+    assert plain_terminal_text(captured.err) == ""
+    assert json.loads(captured.out) == _EMPTY_ENVELOPE
+    client.iter_messages.assert_not_called()
+
+
+@pytest.mark.parametrize("above_range", _ABOVE_THE_RANGE)
+def test_messages_read_live_offset_id_above_the_range_reads_from_the_newest(
+    cli_env, telethon_cli_spy, capsys, above_range
+):
+    """#2319: every message is before an offset that high — the page is read from
+    the newest, as ``--offset-id 0`` reads it, and the id itself never leaves."""
+    client = _wire_account(cli_env, telethon_cli_spy)
+
+    code = _read_live("--offset-id", str(above_range))
+
+    captured = capsys.readouterr()
+    assert code == 0
+    assert plain_terminal_text(captured.err) == ""
+    envelope = json.loads(captured.out)
+    assert [m["id"] for m in envelope["messages"]] == [7]
+    assert envelope["has_more"] is False
+    kwargs = client.iter_messages.call_args.kwargs
+    assert "offset_id" not in kwargs
+    assert kwargs["limit"] == 51  # limit + 1 powers has_more (#1872)
+
+
+def test_messages_read_live_last_carryable_cursor_still_reaches_the_wire(cli_env, telethon_cli_spy, capsys):
+    """The scope guard: the last cursor the wire carries (2**31 - 2 — Telethon
+    sends it as ``min_id + 1``) still goes to Telegram as given."""
+    client = _wire_account(cli_env, telethon_cli_spy)
+    last = 2**31 - 2
+
+    assert _read_live("--after-id", str(last)) == 0
+
+    kwargs = client.iter_messages.call_args.kwargs
+    assert kwargs["min_id"] == last
+    assert kwargs["reverse"] is True
+    captured = capsys.readouterr()
+    assert plain_terminal_text(captured.err) == ""
+    assert json.loads(captured.out)["messages"][0]["id"] == 7
+
+
+def test_messages_read_live_offset_and_topic_inside_the_range_reach_the_wire_unchanged(
+    cli_env, telethon_cli_spy, capsys
+):
+    """The scope guard: an offset and a topic below the range still go to Telegram
+    as given — #2319 guards the top of the range alone."""
+    client = _wire_account(cli_env, telethon_cli_spy)
+
+    assert _read_live("--offset-id", str(2**31 - 2), "--topic-id", "5") == 0
+
+    kwargs = client.iter_messages.call_args.kwargs
+    assert kwargs["offset_id"] == 2**31 - 2
+    assert kwargs["reply_to"] == 5
+    assert "min_id" not in kwargs
+    captured = capsys.readouterr()
+    assert plain_terminal_text(captured.err) == ""
+    assert json.loads(captured.out)["messages"][0]["id"] == 7
+
+
+def test_run_wrapper_answers_the_empty_page_for_a_cursor_above_the_range(cli_db, capsys):
+    """The argparse ``run`` wrapper shares the body: the same clean page, no request."""
+    from tg_agent.cli.commands.messages import run
+
+    pool = MagicMock()
+    pool.clients = {_WIRE_PHONE: object()}
+    fake_client = MagicMock()
+    fake_client.iter_messages = MagicMock(side_effect=_wire_iter_messages)
+    pool.get_native_client_by_phone = AsyncMock(return_value=(fake_client, _WIRE_PHONE))
+    pool.resolve_entity_with_warm = AsyncMock(return_value=_WIRE_PEER)
+    pool.disconnect_all = AsyncMock()
+
+    async def fake_init_db(_):
+        return AppConfig(), cli_db
+
+    async def fake_init_pool(_, __, **_kwargs):
+        return MagicMock(), pool
+
+    with patch("tg_agent.cli.runtime.init_db", side_effect=fake_init_db), \
+         patch("tg_agent.cli.runtime.init_pool", side_effect=fake_init_pool):
+        run(_ns(
+            messages_action="read",
+            identifier=_WIRE_USERNAME,
+            limit=10,
+            live=True,
+            phone=_WIRE_PHONE,
+            query="",
+            date_from=None,
+            date_to=None,
+            topic_id=None,
+            offset_id=None,
+            after_id=2**40,
+            output_format="json",
+        ))
+
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == _EMPTY_ENVELOPE
+    assert plain_terminal_text(captured.err) == ""
+    fake_client.iter_messages.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# issue #2345: --format json/csv have no `Total: N+` header, so a page --limit
+# cut says so on stderr
+# ---------------------------------------------------------------------------
+
+#: A channel of the rule's id shape (#1453).
+CUT_CHANNEL = 1900000107
+
+#: The one stderr line of a page that `--limit` cut.
+CUT_LINE = "Warning: truncated at --limit 1: 1 of 1+ messages included (raise --limit for the rest)."
+
+
+def _seed_three_posts(db) -> None:
+    """A channel with three stored posts."""
+    _add_channel(db, channel_id=CUT_CHANNEL, title="CutCh")
+    for n in (1, 2, 3):
+        _add_message(db, channel_id=CUT_CHANNEL, message_id=n, text=f"post {n}")
+
+
+def _read_cut_channel(limit: int, output_format: str, capsys):
+    from tg_agent.cli.commands.messages import run
+
+    run(_ns(
+        messages_action="read",
+        identifier=str(CUT_CHANNEL),
+        limit=limit,
+        live=False,
+        phone=None,
+        query="",
+        date_from=None,
+        date_to=None,
+        topic_id=None,
+        offset_id=None,
+        output_format=output_format,
+    ))
+    return capsys.readouterr()
+
+
+@pytest.mark.parametrize("fmt", ["json", "csv"])
+def test_messages_read_json_and_csv_cut_by_limit_say_so_on_stderr(cli_env, capsys, fmt):
+    """#2345: the text mode prints `Total: 1+ messages (showing 1)`; a bare array and a
+    CSV grid cannot — the cut is one stderr line, and stdout keeps its schema."""
+    _seed_three_posts(cli_env)
+
+    captured = _read_cut_channel(1, fmt, capsys)
+
+    shown = json.loads(captured.out) if fmt == "json" else captured.out.splitlines()[1:]
+    assert len(shown) == 1
+    assert captured.err.splitlines() == [CUT_LINE]
+
+
+def test_messages_read_text_cut_keeps_its_total_plus_line_and_no_warning(cli_env, capsys):
+    """The text mode already says it on stdout; it gets no second line on stderr."""
+    _seed_three_posts(cli_env)
+
+    captured = _read_cut_channel(1, "text", capsys)
+
+    assert "Total: 1+ messages (showing 1)" in captured.out
+    assert captured.err == ""
+
+
+@pytest.mark.parametrize("fmt", ["json", "csv"])
+def test_messages_read_json_and_csv_within_the_limit_say_nothing(cli_env, capsys, fmt):
+    """A page that holds the channel's whole history is not announced as a cut."""
+    _seed_three_posts(cli_env)
+
+    captured = _read_cut_channel(50, fmt, capsys)
+
+    shown = json.loads(captured.out) if fmt == "json" else captured.out.splitlines()[1:]
+    assert len(shown) == 3
+    assert captured.err == ""
+
+
+# ---------------------------------------------------------------------------
 # issue #2320: `id` names the Telegram message id in both modes — the store
 # JSON/CSV used to put the row primary key there — and the store key rides
 # beside it as `row_id`.
@@ -1069,18 +1407,39 @@ def test_messages_read_live_json_names_the_chat_it_read(
 def test_messages_read_live_json_takes_the_chat_from_the_dialog_cache(cli_db, capsys):
     """#2360: the dialog cache of the account that read names the chat the way
     `dialogs list` does — a user id the cache holds as Saved Messages reads
-    `saved`, not one more private chat."""
+    `saved`, not one more private chat. The lookup is the pool's own."""
     _, captured = _run_live_read(
         cli_db, "@room", capsys=capsys, messages=[_live_msg(5)],
         entity=TLUser(id=9000000042, first_name="Ann"),
-        cached_dialog={
-            "channel_id": 9000000042, "channel_type": "saved", "title": "Saved Messages",
-        },
+        cached_lookup=cached_dialog_lookup(
+            "+90000000009",
+            {"channel_id": 9000000042, "channel_type": "saved", "title": "Saved Messages"},
+        ),
     )
 
     envelope = json.loads(captured.out)
     named = (envelope["dialog_id"], envelope["dialog_type"], envelope["dialog_title"])
     assert named == (9000000042, "saved", "Saved Messages")
+
+
+def test_messages_read_live_json_keeps_the_resolved_chat_where_the_cache_holds_another_peer_family(
+    cli_db, capsys
+):
+    """#2360 review: the pool's lookup strips the marker, so the account's DM cached under
+    1900000107 answered for the channel ``-1001900000107`` — the envelope named that read a
+    private chat. A row of another peer family is not the chat read: the class the marked id
+    names and the resolved peer's own title stand."""
+    _, captured = _run_live_read(
+        cli_db, "@room", capsys=capsys, messages=[_live_msg(5)],
+        entity=TLChannel(id=1900000107, title="Room", photo=ChatPhotoEmpty(), date=NOW),
+        cached_lookup=cached_dialog_lookup(
+            "+90000000009", {"channel_id": 1900000107, "channel_type": "dm", "title": "Ann"},
+        ),
+    )
+
+    envelope = json.loads(captured.out)
+    named = (envelope["dialog_id"], envelope["dialog_type"], envelope["dialog_title"])
+    assert named == (-1001900000107, "channel", "Room")
 
 
 # ---------------------------------------------------------------------------

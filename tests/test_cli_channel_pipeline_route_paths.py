@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -141,6 +142,31 @@ class TestCLIChannelStats:
         task = asyncio.run(cli_env.get_active_stats_task())
         assert task is not None
         assert task.payload.channel_ids == [305]
+
+    @pytest.mark.aiosqlite_serial
+    def test_stats_all_defers_terminal_stamped_rows(self, cli_env, capsys):
+        """#2363: stats --all leaves a terminal-stamped row out of the STATS_ALL
+        task — its stats cannot be collected from a dead name."""
+        _add_channel(cli_env, channel_id=306, title="LiveStats")
+        dead_pk = _add_channel(cli_env, channel_id=307, title="DeadStats")
+        asyncio.run(
+            cli_env.repos.channels.set_channel_terminal(
+                dead_pk, "UsernameNotOccupiedError", datetime.now(timezone.utc)
+            )
+        )
+        from tg_agent.cli.commands.channel import run
+
+        run(_ns(channel_action="stats", identifier=None, all=True))
+        out = capsys.readouterr().out
+        assert "Deferred (terminal stamps): 1" in out
+        assert "Queued stats task" in out
+
+        # run() closed the DB in its finally; reopen to inspect the task.
+        if cli_env._connection.db is None:
+            asyncio.run(cli_env.initialize())
+        task = asyncio.run(cli_env.get_active_stats_task())
+        assert task is not None
+        assert task.payload.channel_ids == [306]
 
     @pytest.mark.aiosqlite_serial
     def test_stats_single_channel_not_found(self, cli_env, capsys):
@@ -341,6 +367,42 @@ class TestCLIChannelRefreshMeta:
             run(_ns(channel_action="refresh-meta", all=True, identifier=None))
         out = capsys.readouterr().out
         assert "Refreshed:" in out
+
+    @pytest.mark.aiosqlite_serial
+    def test_refresh_meta_all_defers_terminal_stamped_rows(self, cli_env, capsys):
+        """#2363: refresh-meta --all honours the terminal stamp like every bulk
+        pass — a stamped row's dead name is not resolved again."""
+        _add_channel(cli_env, channel_id=322, title="MetaLive")
+        dead_pk = _add_channel(cli_env, channel_id=323, title="MetaDead")
+        asyncio.run(
+            cli_env.repos.channels.set_channel_terminal(
+                dead_pk, "UsernameNotOccupiedError", datetime.now(timezone.utc)
+            )
+        )
+        fake_pool = AsyncMock()
+        fake_pool.clients = {"+1": MagicMock()}
+        fake_pool.disconnect_all = AsyncMock()
+        fake_pool.fetch_channel_meta = AsyncMock(
+            return_value={"about": None, "linked_chat_id": None, "has_comments": False}
+        )
+
+        async def _init_pool(config, db):
+            from tg_shared.auth import TelegramAuth
+
+            return TelegramAuth(0, ""), fake_pool
+
+        with patch("tg_agent.cli.runtime.init_pool", side_effect=_init_pool), patch(
+            "tg_agent.database.facade.Database.update_channel_full_meta",
+            new=AsyncMock(),
+            create=True,
+        ):
+            from tg_agent.cli.commands.channel import run
+
+            run(_ns(channel_action="refresh-meta", all=True, identifier=None))
+        out = capsys.readouterr().out
+        assert "Deferred (terminal stamps): 1" in out
+        assert fake_pool.fetch_channel_meta.await_count == 1
+        assert fake_pool.fetch_channel_meta.await_args.args[0] == 322
 
 
 # ===========================================================================

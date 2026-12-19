@@ -37,6 +37,9 @@ def _run_main(argv: list[str]):
     return 0
 
 
+# root writes into any directory: the permission case cannot be built there
+_RUNNING_AS_ROOT = hasattr(os, "geteuid") and os.geteuid() == 0
+
 class TestMainEntryPoint:
     """The Typer entry point's exit-code contract."""
 
@@ -103,13 +106,16 @@ class TestMainEntryPoint:
         assert code == 0
         mock_serve.assert_called_once_with("config.yaml", web_pass=None, no_worker=False)
 
-    def test_global_config_option_threads_to_body(self):
+    def test_global_config_option_threads_to_body(self, tmp_path, monkeypatch):
         """The global ``--config`` reaches the command body (argparse parity).
 
         A deliberate relative path threads its resolved absolute form (#1959):
         the startup chdirs into the project root, so the raw value would
-        re-resolve against the root and silently load defaults.
+        re-resolve against the root and silently load defaults. The named file
+        must exist (#2316), so the test writes it.
         """
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "prod.yaml").touch()
         with (
             patch("tg_agent.cli.typer_commands.serve_cmd.serve_web") as mock_serve,
             patch("tg_agent.cli.typer_commands.serve_cmd._load_web_surface"),
@@ -119,6 +125,77 @@ class TestMainEntryPoint:
         mock_serve.assert_called_once_with(
             os.path.abspath("prod.yaml"), web_pass=None, no_worker=False
         )
+
+    def test_config_naming_an_absent_file_is_a_refusal_on_stderr(self, tmp_path, monkeypatch, capsys):
+        """#2316: a deliberate ``--config`` naming no existing file is rendered
+        like the missing-directory refusal — ``Error: …`` on stderr, exit 1,
+        nothing on stdout — and no directory or database is created for it.
+        """
+        monkeypatch.setenv("TGCF_DISABLE_TEST_DB_FALLBACK", "1")  # a refusal must not reach the DB
+        qa_root = tmp_path / "qa-root"
+        qa_root.mkdir()
+        named = qa_root / "config.json"
+
+        code = _run_main(["--config", str(named), "channel", "list"])
+
+        assert code == 1
+        out = capsys.readouterr()
+        assert out.out == ""
+        assert out.err.startswith("Error: ")
+        assert str(named) in out.err
+        assert "Traceback" not in out.err
+        assert list(qa_root.iterdir()) == []
+
+    @pytest.mark.parametrize(
+        ("database_path", "reason"),
+        (
+            ('""', "is empty"),
+            ("data/store", "is a directory"),
+            pytest.param(
+                "data/locked/tg_search.db",
+                "not writable",
+                marks=pytest.mark.skipif(_RUNNING_AS_ROOT, reason="root writes into any directory"),
+            ),
+        ),
+    )
+    def test_unusable_database_path_is_a_refusal_on_stderr(
+        self, tmp_path, cli_startup_databases, capsys, database_path, reason
+    ):
+        """#2352: a ``database.path`` no database can be opened at is a
+        configuration error — ``Error: config database.path …`` on stderr,
+        exit 1, nothing on stdout, no traceback — for the issue's own three
+        commands. Nothing is stored for it and nothing is created in its place.
+        """
+        qa_root = tmp_path / "qa-root"
+        (qa_root / "data" / "store").mkdir(parents=True)
+        (qa_root / "config.yaml").write_text(
+            f"database:\n  path: {database_path}\n", encoding="utf-8"
+        )
+        locked = qa_root / "data" / "locked"
+        locked.mkdir()
+        locked.chmod(0o555)
+        try:
+            for command in (
+                ("settings", "set", "qa_probe", "r2"),
+                ("settings", "get"),
+                ("channel", "list"),
+            ):
+                code = _run_main(["--config", str(qa_root / "config.yaml"), *command])
+
+                assert code == 1
+                out = capsys.readouterr()
+                assert out.out == ""
+                assert out.err.startswith("Error: config database.path")
+                assert reason in out.err
+                assert "Traceback" not in out.err
+            # No private temporary database answered the write, no fixture was
+            # built beside the path, and the place it names is as it was.
+            assert cli_startup_databases == []
+            assert list((qa_root / "data" / "store").iterdir()) == []
+            assert list(locked.iterdir()) == []
+            assert not list((qa_root / "data").glob("*.db"))
+        finally:
+            locked.chmod(0o755)
 
     @pytest.mark.parametrize(
         ("refusal", "line"),

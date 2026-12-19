@@ -7,12 +7,13 @@ gateway looked like it was down.
 
 from __future__ import annotations
 
+import os
 import subprocess
 
 import pytest
 
 from tg_agent.utils import process_identity
-from tg_agent.utils.process_identity import process_start_identity, same_start_identity
+from tg_agent.utils.process_identity import holder_alive, process_start_identity, same_start_identity
 
 RU = "пятница, 20 ноября 2026 г. 21:58:19"
 C = "Fri Nov 20 21:58:19 2026"
@@ -66,3 +67,38 @@ def test_start_identity_is_read_in_a_fixed_locale(monkeypatch):
 )
 def test_same_start_identity(recorded, current, same):
     assert same_start_identity(recorded, current) is same
+
+
+def test_holder_alive_names_the_process_of_the_pair():
+    """The pair is what says a holder still runs: the same pid under another start time is gone."""
+    mine = process_start_identity(os.getpid())
+    assert mine is not None  # a live process has one to show
+
+    assert holder_alive(os.getpid(), mine) is True
+    assert holder_alive(os.getpid(), "0") is False
+
+
+@pytest.mark.parametrize(("pid", "recorded"), [(None, "4242"), (4242, None)], ids=["no-pid", "nothing-recorded"])
+def test_holder_alive_a_pair_that_names_nothing_is_gone(pid, recorded):
+    assert holder_alive(pid, recorded) is False
+
+
+def test_holder_alive_reads_through_the_reader_it_is_given():
+    """A caller reads the identity its own way (the photo loader keeps its module's reader)."""
+    asked: list[int] = []
+
+    def read(pid: int) -> str | None:
+        asked.append(pid)
+        return C
+
+    assert holder_alive(4242, C, current=read) is True
+    assert asked == [4242]
+
+
+def test_holder_alive_where_nothing_can_read_the_identity():
+    """A platform without `ps`: the pair names no holder, like a row from before the holder was."""
+
+    def _no_ps(pid: int) -> str | None:
+        raise FileNotFoundError("ps")
+
+    assert holder_alive(os.getpid(), C, current=_no_ps) is False

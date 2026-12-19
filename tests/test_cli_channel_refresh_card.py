@@ -10,13 +10,14 @@ gateway's relay (#1868).
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 import typer
 from telethon.tl.types import PeerChannel, PeerChat
+from telethon_floodgate import FloodWaitInfo, HandledFloodWaitError
 
 from tests.helpers import FakeCliTelethonClient
 from tg_agent.cli.commands.channel import refresh_card_impl
@@ -467,14 +468,19 @@ def test_refresh_card_gone_and_error_leave_rows_untouched(cli_env, capsys):
                        706: {"gone": True}},
         meta_by_id={},
     )
-    _run_refresh_card(db, pool, identifier="704")
+    # Each of these leaves its row untouched — a not-done the command exits 1 for (#2370).
+    with pytest.raises(typer.Exit) as gone:
+        _run_refresh_card(db, pool, identifier="704")
+    assert gone.value.exit_code == 1
 
     ch = _get_channel(db, 704)
     assert ch.title == "KeepMe"
     assert ch.username == "keepme"
     assert ch.is_active is True  # refresh-card never deactivates
 
-    _run_refresh_card(db, pool, identifier="705")
+    with pytest.raises(typer.Exit) as errored:
+        _run_refresh_card(db, pool, identifier="705")
+    assert errored.value.exit_code == 1
     ch2 = _get_channel(db, 705)
     assert ch2.title == "KeepMe2"
     assert ch2.username == "keepme2"
@@ -483,10 +489,32 @@ def test_refresh_card_gone_and_error_leave_rows_untouched(cli_env, capsys):
     assert "FAILED" in out
 
     # A username-less row cannot fall back: gone stays a SKIP, no second call.
-    _run_refresh_card(db, pool, identifier="706")
+    with pytest.raises(typer.Exit):
+        _run_refresh_card(db, pool, identifier="706")
     assert "SKIP" in capsys.readouterr().out
     assert _get_channel(db, 706).title == "Nameless"
     assert [call[0] for call in pool.resolve_calls if call[0] == "706"] == ["706"]
+
+
+def test_refresh_card_single_skip_exits_1(cli_env, capsys):
+    """#2370: a row the refresh left untouched is a not-done — the SKIP line and the
+    counters stay on stdout, the command says what was not done on stderr and exits 1."""
+    db = cli_env
+    _add_stale_channel(db, channel_id=915, title="Ghost", username=None)
+
+    pool = FakeDirectPool(
+        resolve_by_id={915: {"review": True, "reason": "numeric_unresolved"}},
+        meta_by_id={},
+    )
+    with pytest.raises(typer.Exit) as excinfo:
+        _run_refresh_card(db, pool, identifier="915")
+
+    assert excinfo.value.exit_code == 1
+    captured = capsys.readouterr()
+    assert "SKIP (owner unavailable): Ghost (915)" in captured.out
+    assert "Updated: 0 (partial: 0), Skipped: 1, Failed: 0" in captured.out
+    assert "1 of 1 channel(s) were not refreshed" in captured.err
+    assert _get_channel(db, 915).title == "Ghost"
 
 
 def test_refresh_card_direct_numeric_miss_falls_back_to_username(cli_env, capsys):
@@ -535,8 +563,11 @@ def test_refresh_card_review_sentinel_marks_review_when_no_username(cli_env, cap
         resolve_by_id={913: {"review": True, "reason": "numeric_unresolved"}},
         meta_by_id={},
     )
-    _run_refresh_card(db, pool, identifier="913")
+    # A row left untouched fails the command (#2370); the marking is what the run did.
+    with pytest.raises(typer.Exit) as excinfo:
+        _run_refresh_card(db, pool, identifier="913")
 
+    assert excinfo.value.exit_code == 1
     out = capsys.readouterr().out
     assert "owner unavailable" in out
     assert "Owner unavailable: 1" in out
@@ -593,13 +624,101 @@ def test_refresh_card_stamps_invalid_username(cli_env, capsys):
         meta_by_id={},
         resolve_by_username={"dead908": {"gone": True, "code": "UsernameInvalidError"}},
     )
-    _run_refresh_card(db, pool, identifier="908")
+    with pytest.raises(typer.Exit) as excinfo:  # the row stays stale: a not-done (#2370)
+        _run_refresh_card(db, pool, identifier="908")
 
+    assert excinfo.value.exit_code == 1
     assert "SKIP" in capsys.readouterr().out
     ch = _get_channel(db, 908)
     assert ch.title == "Old"
     assert ch.terminal_code == "UsernameInvalidError"
     assert ch.terminal_at is not None
+
+
+@pytest.mark.parametrize("code", ["UsernameNotOccupiedError", "UsernameInvalidError"])
+@pytest.mark.parametrize(
+    "numeric_answer",
+    [{"review": True, "reason": "numeric_unresolved"}, {"gone": True}],
+    ids=["owner-unavailable", "gone-on-the-owner"],
+)
+def test_refresh_card_dead_username_is_stamped_terminal(cli_env, capsys, code, numeric_answer):
+    """#2363: a numeric miss whose stored username nobody owns (or that can never
+    resolve again) is terminal — the row carries the stamp whichever way the id
+    failed, the SKIP line names it, and the row is still reported as before
+    (#1791): an unavailable owner is no reason to resolve the dead name daily."""
+    db = cli_env
+    _add_stale_channel(db, channel_id=916, title="Vacant", username="vacant916")
+
+    pool = FakeDirectPool(
+        resolve_by_id={916: numeric_answer},
+        meta_by_id={},
+        resolve_by_username={"vacant916": {"gone": True, "code": code}},
+    )
+    # A row the pass leaves untouched is a not-done (#2370): the SKIP line and the
+    # report stay on stdout, the command exits 1.
+    with pytest.raises(typer.Exit) as excinfo:
+        _run_refresh_card(db, pool, identifier="916")
+
+    assert excinfo.value.exit_code == 1
+    out = capsys.readouterr().out
+    assert "SKIP" in out
+    assert f"stamped terminal ({code})" in out
+    ch = _get_channel(db, 916)
+    assert ch.title == "Vacant"  # the card itself is untouched
+    assert ch.terminal_code == code
+    assert ch.terminal_at is not None
+    if numeric_answer.get("review"):
+        assert "Owner unavailable: 1" in out
+        assert ch.review_reason == "numeric_unresolved"
+
+
+@pytest.mark.parametrize(
+    "numeric_answer",
+    [{"gone": True}, {"review": True, "reason": "numeric_unresolved"}],
+    ids=["gone-on-the-owner", "owner-unavailable"],
+)
+def test_refresh_card_numeric_miss_without_a_username_is_not_stamped(cli_env, capsys, numeric_answer):
+    """A username-less row's numeric miss is one account's answer (#1245): only
+    the queue's cross-account evidence stamps HistoryNumericUnresolved, and a
+    card refresh writes no stamp of its own there."""
+    db = cli_env
+    _add_stale_channel(db, channel_id=917, title="Nameless", username=None)
+
+    pool = FakeDirectPool(resolve_by_id={917: numeric_answer}, meta_by_id={})
+    # The row is untouched: a not-done (#2370), the SKIP line stays on stdout.
+    with pytest.raises(typer.Exit) as excinfo:
+        _run_refresh_card(db, pool, identifier="917")
+
+    assert excinfo.value.exit_code == 1
+    out = capsys.readouterr().out
+    assert "SKIP" in out
+    assert "stamped terminal" not in out
+    assert _get_channel(db, 917).terminal_code is None
+
+
+def test_refresh_card_flood_wait_on_the_username_fallback_stamps_nothing(cli_env, capsys):
+    """A refused lookup is no verdict (#2150): the Telegram wait ends the run
+    (STOP, exit 1) and the row keeps no stamp — a flooded account proves nothing."""
+    db = cli_env
+    _add_stale_channel(db, channel_id=918, title="Flooded", username="flooded918")
+    wait = HandledFloodWaitError(FloodWaitInfo(
+        operation="resolve_channel", phone="+79000000001", wait_seconds=300,
+        next_available_at_utc=datetime.now(timezone.utc) + timedelta(seconds=300),
+        detail="flood 300s",
+    ))
+
+    pool = FakeDirectPool(
+        resolve_by_id={918: {"review": True, "reason": "numeric_unresolved"}},
+        meta_by_id={},
+        resolve_by_username={"flooded918": wait},
+    )
+    with pytest.raises(typer.Exit) as excinfo:
+        _run_refresh_card(db, pool, identifier="918")
+
+    assert excinfo.value.exit_code == 1
+    out = capsys.readouterr().out
+    assert "STOP" in out
+    assert _get_channel(db, 918).terminal_code is None
 
 
 def test_refresh_card_bulk_skips_terminal_stamped_channels(cli_env, capsys):
@@ -686,9 +805,10 @@ def test_refresh_card_username_mismatch_leaves_row_untouched(cli_env, capsys, ca
             "channel_type": "channel", "deactivate": False, "created_at": None,
         }},
     )
-    with caplog.at_level("WARNING"):
+    with caplog.at_level("WARNING"), pytest.raises(typer.Exit) as excinfo:  # untouched: #2370
         _run_refresh_card(db, pool, identifier="903")
 
+    assert excinfo.value.exit_code == 1
     ch = _get_channel(db, 903)
     assert ch.title == "Keep"
     assert ch.username == "hijacked"
@@ -700,7 +820,11 @@ def test_refresh_card_username_mismatch_leaves_row_untouched(cli_env, capsys, ca
     assert ch.terminal_code == "UsernameChannelIdMismatch"
     assert ch.needs_review is True
     assert "UsernameChannelIdMismatch" in (ch.review_reason or "")
-    assert "SKIP" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "SKIP" in out
+    # #2363: a stamped skip names the stamp — the card is untouched, the row is not.
+    assert "stamped terminal (UsernameChannelIdMismatch)" in out
+    assert "row untouched" not in out
     assert any(
         record.message.startswith("refresh-card:") and "resolves to channel" in record.message
         for record in caplog.records
@@ -733,14 +857,19 @@ def test_refresh_card_bulk_reports_counters_and_isolates_errors(cli_env, capsys)
         },
         meta_by_id={801: {"about": "a", "linked_chat_id": None, "has_comments": False}},
     )
-    _run_refresh_card(db, pool, all_channels=True)
+    with pytest.raises(typer.Exit) as excinfo:  # two of three rows stay stale (#2370)
+        _run_refresh_card(db, pool, all_channels=True)
 
-    out = capsys.readouterr().out
-    # Per-channel result for every channel, then the totals.
+    assert excinfo.value.exit_code == 1
+    captured = capsys.readouterr()
+    # Per-channel result for every channel, then the totals — on stdout.
+    out = captured.out
     assert "801" in out and "802" in out and "803" in out
     assert "Updated: 1" in out
     assert "Skipped: 1" in out
     assert "Failed: 1" in out
+    # The rows that were not refreshed fail the command; the reason is on stderr.
+    assert "2 of 3 channel(s) were not refreshed" in captured.err
 
     assert _get_channel(db, 801).title == "Ok Ch Renamed"
     assert _get_channel(db, 802).title == "Gone Ch"  # untouched

@@ -261,6 +261,14 @@ class TestChannelDelete:
         out = capsys.readouterr().out
         assert "Deleted channel" in out
 
+    def test_delete_by_marked_channel_id(self, cli_env, capsys):
+        """#2358: the marked ``-100<bare>`` spelling names the row stored bare."""
+        _add_channel(cli_env, channel_id=1001900183, title="DelMarked")
+        run(_ns(channel_action="delete", identifier="-1001001900183"))
+        out = capsys.readouterr().out
+        assert "Deleted channel" in out
+        assert "DelMarked" in out
+
 
 # ---------------------------------------------------------------------------
 # channel toggle — each test calls run() exactly once
@@ -278,6 +286,13 @@ class TestChannelToggle:
 
         pk = _add_channel(cli_env, channel_id=500, title="ToggleMe")
         run(_ns(channel_action="toggle", identifier=str(pk)))
+        out = capsys.readouterr().out
+        assert "active=False" in out
+
+    def test_toggle_by_marked_channel_id(self, cli_env, capsys):
+        """#2358: the marked ``-100<bare>`` spelling names the row stored bare."""
+        _add_channel(cli_env, channel_id=1001900184, title="ToggleMarked")
+        run(_ns(channel_action="toggle", identifier="-1001001900184"))
         out = capsys.readouterr().out
         assert "active=False" in out
 

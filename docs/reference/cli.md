@@ -9,11 +9,24 @@ python -m tg_agent.main [--config CONFIG] <command> [subcommand] [options]
 ## worker / restart / stop / daemon status
 
 ```bash
+python -m tg_agent.main init [--force]   # первый запуск (#2437): скелет config.yaml в ~/.tg-agent (или --root/--config) + следующие шаги
 python -m tg_agent.main restart          # stop any previous daemon, then run the worker in this process
 python -m tg_agent.main worker           # same worker runtime without the stop-first step (tmux/systemd)
 python -m tg_agent.main stop [--force]   # stop the managed daemon (--force: operator provenance escape hatch)
 python -m tg_agent.main daemon status    # read-only: up/down, PID, PID file, store, executable
 ```
+
+`init` — путь первого запуска (#2437): резолвер #1959 отказывается изобретать
+state и требует готовый root, а `init` его создаёт. Цель — как в резолвере:
+явный `--config` (сам файл; его каталог становится root), затем
+`--root`/`TG_AGENT_ROOT`, затем `~/.tg-agent`. Заодно создаётся пустой файл
+настроенной базы — fallback тестовой БД #1770 не перехватывает новый проект.
+Существующий конфиг не перезаписывается молча: отказ, либо явный `--force`
+(с печатной пометкой). Напечатанные шаги переносят выбранный `--root`/`--config`
+в каждую следующую команду (включая `SESSION_ENCRYPTION_KEY` — без него
+`account add` отказывает до отправки кода). Любая другая команда при
+отсутствующем root по-прежнему отвечает exit 1 с причиной и хинтом
+«первый запуск? → tg-agent init» — machine-readable форма не менялась.
 
 The worker daemon runs scheduled collection, the queues and dispatchers under a
 managed PID file. While it runs it owns every account's Telegram connection and
@@ -76,19 +89,33 @@ Modes (`--mode`): `local` (default), `semantic`, `hybrid`, `telegram`, `my_chats
 `telegram`; `my_chats`/`channel` reject them. On `telegram` the window is a
 **client-side filter** over the premium global search output — the RPC itself
 carries no date bounds (schema layer 225), so period coverage is best-effort,
-not exhaustive (#1750).
+not exhaustive (#1750). A window that ends before it starts (`--date-from`
+after `--date-to`) is a usage error, exit 2 with the reason on stderr, on every
+command that takes the pair — it is not an empty result (#2321).
 
 `my_chats` searches the default account's own dialogs and stays on that
 account: a FloodWait on username lookups does not move it to another account,
 and a pause of the account itself comes back as `error` plus `flood_wait`
 with exit 1 (#2071). A FloodWait of the `telegram` mode is stored per account
-and honoured by every later run until its deadline (#2053).
+and honoured by every later run until its deadline (#2053). A live search
+caches its hits and discovers channel rows only for the hits of channels and
+groups — a hit of a private chat files no row for the user id — and a row the
+project already tracks keeps its `channel_type`, `is_active` and approval
+state through a search (#2362).
+
+A CSV page that `--limit` cut is announced with one `Warning: truncated at
+--limit N …` line on stderr (exit 0); the JSON envelope carries `has_more`
+instead and prints no such line (#2345).
 
 ## messages
 
 ```bash
 python -m tg_agent.main messages read IDENTIFIER [--limit N] [--live] [--phone PHONE] [--query TEXT] [--date-from YYYY-MM-DD] [--date-to YYYY-MM-DD] [--topic-id ID] [--offset-id ID] [--format text|json|csv]
 ```
+
+`--format json|csv` of a DB read has no `Total:` header, so a page that
+`--limit` cut is announced with one `Warning: truncated at --limit N …` line
+on stderr — exit 0, stdout unchanged (#2345).
 
 ## channel
 
@@ -148,10 +175,10 @@ python -m tg_agent.main pipeline delete ID
 python -m tg_agent.main pipeline toggle ID
 python -m tg_agent.main pipeline run ID [--preview | --publish]
 python -m tg_agent.main pipeline generate ID [--model MODEL] [--preview]
-python -m tg_agent.main pipeline runs ID [--limit N] [--status STATUS]
+python -m tg_agent.main pipeline runs ID [--limit N] [--status pending|running|completed|failed]
 python -m tg_agent.main pipeline run-show RUN_ID
 python -m tg_agent.main pipeline queue ID [--limit N]
-python -m tg_agent.main pipeline moderation-list [--pipeline-id ID] [--limit N]
+python -m tg_agent.main pipeline moderation-list [--pipeline-id ID] [--limit N] [--publishing]
 python -m tg_agent.main pipeline moderation-view RUN_ID
 python -m tg_agent.main pipeline publish RUN_ID
 python -m tg_agent.main pipeline approve RUN_ID
@@ -215,9 +242,10 @@ python -m tg_agent.main scheduler clear-pending
 python -m tg_agent.main dialogs list [--phone PHONE]
 python -m tg_agent.main dialogs refresh [--phone PHONE]
 python -m tg_agent.main dialogs resolve IDENTIFIER [--phone PHONE]
-python -m tg_agent.main dialogs leave DIALOG_ID [DIALOG_ID ...] [--phone PHONE] [--yes]
+python -m tg_agent.main dialogs leave DIALOG_ID [DIALOG_ID ...] [--phone PHONE] [--yes]   # a channel/supergroup this account created is refused — a cache match stops the whole list before any request; a live match the cache missed is refused by that item alone; a legacy group never blocks (#2341); each dialog is reported by its outcome — a deferral by the local gate names its deadline, a chat the account is not in exits 0 (#2337)
+python -m tg_agent.main dialogs delete DIALOG_ID [DIALOG_ID ...] [--phone PHONE] [--yes]   # permanent: an owned channel itself, a private dialog's history, all of Saved Messages (#2372)
 python -m tg_agent.main dialogs topics --channel-id ID [--phone PHONE]
-python -m tg_agent.main dialogs export-history CHAT_IDS --output FILE [--limit N] [--offset-date ISO] [--topic-id ID] [--no-resume] [--phone PHONE]   # live chat history to a JSON file that doubles as resume state; --topic-id takes one forum topic of each chat (#2284)
+python -m tg_agent.main dialogs export-history CHAT_IDS --output FILE [--limit N] [--offset-date ISO] [--topic-id ID] [--no-resume] [--phone PHONE]   # live chat history to a JSON file that doubles as resume state — a chat is skipped only when the file holds it read with a --limit/--offset-date covering the run (#2346), --no-resume keeps the other chats; --topic-id takes one forum topic of each chat (#2284)
 python -m tg_agent.main dialogs cache-status
 python -m tg_agent.main dialogs cache-clear [--phone PHONE]
 python -m tg_agent.main dialogs send RECIPIENT TEXT [--phone PHONE] [--yes]
@@ -232,6 +260,8 @@ python -m tg_agent.main dialogs participants CHAT_ID [--phone PHONE] [--limit N]
 python -m tg_agent.main dialogs edit-admin CHAT_ID USER_ID [--phone PHONE] [--title TITLE] [--is-admin|--no-admin] [--rights RIGHT[,RIGHT ...]] [--yes]
 python -m tg_agent.main dialogs edit-permissions CHAT_ID USER_ID [--phone PHONE] [--until-date ISO_DATE] [--send-messages BOOL] [--send-media BOOL] [--yes]
 python -m tg_agent.main dialogs kick CHAT_ID USER_ID [--phone PHONE] [--yes]
+python -m tg_agent.main dialogs add-member CHAT USER [--phone PHONE] [--yes]
+python -m tg_agent.main dialogs export-invite CHAT [--phone PHONE] [--title TITLE] [--expire-date ISO_DATETIME] [--usage-limit N]
 python -m tg_agent.main dialogs broadcast-stats CHAT_ID [--phone PHONE]
 python -m tg_agent.main dialogs archive CHAT_ID [--phone PHONE]
 python -m tg_agent.main dialogs unarchive CHAT_ID [--phone PHONE]
@@ -249,6 +279,45 @@ rights Telegram recorded are read back and printed — the ten, and the flags be
 are on. `other` is Telegram's own: it sets that flag beside any right it grants, so a post-only
 bot's record reads `other, post_messages` and is a success. A record that differs from the
 request, or cannot be read, exits 1 and names both sets (#2282).
+
+`dialogs leave` and `dialogs delete` act by the dialog's cached type, not by the verb: a
+channel/supergroup this account created is refused by `leave` (above) and deleted itself for
+all members by `delete`; a private dialog (`dm`, `bot`) and Saved Messages (`saved`) get the
+same request from both — the conversation history is cleared for this account, and for
+`saved` that is all of Saved Messages (#2372). The preview before the prompt names each id's
+type; `--yes` skips it, so read the types in `dialogs list` first.
+
+`dialogs add-member` adds one user or bot to a basic group, a supergroup or a channel
+(`messages.addChatUser` / `channels.inviteToChannel`); the account needs the right to add
+members there, and the command asks for confirmation unless `--yes`. A chat that is none of
+them, or a member that is not a user, is refused with nothing sent. A member is named by a
+positive id or a username — a negative id names a chat. A basic group is accepted by its id even
+when the dialog cache holds no row for it. The command exits 1 when Telegram lists the member
+among the invitees it could not add: its privacy settings may forbid adding it, and an invite
+link reaches it. Neither command takes a lookup's answer on trust: Telegram's id ranges overlap
+and the account's dialog cache is read by the bare id, so a channel's marked `-100…` can answer
+a basic group cached under the same bare id, and a numeric id a username that moved to another
+account — an answer that is not what the id names is refused with nothing sent. `dialogs export-invite`
+exports a **new** invite link of a group or channel (`messages.exportChatInvite`) and prints
+`Invite link for CHAT: https://t.me/+…`: `--title` names the link, `--expire-date` (an ISO
+datetime; a naive one is UTC) is when it stops working, `--usage-limit` is how many accounts can
+join through it — without them the link never expires and admits anyone. Every run exports a
+new link; the links a chat already has are not read. A limit Telethon could not take is a usage
+error, exit 2: a usage limit that is not an integer in `1…2147483647`, or an end that is not an
+ISO datetime, is in the past or past 2038. A queued `dialogs.export_invite` command is checked
+the same way, and is not run again after an interruption that left its request out — a second
+run would be a second link.
+Both commands need a telethon-cli that lists `chats add-member` / `chats export-invite`; an
+older package is refused with nothing sent (#2301).
+
+`dialogs kick`, `dialogs edit-permissions` and a demotion (`dialogs edit-admin --no-admin`) read
+the target's standing in the chat before any request leaves, as `delete-message` reads its ids
+before it deletes (#2195): a user who is not in the chat answers
+`<user> is not a member of <chat> — nothing to change.` (exit 0, nothing sent — Telegram would
+take the request and change nothing), a demotion of a member who is no admin
+`… — nothing to demote.`, and the creator of the chat is refused with exit 1
+(`<user> is the creator of <chat> — a creator cannot be kicked. Nothing was sent.`). A promotion
+(`--is-admin`) is not read first; a basic group is sent as before (#2325).
 
 ## notification
 
@@ -326,6 +395,10 @@ python -m tg_agent.main export csv [--channel-id ID] [--limit N] [--output FILE]
 python -m tg_agent.main export rss [--channel-id ID] [--limit N] [--output FILE]
 ```
 
+A page that `--limit` cut is announced with one `Warning: truncated at
+--limit N …` line on stderr — exit 0, stdout and the file hold the cut page
+(#2345). `--limit` above 10000 is clamped to 10000 and says so on stderr.
+
 ## translate
 
 ```bash
@@ -351,6 +424,22 @@ python -m tg_agent.main settings semantic [--provider PROVIDER] [--model MODEL] 
 `--generation-backend deep_agents`): the backend override applies only with
 developer mode on (`settings set agent_dev_mode_enabled 1`); the old spelling
 `claude-agent-sdk` is accepted as `claude`.
+
+`settings set` stores a key the runtime reads as `== "1"` in that spelling alone:
+`collection_queue_paused`, `scheduler_autostart`, `scheduler_job_disabled:<job>`,
+`auto_delete_filtered`, `auto_delete_on_collect`, `translation_auto_on_collect` and
+`agent_dev_mode_enabled` take true/false, yes/no, 1/0 and on/off and become `1`/`0`; any
+other spelling exits 1 with the reason on stderr and nothing is stored (#2050, #2353). The
+interval keys `collect_interval_minutes` and `warm_dialogs_interval_minutes` take a whole
+number of minutes within 1–1440 the same way (#2051).
+
+A key or section of `config.yaml` that nothing reads is ignored with one WARNING on stderr
+naming the key and the file; a value the configuration refuses —
+`scheduler.collect_interval_minutes` below 1 — exits 1 from every command that loads it,
+`worker` and `serve` included, with `Error: <file>: invalid configuration — <key> = <value>: …`
+(#2353). `stop`, `restart` (its stop half) and `daemon status` need the root's paths alone:
+on such a file they log the refusal as a warning and keep working, looking the daemon up beside
+the `database.path` the file still names.
 
 ## debug
 

@@ -1187,12 +1187,14 @@ class Database:
         run_after: datetime | None = None,
         close_deferral: bool = False,
         payload: dict[str, Any] | None = None,
-    ) -> None:
+        only_from: CollectionTaskStatus | None = None,
+        generation: int | None = None,
+    ) -> int:
         self._require()
         assert self._tasks is not None, (
             "Database.update_collection_task requires initialized CollectionTasksRepository"
         )
-        await self._tasks.update_collection_task(
+        return await self._tasks.update_collection_task(
             task_id,
             status,
             messages_collected,
@@ -1201,6 +1203,8 @@ class Database:
             run_after,
             close_deferral=close_deferral,
             payload=payload,
+            only_from=only_from,
+            generation=generation,
         )
 
     async def reschedule_collection_task(
@@ -1333,7 +1337,7 @@ class Database:
         )
         return await self._tasks.get_pending_channel_tasks()
 
-    async def delete_pending_channel_tasks(self) -> int:
+    async def delete_pending_channel_tasks(self) -> list[int]:
         self._require()
         assert self._tasks is not None, (
             "Database.delete_pending_channel_tasks requires initialized CollectionTasksRepository"

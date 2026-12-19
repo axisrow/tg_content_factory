@@ -167,7 +167,9 @@ tg-agent seeding cancel <thread-id>
 ```
 
 - `approve` is the owner's YES: thread `draft→scheduled`, messages
-  `draft→approved` (atomic). It does NOT send anything.
+  `draft→approved` (atomic). It does NOT send anything. A thread with no
+  replicas is refused before any write and stays `draft` (exit 1, `Тред #<id>
+  без реплик — нечего утверждать`) — record the scenario first.
 - `schedule` runs the safety rails and puts the scenario on the schedule +
   enqueues a SEED_DUE worker task of its own (armed at the earliest `planned_at`
   across threads — a task already pending for a later time never stands in for
@@ -184,14 +186,42 @@ tg-agent seeding cancel <thread-id>
   account with the reply chain (`reply_to` = previous replica's
   `tg_message_id`), and records `sent` (+ id) or `failed` (+ error). The
   next SEED_DUE is chained automatically on the remaining `planned_at` —
-  no cron. A worker restart mid-send fails the in-flight replica honestly
-  (`sending→failed`, verify the chat manually) instead of re-sending.
+  no cron. One run sends one replica: a worker that comes back after the
+  planned times (downtime, a restart) catches up on the planned gaps — at
+  least 20 s, at most 10 min between replicas — never as one burst, and
+  its startup reconcile re-arms a schedule even when the dead worker's
+  SEED_DUE row is still `running`. A worker restart mid-send fails the
+  in-flight replica honestly (`sending→failed`, verify the chat manually)
+  instead of re-sending. A thread with nothing left to send closes by itself
+  (#2356): `done` once every replica is terminal and at least one was sent,
+  `failed` when every replica ended without a send — after the run, or at
+  the worker start that fails the replicas a dead worker left `sending`.
+  Both are terminal: the thread leaves `seeding list --status scheduled`, and
+  `seeding cancel` no longer applies to it.
+- `scheduler task-cancel` on the last active SEED_DUE task returns the
+  `scheduled` replicas of the threads that have not sent yet to `approved`
+  and says so (`N seeding replicas returned to approved — seeding schedule
+  <thread> arms them again`): the thread is not left `scheduled` with nothing
+  to run it. `seeding schedule <thread>` schedules it again while its
+  `planned_at` is still within the past rail. What a thread that already sent
+  (`active`) still has `scheduled` stays so (`M scheduled replica(s) of active
+  threads stay — the next worker start re-arms them`) — `seeding cancel
+  <thread>` is what stops it. Nothing is released while a replica is `sending`
+  — the cancelled task's run is in flight and its own tail re-arms the rest
+  (`a seeding send is in flight: M scheduled replica(s) stay scheduled — the
+  chain re-arms them`). `cancel` stops a thread (unsent messages
+  cancelled; in-flight or already-sent are untouched) and cancels a SEED_DUE
+  task no scheduled replica waits for any more.
 - `status` shows message status counts, how many are due now, the next
-  planned send and whether a SEED_DUE task is active — run it instead of
-  guessing. `cancel` stops a thread (unsent messages cancelled; in-flight
-  or already-sent are untouched).
+  planned send and this thread's SEED_DUE task — `активна — #<id>
+  (<status>, run_after <utc>)` for the active task firing at or before its
+  first planned send, `нет — реплик scheduled без задачи: N; старт воркера
+  перевзведёт цепочку` when only another thread's later task is active —
+  run it instead of guessing.
 - Escalate `failed` replicas to the owner: check the chat, then decide —
-  cancel the thread or re-record. There is no CLI reschedule verb (yet).
+  cancel the thread or re-record. There is no CLI reschedule verb (yet). A
+  thread whose every replica ended without a send is already closed as
+  `failed` — re-record it in a fresh thread.
 
 Offline evidence of each gate in the chain, no Telegram: a worked synthetic
 example — an invented chat history, the personas file and a scenario for it

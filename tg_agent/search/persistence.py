@@ -38,10 +38,21 @@ class SearchPersistence:
         self,
         channels: dict[int, Channel],
         messages: list[Message],
+        *,
+        query: str,
     ) -> list[Message]:
+        """Cache the hits of a live `my_chats`/`channel` search, marked with *query*.
+
+        The hits are a search cache, not collected posts (#2333): they carry
+        the same ``premium_search_query`` mark as a Premium search's, so
+        ``search --purge-cache`` finds and removes them, and a repeat of a
+        search does not clear the mark of rows an earlier search left. Rows
+        that already exist are skipped by ``INSERT OR IGNORE`` — a collected
+        post is never marked — and a collection pass clears a stale mark.
+        """
         await self._cache_channels(channels.values())
         if messages:
-            await self._search.insert_messages_batch(messages)
+            await self._search.insert_messages_batch(messages, premium_search_query=query)
         return await self._load_persisted_messages(messages)
 
     async def _cache_channels(self, channels: Iterable[Channel]) -> None:
@@ -56,6 +67,15 @@ class SearchPersistence:
                 # queue and stay invisible to the standard readers until the
                 # owner decides (replaces the temporary is_active=0 from #1308).
                 channel = channel.model_copy(update={"approval_state": "pending"})
+            else:
+                # A tracked row keeps its state (#2362): the upsert is fed from the
+                # stored row, carrying only what the search learned afresh — a hit
+                # built from the message carried the model's defaults (no type,
+                # active) and the upsert wrote them over a typed channel and over
+                # a row automation had parked inactive. A title or username the hit
+                # did not carry says nothing: the stored one stands.
+                learned = {k: v for k, v in (("title", ch.title), ("username", ch.username)) if v}
+                channel = existing.model_copy(update=learned)
             await self._search.add_channel(channel)
 
     async def _fetch_meta(self, channel: Channel) -> dict | None:

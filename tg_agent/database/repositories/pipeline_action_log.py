@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import aiosqlite
+
 from tg_agent.database.pool import ReadConnection
 
 if TYPE_CHECKING:
@@ -87,3 +89,14 @@ class PipelineActionLogRepository:
             "(pipeline_id, node_id, action, channel_id, message_id, target) VALUES (?, ?, ?, ?, ?, ?)",
             (pipeline_id, node_id, action, channel_id, message_id, target),
         )
+
+    async def delete_for_pipeline(self, pipeline_id: int, *, conn: aiosqlite.Connection) -> int:
+        """Удалить леджер действий пайплайна; вернуть число. Внутри транзакции вызывающего (#2350).
+
+        Without the pipeline nothing reads the ledger, and a leftover under a
+        reused id would hold a new pipeline's messages back as already acted on
+        (#471). ``conn`` — соединение открытой ``Database.transaction()`` того,
+        кто удаляет пайплайн (``ContentPipelinesRepository.delete``).
+        """
+        cur = await conn.execute("DELETE FROM pipeline_action_log WHERE pipeline_id = ?", (pipeline_id,))
+        return cur.rowcount or 0

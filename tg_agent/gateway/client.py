@@ -53,6 +53,22 @@ class TelegramGatewayClient:
             return {"available": False, "accounts": [], "reason": type(exc).__name__}
 
     @classmethod
+    async def from_running(cls, config) -> TelegramGatewayClient | None:
+        """Connect to an already-running gateway; ``None`` when none runs.
+
+        Unlike :meth:`from_config` this never starts a stopped one: its serve
+        connects active accounts, and a caller that only validates a phone must
+        not open Telegram connections as a side effect (#2364 review).
+        """
+        from tg_agent.gateway.runtime import endpoint
+
+        record = await asyncio.to_thread(endpoint, Path(config.gateway["root"]))
+        if record is None:
+            return None
+        token = await asyncio.to_thread(_project_token, config)
+        return cls(await RelayConnection.open(_endpoint(record, token)))
+
+    @classmethod
     async def from_config(cls, config) -> TelegramGatewayClient:
         """Connect (starting the gateway when it is down); reconnects after a gateway restart."""
         from tg_agent.gateway.runtime import ensure_gateway

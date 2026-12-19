@@ -301,17 +301,106 @@ async def test_ab_testing_service_get_variants_no_variants_returns_base(db):
 
 
 @pytest.mark.anyio
-async def test_ab_testing_service_auto_select_single_variant_returns_zero(db):
-    """Auto-select with single variant returns 0."""
+@pytest.mark.parametrize("stored_variants", [None, ["only one"]], ids=["none-stored", "one-stored"])
+async def test_auto_select_best_refuses_a_run_with_fewer_than_two_variants(db, stored_variants):
+    """#2366: nothing to choose between is a refusal, not "variant 0 selected".
+
+    A run with no variants stored (only its generated_text) or with a single one
+    used to answer 0 — the CLI and the tool reported a selection where there was
+    nothing to select. The row is left exactly as it was."""
     repo = db.repos.generation_runs
     service = ABTestingService(db)
     run_id = await repo.create_run(42, "prompt")
     await repo.save_result(run_id, "only one")
-    # No variants saved, means only just generated_text
+    if stored_variants is not None:
+        await service.save_variants(run_id, stored_variants)
 
-    best_index = await service.auto_select_best(run_id)
+    with pytest.raises(ValueError, match="fewer than two variants"):
+        await service.auto_select_best(run_id)
 
-    assert best_index == 0
+    run = await repo.get(run_id)
+    assert run is not None
+    assert (run.generated_text, run.selected_variant, run.quality_score) == ("only one", None, None)
+
+
+@pytest.mark.anyio
+async def test_auto_select_best_refuses_a_missing_run(db):
+    """#2366: a run that is not there is refused the way select_variant refuses it — the
+    service answered variant 0 for it, which the auto_select_best tool reported as a choice."""
+    service = ABTestingService(db)
+
+    with pytest.raises(ValueError, match="Run id=999 not found"):
+        await service.auto_select_best(999)
+
+
+def _judge_provider(scores: dict[str, float]):
+    """A registered provider answering the quality rubric: a JSON score per content."""
+    import json
+
+    async def _judge(prompt: str = "", **kwargs):
+        content = prompt.split("Контент для оценки:\n", 1)[-1]
+        overall = scores[content]
+        return json.dumps(
+            {
+                "relevance": overall,
+                "language_quality": overall,
+                "informativeness": overall,
+                "structure": overall,
+                "overall": overall,
+                "issues": [],
+            }
+        )
+
+    return _judge
+
+
+@pytest.mark.anyio
+async def test_auto_select_best_refuses_without_a_provider_and_records_nothing(db):
+    """#2366: no provider registered — the strict scorer refuses before a variant is
+    scored, nothing is selected and the stub's 0.5 is not recorded as quality."""
+    from tg_agent.services.provider_service import RuntimeProviderRegistry
+    from tg_agent.services.quality_scoring_service import QualityScoringService
+
+    registry = RuntimeProviderRegistry(env={})  # only the default stub
+    repo = db.repos.generation_runs
+    service = ABTestingService(db, provider_service=registry)
+    run_id = await repo.create_run(42, "prompt")
+    await repo.save_result(run_id, "base")
+    await service.save_variants(run_id, ["base", "the better variant"])
+
+    with pytest.raises(ValueError, match="No LLM provider is registered"):
+        await service.auto_select_best(
+            run_id, scoring_service=QualityScoringService(db, provider_service=registry, strict=True)
+        )
+
+    run = await repo.get(run_id)
+    assert run is not None
+    assert (run.generated_text, run.selected_variant, run.quality_score) == ("base", None, None)
+
+
+@pytest.mark.anyio
+async def test_auto_select_best_with_a_registered_provider_selects_by_score(db):
+    """The success path through the strict scorer: a registered provider's scores pick
+    the winner and its score is recorded (#1068), as before #2366."""
+    from tg_agent.services.provider_service import RuntimeProviderRegistry
+    from tg_agent.services.quality_scoring_service import QualityScoringService
+
+    registry = RuntimeProviderRegistry(env={})
+    registry.register_provider("offline", _judge_provider({"base": 0.2, "the better variant": 0.91}))
+    repo = db.repos.generation_runs
+    service = ABTestingService(db, provider_service=registry)
+    run_id = await repo.create_run(42, "prompt")
+    await repo.save_result(run_id, "base")
+    await service.save_variants(run_id, ["base", "the better variant"])
+
+    best_index = await service.auto_select_best(
+        run_id, scoring_service=QualityScoringService(db, provider_service=registry, strict=True)
+    )
+
+    run = await repo.get(run_id)
+    assert best_index == 1
+    assert run is not None
+    assert (run.generated_text, run.selected_variant, run.quality_score) == ("the better variant", 1, 0.91)
 
 
 @pytest.mark.anyio

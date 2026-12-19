@@ -923,7 +923,11 @@ class TestDeepagentsSyncGenerateImage:
         img_svc_mock.adapter_names = ["codex"]
 
         async def _generate(*, model, text):
-            await asyncio.sleep(0.05)
+            # Larger than the generic sync timeout (a broken tool-specific
+            # override must surface as the generic timeout error) but far
+            # below the tool-specific one (CI runners dispatch threads slowly
+            # under load; the margins stay proportional, #2438 CI).
+            await asyncio.sleep(0.3)
             return "/generated/codex.png"
 
         img_svc_mock.generate = AsyncMock(side_effect=_generate)
@@ -933,8 +937,8 @@ class TestDeepagentsSyncGenerateImage:
             runtime_kind="live",
             owner_loop=asyncio.get_running_loop(),
         )
-        runtime_context.sync_timeout_sec = 0.02
-        runtime_context.tool_sync_timeout_sec = {"generate_image": 0.2}
+        runtime_context.sync_timeout_sec = 0.1
+        runtime_context.tool_sync_timeout_sec = {"generate_image": 3.0}
         with patch(
             "tg_agent.services.image_generation_service.ImageGenerationService",
             return_value=img_svc_mock,

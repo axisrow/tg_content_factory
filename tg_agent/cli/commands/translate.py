@@ -16,6 +16,7 @@ from tg_agent.cli import runtime
 from tg_agent.cli.commands.common import (
     apply_startup,
     cli_error,
+    positive_count,
     run_async,
 )
 
@@ -68,6 +69,7 @@ async def run_impl(
     from tg_agent.services.provider_service import build_provider_service
     from tg_agent.services.translation_service import TranslationService
 
+    limit = positive_count(limit, "--limit")
     _config, db = await runtime.init_db(config_path)
     try:
         source_langs = (
@@ -191,7 +193,7 @@ def translate_run(
     ctx: typer.Context,
     target: str = typer.Option("en", "--target", help="Target language code"),
     source_filter: str = typer.Option("", "--source-filter", help="Comma-separated source languages"),
-    limit: int = typer.Option(100, "--limit", help="Max messages to translate"),
+    limit: int = typer.Option(100, "--limit", min=1, help="Max messages to translate"),
 ) -> None:
     """Run translation batch."""
     apply_startup(ctx)
