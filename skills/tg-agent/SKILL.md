@@ -63,6 +63,11 @@ tg-agent --version
   `auto_delete_on_collect`, `translation_auto_on_collect`, `agent_dev_mode_enabled`, beside
   the pause gate and the scheduler keys) take true/false, yes/no, 1/0, on/off and are stored
   as `1`/`0`; any other spelling exits 1.
+- `database.path` in `config.yaml` must name a SQLite file in a directory the process can
+  write: an empty value, a directory or an unwritable directory makes every command that
+  opens the database (and `worker`/`restart`, before anything is written or stopped) exit 1 with
+  `Error: config database.path …` on stderr and create nothing (#2352). `:memory:` lives
+  in one process only — the next command starts empty — so never keep data in it.
 - If Telegram connections time out (MTProto IPs blocked on this network), set
   `TG_PROXY=socks5://user:pass@host:port` (no-auth `socks5://host:port`, or
   `http://host:port`) in `.env`. Unset/empty = direct connection.
