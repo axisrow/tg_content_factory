@@ -742,13 +742,16 @@ class PhotoTaskService:
         mark it, so the row keeps ``scheduled`` and says what was seen."""
         assert item.id is not None
         if not read.spans or read.nearby:
-            if read.nearby:
+            if not read.spans:
+                # The read came short of the window — the bound of a busy chat
+                # met first, or a read that did not answer: what it saw of the
+                # account's posts there is no verdict on this item's.
+                seen = "the chat read did not reach back past the schedule time"
+            else:
                 seen = (
                     f"it holds {read.nearby} photo post(s) near the time and none is this item's "
                     f"post — the row expects {_expected_posts(item)} of its own"
                 )
-            else:
-                seen = "the chat read did not reach back past the schedule time"
             await self._keep_scheduled(item, self._unconfirmed_reason(seen), uncertain=True)
             return
         if not await self._bundle.cancel_item(item.id):

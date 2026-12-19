@@ -829,14 +829,18 @@ search-query list | get | add | edit | delete | toggle | run | stats
   line; the `photo.run_due` command answers `settled_items=N`, the
   `run_photo_due` tool appends `подтверждено в чате=N`, and the `PHOTO_DUE`
   task row carries a note. `run-due --item-id N` reads the chat for that item
-  alone when nothing of it is due to send, and runs no auto job. The read
+  alone when nothing of it is due to send, and runs no auto job: exit 0 with
+  the post found and the item completed, exit 1 naming the row when there was
+  nothing to complete (#2370). The read
   takes as the item's post only the account's own photo posts dated at the
   schedule time, as many as the row holds scheduled ids, with the item's
-  caption — a post that does not match exactly is never taken, and neither is
-  a post the registry already records for another photo item: the read goes
-  page after page until it covers the whole window (a long album is more
-  messages than one page holds), and the one published photo stays the one
-  item's delivery. An item whose
+  caption — a post that does not match exactly is never taken, a match in a
+  window the read could not cover is not confirmed either (a busy chat: the
+  read is bounded, and the item stays `scheduled`), and neither is a post the
+  registry already records for another photo item of that account: the
+  registry checks and records whose a post is in one operation, so of two runs
+  reading the same post one item completes, and the one published photo stays
+  the one item's delivery. An item whose
   post is not found is read again on each run for a day; then it is
   `cancelled` only when the chat holds no photo post near the time — none of
   the account's in the window, none of anyone else's at the very second (the

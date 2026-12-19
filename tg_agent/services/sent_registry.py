@@ -29,7 +29,6 @@ async def record_send(
     source: str,
     ref: str | None = None,
     chat_type: str | None = None,
-    checked: bool = False,
     sent_at: datetime | None = None,
 ) -> None:
     """Registry rows for delivered messages; never fails the caller.
@@ -41,10 +40,10 @@ async def record_send(
     discussion group but is recorded as what it is (#1946). ``sent_at`` is
     when the message went out, where the caller knows it — a send the
     history read answered for later carries its own date, not the read's
-    (#2377); a send that just returned is stamped now. ``checked`` raises
-    instead: the caller cannot vouch for what the write was to record — a
-    confirmed photo is not confirmed until its row landed (#2330) — and
-    retries on its next run.
+    (#2377); a send that just returned is stamped now. A write whose failure
+    the caller must see — the confirmation of a scheduled photo, whose item
+    is not completed without its row (#2330) — is the repository's own
+    ``claim_for_ref``, not this wrapper.
     """
     if db is None or not message_ids:
         return
@@ -62,8 +61,6 @@ async def record_send(
             sent_at=sent_at,
         )
     except Exception:
-        if checked:
-            raise
         logger.warning(
             "sent_messages registry write failed for %d id(s)", len(message_ids), exc_info=True
         )
