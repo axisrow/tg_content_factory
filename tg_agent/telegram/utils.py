@@ -119,22 +119,47 @@ def entity_title(entity: Any) -> str | None:
     return name or None
 
 
-def _cache_says(dialog: Any, fallback: DialogKind) -> DialogKind:
-    """The cache's say over the peer's own — a row is trusted by its shape alone.
+#: The peer family of every ``channel_type`` the dialog sweep writes, in the
+#: vocabulary of :func:`marked_dialog_type`: a user (``dm``, ``bot``,
+#: ``saved``), a basic chat (``group``) and a channel-side peer — the values
+#: of ``ClientPool._classify_entity``. A type outside this table names no family.
+_DIALOG_CACHE_FAMILIES = {
+    "dm": "dm",
+    "bot": "dm",
+    "saved": "dm",
+    "group": "group",
+    "channel": "channel",
+    "supergroup": "channel",
+    "forum": "channel",
+    "gigagroup": "channel",
+    "monoforum": "channel",
+    "scam": "channel",
+    "fake": "channel",
+    "restricted": "channel",
+}
+
+
+def _cache_says(dialog: Any, fallback: DialogKind, dialog_id: int) -> DialogKind:
+    """The cache's say over the peer's own — a row is trusted by its shape and its family.
 
     The dialog cache keeps a mapping whose ``channel_id`` is an int; anything
     else (a row of another shape, one without an id) is not a cached dialog
-    and names nothing. Only a ``str`` type and a ``str`` title count: an absent
-    one keeps the peer's answer.
+    and names nothing. The lookup strips the marker before it compares ids
+    (#1829) and Telegram's id ranges overlap, so the row it answers may be
+    another chat under the same bare number — the account's DM with id 42 for
+    the channel ``-1000000000042``. A row whose ``channel_type`` names another
+    peer family than ``dialog_id`` does (:func:`marked_dialog_type`), or none
+    at all, is not the chat read and names nothing either, its title
+    included. Only a ``str`` title counts; an absent one keeps the peer's
+    answer.
     """
     if not isinstance(dialog, Mapping) or not isinstance(dialog.get("channel_id"), int):
         return fallback
     dialog_type = dialog.get("channel_type")
+    if not isinstance(dialog_type, str) or _DIALOG_CACHE_FAMILIES.get(dialog_type) != marked_dialog_type(dialog_id):
+        return fallback
     title = dialog.get("title")
-    return DialogKind(
-        dialog_type if isinstance(dialog_type, str) and dialog_type else fallback.dialog_type,
-        title if isinstance(title, str) and title else fallback.title,
-    )
+    return DialogKind(dialog_type, title if isinstance(title, str) and title else fallback.title)
 
 
 async def describe_dialog(pool: Any, phone: str, entity: Any, dialog_id: int) -> DialogKind:
@@ -150,7 +175,9 @@ async def describe_dialog(pool: Any, phone: str, entity: Any, dialog_id: int) ->
     The dialog cache of the account that read — the list ``dialogs list``
     prints, a local read that makes no Telegram request — knows the type the
     dialog sweep classified the chat as (a bot, Saved Messages, a supergroup)
-    and its title; a row of another shape is not trusted (:func:`_cache_says`).
+    and its title. A row of another shape, or of another peer family than
+    ``dialog_id``, is not trusted (:func:`_cache_says`): the lookup compares
+    bare ids, so a row can be another chat under the same number.
     A pool that does not expose the lookup (a test double) is asked for nothing.
 
     ``dialog_id`` is the marked id the read answers — ``-100…`` for channels
@@ -161,4 +188,4 @@ async def describe_dialog(pool: Any, phone: str, entity: Any, dialog_id: int) ->
     lookup = explicit_pool_method(pool, "_get_cached_dialog")
     if lookup is None:
         return kind
-    return _cache_says(await lookup(phone, dialog_id), kind)
+    return _cache_says(await lookup(phone, dialog_id), kind, dialog_id)
