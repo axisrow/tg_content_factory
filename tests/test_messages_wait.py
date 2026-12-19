@@ -449,10 +449,12 @@ def test_an_unresolvable_chat_whose_failure_has_no_message_names_the_class(cli_e
 TRACKED_CHANNEL_ID = 1900000107
 
 
-async def _add_tracked_channel(cli_db, *, channel_id: int = TRACKED_CHANNEL_ID, title: str = "PkCh") -> int:
+async def _add_tracked_channel(
+    cli_db, *, channel_id: int = TRACKED_CHANNEL_ID, title: str = "PkCh", username: str | None = None
+) -> int:
     from tg_agent.models import Channel
 
-    return await cli_db.add_channel(Channel(channel_id=channel_id, title=title))
+    return await cli_db.add_channel(Channel(channel_id=channel_id, title=title, username=username))
 
 
 @pytest.mark.parametrize("spelling", ["pk", "channel id"])
@@ -476,6 +478,25 @@ async def test_wait_incoming_stored_channel_spelling_targets_the_channel(cli_db,
     record = json.loads(capsys.readouterr().out)
     assert record["event"] is True
     assert record["chat_id"] == CHAT_ID
+    assert record["texts"] == ["ответ канала"]
+
+
+async def test_wait_incoming_stored_channel_username_resolves_live(cli_db, capsys):
+    """#2359: the name branch of the stored-channel lookup. ``--chat @name`` with
+    a stored row answering that name asks the pool for the string as given — a
+    stored username may be stale, and the row's peer stands in for a number
+    alone."""
+    await _add_tracked_channel(cli_db, username="pkch")
+
+    async def feed(client, pool):
+        handler = await _attached(client)
+        await handler(_event(CHAT_ID, 10, "ответ канала"))
+
+    pool, _client = await _drive_incoming(cli_db, chat="@pkch", feed=feed)
+
+    assert pool.resolve_entity_with_warm.await_args.args[2] == "@pkch"
+    record = json.loads(capsys.readouterr().out)
+    assert record["event"] is True
     assert record["texts"] == ["ответ канала"]
 
 
