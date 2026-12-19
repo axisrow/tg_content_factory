@@ -191,11 +191,19 @@ def register(db, client_pool, embedding_service, **kwargs):
             changed = await db.repos.dm_reply_drafts.decide(int(draft_id), decision)
             if changed:
                 return _text_response(f"Черновик #{draft_id}: {draft.status} → {decision}.")
-            # Идемпотентный no-op: терминальные sending/sent/unconfirmed решением
-            # владельца назад не переводятся — двойная отправка исключена.
+            if draft.status == "unconfirmed":
+                # Апрув не переоткрывает неподтверждённую отправку (#2377): в approved
+                # воркер отправил бы её без сверки чата. Состояние закрывают другие глаголы.
+                return _text_response(
+                    f"Черновик #{draft_id} остался в статусе 'unconfirmed' (Telegram не вернул "
+                    f"id сообщения) — апрув это состояние не меняет. Отправить после сверки "
+                    f"чата: dm drafts send {draft_id}; закрыть без отправки: dm drafts reject {draft_id}."
+                )
+            # Идемпотентный no-op: терминальные sending/sent решением владельца назад
+            # не переводятся — двойная отправка исключена.
             return _text_response(
                 f"Черновик #{draft_id} остался в статусе '{draft.status}' "
-                "(решения не применяются к sending/sent/unconfirmed)."
+                "(решения не применяются к sending/sent)."
             )
         except Exception as e:
             return _text_response(f"Ошибка решения по черновику: {e}")
@@ -263,7 +271,9 @@ def register(db, client_pool, embedding_service, **kwargs):
     @tool(
         "approve_dm_draft",
         "Approve a reply draft for sending (draft → approved; no-op once "
-        "sending/sent/unconfirmed, so a double send is impossible). draft_id from "
+        "sending/sent, so a double send is impossible). A draft whose send "
+        "Telegram left unconfirmed is not reopened: `dm drafts send` reads the "
+        "chat first, `dm drafts reject` closes it. draft_id from "
         "list_dm_drafts. Actual sending is a separate explicit queue step.",
         {"draft_id": Annotated[int, "ID черновика из list_dm_drafts"]},
     )
@@ -275,7 +285,8 @@ def register(db, client_pool, embedding_service, **kwargs):
     @tool(
         "reject_dm_draft",
         "Reject a reply draft — a rejected draft can never be claimed for "
-        "sending. draft_id from list_dm_drafts.",
+        "sending. It also closes a draft whose send Telegram left unconfirmed. "
+        "draft_id from list_dm_drafts.",
         {"draft_id": Annotated[int, "ID черновика из list_dm_drafts"]},
     )
     async def reject_dm_draft(args):

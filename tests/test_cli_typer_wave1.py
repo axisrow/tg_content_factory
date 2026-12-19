@@ -20,6 +20,7 @@ the wiring from CLI tokens to the body is what is under test.
 from __future__ import annotations
 
 import os
+import re
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -57,9 +58,12 @@ def test_serve_threads_web_pass_and_no_worker():
     mock_serve.assert_called_once_with("config.yaml", web_pass="s3cret", no_worker=True)
 
 
-def test_serve_honours_global_config_option():
+def test_serve_honours_global_config_option(tmp_path, monkeypatch):
     # A deliberate relative --config threads its resolved absolute form (#1959):
     # startup chdirs to the project root, so the raw value would re-resolve there.
+    # The named file must exist (#2316).
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "prod.yaml").touch()
     with (
         patch("tg_agent.cli.typer_commands.serve_cmd.serve_web") as mock_serve,
         patch("tg_agent.cli.typer_commands.serve_cmd._load_web_surface"),
@@ -351,6 +355,77 @@ def test_messages_read_rejects_non_canonical_dates():
         assert result.exit_code == 2
         mock_run_async.assert_not_called()
         mock_impl.assert_not_called()
+
+
+def _flat(rendered: str) -> str:
+    """A usage error as a person reads it: no colour, the box drawn as spaces, one line.
+
+    Typer renders the error as a Rich panel: wrapped at the console's width and
+    coloured under CI, a phrase is split across two lines with a border and ANSI
+    resets between its words — a raw ``in`` on the rendering holds at one width
+    and fails at another (#2321).
+    """
+    text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", rendered)  # any CSI escape
+    return " ".join(re.sub(r"[\u2500-\u257f]", " ", text).split())  # box drawing
+
+
+#: Every Typer command that takes ``--date-from``/``--date-to`` — the argv reaches
+#: the command; each body is stubbed by its ``*_impl``/dispatch target below.
+_DATE_WINDOW_COMMANDS = {
+    "search": ("tg_agent.cli.typer_commands.search_cmd.search_impl", ["search", "word"]),
+    "messages read": (
+        "tg_agent.cli.typer_commands.messages_cmd.messages_read_impl",
+        ["messages", "read", "100"],
+    ),
+    "messages sent": (
+        "tg_agent.cli.typer_commands.messages_cmd.messages_sent_impl",
+        ["messages", "sent"],
+    ),
+    "dialogs sent-list": (
+        "tg_agent.cli.commands.dialogs._run_dialogs",
+        ["dialogs", "sent-list"],
+    ),
+    "analytics top": ("tg_agent.cli.typer_commands.analytics_cmd.top_impl", ["analytics", "top"]),
+    "analytics content-types": (
+        "tg_agent.cli.typer_commands.analytics_cmd.content_types_impl",
+        ["analytics", "content-types"],
+    ),
+    "analytics hourly": (
+        "tg_agent.cli.typer_commands.analytics_cmd.hourly_impl",
+        ["analytics", "hourly"],
+    ),
+    "export telegram": (
+        "tg_agent.cli.typer_commands.export_cmd.telegram_impl",
+        ["export", "telegram", "--channel-id", "1001900182"],
+    ),
+}
+
+
+@pytest.mark.parametrize("command", sorted(_DATE_WINDOW_COMMANDS))
+def test_reversed_date_window_is_a_usage_error_on_every_dated_command(command):
+    """``--date-from`` after ``--date-to`` is refused like a malformed date (#2321):
+    exit 2, the reason on stderr naming both bounds, nothing on stdout, and the
+    command body — its DB read, its pool — never reached. Each used to answer
+    "nothing found" with exit 0, which a program swapping the two arguments read
+    as a fact."""
+    body_target, argv = _DATE_WINDOW_COMMANDS[command]
+    mock_impl = MagicMock()
+    with (
+        patch(body_target, mock_impl),
+        patch("tg_agent.cli.typer_commands.run_async") as mock_run_async,
+        patch("tg_agent.cli.commands.dialogs.run_async", new=MagicMock()) as dialogs_run_async,
+    ):
+        result = runner.invoke(app, [*argv, "--date-from", "2026-12-12", "--date-to", "2026-12-10"])
+
+    assert result.exit_code == 2, f"{command}: {result.exit_code}\n{result.output}"
+    assert result.stdout == "", f"{command}: {result.stdout!r}"
+    shown = _flat(result.output)
+    assert "Invalid value" in shown, ascii(shown)
+    assert "--date-from 2026-12-12" in shown, ascii(shown)
+    assert "--date-to 2026-12-10" in shown, ascii(shown)
+    mock_impl.assert_not_called()
+    mock_run_async.assert_not_called()
+    dialogs_run_async.assert_not_called()
 
 
 # --------------------------------------------------------------------------- #

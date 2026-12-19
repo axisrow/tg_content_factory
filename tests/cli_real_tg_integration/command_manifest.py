@@ -157,6 +157,10 @@ CLI_REAL_TG_MANUAL_OR_EXCLUDED_COMMANDS: dict[tuple[str, ...], str] = {
         "read-only provenance view of the managed daemon PID files (#1714); "
         "no live Telegram, covered by offline CLI tests"
     ),
+    ("init",): (
+        "first-run skeleton creation at a local project root — file-only, "
+        "no Telegram; covered by offline CLI tests (#2437)"
+    ),
     ("account", "attach"): "project grant mutation; two-project gateway acceptance scenario",
     ("account", "detach"): "project grant mutation; two-project gateway acceptance scenario",
     ("global", "migrate"): "legacy database migration; offline snapshots and interrupted-migration acceptance",
@@ -203,7 +207,9 @@ CLI_REAL_TG_MANUAL_OR_EXCLUDED_COMMANDS: dict[tuple[str, ...], str] = {
     ("dm", "drafts", "reject"): "local dm_reply_drafts decision — DB-only mutation (#1429)",
     ("dm", "drafts", "send"): (
         "enqueues the worker-only dm.send_reply command (DB-only mutation); the "
-        "Telegram send itself is covered by dispatcher tests with a fake client (#1429)"
+        "Telegram send itself and the chat-history check that precedes the resend "
+        "of an unconfirmed draft are covered by dispatcher tests with a fake client "
+        "(#1429, #2377)"
     ),
     ("dm", "status"): (
         "list-only local view of runtime_snapshots + settings (#1581); "
@@ -302,6 +308,8 @@ CLI_REAL_TG_MANUAL_OR_EXCLUDED_COMMANDS: dict[tuple[str, ...], str] = {
     ("dialogs", "edit-permissions"): "Telegram-visible permissions mutation",
     ("dialogs", "join"): "Telegram-visible join/subscribe action",
     ("dialogs", "kick"): "Telegram-visible participant mutation",
+    ("dialogs", "add-member"): "Telegram-visible membership mutation",
+    ("dialogs", "export-invite"): "Telegram-visible invite-link creation",
     ("dialogs", "delete"): "cleanup-only live CLI command; permanently deletes a channel/group created during the test",
     ("dialogs", "leave"): "cleanup-only live CLI command; leaves/deletes a channel created during the test",
     ("dialogs", "queue", "cancel"): "local telegram_commands queue cancel — DB-only mutation",

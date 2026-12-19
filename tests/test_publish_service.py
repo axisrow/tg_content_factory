@@ -1,4 +1,5 @@
 import asyncio
+import os
 from datetime import datetime, timezone
 
 import pytest
@@ -53,12 +54,17 @@ class FakeGenerationRunsRepo:
         self._fail_after = fail_set_metadata_after
         self.set_metadata_calls = 0
         self.release_calls = []
+        self.in_flight_calls = []
 
     async def set_published_at(self, run_id):
         self.published_ids.append(run_id)
 
     async def claim_for_publish(self, run_id, expected_status):
         return True
+
+    async def mark_publish_in_flight(self, run_id, target_key):
+        self.in_flight_calls.append((run_id, target_key))
+        self.metadata_by_id.setdefault(run_id, {})["publish_in_flight"] = target_key
 
     async def release_publish_claim(self, run_id, previous_status):
         self.release_calls.append((run_id, previous_status))
@@ -236,6 +242,234 @@ async def test_publish_keeps_claim_when_lost_reply_cannot_be_recorded(monkeypatc
         await PublishService(db, FakeClientPool()).publish_run(run, make_pipeline())
 
     assert db.repos.generation_runs.release_calls == []
+
+
+# The phone and the dialog of a synthetic target, as the claim spells it (#1453).
+_MARK_TARGET = "+79000000001:-1001900182"
+
+
+def _marked_target_run():
+    db = FakeDB()
+    db.repos.content_pipelines.set_targets(
+        [PipelineTarget(id=1, pipeline_id=1, phone="+79000000001", dialog_id=-1001900182)]
+    )
+    run = GenerationRun(id=1, pipeline_id=1, generated_text="marked", moderation_status="approved",
+                        status="completed")
+    return db, run
+
+
+@pytest.mark.anyio
+async def test_publish_marks_the_send_in_flight_until_its_outcome_is_recorded(monkeypatch):
+    """#2344: the claim names the target while the request is out; the delivered write takes it back."""
+    db, run = _marked_target_run()
+    seen_in_flight = []
+    real_send = FakeClient.send_message
+
+    async def send_message(self, entity, text, **kwargs):
+        # What the row says while the request is out; nothing written yet reads as no mark.
+        saved = db.repos.generation_runs.metadata_by_id.get(1, {})
+        seen_in_flight.append(saved.get("publish_in_flight"))
+        return await real_send(self, entity, text, **kwargs)
+
+    monkeypatch.setattr(FakeClient, "send_message", send_message)
+
+    results = await PublishService(db, FakeClientPool()).publish_run(run, make_pipeline())
+
+    assert [result.success for result in results] == [True]
+    assert seen_in_flight == [_MARK_TARGET]
+    saved = db.repos.generation_runs.metadata_by_id[1]
+    assert saved["published_targets"] == [_MARK_TARGET]
+    assert saved["publish_in_flight"] is None
+
+
+@pytest.mark.anyio
+async def test_publish_unconfirmed_outcome_takes_the_send_mark_back(monkeypatch):
+    """An uncertain send is recorded as unconfirmed, and the same write takes the mark back (#2344)."""
+    from tg_agent.database.repositories.generation_runs import publish_send_unaccounted
+
+    async def lost_reply(*args, **kwargs):
+        raise RelayDeliveryUnconfirmedError("offline relay disconnected")
+
+    monkeypatch.setattr(FakeClient, "send_message", lost_reply)
+    db, run = _marked_target_run()
+
+    results = await PublishService(db, FakeClientPool()).publish_run(run, make_pipeline())
+
+    assert [result.uncertain for result in results] == [True]
+    saved = db.repos.generation_runs.metadata_by_id[1]
+    assert saved["unconfirmed_targets"] == [_MARK_TARGET]
+    assert saved["publish_in_flight"] is None
+    assert publish_send_unaccounted(saved) is None
+
+
+@pytest.mark.anyio
+async def test_publish_leaves_the_send_marked_when_its_uncertainty_cannot_be_recorded(monkeypatch):
+    """#2344, the #1383 case: the claim that stays held keeps the mark of the send that may
+    be out, so no recovery releases it by age."""
+    from tg_agent.database.repositories.generation_runs import publish_send_unaccounted
+    from tg_agent.services.publish_service import _PublishUncertaintyPersistenceError
+
+    async def lost_reply(*args, **kwargs):
+        raise RelayDeliveryUnconfirmedError("offline relay disconnected")
+
+    monkeypatch.setattr(FakeClient, "send_message", lost_reply)
+    db, run = _marked_target_run()
+    db.repos.generation_runs._fail_after = 0  # the recording write is refused
+
+    with pytest.raises(_PublishUncertaintyPersistenceError):
+        await PublishService(db, FakeClientPool()).publish_run(run, make_pipeline())
+
+    assert db.repos.generation_runs.release_calls == []
+    assert db.repos.generation_runs.in_flight_calls == [(1, _MARK_TARGET)]
+    assert publish_send_unaccounted(db.repos.generation_runs.metadata_by_id[1]) == _MARK_TARGET
+
+
+@pytest.mark.anyio
+async def test_publish_leaves_no_mark_when_nothing_was_sent():
+    """A publisher that dies before its request leaves — a missing client, a flood wait —
+    leaves no mark: nothing of its run can be out (#2344)."""
+    db, run = _marked_target_run()
+
+    results = await PublishService(db, FakeClientPool(should_succeed=False)).publish_run(run, make_pipeline())
+
+    assert [result.success for result in results] == [False]
+    assert db.repos.generation_runs.in_flight_calls == []
+
+
+@pytest.mark.aiosqlite_serial
+async def test_an_unaccounted_send_is_not_sent_again_once_its_claim_is_released(db):
+    """#2344, #1383: the release of a dead publisher's claim records the send as unconfirmed.
+
+    The retry after the release delivers the target that was never attempted and
+    reports the send that may be out for a manual check — it is not sent a
+    second time — and `pipeline resolve-unconfirmed` is what settles it (#1261).
+    """
+    unaccounted = PipelineTarget(pipeline_id=0, phone="+79000000001", dialog_id=-1001900182)
+    never_attempted = PipelineTarget(pipeline_id=0, phone="+79000000002", dialog_id=-1001900183)
+    pool = FakeClientPool()
+    service = PublishService(db, pool)
+    pipeline = make_pipeline()
+    pipeline.id = await db.repos.content_pipelines.add(pipeline, [], [unaccounted, never_attempted])
+    runs = db.repos.generation_runs
+    run_id = await runs.create_run(pipeline.id, "a post that may be out")
+    await db.execute_write(
+        "UPDATE generation_runs SET status='completed', moderation_status='approved', generated_text=? "
+        "WHERE id=?",
+        ("marked publication", run_id),
+    )
+    # The publisher died while the send to the first target was out: claimed by
+    # a process that is gone, the send marked, its outcome recorded nowhere.
+    assert await runs.claim_for_publish(run_id, "approved") is True
+    await runs.set_metadata(
+        run_id, {"publish_claim": {"pid": os.getpid(), "start_identity": "0", "previous_status": "approved"}}
+    )
+    await runs.mark_publish_in_flight(run_id, "+79000000001:-1001900182")
+    await db.execute_write(
+        "UPDATE generation_runs SET updated_at = datetime('now', '-11 minutes') WHERE id = ?", (run_id,)
+    )
+
+    assert await runs.release_expired_publish_claims() == 1
+    run = await runs.get(run_id)
+    assert run is not None and run.moderation_status == "approved"
+    results = await service.publish_run(run, pipeline)
+
+    assert [(result.success, result.uncertain) for result in results] == [(False, True), (True, False)]
+    assert results[0].error == "Unconfirmed delivery — manual check required"
+    # Nothing went to the target that may already hold the post; the other got it once.
+    assert "+79000000001" not in pool._clients
+    assert [sent["text"] for sent in pool._clients["+79000000002"].sent_messages] == ["marked publication"]
+
+    # The operator checked the target and found nothing there: the target is
+    # sent once, and the delivered one is not sent again.
+    assert await runs.resolve_unconfirmed_target(run_id, "+79000000001:-1001900182", delivered=False)
+    run = await runs.get(run_id)
+    assert run is not None
+    results = await service.publish_run(run, pipeline)
+
+    assert [result.success for result in results] == [True, True]
+    assert [sent["text"] for sent in pool._clients["+79000000001"].sent_messages] == ["marked publication"]
+    assert len(pool._clients["+79000000002"].sent_messages) == 1
+    assert (await runs.get(run_id)).moderation_status == "published"
+
+
+@pytest.mark.aiosqlite_serial
+async def test_a_failed_delivery_write_is_quarantined_and_never_sent_again(db, monkeypatch):
+    """The review's case, end to end (#2344): Telegram answered, the delivered write
+    failed. The claim stays held with the mark on the row; once the lease passes and
+    the publisher is gone, the sweep quarantines the target as unconfirmed — and the
+    retry sends nothing to it, until the operator settles it (#1261).
+    """
+    from tg_agent.services.publish_service import _PublishUncertaintyPersistenceError
+
+    delivered_out = PipelineTarget(pipeline_id=0, phone="+79000000001", dialog_id=-1001900182)
+    never_attempted = PipelineTarget(pipeline_id=0, phone="+79000000002", dialog_id=-1001900183)
+    pool = FakeClientPool()
+    service = PublishService(db, pool)
+    pipeline = make_pipeline()
+    pipeline.id = await db.repos.content_pipelines.add(pipeline, [], [delivered_out, never_attempted])
+    runs = db.repos.generation_runs
+    run_id = await runs.create_run(pipeline.id, "delivered but unrecorded")
+    await db.execute_write(
+        "UPDATE generation_runs SET status='completed', moderation_status='approved', generated_text=? WHERE id=?",
+        ("unrecorded publication", run_id),
+    )
+    run = await runs.get(run_id)
+    assert run is not None
+
+    # One-shot failure on the delivered write; the send itself answers fine.
+    original_set_metadata = runs.set_metadata
+    failed = {"count": 0}
+
+    async def one_shot_failure(target_run_id, metadata):
+        if "published_targets" in metadata and failed["count"] == 0:
+            failed["count"] += 1
+            raise RuntimeError("simulated one-shot write failure")
+        return await original_set_metadata(target_run_id, metadata)
+
+    monkeypatch.setattr(runs, "set_metadata", one_shot_failure)
+
+    with pytest.raises(_PublishUncertaintyPersistenceError):
+        await service.publish_run(run, pipeline)
+
+    monkeypatch.undo()
+    saved = await runs.get(run_id)
+    assert saved is not None
+    assert saved.moderation_status == "publishing"  # the claim is held, not released
+    assert saved.metadata["publish_in_flight"] == "+79000000001:-1001900182"
+    assert "+79000000001" in pool._clients  # Telegram answered before the write failed
+
+    # The publisher is gone and the lease has passed: the sweep quarantines the send.
+    await runs.set_metadata(
+        run_id, {"publish_claim": {"pid": os.getpid(), "start_identity": "0", "previous_status": "approved"}}
+    )
+    await db.execute_write(
+        "UPDATE generation_runs SET updated_at = datetime('now', '-11 minutes') WHERE id = ?", (run_id,)
+    )
+    assert await runs.release_expired_publish_claims() == 1
+    saved = await runs.get(run_id)
+    assert saved is not None and saved.moderation_status == "approved"
+    assert saved.metadata["unconfirmed_targets"] == ["+79000000001:-1001900182"]
+    assert "publish_in_flight" not in saved.metadata
+
+    # The retry sends nothing to the quarantined target (its one send is the
+    # attempt's own); the other target gets its post.
+    results = await service.publish_run(saved, pipeline)
+    assert [(r.success, r.uncertain) for r in results] == [(False, True), (True, False)]
+    assert len(pool._clients["+79000000001"].sent_messages) == 1
+    assert [s["text"] for s in pool._clients["+79000000002"].sent_messages] == ["unrecorded publication"]
+
+    # The operator settles the quarantined target: the post goes out once more.
+    assert await runs.resolve_unconfirmed_target(run_id, "+79000000001:-1001900182", delivered=False)
+    saved = await runs.get(run_id)
+    assert saved is not None
+    results = await service.publish_run(saved, pipeline)
+    assert [r.success for r in results] == [True, True]
+    assert [s["text"] for s in pool._clients["+79000000001"].sent_messages] == [
+        "unrecorded publication",
+        "unrecorded publication",
+    ]
+    assert len(pool._clients["+79000000002"].sent_messages) == 1
+    assert (await runs.get(run_id)).moderation_status == "published"
 
 
 @pytest.mark.anyio
@@ -1018,21 +1252,15 @@ async def test_publish_service_persists_progress_after_each_delivery():
 
 
 @pytest.mark.anyio
-async def test_publish_service_db_failure_on_second_write_bounds_loss_to_one_target():
-    """The irreducible 1-target floor (issue #1116): the DB write that fails is
-    the one right after the 2nd delivery, so only the 1st target is on record.
-
-    This is the worst case the fix accepts — there is no transaction spanning the
-    Telegram send and the DB write, so the one in-flight target whose write did
-    not land (here the 2nd) is legitimately re-sent on retry. What the fix
-    guarantees is that the 1st target, persisted by its own earlier write, is NOT
-    re-sent. The old batched-write code recorded *nothing* and would have
-    duplicated both.
+async def test_publish_service_failed_delivery_write_keeps_the_claim_and_the_mark():
+    """A delivered write that fails after Telegram answered (#2344 review): the post
+    is out for that target, so the claim is not released and the mark of the send
+    stays on the row — the release of such a claim quarantines the target as
+    unconfirmed, and a retry then sends nothing to it (pinned end to end below).
     """
     targets = [
         PipelineTarget(id=1, pipeline_id=1, phone="+1111111111", dialog_id=-1001),
         PipelineTarget(id=2, pipeline_id=1, phone="+2222222222", dialog_id=-1002),
-        PipelineTarget(id=3, pipeline_id=1, phone="+3333333333", dialog_id=-1003),
     ]
 
     # Attempt 1: the 1st write lands, the 2nd write (after the 2nd delivery) fails.
@@ -1049,46 +1277,20 @@ async def test_publish_service_db_failure_on_second_write_bounds_loss_to_one_tar
         status="completed",
     )
 
-    with pytest.raises(RuntimeError, match="simulated DB failure"):
+    from tg_agent.services.publish_service import _PublishUncertaintyPersistenceError
+
+    with pytest.raises(_PublishUncertaintyPersistenceError):
         await service1.publish_run(run, make_pipeline())
 
-    # Two targets were physically sent on attempt 1, but only the 1st was persisted
-    # (its write landed before the failing 2nd write).
-    assert "+1111111111" in pool1._clients
-    assert "+2222222222" in pool1._clients
-    persisted = db.repos.generation_runs.metadata_by_id[1]["published_targets"]
-    assert persisted == ["+1111111111:-1001"]
+    # Telegram answered for both targets, but only the 1st was persisted. The
+    # claim is held and the send to the 2nd target stays marked: nothing of it
+    # may be sent again — the old "re-send the in-flight target" floor is gone.
+    assert set(pool1._clients) == {"+1111111111", "+2222222222"}
+    assert db.repos.generation_runs.metadata_by_id[1]["published_targets"] == ["+1111111111:-1001"]
+    assert db.repos.generation_runs.release_calls == []
+    from tg_agent.database.repositories.generation_runs import publish_send_unaccounted
 
-    # Attempt 2 (retry): a fresh run row built from the persisted metadata, like
-    # the dispatcher would reload it. No DB failure this time.
-    db.repos.generation_runs._fail_after = None
-    pool2 = FakeClientPool()
-    service2 = PublishService(db, pool2)
-    retry_run = GenerationRun(
-        id=1,
-        pipeline_id=1,
-        generated_text="Test content",
-        moderation_status="approved",
-        status="completed",
-        metadata=dict(db.repos.generation_runs.metadata_by_id[1]),
-    )
-
-    retry_results = await service2.publish_run(retry_run, make_pipeline())
-
-    assert all(r.success for r in retry_results)
-    # The persisted 1st target was NOT re-sent → no duplicate (issue #1116).
-    assert "+1111111111" not in pool2._clients, (
-        "already-delivered target was re-sent on retry — duplicate (issue #1116)"
-    )
-    # The 2nd target's write never landed, so it IS re-sent — the accepted floor.
-    assert "+2222222222" in pool2._clients
-    # The run is fully delivered and closed after the retry.
-    assert 1 in db.repos.generation_runs.published_ids
-    assert db.repos.generation_runs.metadata_by_id[1]["published_targets"] == [
-        "+1111111111:-1001",
-        "+2222222222:-1002",
-        "+3333333333:-1003",
-    ]
+    assert publish_send_unaccounted(db.repos.generation_runs.metadata_by_id[1]) == "+2222222222:-1002"
 
 
 # === issue #1383: the irreversible send must not be wrapped in
@@ -1369,6 +1571,125 @@ async def test_publish_service_cancelled_send_persistence_failure_holds_claim():
 
 
 @pytest.mark.anyio
+async def test_publish_service_grace_wait_cancellation_is_persisted_unconfirmed():
+    """A cancellation during the confirmation-grace wait is the same in-flight
+    uncertainty as the first wait's (#2344 review): the grace wait sits inside
+    the timeout handler, whose sibling CancelledError arm cannot catch it — the
+    send is drained, the target persisted unconfirmed, the cancellation
+    propagated with the claim free to release only because the uncertainty is
+    already on record."""
+    from contextlib import suppress
+    from unittest.mock import patch
+
+    import tg_agent.services.publish_service as ps
+
+    db = FakeDB()
+    db.repos.content_pipelines.set_targets(
+        [PipelineTarget(id=1, pipeline_id=1, phone="+1234567890", dialog_id=-1001234567890)]
+    )
+    pool = _StalledSendPool(should_succeed=True)
+    service = PublishService(db, pool)
+    run = GenerationRun(
+        id=1,
+        pipeline_id=1,
+        generated_text="Test content",
+        moderation_status="approved",
+        status="completed",
+    )
+
+    with (
+        patch.object(ps, "SEND_TIMEOUT_SEC", 0.05),
+        patch.object(ps, "SEND_CONFIRMATION_GRACE_SEC", 5.0),
+    ):
+        task = asyncio.create_task(service.publish_run(run, make_pipeline()))
+        while not pool._clients:
+            await asyncio.sleep(0)
+        await asyncio.sleep(0.15)  # the first wait timed out; the grace wait runs
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+    assert db.repos.generation_runs.metadata_by_id[1]["unconfirmed_targets"] == [
+        "+1234567890:-1001234567890"
+    ]
+    assert pool._clients["+1234567890"].cancelled is True
+    assert 1 not in db.repos.generation_runs.published_ids
+
+
+@pytest.mark.anyio
+async def test_publish_service_grace_wait_persistence_failure_holds_claim():
+    """A cancellation during the grace wait whose uncertainty write fails keeps
+    the claim held (#2344 review) — a released claim would let a retry race a
+    send that may still land."""
+    from unittest.mock import patch
+
+    import tg_agent.services.publish_service as ps
+
+    db = FakeDB(fail_set_metadata_after=0)
+    db.repos.content_pipelines.set_targets(
+        [PipelineTarget(id=1, pipeline_id=1, phone="+1234567890", dialog_id=-1001234567890)]
+    )
+    pool = _StalledSendPool(should_succeed=True)
+    service = PublishService(db, pool)
+    run = GenerationRun(
+        id=1,
+        pipeline_id=1,
+        generated_text="Test content",
+        moderation_status="approved",
+        status="completed",
+    )
+
+    with (
+        patch.object(ps, "SEND_TIMEOUT_SEC", 0.05),
+        patch.object(ps, "SEND_CONFIRMATION_GRACE_SEC", 5.0),
+    ):
+        task = asyncio.create_task(service.publish_run(run, make_pipeline()))
+        while not pool._clients:
+            await asyncio.sleep(0)
+        await asyncio.sleep(0.15)  # in the grace wait
+        task.cancel()
+        with pytest.raises(ps._PublishUncertaintyPersistenceError):
+            await task
+
+    assert db.repos.generation_runs.release_calls == []
+
+
+@pytest.mark.anyio
+async def test_publish_service_cancelled_registry_write_holds_claim():
+    """Telegram has returned the post; a cancellation inside the send-registry
+    write must not release the claim (#2344 review) — the caller's finally
+    would let a retry send the same post again. The exit fails closed."""
+    from unittest.mock import patch
+
+    import tg_agent.services.publish_service as ps
+
+    db = FakeDB()
+    db.repos.content_pipelines.set_targets(
+        [PipelineTarget(id=1, pipeline_id=1, phone="+1234567890", dialog_id=-1001234567890)]
+    )
+    pool = FakeClientPool(should_succeed=True)
+    service = PublishService(db, pool)
+    run = GenerationRun(
+        id=1,
+        pipeline_id=1,
+        generated_text="Test content",
+        moderation_status="approved",
+        status="completed",
+    )
+
+    async def cancelling_record_send(*_args, **_kwargs):
+        raise asyncio.CancelledError()
+
+    with patch.object(ps, "record_send", cancelling_record_send), pytest.raises(
+        ps._PublishUncertaintyPersistenceError
+    ):
+        await service.publish_run(run, make_pipeline())
+
+    assert db.repos.generation_runs.release_calls == []
+    assert 1 not in db.repos.generation_runs.published_ids
+
+
+@pytest.mark.anyio
 async def test_publish_service_timeout_before_send_is_plain_retryable_failure():
     """A timeout BEFORE the send (client acquisition / flood wait) is a plain,
     retry-eligible failure — NOT an unconfirmed delivery. Nothing was dispatched,
@@ -1449,15 +1770,12 @@ async def test_publish_service_s3_refresh_timeout_is_plain_retryable_not_unconfi
 
 
 @pytest.mark.anyio
-async def test_publish_service_db_failure_after_two_deliveries_no_duplicate_on_retry():
-    """The exact #1116 headline: 3 targets, delivered to 2, the DB failure strikes
-    on the NEXT write (after the 3rd delivery) → run FAILED → retry must NOT
-    re-send to EITHER of the 2 already-delivered targets.
-
-    Both successful deliveries (1 and 2) have their own writes landed before the
-    failure, so both are on record and skipped on retry. This is the headline
-    duplicate scenario from the issue — distinct from the 1-target-floor case
-    above, where the failure lands on one of the two deliveries' own writes.
+async def test_publish_service_failed_delivery_write_after_two_deliveries_holds_the_claim():
+    """The exact #1116 headline, closed completely now (#2344 review): 3 targets,
+    delivered to all 3, the DB failure strikes on the NEXT write — the claim is
+    held and the send to the 3rd target stays marked. The retry sends nothing to
+    any of the three: the first two are on record, the third waits for the
+    operator (pinned end to end in the repository-backed test above).
     """
     targets = [
         PipelineTarget(id=1, pipeline_id=1, phone="+1111111111", dialog_id=-1001),
@@ -1480,41 +1798,19 @@ async def test_publish_service_db_failure_after_two_deliveries_no_duplicate_on_r
         status="completed",
     )
 
-    with pytest.raises(RuntimeError, match="simulated DB failure"):
+    from tg_agent.services.publish_service import _PublishUncertaintyPersistenceError
+
+    with pytest.raises(_PublishUncertaintyPersistenceError):
         await service1.publish_run(run, make_pipeline())
 
-    # All three were physically sent, but only the first two writes landed.
+    # All three were physically sent, the first two writes landed, and the third
+    # send stays marked with its claim held — nothing is ever re-sent blind.
     assert {"+1111111111", "+2222222222", "+3333333333"} <= set(pool1._clients)
     assert db.repos.generation_runs.metadata_by_id[1]["published_targets"] == [
         "+1111111111:-1001",
         "+2222222222:-1002",
     ]
+    assert db.repos.generation_runs.release_calls == []
+    from tg_agent.database.repositories.generation_runs import publish_send_unaccounted
 
-    # Attempt 2 (retry): reload from persisted metadata, no DB failure this time.
-    db.repos.generation_runs._fail_after = None
-    pool2 = FakeClientPool()
-    service2 = PublishService(db, pool2)
-    retry_run = GenerationRun(
-        id=1,
-        pipeline_id=1,
-        generated_text="Test content",
-        moderation_status="approved",
-        status="completed",
-        metadata=dict(db.repos.generation_runs.metadata_by_id[1]),
-    )
-
-    retry_results = await service2.publish_run(retry_run, make_pipeline())
-
-    assert all(r.success for r in retry_results)
-    # NEITHER already-delivered target is re-sent — the headline #1116 duplicate
-    # is fully prevented for every target whose progress write landed.
-    assert "+1111111111" not in pool2._clients
-    assert "+2222222222" not in pool2._clients
-    # Only the one target whose write never landed (the 3rd) is re-sent.
-    assert "+3333333333" in pool2._clients
-    assert 1 in db.repos.generation_runs.published_ids
-    assert db.repos.generation_runs.metadata_by_id[1]["published_targets"] == [
-        "+1111111111:-1001",
-        "+2222222222:-1002",
-        "+3333333333:-1003",
-    ]
+    assert publish_send_unaccounted(db.repos.generation_runs.metadata_by_id[1]) == "+3333333333:-1003"

@@ -41,6 +41,7 @@ from tests.helpers import (
     AsyncIterMessages,
     make_mock_message,
     make_mock_pool,
+    vacant_username_miss,
     wait_until,
 )
 from tg_agent.config import SchedulerConfig, TelegramRuntimeConfig
@@ -1252,6 +1253,60 @@ async def test_resolve_channel_username_invalid_is_gone_with_signal_gone(pool):
 
 
 @pytest.mark.anyio
+async def test_resolve_channel_vacant_username_as_telethon_reports_it_is_gone(pool):
+    """#2317: a name nobody holds never leaves Telethon's get_entity as
+    UsernameNotOccupiedError — it is a ValueError chained from it — so the typed arm
+    never matched and a stored username that belongs to nobody was only `None`: a
+    `channel refresh-types` row answered `SKIP` where the sentinel classifies it."""
+    client = AsyncMock()
+    client.get_entity = AsyncMock(side_effect=vacant_username_miss("oldname2317"))
+    pool.clients["+79000000001"] = TelegramTransportSession(client, disconnect_on_close=False)
+
+    with patch.object(pool, "get_available_client", return_value=(
+        TelegramTransportSession(client, disconnect_on_close=False), "+79000000001"
+    )):
+        result = await pool.resolve_channel("@oldname2317", signal_gone=True)
+    assert result == {"gone": True, "code": "UsernameNotOccupiedError"}
+
+
+@pytest.mark.anyio
+async def test_resolve_channel_stale_username_as_telethon_reports_it_falls_back_to_numeric_id(pool):
+    """#2317: with the gone sentinel produced, the #858 numeric fallback runs for a
+    name Telethon reports as vacated — a channel that dropped its @username resolves
+    by its id and stays active, instead of the plain None that skipped the row."""
+    client = AsyncMock()
+    live = SimpleNamespace(id=1900000131, title="Renamed", broadcast=True, megagroup=False,
+                           gigagroup=False, forum=False, monoforum=False, scam=False,
+                           fake=False, restricted=False)
+    seen = {}
+
+    async def fake_get_entity(peer, *a, **kw):
+        if isinstance(peer, str):
+            raise vacant_username_miss("oldname2317")
+        seen["peer"] = peer
+        return live
+
+    client.get_entity = AsyncMock(side_effect=fake_get_entity)
+    pool.clients["+79000000001"] = TelegramTransportSession(client, disconnect_on_close=False)
+
+    with patch.object(pool, "_owner_phone_for", AsyncMock(return_value="+79000000001")), \
+         patch.object(pool, "get_available_client", return_value=(
+             TelegramTransportSession(client, disconnect_on_close=False), "+79000000001"
+         )), \
+         patch.object(pool, "get_client_by_phone", AsyncMock(return_value=(
+             TelegramTransportSession(client, disconnect_on_close=False), "+79000000001"
+         ))):
+        result = await pool.resolve_channel(
+            "@oldname2317", signal_gone=True, numeric_fallback="1900000131"
+        )
+    assert result is not None
+    assert result.get("gone") is None
+    assert result["channel_id"] == 1900000131
+    assert isinstance(seen["peer"], PeerChannel)
+    assert seen["peer"].channel_id == 1900000131
+
+
+@pytest.mark.anyio
 async def test_resolve_channel_stale_username_falls_back_to_numeric_id(pool):
     """#858 review: a live channel that dropped/renamed its @username must NOT be
     deactivated. When username resolution is gone but the numeric id resolves to a
@@ -1320,7 +1375,47 @@ async def test_resolve_channel_gone_by_both_confirmed_via_owner_account(pool):
         result = await pool.resolve_channel(
             "@oldname", signal_gone=True, numeric_fallback="123"
         )
-    assert result == {"gone": True}
+    # Gone by both: the name's own verdict rides along (#2363) — a caller that
+    # keeps the row active stamps it with the code.
+    assert result == {"gone": True, "code": "UsernameNotOccupiedError"}
+
+
+@pytest.mark.anyio
+async def test_resolve_channel_transient_owner_lookup_never_confirms_gone(pool):
+    """#2317 review: the gone-by-name verdict rides into the numeric fallback,
+    but a lookup on the owning account that ends with Telethon's exhausted
+    request error — ValueError("Request was unsuccessful …") — is a transient
+    miss, not a peer miss (the collector's _transient_miss rule). The channel
+    is surfaced for review instead of deactivated: refresh-types keeps it
+    active."""
+    client = AsyncMock()
+
+    async def fake_get_entity(peer, *a, **kw):
+        if isinstance(peer, str):
+            raise UsernameNotOccupiedError("nope")
+        raise ValueError("Request was unsuccessful. Caused by TimeoutError(...).")
+
+    client.get_entity = AsyncMock(side_effect=fake_get_entity)
+    pool.clients["+7001"] = TelegramTransportSession(client, disconnect_on_close=False)
+
+    with patch.object(pool, "_owner_phone_for", AsyncMock(return_value="+7001")), \
+         patch.object(pool, "get_available_client", return_value=(
+            TelegramTransportSession(client, disconnect_on_close=False), "+7001"
+         )), \
+         patch.object(pool, "get_client_by_phone", AsyncMock(return_value=(
+            TelegramTransportSession(client, disconnect_on_close=False), "+7001"
+         ))):
+        result = await pool.resolve_channel(
+            "@oldname", signal_gone=True, numeric_fallback="123"
+        )
+    # Not gone: the transient miss says nothing about the peer — the uncertain
+    # verdict surfaces instead (the wrapper reviews a numeric miss itself), and
+    # refresh-types leaves the channel active.
+    assert result == {
+        "review": True,
+        "reason": "numeric_unresolved",
+        "code": "UsernameNotOccupiedError",
+    }
 
 
 @pytest.mark.anyio
@@ -1347,7 +1442,9 @@ async def test_resolve_channel_numeric_miss_without_owner_is_review(pool):
         result = await pool.resolve_channel(
             "@oldname", signal_gone=True, numeric_fallback="123"
         )
-    assert result == {"review": True, "reason": "numeric_unresolved"}  # NOT {"gone": True}
+    # NOT {"gone": True}; the dead name's code rides along (#2363).
+    assert result == {"review": True, "reason": "numeric_unresolved",
+                      "code": "UsernameNotOccupiedError"}
 
 
 @pytest.mark.anyio
@@ -1373,7 +1470,9 @@ async def test_resolve_channel_review_when_owner_unavailable(pool):
         result = await pool.resolve_channel(
             "@oldname", signal_gone=True, numeric_fallback="123"
         )
-    assert result == {"review": True, "reason": "numeric_unresolved"}  # owner unavailable → review
+    # owner unavailable → review; the dead name's code rides along (#2363).
+    assert result == {"review": True, "reason": "numeric_unresolved",
+                      "code": "UsernameNotOccupiedError"}
 
 
 @pytest.mark.anyio
@@ -1613,7 +1712,11 @@ async def test_remove_client_disconnect_timeout_marks_client_removed(pool, monke
     pool._in_use.add("+7001")
     pool._dialogs_fetched.add("+7001")
 
-    await asyncio.wait_for(pool.remove_client("+7001"), timeout=0.1)
+    # The inner disconnect timeout (10 ms) carries the test; this wrapper is the
+    # belt against an endless hang only — a loaded CI runner can stall the event
+    # loop past a 0.1 s wrapper (shard flake), and 2 s says the same thing
+    # without racing the scheduler.
+    await asyncio.wait_for(pool.remove_client("+7001"), timeout=2.0)
 
     client.disconnect.assert_awaited_once()
     assert "+7001" not in pool.clients

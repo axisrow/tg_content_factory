@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Awaitable, Callable, TypeVar
 
@@ -85,6 +86,10 @@ _INTERRUPTED_ON_STARTUP_ERROR = (
     "not retried automatically because it may have external side effects"
 )
 _INTERRUPTED_ON_STARTUP_NOTE = "Not retried after the worker stopped"
+# The dispatcher's tick releases expired publish claims (#2344) at most this
+# often: the startup recovery releases them once, the tick finds what a
+# publisher that died later left behind.
+PUBLISH_CLAIM_SWEEP_INTERVAL_SEC = 60.0
 
 
 class UnifiedDispatcher:
@@ -134,6 +139,7 @@ class UnifiedDispatcher:
         self._live_runtime_pause_gate = live_runtime_pause_gate
         self._task: asyncio.Task | None = None
         self._stop_event = asyncio.Event()
+        self._publish_claims_swept_at: float | None = None
 
     def _handler_context(self) -> TaskHandlerContext:
         return TaskHandlerContext(
@@ -205,6 +211,36 @@ class UnifiedDispatcher:
         finally:
             wake.unsubscribe(wake.TASKS, woken)
 
+    async def _sweep_publish_claims(self) -> None:
+        """Release publish claims whose publisher is gone (#2344), at most once a minute.
+
+        The startup recovery releases them once; a publisher that dies later —
+        `pipeline publish` claims from its own CLI process — is found here.
+        Only the worker builds a dispatcher with a database, so the sweep is
+        the worker's.
+        """
+        if self._db is None:
+            return
+        now = time.monotonic()
+        if (
+            self._publish_claims_swept_at is not None
+            and now - self._publish_claims_swept_at < PUBLISH_CLAIM_SWEEP_INTERVAL_SEC
+        ):
+            return
+        try:
+            released = await self._db.repos.generation_runs.release_expired_publish_claims()
+        except DatabaseBusyError:
+            # Like a busy claim: back off quietly and ask again on a later tick.
+            # Nothing was swept, so the minute has not begun.
+            logger.warning("Unified dispatcher: DB busy while releasing expired publish claims")
+            return
+        self._publish_claims_swept_at = now
+        if released:
+            logger.warning(
+                "Released %d publish claim(s) past their lease whose publisher is gone (#2344)",
+                released,
+            )
+
     async def _run_loop_until_stopped(
         self, woken: asyncio.Event, idle_interval: float, active_interval: float
     ) -> None:
@@ -219,6 +255,7 @@ class UnifiedDispatcher:
                     )
                     if not resumed:
                         break
+                await self._sweep_publish_claims()
                 woken.clear()  # a notify from here on wakes the idle wait below
                 task = await self._tasks.claim_next_due_generic_task(
                     datetime.now(timezone.utc), HANDLED_TYPES
