@@ -911,6 +911,43 @@ search-query list | get | add | edit | delete | toggle | run | stats
   sent again. `Cancelled` on stdout means every scheduled message is confirmed
   gone with its time still to come; a reason the row keeps — a photo of the
   item that is already out (#2077) — is repeated on stderr.
+  A scheduled photo is completed by the run that follows its time (#2330): a
+  `scheduled` item is no due work, so `photo-loader run-due` — the worker's
+  `photo_due` tick included — reads the chat for every one past its time and
+  completes it when the chat holds the post: `completed` with the live message
+  ids, a row in `messages sent` (`photo_publish`), the batch with it.
+  `run-due` prints `Scheduled posts confirmed in the chat=N` under the summary
+  line; the `photo.run_due` command answers `settled_items=N`, the
+  `run_photo_due` tool appends `подтверждено в чате=N`, and the `PHOTO_DUE`
+  task row carries a note. `run-due --item-id N` reads the chat for that item
+  alone when nothing of it is due to send, and runs no auto job: exit 0 with
+  the post found and the item completed, exit 1 naming the row when there was
+  nothing to complete (#2370). The read
+  takes as the item's post only the account's own photo posts dated at the
+  schedule time, as many as the row holds scheduled ids, with the item's
+  caption — a post that does not match exactly is never taken, a match in a
+  window the read could not cover is not confirmed either (a busy chat: the
+  read is bounded, and the item stays `scheduled`), and neither is a post the
+  registry already records for another photo item of that account: the
+  registry checks and records whose a post is in one operation, so of two runs
+  reading the same post one item completes, and the one published photo stays
+  the one item's delivery. An item whose
+  post is not found is read again on each run for a day; then it is
+  `cancelled` only when the chat holds no photo post near the time — none of
+  the account's in the window, none of anyone else's at the very second (the
+  schedule was removed on Telegram's side — the reason on the row says so),
+  and otherwise stays `scheduled` with a note naming what the chat holds:
+  check the chat before scheduling those files again, and expect no further
+  read — nor a line in `run-due --dry-run`. A read the flood refused is a
+  warning in the log, retried on the next run for that day — a confirmation
+  never waits out a flood, so due items are not held up — and a read that
+  keeps failing ends the same way; so does a registry write that did not
+  come — the item is not completed without its row in `messages sent`, and
+  the next run makes the row and completes it, sending nothing again. `run-due --dry-run` names both
+  kinds — `Would process N due photo item(s)` and `Would read the chat for N
+  scheduled photo item(s) past their time: #id (since <utc>)` — and reads
+  nothing; with `--item-id N` it previews that item alone and no auto job, as
+  the targeted run does.
   The destructive `filter` commands check the whole request first: a pk or a
   channel id the store does not hold, or a `--pks` token that is not a number,
   exits 1 before any prompt or deletion, and a channel that failed on the

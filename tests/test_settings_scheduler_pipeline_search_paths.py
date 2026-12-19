@@ -1234,6 +1234,8 @@ class TestPhotoTaskServiceRunDue:
         # The item's step journal is empty — nothing of it has left (#2141).
         bundle.photo_loader.task_journal = AsyncMock(return_value=None)
         bundle.photo_loader.confirm_item_steps = AsyncMock()
+        # No scheduled item waits for a read of the chat (#2330): run_due asks first.
+        bundle.photo_loader.list_scheduled_past = AsyncMock(return_value=[])
         bundle.claim_next_due_item = AsyncMock(return_value=None)
         bundle.count_due_items = AsyncMock(return_value=0)
         svc = PhotoTaskService(bundle, MagicMock())
@@ -1265,6 +1267,8 @@ class TestPhotoTaskServiceRunDue:
         # The item's step journal is empty — nothing of it has left (#2141).
         bundle.photo_loader.task_journal = AsyncMock(return_value=None)
         bundle.photo_loader.confirm_item_steps = AsyncMock()
+        # No scheduled item waits for a read of the chat (#2330): run_due asks first.
+        bundle.photo_loader.list_scheduled_past = AsyncMock(return_value=[])
         bundle.claim_next_due_item = AsyncMock(side_effect=[item, None])
         bundle.count_due_items = AsyncMock(return_value=1)
         bundle.update_item = AsyncMock()
@@ -1302,6 +1306,8 @@ class TestPhotoTaskServiceRunDue:
         # The item's step journal is empty — nothing of it has left (#2141).
         bundle.photo_loader.task_journal = AsyncMock(return_value=None)
         bundle.photo_loader.confirm_item_steps = AsyncMock()
+        # No scheduled item waits for a read of the chat (#2330): run_due asks first.
+        bundle.photo_loader.list_scheduled_past = AsyncMock(return_value=[])
         bundle.claim_next_due_item = AsyncMock(return_value=item)
         bundle.count_due_items = AsyncMock(return_value=1)
         bundle.update_item = AsyncMock()
@@ -1343,6 +1349,8 @@ class TestPhotoTaskServiceRunDue:
         # The item's step journal is empty — nothing of it has left (#2141).
         bundle.photo_loader.task_journal = AsyncMock(return_value=None)
         bundle.photo_loader.confirm_item_steps = AsyncMock()
+        # No scheduled item waits for a read of the chat (#2330): run_due asks first.
+        bundle.photo_loader.list_scheduled_past = AsyncMock(return_value=[])
         bundle.claim_next_due_item = AsyncMock(side_effect=[item, None])
         bundle.count_due_items = AsyncMock(return_value=1)
         bundle.update_item = AsyncMock()

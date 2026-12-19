@@ -2553,6 +2553,7 @@ class TestExitCodesWave5:
             last_run_failed=0,
             last_run_errors=[],
             last_run_deferred=0,
+            last_run_settled=0,
             last_run_unclaimed="Photo item #77 was not run: it is completed already.",
         )
 

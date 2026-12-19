@@ -210,6 +210,7 @@ async def test_photo_due_success():
     pts.run_due = AsyncMock(return_value=5)
     pts.last_run_failed = 0
     pts.last_run_deferred = 0
+    pts.last_run_settled = 0
     d = _dispatcher(photo_task_service=pts)
     await d._handle_photo_due(_task(CollectionTaskType.PHOTO_DUE))
     call = d._tasks.update_collection_task.call_args
@@ -225,6 +226,7 @@ async def test_photo_due_failed_sends_fail_the_task():
     pts.run_due = AsyncMock(return_value=5)
     pts.last_run_failed = 2
     pts.last_run_deferred = 0
+    pts.last_run_settled = 0
     pts.last_run_errors = ["item #7: send failed", "item #8: flood"]
     d = _dispatcher(photo_task_service=pts)
     await d._handle_photo_due(_task(CollectionTaskType.PHOTO_DUE))
@@ -244,6 +246,7 @@ async def test_photo_due_deferred_items_are_neither_sent_nor_failed():
     pts.run_due = AsyncMock(return_value=3)
     pts.last_run_failed = 0
     pts.last_run_deferred = 2
+    pts.last_run_settled = 0
     pts.last_run_errors = [
         "item #7: deferred until 2026-12-04T12:10:00+00:00: refused by the local flood guard; retry in 599s",
         "item #8: deferred until 2026-12-04T12:10:00+00:00: refused by the local flood guard; retry in 599s",
@@ -260,11 +263,32 @@ async def test_photo_due_deferred_items_are_neither_sent_nor_failed():
 
 
 @pytest.mark.anyio
+async def test_photo_due_names_the_scheduled_posts_it_confirmed_in_the_chat():
+    """#2330: a scheduled item past its time is no due work (#2076); the due
+    run reads the chat for it and completes it. That is the tick's own doing,
+    and the task says so beside the count of what it sent."""
+    pts = AsyncMock()
+    pts.run_due = AsyncMock(return_value=0)
+    pts.last_run_failed = 0
+    pts.last_run_deferred = 0
+    pts.last_run_settled = 1
+    d = _dispatcher(photo_task_service=pts)
+
+    await d._handle_photo_due(_task(CollectionTaskType.PHOTO_DUE))
+
+    call = d._tasks.update_collection_task.call_args
+    assert call[0][1] == CollectionTaskStatus.COMPLETED
+    assert call[1]["messages_collected"] == 0
+    assert "1 scheduled photo item(s) confirmed in the chat" in call[1]["note"]
+
+
+@pytest.mark.anyio
 async def test_photo_due_counts_only_what_was_sent_when_items_failed_and_deferred():
     pts = AsyncMock()
     pts.run_due = AsyncMock(return_value=5)
     pts.last_run_failed = 1
     pts.last_run_deferred = 2
+    pts.last_run_settled = 0
     pts.last_run_errors = ["item #7: send failed"]
     d = _dispatcher(photo_task_service=pts)
 
