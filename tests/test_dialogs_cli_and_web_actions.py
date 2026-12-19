@@ -1015,6 +1015,10 @@ class TestCliRead:
             "id": 5, "sender_id": 42, "sender_name": None, "out": True,
             "date": "2026-01-01T00:00:00+00:00", "text": "hi",
             "media_type": None, "reply_to_id": None, "is_forward": False,
+            # The chat the read addressed (#2360): the marked id the client answers
+            # and its class — the double's id is no `-100…` channel id — with no
+            # title at hand: the entity is no Telegram peer and no dialog is cached.
+            "dialog_id": -100777, "dialog_type": "group", "dialog_title": None,
         }]
 
     def test_read_no_accounts(self, cli_db, capsys):
