@@ -27,6 +27,30 @@ def _parse_target_refs(values: list[str]) -> list[PipelineTargetRef]:
     )
 
 
+def _read_json_object(path: str, *, what: str) -> dict:
+    """The JSON object `path` holds, or a refusal naming the file (#2351).
+
+    A file that is missing, cannot be parsed or is not an object used to leave
+    the command in a FileNotFoundError / JSONDecodeError traceback, and an array
+    reached the service, where it was dropped with a log line alone — `pipeline
+    add --json-file` then added the pipeline without its graph.
+    """
+    import json as _json
+
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = _json.load(handle)
+    except OSError as exc:
+        cli_error(f"Error: {what} {path} cannot be read: {exc.strerror or error_text(exc)}.")
+    except (_json.JSONDecodeError, UnicodeDecodeError) as exc:
+        cli_error(f"Error: {what} {path} is not valid JSON: {error_text(exc)}.")
+    if not isinstance(data, dict):
+        kind = "null" if data is None else type(data).__name__
+        shown = kind if data is None else ("an " if kind[0] in "aeiou" else "a ") + kind
+        cli_error(f"Error: {what} {path} must hold a JSON object, not {shown}.")
+    return data
+
+
 async def _pipeline_list(args: requests.PipelineListCommand, db, config, svc: PipelineService) -> None:
     items = await svc.get_with_relations()
     return responses.render_pipeline_list(items)
@@ -42,10 +66,7 @@ async def _pipeline_add_from_json(
     svc: PipelineService,
     json_file: str,
 ) -> int | None:
-    import json as _json
-
-    with open(json_file) as _f:
-        graph_data = _json.load(_f)
+    graph_data = _read_json_object(json_file, what="--json-file")
     data = {
         "name": args.name,
         "prompt_template": args.prompt_template or ".",
@@ -358,10 +379,7 @@ async def _pipeline_export(args: requests.PipelineExportCommand, db, config, svc
 
 
 async def _pipeline_import(args: requests.PipelineImportCommand, db, config, svc: PipelineService) -> None:
-    import json
-
-    with open(args.file, encoding="utf-8") as fh:
-        data = json.load(fh)
+    data = _read_json_object(args.file, what="pipeline file")
     try:
         pipeline_id = await svc.import_json(data, name_override=getattr(args, "name", None))
         await enqueue_scheduler_reconcile(db, "cli:pipeline.import")

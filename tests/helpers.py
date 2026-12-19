@@ -81,6 +81,29 @@ def cli_ns(**kwargs) -> argparse.Namespace:
     return argparse.Namespace(**defaults)
 
 
+def run_cli_main(argv: list[str]) -> tuple[int, BaseException | None]:
+    """``main()`` on *argv*: the exit status, and what escaped the entry point.
+
+    The production entry point answers a refusal with an exit status and a
+    reason; anything else that leaves a command reaches the user as a raw
+    traceback. A ``SystemExit`` is the entry point's own exit and comes back as
+    the status; another exception is returned beside it with the status a
+    traceback leaves the process with, so the caller asserts ``None`` and names
+    what it got (#2351). ``capsys`` reads the streams; the caller's cwd is
+    restored by the root conftest.
+    """
+    from tg_agent.cli.main import main
+
+    with patch("sys.argv", ["tg-agent", *argv]):
+        try:
+            main()
+        except SystemExit as exc:
+            return (exc.code if isinstance(exc.code, int) else 0), None
+        except BaseException as exc:
+            return 1, exc
+    return 0, None
+
+
 def fake_asyncio_run(coro):
     """Run a coroutine in a fresh loop for CLI tests that patch asyncio.run."""
     with asyncio.Runner() as runner:

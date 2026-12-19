@@ -1609,6 +1609,83 @@ class TestPipelineImportRW:
         assert "Imported pipeline" in capsys.readouterr().out
 
 
+class TestPipelineJsonFileErrors:
+    """#2351: a JSON file that cannot be read, parsed or taken for an object is a
+    refusal naming the file — exit 1, nothing on stdout, no pipeline written — not
+    a FileNotFoundError / JSONDecodeError / AttributeError traceback."""
+
+    @pytest.mark.parametrize(
+        ("body", "reason"),
+        [
+            pytest.param(None, "cannot be read: No such file or directory", id="missing-file"),
+            pytest.param(
+                '{"name": ',
+                "is not valid JSON: Expecting value: line 1 column 10 (char 9)",
+                id="broken-json",
+            ),
+            pytest.param("[1, 2]", "must hold a JSON object, not a list", id="json-array"),
+        ],
+    )
+    def test_import_refuses_the_file(self, tmp_path, cli_init_patch, capsys, body, reason):
+        db_path = _empty_db_path(tmp_path, "pipeline_import_unreadable.db")
+        payload_path = tmp_path / "pipeline.json"
+        if body is not None:
+            payload_path.write_text(body, encoding="utf-8")
+
+        with pytest.raises(typer.Exit) as excinfo:
+            _pipeline_cli_run(
+                db_path, cli_init_patch, _pipeline_ns("import", file=str(payload_path), name=None)
+            )
+
+        captured = capsys.readouterr()
+        assert excinfo.value.exit_code == 1
+        assert captured.out == ""
+        assert captured.err == f"Error: pipeline file {payload_path} {reason}.\n"
+        assert _count_pipelines(db_path) == 0
+
+    @pytest.mark.parametrize(
+        ("body", "reason"),
+        [
+            pytest.param(None, "cannot be read: No such file or directory", id="missing-file"),
+            pytest.param(
+                '{"nodes": [',
+                "is not valid JSON: Expecting value: line 1 column 12 (char 11)",
+                id="broken-json",
+            ),
+            pytest.param("[1, 2]", "must hold a JSON object, not a list", id="json-array"),
+        ],
+    )
+    def test_add_refuses_the_json_file(self, tmp_path, cli_init_patch, capsys, body, reason):
+        """`pipeline add NAME --json-file FILE`: the same refusal before the
+        pipeline is built. A JSON array used to be dropped with a log line alone
+        and the pipeline added without its graph (the sources and targets are
+        left empty as the DAG add does, so the rest of the request is valid)."""
+        db_path = _empty_db_path(tmp_path, "pipeline_add_unreadable.db")
+        payload_path = tmp_path / "graph.json"
+        if body is not None:
+            payload_path.write_text(body, encoding="utf-8")
+
+        with pytest.raises(typer.Exit) as excinfo:
+            _pipeline_cli_run(
+                db_path,
+                cli_init_patch,
+                _pipeline_ns(
+                    "add",
+                    name="P-json",
+                    json_file=str(payload_path),
+                    source=None,
+                    target=None,
+                    prompt_template=None,
+                ),
+            )
+
+        captured = capsys.readouterr()
+        assert excinfo.value.exit_code == 1
+        assert captured.out == ""
+        assert captured.err == f"Error: --json-file {payload_path} {reason}.\n"
+        assert _count_pipelines(db_path) == 0
+
+
 class TestPipelineFromTemplateRW:
     def test_creates_pipeline_from_template(self, tmp_path, cli_init_patch, capsys):
         db_path = _empty_db_path(tmp_path, "pipeline_from_tpl.db")
