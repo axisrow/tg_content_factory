@@ -21,7 +21,7 @@ from telethon.tl.types import PeerChannel
 from telethon.utils import get_peer_id
 from telethon_floodgate import FloodWaitInfo, HandledFloodWaitError, TelegramRpcDeferredError
 
-from tests.helpers import cli_ns
+from tests.helpers import channel_member, cli_ns
 from tg_agent.config import AppConfig, TelegramRuntimeConfig
 from tg_agent.models import Account
 from tg_agent.services.telegram_actions import (
@@ -89,6 +89,9 @@ _FAKE_DIALOGS = [
 def _mock_pool(*, clients=None, native_result=None, get_forum_topics=None):
     """Build a mock ClientPool with common defaults."""
     mock_client = AsyncMock()
+    # A kick, a restriction or a demotion reads its target's standing first (#2325): an
+    # ordinary member, so the edit goes out as it did.
+    mock_client.get_participant = AsyncMock(return_value=channel_member(1))
     # The production shape of a message lookup (#2195): a plain call returning
     # an async iterator whose every id belongs to this conversation.
     async def _iter_messages(conversation, ids=None, **_kwargs):
@@ -561,6 +564,32 @@ class TestCliForward:
         assert captured.err.count("\n") == 1
         assert "Forwarded" not in captured.out
 
+    def test_forward_of_a_repeated_id_is_one_message(self, cli_db, capsys):
+        """#2354: a post named twice is one message asked for. Telegram forwards
+        it once and the echo counts one — the repeat used to be a message "not
+        confirmed": exit 1 and advice to retry over a complete delivery."""
+        pool, client = _mock_pool()
+        client.get_entity = AsyncMock(return_value=SimpleNamespace(id=1))
+        client.get_input_entity = AsyncMock(return_value=SimpleNamespace(id=1))
+        client.forward_messages = AsyncMock(return_value=[SimpleNamespace(id=11)])
+        _run_cli("forward", pool, cli_db, {
+            "phone": _PHONE, "from_chat": "A", "to_chat": "B", "message_ids": ["7,7"], "yes": True,
+        })
+        captured = capsys.readouterr()
+        assert "Forwarded 1 message(s) from A to B. forwarded_ids=11" in captured.out
+        assert captured.err == ""
+        client.forward_messages.assert_awaited_once()
+        assert client.forward_messages.await_args.args[1] == [7]
+
+    def test_forward_preview_counts_a_repeated_id_once(self, cli_db, capsys):
+        """The preview describes the one thing that was asked (#2354)."""
+        pool, _ = _mock_pool()
+        with patch("builtins.input", return_value="n"):
+            _run_cli("forward", pool, cli_db, {
+                "phone": _PHONE, "from_chat": "A", "to_chat": "B", "message_ids": ["7", "7"], "yes": False,
+            })
+        assert "Forward 1 message(s) from A to B: [7]" in capsys.readouterr().out
+
     def test_forward_abort(self, cli_db, capsys):
         pool, _ = _mock_pool()
         with patch("builtins.input", return_value="n"):
@@ -688,6 +717,20 @@ class TestCliDeleteMessage:
         assert "Deleted 1 message(s)" in capsys.readouterr().out
         found = await db.repos.observed_deletions.lookup_deletion(9, phone=_PHONE)
         assert found is not None and found[:2] == (_PHONE, None)
+
+    def test_delete_message_of_a_repeated_id_deletes_and_counts_one(self, cli_db, capsys):
+        """#2354: a message named twice is deleted once and the line says one —
+        the repeat used to be counted as a second deleted message."""
+        pool, client = _mock_pool()
+        client.get_entity = AsyncMock(return_value=SimpleNamespace(id=1))
+        client.get_input_entity = AsyncMock(return_value=SimpleNamespace(id=1))
+        client.delete_messages = AsyncMock()
+        _run_cli("delete-message", pool, cli_db, {
+            "phone": _PHONE, "chat_id": "@ch", "message_ids": ["7", "7"], "yes": True,
+        })
+        assert "Deleted 1 message(s)." in capsys.readouterr().out
+        client.delete_messages.assert_awaited_once()
+        assert client.delete_messages.await_args.args[1] == [7]
 
     def test_delete_message_no_valid_ids(self, cli_db, capsys):
         pool, _ = _mock_pool()
@@ -914,6 +957,46 @@ class TestCliRead:
         out = capsys.readouterr().out
         assert "Total:" not in out
         assert "Read: 3 messages" in out
+
+    @pytest.mark.parametrize("fmt", ["json", "csv"])
+    def test_read_full_page_in_a_machine_format_says_so_on_stderr(self, cli_db, capsys, fmt):
+        """#2345: json/csv have no `Read:`/`Total:` header — a full page is one stderr line."""
+        import datetime as dt
+
+        page = [
+            SimpleNamespace(
+                id=i + 1, sender_id=42, out=False, date=dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc),
+                text=f"m{i}", media=None, reply_to=None, forward=None, sender=None,
+            )
+            for i in range(3)
+        ]
+        pool, _ = self._client_with_history(page)
+        _run_cli("read", pool, cli_db, {
+            "phone": _PHONE, "chat_id": "@ch", "limit": 3, "offset_id": 0, "format": fmt,
+        })
+        captured = capsys.readouterr()
+        assert all(f"m{i}" in captured.out for i in range(3))
+        assert captured.err.splitlines() == [
+            "Warning: --limit 3 reached; the chat may have more messages "
+            "(older ones: --offset-id <the oldest id shown>, or raise --limit)."
+        ]
+
+    @pytest.mark.parametrize("fmt", ["json", "csv"])
+    def test_read_short_page_in_a_machine_format_says_nothing(self, cli_db, capsys, fmt):
+        """A page that came back short is the whole history: no line, as the text mode's `Total:`."""
+        import datetime as dt
+
+        msg = SimpleNamespace(
+            id=5, sender_id=42, out=False, date=dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc),
+            text="hello there", media=None, reply_to=None, forward=None, sender=None,
+        )
+        pool, _ = self._client_with_history([msg])
+        _run_cli("read", pool, cli_db, {
+            "phone": _PHONE, "chat_id": "@ch", "limit": 3, "offset_id": 0, "format": fmt,
+        })
+        captured = capsys.readouterr()
+        assert "hello there" in captured.out
+        assert captured.err == ""
 
     def test_read_json_format(self, cli_db, capsys):
         import datetime as dt
@@ -1579,10 +1662,15 @@ class TestCliDownloadMedia:
 
         client.iter_messages = MagicMock(return_value=_iter_messages(None, None))
         client.download_media = AsyncMock(return_value=None)
-        _run_cli("download-media", pool, cli_db, {
-            "phone": _PHONE, "chat_id": "@ch", "message_id": 1, "output_dir": "/tmp",
-        })
-        assert "No media" in capsys.readouterr().out
+        # #2334: nothing downloaded is a failed command, not an exit-0 note.
+        with pytest.raises(typer.Exit) as excinfo:
+            _run_cli("download-media", pool, cli_db, {
+                "phone": _PHONE, "chat_id": "@ch", "message_id": 1, "output_dir": "/tmp",
+            })
+        assert excinfo.value.exit_code == 1
+        captured = capsys.readouterr()
+        assert "No media in this message." in captured.err
+        assert captured.out == ""
 
     def test_download_media_message_not_found(self, cli_db, capsys):
         pool, client = _mock_pool()
@@ -2050,6 +2138,17 @@ class TestCliLeave:
         assert "created it" not in captured.err
         assert "Done: 1 left" in captured.out
 
+    def test_leave_of_a_repeated_dialog_leaves_once(self, cli_db, capsys):
+        """#2354: a dialog named twice is left by one request and counted once."""
+        pool, _ = _mock_pool()
+        pool.leave_channels = AsyncMock(return_value={-100111: True})
+        with patch(_SVC_DIALOGS, new_callable=AsyncMock, return_value=_FAKE_DIALOGS):
+            _run_cli("leave", pool, cli_db, {
+                "phone": _PHONE, "dialog_ids": ["-100111,-100111"], "yes": True,
+            })
+        pool.leave_channels.assert_awaited_once_with(_PHONE, [(-100111, "channel")])
+        assert "Done: 1 left, 0 failed." in capsys.readouterr().out
+
     def test_leave_no_accounts(self, cli_db, capsys):
         pool, _ = _mock_pool(clients={})
         with pytest.raises(typer.Exit):
@@ -2081,6 +2180,93 @@ class TestCliLeave:
         assert "created it" not in captured.err
         pool.leave_channels.assert_awaited_once()
         assert "1900000107: left" in captured.out
+
+
+class TestCliDelete:
+    """CLI dialogs delete — a dialog named twice is one deletion (#2354)."""
+
+    def _pool_deleting_over_a_transport(self):
+        """A pool whose ``delete_dialogs`` is the real per-dialog loop, on a
+        transport that answers the first ``channels.deleteChannel`` of a chat and
+        refuses the next one — the channel is gone by then. Each request that
+        reaches the transport is appended to the returned list."""
+        from functools import partial
+
+        from tg_agent.telegram.client_pool import ClientPool
+
+        pool, _ = _mock_pool()
+        requests: list = []
+
+        async def _invoke(request):
+            if requests:
+                raise RuntimeError("CHANNEL_PRIVATE")
+            requests.append(request)
+            return SimpleNamespace()
+
+        client = MagicMock(side_effect=_invoke)
+        pool.get_client_by_phone = AsyncMock(return_value=(client, _PHONE))
+        pool.release_client = AsyncMock()
+        pool.resolve_entity_with_warm = AsyncMock(return_value=SimpleNamespace())
+        pool._db = MagicMock()
+        pool._db.repos.dialog_cache.clear_dialogs = AsyncMock()
+        pool.delete_dialogs = partial(ClientPool.delete_dialogs, pool)
+        return pool, requests
+
+    def test_a_repeated_dialog_is_deleted_by_one_request(self, cli_db, capsys):
+        """The live shape of #2354's comment: ``dialogs delete CH CH`` sent two
+        ``channels.deleteChannel`` requests — the first deleted the channel, the
+        second was refused — and the refusal overwrote the success in a dict
+        keyed by the id: ``failed``, exit 1, over a deletion that happened. The
+        repeat is collapsed before the request: one request, one ``deleted``
+        line, exit 0."""
+        from telethon.tl.functions.channels import DeleteChannelRequest
+
+        pool, requests = self._pool_deleting_over_a_transport()
+        with (
+            patch(_SVC_DIALOGS, new_callable=AsyncMock, return_value=_FAKE_DIALOGS),
+            patch("tg_agent.telegram.pool_dialogs.asyncio.sleep", AsyncMock()),
+        ):
+            _run_cli("delete", pool, cli_db, {
+                "phone": _PHONE, "dialog_ids": ["-100111", "-100111"], "yes": True,
+            })
+        assert [type(request) for request in requests] == [DeleteChannelRequest]
+        captured = capsys.readouterr()
+        assert "  -100111: deleted" in captured.out
+        assert "Done: 1 deleted, 0 failed." in captured.out
+        assert captured.err == ""
+
+    def test_delete_preview_counts_a_repeated_dialog_once(self, cli_db, capsys):
+        """The confirmation names one dialog, not the token twice (#2354).
+
+        The dialog is a marked-form channel id (the #2391-review family rule
+        reads an unmarked small negative as a basic group's id, never a
+        channel), so the dialog list carries the marked form the input spells."""
+        pool, _ = _mock_pool()
+        channel_id = -1001900000111
+        pool.delete_dialogs = AsyncMock(return_value={channel_id: True})
+        dialogs = [
+            {
+                "channel_id": channel_id,
+                "title": "My Channel",
+                "username": "mychan",
+                "channel_type": "channel",
+                "deactivate": False,
+                "is_own": False,
+            }
+        ]
+        marked = str(channel_id)
+        with (
+            patch(_SVC_DIALOGS, new_callable=AsyncMock, return_value=dialogs),
+            patch("builtins.input", return_value="n"),
+        ):
+            _run_cli("delete", pool, cli_db, {
+                "phone": _PHONE, "dialog_ids": [marked, marked], "yes": False,
+            })
+        out = capsys.readouterr().out
+        assert "About to PERMANENTLY DELETE 1 dialog(s):" in out
+        assert out.count(marked) == 1
+        assert "My Channel" in out
+        pool.delete_dialogs.assert_not_awaited()
 
 
 class TestCliCreateChannel:

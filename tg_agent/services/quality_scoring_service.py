@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from tg_agent.services.error_recovery_service import ErrorRecoveryService, for_llm
+from tg_agent.utils.errors import error_text
 
 if TYPE_CHECKING:
     from tg_agent.database import Database
@@ -48,6 +49,12 @@ class QualityScoringService:
 
     Uses rubric-based scoring to evaluate generated content before publication.
     Threshold can be configured per pipeline.
+
+    A lenient scorer (the default — the generation's quality gate) answers a
+    failed scoring, the registry's stub included, with its default 0.5. A strict
+    one (``strict=True``) is built by a caller that persists the answer — the A/B
+    auto-select (#2366): it resolves its provider like the other persisting
+    callers (#2292) and its refusal is not swallowed into that default.
     """
 
     def __init__(
@@ -57,11 +64,14 @@ class QualityScoringService:
         provider_service=None,
         config=None,
         error_recovery: ErrorRecoveryService | None = None,
+        *,
+        strict: bool = False,
     ):
         self._db = db
         self._default_threshold = default_threshold
         self._provider_service = provider_service
         self._config = config
+        self._strict = strict
         # Quality scoring is an idempotent LLM read — safe to retry on transient
         # provider failures (#1069). FATAL (401/quota) errors are not retried.
         self._error_recovery = error_recovery or for_llm()
@@ -79,6 +89,11 @@ class QualityScoringService:
 
         Returns:
             QualityScore with rubric scores and overall rating
+
+        Raises:
+            ValueError: a strict scorer has no provider behind *model* — none is
+                registered, or the name is not (the #2292 refusal). The default
+                score answers a lenient scorer alone (#2366).
         """
         _default_score = QualityScore(
             relevance=0.5,
@@ -92,11 +107,18 @@ class QualityScoringService:
             from tg_agent.services.provider_service import build_provider_service
         except ImportError:
             logger.warning("Provider service not available for quality scoring")
-            return _default_score
+            return self._failed_score(_default_score, "quality scoring: provider service not available")
 
         try:
             provider_service = self._provider_service or await build_provider_service(self._db, self._config)
-            provider_callable = provider_service.get_provider_callable(model)
+            # A strict scorer's answer is persisted (the A/B auto-select, #2366):
+            # for it the registry's stub is not a provider (#2292) — its echo is
+            # not JSON, and 0.5 recorded as quality picked variant 0.
+            provider_callable = (
+                provider_service.resolve_provider_callable(model)
+                if self._strict
+                else provider_service.get_provider_callable(model)
+            )
 
             prompt = f"{QUALITY_RUBRIC}\n\nКонтент для оценки:\n{text}"
 
@@ -110,13 +132,30 @@ class QualityScoringService:
             try:
                 start = response_text.find("{")
                 end = response_text.rfind("}") + 1
-                if start >= 0 and end > start:
-                    json_str = response_text[start:end]
-                    data = json.loads(json_str)
+                if start >= 0 and end > start + 1:
+                    data = json.loads(response_text[start:end])
                 else:
                     data = {}
             except json.JSONDecodeError:
                 data = {}
+            if not isinstance(data, dict) or not data:
+                # The provider answered, but not with a score: the stub's echo, a
+                # refusal, prose — 0.5 across the axes is not a score (#2366
+                # review). A strict scorer refuses with the reason; the lenient
+                # one takes the axes-0.5 answer it always built here.
+                untouched = QualityScore(
+                    relevance=0.5,
+                    language_quality=0.5,
+                    informativeness=0.5,
+                    structure=0.5,
+                    overall=0.5,
+                    issues=[],
+                )
+                return self._failed_score(
+                    untouched,
+                    "quality scoring: the provider's answer is not a JSON score "
+                    f"({response_text[:120]!r})",
+                )
 
             return QualityScore(
                 relevance=data.get("relevance", 0.5),
@@ -127,12 +166,38 @@ class QualityScoringService:
                 issues=data.get("issues", []),
             )
 
-        except (OSError, asyncio.TimeoutError) as exc:
-            logger.warning("Quality scoring unavailable: %s", exc)
-            return _default_score
-        except Exception:
+        except ValueError:
+            # A strict scorer's refusal leaves (#2366); a lenient one answers the
+            # failed scoring with the default, as it always did.
+            if self._strict:
+                raise
             logger.exception("Quality scoring failed")
             return _default_score
+        except (OSError, asyncio.TimeoutError) as exc:
+            logger.warning("Quality scoring unavailable: %s", exc)
+            return self._failed_score(_default_score, f"quality scoring unavailable: {error_text(exc)}")
+        except Exception:
+            logger.exception("Quality scoring failed")
+            return self._failed_score(_default_score, "quality scoring failed")
+
+    def _failed_score(self, default: QualityScore, reason: str) -> QualityScore:
+        """What a failed scoring answers: the default for a lenient scorer, a
+        refusal for a strict one (#2366 review).
+
+        The strict scorer's answer is persisted (the A/B auto-select): a score
+        nobody scored — the transport's failure, the provider's refusal, an
+        answer that is not a JSON score — must not land in the run as variant 0's
+        0.5 across the axes. The refusal carries the reason; the lenient scorer
+        (the generation's quality gate) takes the default, as it always did.
+        """
+        if self._strict:
+            raise ValueError(reason)
+        return default
+
+    @property
+    def strict(self) -> bool:
+        """Whether this scorer refuses instead of answering the default score."""
+        return self._strict
 
     def passes_threshold(self, score: QualityScore, threshold: float | None = None) -> bool:
         """Check if score passes the quality threshold.

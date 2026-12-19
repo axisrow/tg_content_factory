@@ -948,7 +948,8 @@ class TestSchedulerClearPending:
 
         db = MagicMock()
         db.repos = MagicMock()
-        db.repos.tasks.delete_pending_channel_tasks = AsyncMock(return_value=5)
+        # One atomic DELETE … RETURNING: the ids and the deletion are one op (#2349).
+        db.repos.tasks.delete_pending_channel_tasks = AsyncMock(return_value=[1, 2, 3, 4, 5])
         db.repos.telegram_commands.find_active_by_type = AsyncMock(return_value=None)
         db.repos.telegram_commands.create_command = AsyncMock(return_value=8)
         db.close = AsyncMock()

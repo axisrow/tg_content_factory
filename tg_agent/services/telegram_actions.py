@@ -21,11 +21,19 @@ from telethon.errors import (
     UserNotParticipantError,
 )
 from telethon.tl.types import (
+    ChannelParticipantAdmin,
     ChannelParticipantBanned,
+    ChannelParticipantCreator,
     ChannelParticipantLeft,
+    ChannelParticipantSelf,
     ForumTopic,
+    InputPeerChannel,
+    InputPeerChat,
     InputPeerSelf,
+    InputPeerUser,
+    PeerChat,
 )
+from telethon.utils import get_input_peer
 from telethon_floodgate import (
     HandledFloodWaitError,
     TelegramRpcDeferredError,
@@ -36,7 +44,12 @@ from tg_agent.database import Database
 from tg_agent.models import MessagesResult
 from tg_agent.parsers import bare_channel_id
 from tg_agent.services.sent_registry import record_deletion, record_send
-from tg_agent.telegram.backends import explicit_admin_rights, require_explicit_admin_grant_support
+from tg_agent.telegram.backends import (
+    MembershipTargetError,
+    explicit_admin_rights,
+    require_explicit_admin_grant_support,
+    require_membership_write_support,
+)
 from tg_agent.telegram.client_pool import ClientPool
 from tg_agent.telegram.dialog_removal import DialogRemoval, outcomes_of
 from tg_agent.telegram.dm_history import read_dialog_history
@@ -48,7 +61,8 @@ from tg_agent.telegram.transcription import (
     marked_chat_id,
     transcribe_cached,
 )
-from tg_agent.telegram.utils import is_channel_peer_id, marked_peer_id
+from tg_agent.telegram.utils import is_channel_peer_id, marked_peer_id, normalize_utc
+from tg_agent.utils.datetime import parse_required_datetime
 from tg_agent.utils.errors import error_text
 from tg_agent.utils.introspection import explicit_pool_method
 from tg_agent.utils.sanitize import sanitize_user_content
@@ -130,6 +144,11 @@ class AdminRightsError(TelegramActionError):
     shown to have landed. ``str()`` says which — and whether anything went out."""
 
 
+class TelegramActionCreatorError(TelegramActionError):
+    """(#2325) The user a kick, a restriction or a demotion was aimed at created the chat — the
+    one standing none of them can change. Nothing was sent."""
+
+
 #: The one admin flag no grant names and none can take away: Telegram sets it beside any right
 #: it grants — the Bot API's ``can_manage_chat``, implied by every other administrator
 #: privilege; the live record of a post-only bot in #2282 read ``other, post_messages``. The
@@ -199,6 +218,147 @@ class TelegramActionForeignMessageError(TelegramActionError):
         self.foreign_ids = sorted(foreign)
 
 
+class MemberNotAddedError(TelegramActionError):
+    """(#2301) Telegram answered the add and listed the member among the invitees it could not add:
+    its privacy settings may forbid adding it, and an invite link reaches it instead."""
+
+    def __init__(self, chat_id: Any, user_id: Any) -> None:
+        super().__init__(
+            f"{user_id} was not added to {chat_id}: Telegram lists it among the invitees it could "
+            f"not add (its privacy settings may forbid adding it — an invite link reaches it)."
+        )
+        self.chat_id, self.user_id = chat_id, user_id
+
+
+class InviteLimitError(TelegramActionError):
+    """(#2301) A limit of an invite link that cannot go out as given: a usage limit that is no
+    integer in 1…2**31 - 1, or an end that is no datetime, lies in the past or past 2038. An
+    omitted limit is no limit and is never refused. ``field`` names the limit."""
+
+    def __init__(self, field: str, reason: str) -> None:
+        super().__init__(f"{field} {reason}; nothing was sent")
+        self.field, self.reason = field, reason
+
+
+#: The largest count and the latest Unix time Telethon writes for a link: a signed 32-bit integer.
+INVITE_LIMIT_MAX = 2**31 - 1
+_INVITE_LAST_MOMENT = datetime.fromtimestamp(INVITE_LIMIT_MAX, timezone.utc)
+
+
+def checked_invite_limits(expire_date: Any, usage_limit: Any) -> tuple[datetime | None, int | None]:
+    """The limits of an invite link as the request takes them (#2301), or :class:`InviteLimitError`.
+
+    ``None`` is an omitted limit — no end, no cap. A supplied one has to be what Telegram can take:
+    a limit outside the 32-bit range fails while the request is being encoded, which counts as a
+    request sent, and a moment in the past is Telegram's refusal. One check for every way a link
+    is asked for: the CLI refuses a bad limit as a usage error before the command opens anything,
+    and the service runs it again, so a queued command cannot go around it.
+    """
+    if usage_limit is not None and (type(usage_limit) is not int or not 1 <= usage_limit <= INVITE_LIMIT_MAX):
+        raise InviteLimitError(
+            "usage_limit", f"must be an integer in 1…{INVITE_LIMIT_MAX}, not {usage_limit!r}"
+        )
+    moment = expire_date
+    if moment is not None:
+        if isinstance(moment, str):
+            try:
+                moment = parse_required_datetime(moment)
+            except ValueError:
+                raise InviteLimitError(
+                    "expire_date", f"must be an ISO datetime, not {expire_date!r}"
+                ) from None
+        if not isinstance(moment, datetime):
+            raise InviteLimitError("expire_date", f"must be an ISO datetime, not {expire_date!r}")
+        moment = normalize_utc(moment)
+        if not datetime.now(timezone.utc) < moment <= _INVITE_LAST_MOMENT:
+            raise InviteLimitError("expire_date", "must be in the future and before 2038")
+    return moment, usage_limit
+
+
+def _written_number(value: Any) -> str:
+    """``value`` as it was written, when it is a number or a string; ``""`` for anything else."""
+    return str(value).strip() if isinstance(value, (int, str)) else ""
+
+
+def _numeric_id(value: Any) -> int | None:
+    """``value`` as the integer it was written as, or ``None`` for anything that is no number — a
+    username, a link, ``me``, a phone number."""
+    text = _written_number(value)
+    if text.isdigit() or (text.startswith("-") and text[1:].isdigit()):
+        return int(text)
+    return None
+
+
+def _negative_number(value: Any) -> bool:
+    """True when ``value`` is a number below zero. A user's id is positive in Telegram; a negative
+    id names a chat."""
+    number = _numeric_id(value)
+    return number is not None and number < 0
+
+
+def basic_group_id(identifier: Any) -> int | None:
+    """The bare id of a basic group when ``identifier`` is written like one: a number below zero
+    without the channel marker (#2301). The marked ``-100…`` form and a bare positive id name a
+    channel — they answer ``None`` and keep the lookup they have."""
+    if not _negative_number(identifier):
+        return None
+    value = int(_written_number(identifier))
+    return None if is_channel_peer_id(value) else -value
+
+
+def _chat_mismatch(identifier: Any, resolved: Any) -> str | None:
+    """Why what a chat id resolved to is not the chat the id names, or ``None`` when it is (#2301).
+
+    Telegram's id ranges overlap, and the pool's numeric lookup reads the peer's kind off the
+    dialog cache by the bare id — and, on a miss, falls back to a username cached for it. So the
+    marked ``-100…`` of a channel answered a basic group cached under the same bare id, a group's
+    id a channel, and a name that moved answered whoever holds it now. A membership write has to
+    reach the conversation that was asked for: an id with a marker is held to its kind and its
+    id, a bare positive one to its id.
+    """
+    value = _numeric_id(identifier)
+    if value is None:
+        return None
+    try:
+        peer = get_input_peer(resolved)
+    except TypeError:
+        return None  # nothing that stands for a peer: the transport refuses it on its own
+    bare = bare_channel_id(value)
+    if value < 0:
+        if is_channel_peer_id(value):
+            if isinstance(peer, InputPeerChannel) and peer.channel_id == bare:
+                return None
+            return "its -100… marker names a channel"
+        if isinstance(peer, InputPeerChat) and peer.chat_id == bare:
+            return None
+        return "a negative id without the marker names a basic group"
+    if (isinstance(peer, InputPeerChat) and peer.chat_id == bare) or (
+        isinstance(peer, InputPeerChannel) and peer.channel_id == bare
+    ):
+        return None
+    return "its id names a chat, not a user"
+
+
+def _user_mismatch(identifier: Any, resolved: Any) -> str | None:
+    """Why a numeric member id did not resolve to the user it names, or ``None`` when it did (#2301).
+
+    On a miss the pool's numeric lookup falls back to a username cached for the id, and a name
+    that moved adds whoever holds it now.
+    """
+    value = _numeric_id(identifier)
+    if value is None or value < 0:
+        return None
+    try:
+        peer = get_input_peer(resolved)
+    except TypeError:
+        return None
+    if isinstance(peer, InputPeerUser) and peer.user_id == value:
+        return None
+    if isinstance(peer, InputPeerUser):
+        return f"it answered user {peer.user_id}"
+    return "it answered something that is no user"
+
+
 # An account's standing in a chat, as one ``channels.getParticipant`` answers it (#2154).
 MEMBER: Literal["member"] = "member"
 RESTRICTED: Literal["restricted"] = "restricted"
@@ -221,6 +381,16 @@ def membership_of(participant: Any) -> Standing:
     return MEMBER
 
 
+@dataclass(frozen=True)
+class MemberStanding:
+    """(#2325) What one ``channels.getParticipant`` says about the user a kick, a restriction or
+    a demotion is aimed at, read before the edit's request leaves."""
+
+    membership: Standing
+    is_admin: bool
+    is_creator: bool
+
+
 def _marked_id(entity: Any) -> int | None:
     """The marked chat id of a joined peer; ``None`` where the answer names no peer.
 
@@ -233,6 +403,14 @@ def _marked_id(entity: Any) -> int | None:
     except Exception:
         return None
     return marked if type(marked) is int else None
+
+
+def _asks_standing(entity: Any) -> bool:
+    """Whether ``channels.getParticipant`` serves the chat ``entity``: channels and supergroups
+    alone (#2154). A basic group, a user and Saved Messages have no standing to ask — an edit
+    there goes out as it did — and a peer whose id cannot be read is asked all the same."""
+    marked = _marked_id(entity)
+    return marked is None or is_channel_peer_id(marked)
 
 
 # The outcome of an edit that had nothing to change (#2116): the message already
@@ -287,6 +465,13 @@ class ParticipantsResult:
 class BroadcastStatsResult:
     phone: str
     stats: Any
+
+
+@dataclass(frozen=True)
+class ExportInviteResult:
+    phone: str
+    # The link Telegram exported — a new one on every call (#2301).
+    link: str
 
 
 @dataclass(frozen=True)
@@ -757,6 +942,37 @@ class TelegramActionService:
             raise TelegramActionEntityResolutionError(
                 f"Ошибка: не удалось найти чат/пользователя '{identifier}': {exc}"
             ) from exc
+
+    async def _resolve_membership_chat(self, client: Any, *, phone: str, identifier: Any) -> Any:
+        """The chat a membership write addresses (#2301): what ``_resolve_entity`` answers, held to
+        the chat the id names, with the id of a basic group reachable without a ``dialog_cache``
+        row.
+
+        The pool's numeric lookup takes a basic group only off such a row; without one it tries
+        the id as a channel and as a user, and a group Telethon knows as a chat cannot be found.
+        When its candidates miss, the chat is asked for by its id: one ``messages.getChats`` that
+        answers only if Telegram returns that very chat — a lookup that costs no request would
+        not do, since Telethon casts any ``PeerChat`` to its input peer unchecked.
+
+        What it answers is not taken on trust (``_chat_mismatch``): the lookup reads the peer's
+        kind off the dialog cache by the bare id and falls back to a username cached for it, so
+        the answer can be another conversation than the one the id names.
+        """
+        group_id = basic_group_id(identifier)
+        try:
+            resolved = await self._resolve_entity(client, phone=phone, identifier=identifier)
+        except TelegramActionEntityResolutionError:
+            if group_id is None or not callable(inspect.getattr_static(client, "fetch_peer_by_id", None)):
+                raise
+            resolved = await client.fetch_peer_by_id(PeerChat(group_id))
+            if resolved is None:
+                raise
+        why = _chat_mismatch(identifier, resolved)
+        if why is not None:
+            raise TelegramActionEntityResolutionError(
+                f"{identifier} resolved to another chat than its id names ({why}); nothing was sent"
+            )
+        return resolved
 
     async def send_reaction(
         self,
@@ -1305,6 +1521,66 @@ class TelegramActionService:
             stats = await client.get_broadcast_stats(entity)
             return BroadcastStatsResult(phone=acquired_phone, stats=stats)
 
+    async def _member_standing(self, client: Any, entity: Any, user: Any) -> MemberStanding | None:
+        """The standing of ``user`` in the chat ``entity`` by the one ``channels.getParticipant``
+        (#2154), as a kick, a restriction or a demotion reads it before its request leaves
+        (#2325): a user who was never in the chat answers ``LEFT`` like one who is gone. ``None``
+        for a chat the request does not serve — a basic group has no standing to ask.
+
+        The account asking about itself gets ``channelParticipantSelf``, which carries no rights
+        of its own, so the chat entity says whether it created the chat or administers it — the
+        read ``set_admin_rights`` judges a grant by (#2282).
+        """
+        if not _asks_standing(entity):
+            return None
+        get_participant = self._require_explicit_operation(client, "get_participant")
+        try:
+            participant = (await get_participant(entity, user)).participant
+        except UserNotParticipantError:
+            return MemberStanding(LEFT, is_admin=False, is_creator=False)
+        if isinstance(participant, ChannelParticipantSelf):
+            channel = await client.get_entity(entity)
+            creator = bool(getattr(channel, "creator", False))
+            is_admin = creator or getattr(channel, "admin_rights", None) is not None
+            return MemberStanding(MEMBER, is_admin=is_admin, is_creator=creator)
+        is_creator = isinstance(participant, ChannelParticipantCreator)
+        return MemberStanding(
+            membership_of(participant),
+            is_admin=is_creator or isinstance(participant, ChannelParticipantAdmin),
+            is_creator=is_creator,
+        )
+
+    async def _judge_target(
+        self,
+        client: Any,
+        entity: Any,
+        user: Any,
+        *,
+        chat_id: Any,
+        user_id: Any,
+        refusal: str,
+        demotion: bool = False,
+    ) -> str | None:
+        """(#2325) What a kick, a restriction or a demotion must find in its target before its
+        request leaves: a member who is not the creator — and, for a demotion, an admin. The
+        target's standing is read first, as a delete reads its ids (#2195). An answer that leaves
+        nothing to do is the note the caller shows in place of its success line; ``None`` means
+        the edit applies. The creator raises :class:`TelegramActionCreatorError`, ``refusal``
+        saying why for this edit. A read that cannot be made is no verdict: it passes as itself.
+        """
+        standing = await self._member_standing(client, entity, user)
+        if standing is None:
+            return None
+        if standing.membership == LEFT:
+            return f"is not a member of {chat_id} — nothing to change"
+        if standing.is_creator:
+            raise TelegramActionCreatorError(
+                f"{user_id} is the creator of {chat_id} — {refusal}. Nothing was sent."
+            )
+        if demotion and not standing.is_admin:
+            return f"is not an admin in {chat_id} — nothing to demote"
+        return None
+
     async def edit_admin(
         self,
         *,
@@ -1314,9 +1590,20 @@ class TelegramActionService:
         is_admin: bool,
         title: str | None = None,
     ) -> TelegramActionResult:
+        """The plain toggle: ``is_admin=True`` grants every right, ``False`` demotes (#2282 names
+        the explicit grant). A demotion reads its target first (#2325): a user who is not in the
+        chat, or who is no admin, has nothing to demote and nothing is sent; the creator is
+        refused. A promotion is not read — a broadcast channel takes an admin who is not a member."""
         async with self._client(phone=phone, native=True) as (client, acquired_phone):
             entity = await self._resolve_entity(client, phone=acquired_phone, identifier=chat_id)
             user = await self._resolve_entity(client, phone=acquired_phone, identifier=user_id, is_user=True)
+            if not is_admin:
+                note = await self._judge_target(
+                    client, entity, user, chat_id=chat_id, user_id=user_id, demotion=True,
+                    refusal="a creator cannot be demoted",
+                )
+                if note is not None:
+                    return TelegramActionResult(phone=acquired_phone, note=note)
             kwargs: dict[str, Any] = {"is_admin": bool(is_admin)}
             if title:
                 kwargs["title"] = title
@@ -1385,9 +1672,17 @@ class TelegramActionService:
         send_messages: bool | None = None,
         send_media: bool | None = None,
     ) -> TelegramActionResult:
+        """A restriction of a member of a channel or supergroup (#2325: a user who is not in the
+        chat has nothing to restrict and nothing is sent; the creator is refused)."""
         async with self._client(phone=phone, native=True) as (client, acquired_phone):
             entity = await self._resolve_entity(client, phone=acquired_phone, identifier=chat_id)
             user = await self._resolve_entity(client, phone=acquired_phone, identifier=user_id, is_user=True)
+            note = await self._judge_target(
+                client, entity, user, chat_id=chat_id, user_id=user_id,
+                refusal="a creator's permissions cannot be changed",
+            )
+            if note is not None:
+                return TelegramActionResult(phone=acquired_phone, note=note)
             kwargs: dict[str, Any] = {}
             if until_date is not None:
                 kwargs["until_date"] = until_date
@@ -1405,11 +1700,82 @@ class TelegramActionService:
         chat_id: Any,
         user_id: Any,
     ) -> TelegramActionResult:
+        """A kick of a member of a channel or supergroup (#2325): Telegram takes the request for
+        a user who is not in the chat and changes nothing, so the standing is read first and the
+        answer is the note, not a kick. The creator — the one user no kick can remove — is
+        refused before any request. A basic group is not asked (#2154)."""
         async with self._client(phone=phone, native=True) as (client, acquired_phone):
             entity = await self._resolve_entity(client, phone=acquired_phone, identifier=chat_id)
             user = await self._resolve_entity(client, phone=acquired_phone, identifier=user_id, is_user=True)
+            note = await self._judge_target(
+                client, entity, user, chat_id=chat_id, user_id=user_id, refusal="a creator cannot be kicked",
+            )
+            if note is not None:
+                return TelegramActionResult(phone=acquired_phone, note=note)
             await client.kick_participant(entity, user)
             return TelegramActionResult(phone=acquired_phone)
+
+    async def add_member(self, *, phone: str, chat_id: Any, user_id: Any) -> TelegramActionResult:
+        """Add one user to a basic group, a supergroup or a channel (#2301). The account needs the
+        right to add members there: Telegram's refusal is the failure. A chat that is none of
+        them, or a member that is no user, is refused with nothing sent.
+
+        A member is named by a positive id or a username. A negative numeric id names a chat, and
+        the numeric lookup would strip its marker and take the bare id for a user's — so it is
+        refused before anything is resolved. What the lookups answer is then held to what was
+        asked (``_user_mismatch``, ``_chat_mismatch``): a numeric member id has to resolve to
+        that user, the chat to the conversation its id names. An answer that lists the member
+        among the invitees Telegram could not add is :class:`MemberNotAddedError`, not a success.
+        """
+        if _negative_number(user_id):
+            raise MembershipTargetError(
+                f"{user_id} is not a user: a negative id names a chat; nothing was sent"
+            )
+        require_membership_write_support("add_member")
+        async with self._client(phone=phone, native=True) as (client, acquired_phone):
+            chat = await self._resolve_membership_chat(client, phone=acquired_phone, identifier=chat_id)
+            user = await self._resolve_entity(client, phone=acquired_phone, identifier=user_id, is_user=True)
+            why = _user_mismatch(user_id, user)
+            if why is not None:
+                raise MembershipTargetError(f"{user_id} is not the user the lookup answered: {why}; nothing was sent")
+            added = await client.add_member(chat, user)
+            # `messages.invitedUsers` names who could not be added (a privacy setting that forbids
+            # it): one member was asked for, and one it did not take is the whole result.
+            if getattr(added, "missing_invitees", None):
+                raise MemberNotAddedError(chat_id, user_id)
+            return TelegramActionResult(phone=acquired_phone)
+
+    async def export_invite(
+        self,
+        *,
+        phone: str,
+        chat_id: Any,
+        title: str | None = None,
+        expire_date: Any = None,
+        usage_limit: Any = None,
+        before_send: Callable[[], Awaitable[None]] | None = None,
+    ) -> ExportInviteResult:
+        """Export a new invite link of a basic group, a supergroup or a channel (#2301): named by
+        ``title``, ending at ``expire_date`` (an ISO string or a datetime; a naive one is UTC),
+        admitting ``usage_limit`` accounts — without the limits the link never expires and admits
+        anyone. A limit Telegram cannot take is :class:`InviteLimitError` before a client is taken.
+
+        ``before_send`` is awaited where the request leaves (#2141): a queued export keeps a step
+        journal, and a run that stopped after its request left is not run again — a second run is
+        a second link.
+        """
+        expire_date, usage_limit = checked_invite_limits(expire_date, usage_limit)
+        require_membership_write_support("export_invite")
+        async with self._client(phone=phone, native=True) as (client, acquired_phone):
+            chat = await self._resolve_membership_chat(client, phone=acquired_phone, identifier=chat_id)
+            exported = await client.export_invite(
+                chat,
+                title=title,
+                expire_date=expire_date,
+                usage_limit=usage_limit,
+                before_send=before_send,
+            )
+            return ExportInviteResult(acquired_phone, exported.link)
 
     async def _fetch_message_with_flood_wait(
         self,

@@ -12,7 +12,12 @@ from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from telethon.errors import ChatWriteForbiddenError, MessageIdInvalidError, MessageNotModifiedError
+from telethon.errors import (
+    ChatWriteForbiddenError,
+    MessageIdInvalidError,
+    MessageNotModifiedError,
+    UserNotParticipantError,
+)
 from telethon_floodgate import (
     FloodWaitInfo,
     HandledFloodWaitError,
@@ -20,6 +25,7 @@ from telethon_floodgate import (
     TelegramRpcDeferredError,
 )
 
+from tests.helpers import channel_member
 from tg_agent.database import Database, DatabaseBusyError
 from tg_agent.database.repositories import telegram_commands as commands_repo
 from tg_agent.models import (
@@ -352,6 +358,9 @@ def _client_mock():
     c.get_entity = AsyncMock(return_value="entity")
     # Writes resolve cache-first (#1831): the input entity is the entry.
     c.get_input_entity = AsyncMock(return_value="entity")
+    # A kick, a restriction or a demotion reads its target's standing first (#2325): an
+    # ordinary member, so the edit goes out as it did.
+    c.get_participant = AsyncMock(return_value=channel_member(42))
     return c
 
 
@@ -463,17 +472,32 @@ async def test_scheduler_reconcile_off():
     d = _dispatcher(db=db, scheduler=s)
     r = await d._handle_scheduler_reconcile({})
     assert r["running"] is False
+    assert r["detail"] == "scheduler was already stopped (scheduler_autostart is off); nothing to apply"
+
+
+async def test_scheduler_reconcile_off_was_running():
+    db = _mock_db()
+    db.get_setting.return_value = "0"
+    s = MagicMock(is_running=True)
+    s.stop = AsyncMock()
+    s.load_settings = AsyncMock()
+    d = _dispatcher(db=db, scheduler=s)
+    r = await d._handle_scheduler_reconcile({})
+    assert r["running"] is False
+    assert r["detail"] == "scheduler stopped (scheduler_autostart is off)"
+    s.stop.assert_awaited_once()
 
 
 async def test_scheduler_reconcile_on():
     db = _mock_db()
     db.get_setting.return_value = "1"
     s = MagicMock(is_running=False, interval_minutes=30)
-    s.restart = AsyncMock()
+    s.restart = AsyncMock(return_value=False)
     d = _dispatcher(db=db, scheduler=s)
     r = await d._handle_scheduler_reconcile({})
     assert r["running"] is True
     assert r["interval_minutes"] == 30
+    assert r["detail"] == "scheduler started from the stored settings"
     s.restart.assert_awaited_once()
 
 
@@ -565,9 +589,9 @@ async def test_collection_clear_pending_drains_real_queue_memory():
     from tg_agent.models import Channel
 
     channels = MagicMock()
-    channels.delete_pending_channel_tasks = AsyncMock(return_value=2)
+    channels.delete_pending_channel_tasks = AsyncMock(return_value=[1, 2])
     q = CollectionQueue(MagicMock(), channels)
-    q._queue.put_nowait((1, Channel(channel_id=-8001, title="queued"), False, False))
+    q._queue.put_nowait((1, Channel(channel_id=-8001, title="queued"), False, False, 0))
     q._known_task_ids.add(1)
     d = _dispatcher(collection_queue=q)
     r = await d._handle_collection_clear_pending({})
@@ -580,11 +604,73 @@ async def test_collection_clear_pending_drains_real_queue_memory():
 async def test_collection_clear_pending_without_queue_deletes_rows():
     db = _mock_db()
     db.repos.tasks = MagicMock()
-    db.repos.tasks.delete_pending_channel_tasks = AsyncMock(return_value=3)
+    db.repos.tasks.delete_pending_channel_tasks = AsyncMock(return_value=[1, 2, 3])
     d = _dispatcher(db=db)
     r = await d._handle_collection_clear_pending({})
     assert r == {"deleted": 3}
     db.repos.tasks.delete_pending_channel_tasks.assert_awaited_once()
+
+
+async def test_collection_clear_pending_passes_the_task_ids():
+    # #2349: the command's task_ids — the rows its issuer deleted — are the drain's scope.
+    q = MagicMock()
+    q.clear_pending_tasks = AsyncMock(return_value=0)
+    d = _dispatcher(collection_queue=q)
+    r = await d._handle_collection_clear_pending({"task_ids": [7, 8]})
+    assert r == {"deleted": 0}
+    q.clear_pending_tasks.assert_awaited_once_with(task_ids=[7, 8])
+
+
+async def test_collection_clear_pending_with_ids_without_queue_deletes_no_row():
+    # #2349: the issuer deleted the rows the command names; a worker without a
+    # queue has nothing to add — and a row that took a deleted id is not its own.
+    db = _mock_db()
+    db.repos.tasks = MagicMock()
+    db.repos.tasks.delete_pending_channel_tasks = AsyncMock(return_value=[1, 2, 3])
+    d = _dispatcher(db=db)
+    r = await d._handle_collection_clear_pending({"task_ids": [7]})
+    assert r == {"deleted": 0}
+    db.repos.tasks.delete_pending_channel_tasks.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_collection_clear_pending_with_ids_spares_row_enqueued_after_the_command(tmp_path):
+    """#2349: a command that fires after a new task was enqueued deletes none of it.
+
+    The worker was down for ``scheduler clear-pending``: the command deleted its
+    rows and waited. ``collect`` ran again before the worker started, and SQLite
+    handed a deleted row's id to the new task. The late command used to wipe
+    everything pending — that new task included.
+    """
+    from tg_agent.collection_queue import CollectionQueue
+    from tg_agent.models import Channel, CollectionTaskStatus
+
+    db = Database(str(tmp_path / "clear_late.db"), session_encryption_secret="test-session-encryption-key")
+    await db.initialize()
+    queue = None
+    try:
+        await db.add_channel(
+            Channel(channel_id=-100171, title="Collected Later", username="collected_later")
+        )
+        first_id = await db.repos.tasks.create_collection_task(-100171, "first collect")
+        seen = [first_id]  # what scheduler clear-pending listed and deleted
+        assert await db.repos.tasks.delete_pending_channel_tasks() == [first_id]
+        later_id = await db.repos.tasks.create_collection_task(-100171, "collect again")
+        assert later_id == first_id  # the id the command names is the new task's
+
+        queue = CollectionQueue(MagicMock(), db)
+        queue._ensure_worker = lambda: None
+        assert await queue.requeue_startup_tasks() == 1
+        d = _dispatcher(collection_queue=queue)
+        r = await d._handle_collection_clear_pending({"task_ids": seen})
+
+        assert r == {"deleted": 0}
+        later = await db.repos.tasks.get_collection_task(later_id)
+        assert later is not None and later.status == CollectionTaskStatus.PENDING
+    finally:
+        if queue is not None:
+            await queue.shutdown()
+        await db.close()
 
 
 async def test_dialogs_refresh():
@@ -860,7 +946,8 @@ async def test_dialogs_join_carries_the_watch_verdict():
     assert result["status"] == "joined"
     assert "challenge from @keeper_bot after 0 s" in result["detail"] and "the standing lied" in result["detail"]
     # The watch is on by default for the queue (50 s, #2187); a payload may turn it off.
-    assert svc_cls.return_value.join_dialog.await_args.kwargs["watch_sec"] == 50.0
+    awaited = svc_cls.return_value.join_dialog.await_args
+    assert awaited is not None and awaited.kwargs["watch_sec"] == 50.0
 
 
 async def test_dialogs_resolve():
@@ -1850,6 +1937,71 @@ async def test_dialogs_kick():
     d = _dispatcher(pool=pool)
     r = await d._handle_dialogs_kick({"phone": "+1", "chat_id": -100, "user_id": 42})
     assert r["phone"] == "+1"
+
+
+async def test_dialogs_membership_writes_pass_the_payload_to_the_service():
+    """``dialogs.add_member`` / ``dialogs.export_invite`` (#2301): the payload's fields as the
+    service takes them — the limits unconverted, for the service to judge — and the link it
+    exports comes back."""
+    d = _dispatcher()
+    with patch.object(dialogs_mixin, "TelegramActionService") as service:
+        service.return_value.add_member = AsyncMock(return_value=SimpleNamespace(phone="+1"))
+        service.return_value.export_invite = AsyncMock(
+            return_value=SimpleNamespace(phone="+1", link="https://t.me/+link")
+        )
+
+        added = await d._handle_dialogs_add_member({"phone": "+1", "chat_id": -100, "user_id": 42})
+        exported = await d._handle_dialogs_export_invite(
+            {"phone": "+1", "chat_id": -100, "title": "QA", "expire_date": "2026-12-20T12:00:00Z", "usage_limit": 5}
+        )
+        bare = await d._handle_dialogs_export_invite({"phone": "+1", "chat_id": -100, "title": ""})
+
+    assert added == {"phone": "+1"}
+    assert exported == {"phone": "+1", "link": "https://t.me/+link"}
+    assert bare == {"phone": "+1", "link": "https://t.me/+link"}
+    service.return_value.add_member.assert_awaited_once_with(phone="+1", chat_id=-100, user_id=42)
+    assert service.return_value.export_invite.await_count == 2
+    service.return_value.export_invite.assert_any_await(
+        phone="+1", chat_id=-100, title="QA", expire_date="2026-12-20T12:00:00Z", usage_limit=5,
+        before_send=None,
+    )
+    service.return_value.export_invite.assert_any_await(
+        phone="+1", chat_id=-100, title=None, expire_date=None, usage_limit=None, before_send=None
+    )
+
+
+async def test_a_queued_export_marks_its_step_where_the_request_leaves():
+    """On the step journal (#2141): the handler hands the service the hook that marks the
+    ``export_invite`` step, and a run that stopped after it left is not run again."""
+    d = _dispatcher()
+    steps = cast(Any, SimpleNamespace())
+    hook = AsyncMock()
+    with (
+        patch.object(dialogs_mixin, "TelegramActionService") as service,
+        patch.object(dialogs_mixin, "leaving", return_value=hook) as leaving,
+    ):
+        service.return_value.export_invite = AsyncMock(return_value=SimpleNamespace(phone="+1", link="l"))
+
+        await d._handle_dialogs_export_invite({"phone": "+1", "chat_id": -100}, steps)
+
+    leaving.assert_called_once_with(steps, "export_invite")
+    service.return_value.export_invite.assert_awaited_once_with(
+        phone="+1", chat_id=-100, title=None, expire_date=None, usage_limit=None, before_send=hook
+    )
+
+
+async def test_dialogs_kick_names_a_user_who_is_not_in_the_chat():
+    """#2325: the kick of a user who is not in the chat sends nothing, and the note rides in
+    the row's result the way #2116's does."""
+    pool = _mock_pool()
+    c = _client_mock()
+    c.get_participant = AsyncMock(side_effect=UserNotParticipantError(None))
+    c.kick_participant = AsyncMock()
+    pool.get_native_client_by_phone.return_value = (c, "+1")
+    d = _dispatcher(pool=pool)
+    r = await d._handle_dialogs_kick({"phone": "+1", "chat_id": -100, "user_id": 42})
+    assert r == {"phone": "+1", "detail": "is not a member of -100 — nothing to change"}
+    c.kick_participant.assert_not_awaited()
 
 
 async def test_dialogs_archive_unarchive():
@@ -2929,20 +3081,28 @@ async def test_scheduler_reconcile_on_was_running():
     db = _mock_db()
     db.get_setting.return_value = "1"
     s = MagicMock(is_running=True, interval_minutes=15)
-    s.restart = AsyncMock()
+    s.restart = AsyncMock(return_value=True)
     d = _dispatcher(db=db, scheduler=s)
     r = await d._handle_scheduler_reconcile({})
     assert r["running"] is True
     assert r["interval_minutes"] == 15
+    assert r["detail"] == "scheduler restarted from the stored settings; unchanged jobs keep their next run"
     s.restart.assert_awaited_once()
 
 
-def _scheduler_manager(collect_interval_minutes: int, settings: dict[str, str]):
-    """A real SchedulerManager on a real AsyncIOScheduler with one pipeline job."""
+def _scheduler_manager(collect_interval_minutes: int, settings: dict[str, str], *, db_reads_yield: bool = False):
+    """A real SchedulerManager on a real AsyncIOScheduler with one pipeline job.
+
+    ``db_reads_yield``: every settings read hands control to the event loop
+    first, as a real aiosqlite read does — two coroutines driving the manager
+    then interleave across each other's awaits (#2373).
+    """
     from tg_agent.config import SchedulerConfig
     from tg_agent.scheduler.service import SchedulerManager
 
     async def get_setting(key: str) -> str | None:
+        if db_reads_yield:
+            await asyncio.sleep(0)
         return settings.get(key)
 
     bundle = MagicMock()
@@ -3009,6 +3169,112 @@ async def test_scheduler_reconcile_interval_change_gets_fresh_deadline():
     assert (after - datetime.now(timezone.utc)).total_seconds() > 29 * 60
 
     await mgr.stop()
+
+
+# --- _handle_scheduler_reconcile: queued while the worker was down, or while it starts (#2373) ---
+
+
+def _startup_container(db, scheduler):
+    """What ``_start_scheduler`` reads off the runtime container."""
+    return SimpleNamespace(runtime_mode="worker", db=db, scheduler=scheduler)
+
+
+@pytest.mark.anyio
+async def test_scheduler_reconcile_claimed_while_the_scheduler_starts_succeeds():
+    """Issue 2373: a ``scheduler.reconcile`` queued while the worker was down is
+    claimed by the command loop while the bootstrap is still starting the
+    scheduler. Two coroutines drove the manager at once and the command failed
+    with SchedulerAlreadyRunningError at every such start; serialised, both land
+    and the command's row ends ``succeeded``."""
+    from tg_agent.runtime import bootstrap
+
+    db = _mock_db()
+    db.get_setting.return_value = "1"
+    db.repos.telegram_commands.claim_next_command = AsyncMock(
+        return_value=TelegramCommand(
+            id=1, command_type="scheduler.reconcile", payload={}, requested_by="cli:pipeline.delete"
+        )
+    )
+    mgr = _scheduler_manager(60, {}, db_reads_yield=True)
+    d = _dispatcher(db=db, scheduler=mgr)
+    startup = asyncio.create_task(
+        bootstrap._start_scheduler(_startup_container(db, mgr), runtime_mode="worker", t_start=time.monotonic())
+    )
+    reconcile = asyncio.create_task(d._run_iteration())
+    try:
+        await asyncio.gather(startup, reconcile)
+        update = db.repos.telegram_commands.update_command.await_args.kwargs
+        assert update["status"] is TelegramCommandStatus.SUCCEEDED, update.get("error")
+        assert update["result_payload"]["running"] is True
+        assert mgr.is_running
+        assert mgr._scheduler is not None
+        # One scheduler holds every job once — none doubled by the two starts.
+        job_ids = sorted(job.id for job in mgr._scheduler.get_jobs())
+        assert job_ids == ["collect_all", "content_generate_7", "photo_auto", "photo_due", "ping_due"]
+    finally:
+        await mgr.stop()
+
+
+@pytest.mark.anyio
+async def test_scheduler_reconcile_on_a_running_scheduler_applies_and_reports(tmp_path):
+    """Issue 2373: on a running scheduler the reconcile stays a restart — the
+    toggle lands and the scheduler is running after it — and the command's row
+    ends ``succeeded`` with a note saying what was done."""
+    db = Database(str(tmp_path / "test.db"), session_encryption_secret="test-session-encryption-key")
+    await db.initialize()
+    try:
+        await db.set_setting("scheduler_autostart", "1")
+        command_id = await db.repos.telegram_commands.create_command(
+            TelegramCommand(command_type="scheduler.reconcile", payload={}, requested_by="cli:scheduler.job-toggle")
+        )
+        settings: dict[str, str] = {}
+        mgr = _scheduler_manager(60, settings)
+        await mgr.start()
+        # The operator toggled collect_all off while the scheduler was running.
+        settings["scheduler_job_disabled:collect_all"] = "1"
+
+        await _dispatcher(db=db, scheduler=mgr)._run_iteration()
+
+        row = await db.repos.telegram_commands.get_command(command_id)
+        assert row is not None and row.status == TelegramCommandStatus.SUCCEEDED, row and row.error
+        assert row.result_payload == {
+            "running": True,
+            "interval_minutes": 60,
+            "detail": "scheduler restarted from the stored settings; unchanged jobs keep their next run",
+        }
+        assert mgr.is_running
+        assert mgr.get_job_next_run("collect_all") is None
+        assert mgr.get_job_next_run("content_generate_7") is not None
+    finally:
+        await mgr.stop()
+        await db.close()
+
+
+@pytest.mark.anyio
+async def test_scheduler_reconcile_autostart_off_on_a_stopped_scheduler_is_a_noop(tmp_path):
+    """Issue 2373: autostart off and the scheduler stopped is already the state
+    asked for — the reconcile starts nothing and ends ``succeeded``, saying so."""
+    db = Database(str(tmp_path / "test.db"), session_encryption_secret="test-session-encryption-key")
+    await db.initialize()
+    try:
+        await db.set_setting("scheduler_autostart", "0")
+        command_id = await db.repos.telegram_commands.create_command(
+            TelegramCommand(command_type="scheduler.reconcile", payload={}, requested_by="cli:scheduler.stop")
+        )
+        mgr = _scheduler_manager(60, {})
+
+        await _dispatcher(db=db, scheduler=mgr)._run_iteration()
+
+        row = await db.repos.telegram_commands.get_command(command_id)
+        assert row is not None and row.status == TelegramCommandStatus.SUCCEEDED, row and row.error
+        assert row.result_payload == {
+            "running": False,
+            "detail": "scheduler was already stopped (scheduler_autostart is off); nothing to apply",
+        }
+        assert not mgr.is_running
+        assert mgr._scheduler is None
+    finally:
+        await db.close()
 
 
 # --- _handle_scheduler_trigger_warm: no scheduler ---
@@ -3372,6 +3638,8 @@ async def test_dialogs_edit_admin_default_not_admin():
     pool = _mock_pool()
     c = _client_mock()
     c.edit_admin = AsyncMock()
+    # A demotion has an admin to demote (#2325).
+    c.get_participant = AsyncMock(return_value=channel_member(42, admin=True))
     pool.get_native_client_by_phone.return_value = (c, "+1")
     d = _dispatcher(pool=pool)
     await d._handle_dialogs_edit_admin({"phone": "+1", "chat_id": -100, "user_id": 42})

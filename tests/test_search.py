@@ -1473,6 +1473,359 @@ def test_cli_search_without_an_account_exits_nonzero(mode, tmp_path, telethon_cl
     assert telethon_cli_spy.created == []
 
 
+# ---------------------------------------------------------------------------
+# The hits of a live search are a purgeable cache (#2333)
+#
+# The issue's own steps through ``main()``: a live `--mode channel` (or
+# `my_chats`) search caches its hits, then `--purge-cache` removes them. Posts
+# the worker collected are never a search cache.
+# ---------------------------------------------------------------------------
+
+_PURGE_PHONE = "+79000000001"
+_PURGE_CHANNEL = 1900000107
+_PURGE_WORD = "needle"
+
+
+def _hit(msg_id: int, text: str = "a needle among the posts"):
+    return _make_resolved_message(
+        chat_id=_PURGE_CHANNEL,
+        chat_title="Synthetic Channel",
+        chat_username=None,
+        msg_id=msg_id,
+        text=text,
+    )
+
+
+def _collected(msg_id: int) -> Message:
+    """A post as the worker stores it."""
+    return Message(
+        channel_id=_PURGE_CHANNEL,
+        message_id=msg_id,
+        text=f"collected post {msg_id} about {_PURGE_WORD}",
+        date=datetime(2026, 10, 1, 12, tzinfo=timezone.utc),
+    )
+
+
+async def _seed_search_store(
+    db_path: str,
+    *,
+    collected: list[Message] = (),
+    tagged: str | None = None,
+    tagged_messages: list[Message] = (),
+) -> None:
+    """A known channel with rows as the worker (no mark) or an earlier search (the query mark) left them."""
+    db = Database(db_path, session_encryption_secret=_CLI_SECRET)
+    await db.initialize()
+    try:
+        await db.add_channel(Channel(channel_id=_PURGE_CHANNEL, title="Synthetic Channel"))
+        if collected:
+            await db.repos.messages.insert_messages_batch(collected)
+        if tagged_messages:
+            await db.repos.messages.insert_messages_batch(tagged_messages, premium_search_query=tagged)
+    finally:
+        await db.close()
+
+
+# ---------------------------------------------------------------------------
+# A semantic search with no embeddings provider is a refusal (#2322)
+#
+# "No embeddings provider" is the state of every fresh project: the embedding
+# client cannot be built, and that failure is local — no request leaves. The
+# command says so and exits 1; it does not print a traceback (#2240's shape).
+# ---------------------------------------------------------------------------
+
+#: No key anywhere: the store has none, the config carries none, the provider
+#: package reads none from the environment.
+_PROVIDER_KEYS = ("OPENAI_API_KEY", "OPENAI_ADMIN_KEY", "LLM_API_KEY")
+
+
+def _no_embeddings_provider(monkeypatch) -> None:
+    for name in _PROVIDER_KEYS:
+        monkeypatch.delenv(name, raising=False)
+
+
+async def _embeddings_stored(db_path: str) -> int:
+    """How many embeddings the disposable store holds."""
+    db = Database(db_path, session_encryption_secret=_CLI_SECRET)
+    await db.initialize()
+    try:
+        cur = await db.execute("SELECT COUNT(*) AS cnt FROM message_embeddings_json")
+        row = await cur.fetchone()
+        return int(row["cnt"]) if row else 0
+    finally:
+        await db.close()
+
+
+async def _stored_marks(db_path: str) -> dict[int, str | None]:
+    """``{message_id: search mark}`` of every stored row of the channel."""
+    db = Database(db_path, session_encryption_secret=_CLI_SECRET)
+    await db.initialize()
+    try:
+        rows = await db.execute_fetchall(
+            "SELECT message_id, premium_search_query FROM messages WHERE channel_id = ?",
+            (_PURGE_CHANNEL,),
+        )
+    finally:
+        await db.close()
+    return {row["message_id"]: row["premium_search_query"] for row in rows}
+
+
+async def _pending_channel_ids(db_path: str) -> list[int]:
+    """The ids in the approval queue (#1313)."""
+    db = Database(db_path, session_encryption_secret=_CLI_SECRET)
+    await db.initialize()
+    try:
+        pending = await db.repos.channels.list_pending_approval()
+    finally:
+        await db.close()
+    return [channel.channel_id for channel in pending]
+
+
+def _search_account(db_path: str, tmp_path, telethon_cli_spy, *messages) -> AppConfig:
+    """One configured account whose every dialog read answers with *messages*; the store's CLI config."""
+    asyncio.run(
+        _seed_cli_db(
+            db_path,
+            Account(phone=_PURGE_PHONE, session_string="session-1", is_primary=True),
+        )
+    )
+    telethon_cli_spy.bind(
+        _PURGE_PHONE,
+        FakeCliTelethonClient(
+            dialogs=[],
+            iter_messages_factory=lambda *args, **kwargs: AsyncIterMessages(list(messages)),
+        ),
+    )
+    return _cli_config(tmp_path)
+
+
+def _channel_search(db_path: str, config: AppConfig, capsys) -> list[int]:
+    """The issue's first step; the message ids its envelope returned."""
+    code = _run_search_command(
+        db_path,
+        config,
+        _PURGE_WORD,
+        "--mode",
+        "channel",
+        "--channel-id",
+        str(_PURGE_CHANNEL),
+        "--limit",
+        "50",
+        "--format",
+        "json",
+    )
+    captured = capsys.readouterr()
+    assert code == 0
+    assert captured.err == ""
+    return [hit["message_id"] for hit in json.loads(captured.out)["messages"]]
+
+
+def _purge_cache(db_path: str, config: AppConfig, capsys) -> tuple[int, str, str]:
+    """The issue's second step — ``tg-agent search <word> --purge-cache`` — as a process runs it."""
+    code = _run_search_command(db_path, config, _PURGE_WORD, "--purge-cache", "--format", "json")
+    captured = capsys.readouterr()
+    return code, captured.out, captured.err
+
+
+def test_cli_purge_cache_removes_the_hits_of_a_live_channel_search(tmp_path, telethon_cli_spy, capsys):
+    """#2333: a `--mode channel` search marks its hits with the query, so `--purge-cache` finds them."""
+    db_path = str(tmp_path / "cli.db")
+    asyncio.run(_seed_search_store(db_path))
+    config = _search_account(db_path, tmp_path, telethon_cli_spy, _hit(501))
+
+    assert _channel_search(db_path, config, capsys) == [501]
+    assert asyncio.run(_stored_marks(db_path)) == {501: _PURGE_WORD}
+
+    code, out, err = _purge_cache(db_path, config, capsys)
+
+    assert code == 0
+    assert err == ""
+    assert "Purged 1 cached message(s)" in out
+    assert f"for '{_PURGE_WORD}'" in out
+    assert asyncio.run(_stored_marks(db_path)) == {}
+
+
+def test_cli_purge_cache_removes_the_hits_of_a_live_my_chats_search(tmp_path, telethon_cli_spy, capsys):
+    """The comment's variant: the `--mode my_chats` search caches through the same helper."""
+    db_path = str(tmp_path / "cli.db")
+    config = _search_account(db_path, tmp_path, telethon_cli_spy, _hit(601), _hit(602))
+
+    code = _run_search_command(db_path, config, _PURGE_WORD, "--mode", "my_chats", "--format", "json")
+
+    assert code == 0
+    assert len(json.loads(capsys.readouterr().out)["messages"]) == 2
+
+    code, out, err = _purge_cache(db_path, config, capsys)
+
+    assert code == 0
+    assert err == ""
+    assert "Purged 2 cached message(s)" in out
+    assert asyncio.run(_stored_marks(db_path)) == {}
+    # The chat the search discovered stays in the approval queue (#1313): the
+    # purge is about cached messages — `channel reject` owns a pending row.
+    assert asyncio.run(_pending_channel_ids(db_path)) == [_PURGE_CHANNEL]
+
+
+def test_cli_purge_cache_keeps_a_collected_post_the_search_matched(tmp_path, telethon_cli_spy, capsys):
+    """A post the worker collected before the search is user data: INSERT OR IGNORE never tags it."""
+    db_path = str(tmp_path / "cli.db")
+    asyncio.run(_seed_search_store(db_path, collected=[_collected(501)]))
+    config = _search_account(db_path, tmp_path, telethon_cli_spy, _hit(501, "collected post 501"), _hit(502))
+
+    assert _channel_search(db_path, config, capsys) == [501, 502]
+
+    code, out, err = _purge_cache(db_path, config, capsys)
+
+    assert code == 0
+    assert "Purged 1 cached message(s)" in out
+    assert asyncio.run(_stored_marks(db_path)) == {501: None}
+
+
+def test_cli_purge_cache_keeps_a_hit_the_collection_refreshed(tmp_path, telethon_cli_spy, capsys):
+    """A hit the worker's collection reads afterwards becomes user data: its mark is cleared."""
+    db_path = str(tmp_path / "cli.db")
+    asyncio.run(_seed_search_store(db_path))
+    config = _search_account(db_path, tmp_path, telethon_cli_spy, _hit(501))
+
+    assert _channel_search(db_path, config, capsys) == [501]
+    asyncio.run(_seed_search_store(db_path, collected=[_collected(501)]))  # the worker's pass
+
+    code, out, err = _purge_cache(db_path, config, capsys)
+
+    assert code == 0
+    assert "Purged 0 cached message(s)" in out
+    assert asyncio.run(_stored_marks(db_path)) == {501: None}
+
+
+def test_cli_live_search_keeps_the_mark_an_earlier_search_left(tmp_path, telethon_cli_spy, capsys):
+    """The comment's second finding: a repeated live search must not clear the mark of a row."""
+    db_path = str(tmp_path / "cli.db")
+    asyncio.run(_seed_search_store(db_path, tagged=_PURGE_WORD, tagged_messages=[_collected(501)]))
+    config = _search_account(db_path, tmp_path, telethon_cli_spy, _hit(501))
+
+    assert _channel_search(db_path, config, capsys) == [501]
+
+    code, out, err = _purge_cache(db_path, config, capsys)
+
+    assert code == 0
+    assert "Purged 1 cached message(s)" in out
+    assert asyncio.run(_stored_marks(db_path)) == {}
+
+
+async def _store_one_message(db_path: str) -> int:
+    """One collected post — something for ``--index-now`` to embed. Its row id."""
+    db = Database(db_path, session_encryption_secret=_CLI_SECRET)
+    await db.initialize()
+    try:
+        await db.insert_messages_batch(
+            [Message(channel_id=1001900182, message_id=1, text="collected post", date=datetime.now(timezone.utc))]
+        )
+        cur = await db.execute("SELECT id FROM messages")
+        return int((await cur.fetchone())["id"])
+    finally:
+        await db.close()
+
+
+async def _store_one_embedding(db_path: str) -> None:
+    """One collected post with its indexed embedding — what a configured project has."""
+    message_id = await _store_one_message(db_path)
+    db = Database(db_path, session_encryption_secret=_CLI_SECRET)
+    await db.initialize()
+    try:
+        await db.repos.messages.upsert_message_embedding_json([(message_id, [0.1, 0.2])])
+    finally:
+        await db.close()
+
+
+#: The three ways the issue asks for an embedding with no provider to make one.
+_NO_PROVIDER_ARGV = {
+    "semantic": ("word", "--mode", "semantic", "--format", "json"),
+    "hybrid": ("word", "--mode", "hybrid", "--format", "json"),
+    "index-now": ("--index-now",),
+}
+
+
+@pytest.mark.parametrize("argv", list(_NO_PROVIDER_ARGV.values()), ids=list(_NO_PROVIDER_ARGV))
+def test_cli_semantic_without_an_embeddings_provider_is_a_refusal(argv, tmp_path, monkeypatch, capsys):
+    """semantic, hybrid and --index-now on a project with no provider: one line on stderr, exit 1,
+    empty stdout, no traceback — and nothing indexed."""
+    _no_embeddings_provider(monkeypatch)
+    db_path = str(tmp_path / "cli.db")
+    asyncio.run(_seed_cli_db(db_path))
+
+    code = _run_search_command(db_path, _cli_config(tmp_path), *argv)
+
+    captured = capsys.readouterr()
+    assert code == 1
+    assert captured.out == ""
+    assert "Traceback" not in captured.err
+    assert len(captured.err.strip().splitlines()) == 1
+    assert "Semantic search is not configured" in captured.err
+    assert "settings semantic" in captured.err
+    assert asyncio.run(_embeddings_stored(db_path)) == 0
+
+
+def test_cli_index_now_with_reset_keeps_the_index_without_a_provider(tmp_path, monkeypatch, capsys):
+    """The refusal comes before --reset-index drops what the project already has."""
+    _no_embeddings_provider(monkeypatch)
+    db_path = str(tmp_path / "cli.db")
+    asyncio.run(_seed_cli_db(db_path))
+    asyncio.run(_store_one_embedding(db_path))
+
+    code = _run_search_command(db_path, _cli_config(tmp_path), "--index-now", "--reset-index")
+
+    captured = capsys.readouterr()
+    assert code == 1
+    assert captured.out == ""
+    assert "Semantic search is not configured" in captured.err
+    assert asyncio.run(_embeddings_stored(db_path)) == 1
+
+
+class _RefusingEmbeddings:
+    """A built client whose every request is refused — a key the provider rejects."""
+
+    async def aembed_query(self, query: str) -> list[float]:
+        raise RuntimeError("401 invalid api key")
+
+    async def aembed_documents(self, texts: list[str]) -> list[list[float]]:
+        raise RuntimeError("401 invalid api key")
+
+
+@pytest.mark.parametrize("argv", list(_NO_PROVIDER_ARGV.values()), ids=list(_NO_PROVIDER_ARGV))
+def test_cli_semantic_with_a_failing_provider_is_a_refusal(argv, tmp_path, monkeypatch, capsys):
+    """The same path with a provider that is configured and fails the request: the provider's
+    reason on stderr, exit 1, empty stdout — not the SDK's traceback."""
+    db_path = str(tmp_path / "cli.db")
+    asyncio.run(_seed_cli_db(db_path))
+    asyncio.run(_store_one_message(db_path))  # --index-now embeds only what is pending
+    monkeypatch.setattr(EmbeddingService, "_get_embeddings", AsyncMock(return_value=_RefusingEmbeddings()))
+
+    code = _run_search_command(db_path, _cli_config(tmp_path), *argv)
+
+    captured = capsys.readouterr()
+    assert code == 1
+    assert captured.out == ""
+    assert "Traceback" not in captured.err
+    assert len(captured.err.strip().splitlines()) == 1
+    assert "invalid api key" in captured.err
+    assert "not configured" not in captured.err
+    assert asyncio.run(_embeddings_stored(db_path)) == 0
+
+
+def test_cli_local_search_needs_no_embeddings_provider(tmp_path, monkeypatch, capsys):
+    """The control: the keyword mode is untouched by the missing provider — exit 0 and its envelope."""
+    _no_embeddings_provider(monkeypatch)
+    db_path = str(tmp_path / "cli.db")
+    asyncio.run(_seed_cli_db(db_path))
+
+    code = _run_search_command(db_path, _cli_config(tmp_path), "word", "--mode", "local", "--format", "json")
+
+    captured = capsys.readouterr()
+    assert code == 0
+    assert captured.err == ""
+    assert json.loads(captured.out)["error"] is None
+
+
 @pytest.mark.anyio
 async def test_search_in_channel_returns_results(db, real_pool_harness_factory):
     mock_msg = _make_resolved_message(chat_id=200456, chat_title="Target Channel")
@@ -1666,6 +2019,167 @@ async def test_search_in_channel_runtime_error_returns_search_result(
     assert "channel search failure" in result.error
 
 
+# ---------------------------------------------------------------------------
+# A live search writes no channel row it should not (#2362)
+# ---------------------------------------------------------------------------
+
+
+def _make_private_chat_message(user_id=900000001, *, msg_id=7, text="bot only word"):
+    """A hit of a private chat: ``msg.chat`` is a Telegram ``User`` (no ``title``)."""
+    from telethon.tl.types import User
+
+    chat = User(id=user_id, first_name="Bot", last_name=None, username=None, bot=True)
+    msg = MagicMock()
+    msg.id = msg_id
+    msg.chat = chat
+    msg.sender = chat
+    msg.message = text
+    msg.text = text
+    msg.date = datetime.now(timezone.utc)
+    msg.media = None
+    msg.views = None
+    msg.forwards = None
+    msg.replies = None
+    msg.reactions = None
+    return msg
+
+
+def _make_channel_chat_message(channel_id=1900000107, *, msg_id=9, text="channel only word", title="T"):
+    """A hit of a broadcast channel: ``msg.chat`` carries the channel flags."""
+    from telethon.tl.types import Channel
+
+    chat = Channel(
+        id=channel_id, title=title, photo=None, date=None, access_hash=0, broadcast=True
+    )
+    msg = MagicMock()
+    msg.id = msg_id
+    msg.chat = chat
+    msg.sender = chat
+    msg.message = text
+    msg.text = text
+    msg.date = datetime.now(timezone.utc)
+    msg.media = None
+    msg.views = 11
+    msg.forwards = 1
+    msg.replies = SimpleNamespace(replies=0)
+    msg.reactions = None
+    return msg
+
+
+@pytest.mark.anyio
+async def test_search_my_chats_hit_of_a_private_chat_stores_no_channel_row(
+    db, real_pool_harness_factory
+):
+    """A private chat is not a channel: its hit is stored, no pending row is created.
+
+    The search used to file the bot's user id as a ``channels`` row with
+    ``channel_type`` NULL and ``approval_state='pending'`` — a row ``channel
+    toggle`` then approved into a collectible channel (#2362).
+    """
+    harness = real_pool_harness_factory()
+    msg = _make_private_chat_message()
+    await _connect_search_account(
+        harness,
+        phone="+79000000001",
+        session_string="session-1",
+        client=FakeCliTelethonClient(
+            dialogs=[],
+            iter_messages_factory=lambda *args, **kwargs: AsyncIterMessages([msg]),
+        ),
+    )
+
+    engine = SearchEngine(db, pool=harness.pool)
+    result = await engine.search_my_chats("bot", limit=10)
+
+    assert result.total == 1
+    assert result.messages[0].channel_id == 900000001
+    assert await db.repos.messages.get_messages_by_channel_message_ids([(900000001, 7)]) != []
+    assert await db.repos.channels.get_channel_by_channel_id(900000001) is None
+    assert await db.repos.channels.list_pending_approval() == []
+
+
+@pytest.mark.anyio
+async def test_search_in_channel_hit_keeps_the_stored_channel_type(db, real_pool_harness_factory):
+    """A hit of a tracked channel does not erase its stored ``channel_type``.
+
+    The search built the ``Channel`` from the hit with ``channel_type=None`` and
+    the upsert wrote that NULL over the stored ``channel`` (#2362).
+    """
+    from tg_agent.models import Channel
+
+    pk = await db.add_channel(
+        Channel(
+            channel_id=1900000107,
+            title="Tracked",
+            username="tracked_qa",
+            channel_type="channel",
+        )
+    )
+    harness = real_pool_harness_factory()
+    msg = _make_channel_chat_message()
+    await _connect_search_account(
+        harness,
+        phone="+79000000001",
+        session_string="session-1",
+        client=FakeCliTelethonClient(
+            dialogs=[],
+            entity_resolver=lambda _peer: MagicMock(),
+            iter_messages_factory=lambda *args, **kwargs: AsyncIterMessages([msg]),
+        ),
+    )
+
+    engine = SearchEngine(db, pool=harness.pool)
+    result = await engine.search_in_channel(1900000107, "channel", limit=1)
+
+    assert result.total == 1
+    stored = await db.repos.channels.get_channel_by_pk(pk)
+    assert stored is not None
+    assert stored.channel_type == "channel"
+    assert stored.approval_state == "approved"
+
+
+@pytest.mark.anyio
+async def test_search_hit_does_not_switch_a_parked_row_back_on(db, real_pool_harness_factory):
+    """A row automation parked inactive (``active_origin='auto'``) stays inactive.
+
+    Only a human decision survived the upsert's ``is_active`` clause; a row
+    parked by automation was re-activated by the next search hit (#2362).
+    """
+    from tg_agent.models import Channel
+
+    pk = await db.add_channel(
+        Channel(
+            channel_id=1900000107,
+            title="Parked",
+            username="parked_qa",
+            channel_type="channel",
+            is_active=False,
+        )
+    )
+    harness = real_pool_harness_factory()
+    msg = _make_channel_chat_message(title="Renamed")
+    await _connect_search_account(
+        harness,
+        phone="+79000000001",
+        session_string="session-1",
+        client=FakeCliTelethonClient(
+            dialogs=[],
+            entity_resolver=lambda _peer: MagicMock(),
+            iter_messages_factory=lambda *args, **kwargs: AsyncIterMessages([msg]),
+        ),
+    )
+
+    engine = SearchEngine(db, pool=harness.pool)
+    result = await engine.search_in_channel(1900000107, "channel", limit=1)
+
+    assert result.total == 1
+    stored = await db.repos.channels.get_channel_by_pk(pk)
+    assert stored is not None
+    assert stored.is_active is False
+    assert stored.active_origin == "auto"
+    assert stored.channel_type == "channel"
+
+
 @pytest.mark.anyio
 async def test_search_semantic_unavailable_returns_friendly_error(db):
     engine = SearchEngine(db)
@@ -1684,6 +2198,48 @@ async def test_search_hybrid_unavailable_returns_friendly_error(db):
     assert result.messages == []
     assert result.total == 0
     assert result.error and "Семантический поиск недоступен" in result.error
+
+
+@pytest.mark.anyio
+async def test_require_provider_with_both_backends_disabled_is_the_typed_refusal(db):
+    """#2322 review: with neither backend available, `_get_embeddings` raised a
+    bare RuntimeError — it escaped the CLI's refusal arm, which catches the
+    typed errors alone, and the preflight answered with a traceback. The typed
+    refusal is raised (and stays a RuntimeError, so the callers that catch one
+    keep catching it)."""
+    from tg_agent.services.embedding_service import EmbeddingsNotConfiguredError
+
+    service = EmbeddingService(db)
+    service._search = SimpleNamespace(vec_available=False, numpy_available=False)
+    with pytest.raises(EmbeddingsNotConfiguredError) as excinfo:
+        await service.require_provider()
+    assert isinstance(excinfo.value, RuntimeError)
+    assert "Semantic search is unavailable" in str(excinfo.value)
+
+
+def test_cli_semantic_refusal_is_one_line_and_keeps_the_hint(tmp_path, telethon_cli_spy, capsys, monkeypatch):
+    """#2322 review: the provider's words go into the refusal flattened and
+    bounded — ``error_text`` kept internal newlines and truncated the whole
+    message at 500 characters, which broke the one-line diagnostic and could
+    cut the `settings semantic` guidance off its end."""
+    from tg_agent.services.embedding_service import CONFIGURE_EMBEDDINGS_HINT
+
+    def _boom(model_ref, **_kwargs):
+        raise ValueError("provider exploded:\n" + "inner traceback line\n" * 40)
+
+    monkeypatch.setattr("langchain.embeddings.init_embeddings", _boom)
+    db_path = str(tmp_path / "cli.db")
+    asyncio.run(_seed_cli_db(db_path))
+
+    code = _run_search_command(db_path, _cli_config(tmp_path), "needle", "--mode", "semantic", "--format", "json")
+
+    captured = capsys.readouterr()
+    assert code == 1
+    assert captured.out == ""
+    err = captured.err
+    assert "Traceback" not in err and "provider exploded" in err
+    assert err.strip().count("\n") == 0  # one line, however multiline the details were
+    assert CONFIGURE_EMBEDDINGS_HINT in err  # the guidance survives the bound
 
 
 def _set_semantic_backend(engine, *, vec=False, numpy=False):
@@ -1758,6 +2314,34 @@ async def test_runtime_config_encrypted_key_without_cipher_raises(tmp_path):
         )
         service = EmbeddingService(database)
         with pytest.raises(RuntimeError, match="SESSION_ENCRYPTION_KEY"):
+            await service._runtime_config()
+    finally:
+        await database.close()
+
+
+@pytest.mark.anyio
+async def test_runtime_config_key_mismatch_is_the_same_configured_gap(tmp_path):
+    """#2322 review: an embeddings key stored under a DIFFERENT configured key
+    decrypts to a key_mismatch payload error — a ValueError, which the wrap
+    must translate the same way as the missing-key RuntimeError, or the CLI
+    answers a traceback."""
+    from tg_agent.database import Database
+    from tg_agent.security import SessionCipher
+    from tg_agent.services.embedding_service import (
+        EMBEDDINGS_API_KEY_SETTING,
+        EmbeddingsNotConfiguredError,
+    )
+
+    writer = SessionCipher("test-session-encryption-key")
+    database = Database(
+        str(tmp_path / "mismatch.db"), session_encryption_secret="another-key-entirely"
+    )
+    try:
+        await database.initialize()
+        # The row was written under one key; the runtime runs with another.
+        await database.set_setting(EMBEDDINGS_API_KEY_SETTING, writer.encrypt("sk-plain-123"))
+        service = EmbeddingService(database)
+        with pytest.raises(EmbeddingsNotConfiguredError, match="not configured"):
             await service._runtime_config()
     finally:
         await database.close()
@@ -1931,3 +2515,29 @@ async def test_engine_search_telegram_routes_parsed_bounds(monkeypatch):
         "min_date": datetime(2026, 10, 19, tzinfo=tz.utc),
         "max_date": datetime(2026, 11, 3, tzinfo=tz.utc),
     }
+
+
+@pytest.mark.aiosqlite_serial
+@pytest.mark.parametrize("count, expected_more", [(0, False), (1, False), (2, True)])
+@pytest.mark.parametrize("queries", [("needle",), ("needle", "another")])
+def test_cli_channel_search_reports_full_pages(
+    tmp_path, telethon_cli_spy, capsys, count, expected_more, queries
+):
+    """Real CLI/pool/persistence path exposes a lower bound for every query."""
+    db_path = str(tmp_path / "cli.db")
+    client = _authorized_store(db_path, telethon_cli_spy)
+    messages = [_make_resolved_message(chat_id=123, msg_id=i + 1) for i in range(count)]
+    client.iter_messages.side_effect = lambda *args, **kwargs: AsyncIterMessages(messages)
+    code = _run_search_command(
+        db_path, _cli_config(tmp_path), *queries, "--mode", "channel",
+        "--channel-id", "123", "--limit", "2", "--format", "json",
+    )
+    captured = capsys.readouterr()
+    assert code == 0, captured.err
+    result = json.loads(captured.out)
+    pages = [result] if len(queries) == 1 else result["queries"]
+    assert len(pages) == len(queries)
+    for page in pages:
+        assert len(page["messages"]) == count
+        assert page["total"] == count
+        assert page["has_more"] is expected_more

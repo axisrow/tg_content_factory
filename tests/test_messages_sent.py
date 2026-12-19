@@ -6,6 +6,8 @@ import asyncio
 import json
 from datetime import datetime, timedelta, timezone
 
+from tests.helpers import plain_terminal_text
+
 
 def _seed(db, phone, chat_id, message_id, *, chat_type="channel", source="dialogs_send", sent_at=None):
     asyncio.run(
@@ -117,3 +119,40 @@ def test_empty_registry_prints_placeholder(cli_env, cli_db, capsys):
     _sent()
 
     assert "No sent messages" in _row(capsys)
+
+
+# --------------------------------------------------------------------------- #
+# #2347: a mistyped --source is a usage error, never «No sent messages.»
+# --------------------------------------------------------------------------- #
+
+
+def _sent_result(cli_env, *argv):
+    """The Typer command's result: exit 2 for a usage error is decided at that layer."""
+    from unittest.mock import AsyncMock, patch
+
+    from typer.testing import CliRunner
+
+    from tg_agent.cli.typer_app import app
+
+    # The command body closes the DB in its ``finally``; one DB for every call of a test.
+    with patch.object(cli_env, "close", new=AsyncMock()):
+        return CliRunner().invoke(app, ["messages", "sent", *argv])
+
+
+def test_a_mistyped_source_is_a_usage_error_not_an_empty_report(cli_env, cli_db):
+    """#2347: the feature names are declared on the command, so ``dialogs_sned`` is
+    refused with exit 2 while the real name still narrows the report."""
+    _seed(cli_db, "+79000000001", -1001900000107, 41, source="dialogs_send")
+
+    listed = _sent_result(cli_env, "--source", "dialogs_send")
+    assert listed.exit_code == 0, listed.output
+    assert "message_id=41" in listed.stdout
+
+    typo = _sent_result(cli_env, "--source", "dialogs_sned")
+
+    assert typo.exit_code == 2
+    # Rich draws the usage error — on CI with every dash of the flag styled apart and
+    # wrapped in a box: the refusal is read without the rendering (#2347).
+    shown = plain_terminal_text(typo.output)
+    assert "--source" in shown and "dialogs_sned" in shown
+    assert "No sent messages." not in typo.stdout

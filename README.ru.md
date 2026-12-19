@@ -172,8 +172,8 @@ tg-agent daemon status                           # read-only: поднят ли 
 tg-agent channel collect ID                      # один канал (при работающем демоне — в его очередь)
 tg-agent search "запрос" --limit 20              # поиск по собранной истории
 tg-agent messages read @channel --format json    # чтение истории сообщений
-tg-agent dialogs send                            # реальные действия в реальных чатах
-tg-agent pipeline generate                       # контент-фабрика на LLM
+tg-agent dialogs send @username "текст" --yes    # реальные действия в реальных чатах
+tg-agent pipeline generate 1                     # контент-фабрика на LLM (id пайплайна)
 ```
 
 Полный каталог для агентов — [`skills/tg-agent/reference.md`](skills/tg-agent/reference.md); у каждой

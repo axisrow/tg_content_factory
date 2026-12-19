@@ -10,11 +10,13 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
 import aiosqlite
+from pydantic import ValidationError
 
 from tg_agent.database.pool import ReadConnection
 from tg_agent.database.repositories.task_journal import (
@@ -33,12 +35,24 @@ from tg_agent.models import (
     PhotoSendMode,
 )
 from tg_agent.utils.datetime import parse_datetime
+from tg_agent.utils.errors import error_text
 from tg_agent.utils.json import safe_json_dumps, safe_json_loads_list
-from tg_agent.utils.process_identity import process_start_identity, same_start_identity
+from tg_agent.utils.process_identity import holder_alive, process_start_identity
+
+logger = logging.getLogger(__name__)
 
 
 def _json_loads_list(raw: str | None) -> list:
     return safe_json_loads_list(raw)
+
+
+def _auto_job_row_error(exc: ValidationError) -> str:
+    """Причина одной строкой из полей модели: ``interval_minutes: Input should be
+    greater than or equal to 1``. Читается из ``errors()`` — структурного ответа
+    модели, — а не из её текста: тот занимает пять строк с URL, а какое поле
+    виновато, говорит только его вторая строка (#2355)."""
+    details = [f"{'.'.join(str(part) for part in error['loc'])}: {error['msg']}" for error in exc.errors()]
+    return "; ".join(details) or error_text(exc)
 
 
 def _start_identity(pid: int) -> str | None:
@@ -51,7 +65,7 @@ def _start_identity(pid: int) -> str | None:
 
 def _holder_alive(pid: int | None, start_identity: str | None) -> bool:
     """Жив ли процесс, взявший захват: ``pid`` занят процессом с тем же временем старта."""
-    return pid is not None and same_start_identity(start_identity, _start_identity(pid))
+    return holder_alive(pid, start_identity, current=_start_identity)
 
 
 if TYPE_CHECKING:
@@ -118,22 +132,38 @@ class PhotoLoaderRepository(TaskJournalMixin):
 
     @staticmethod
     def _to_auto_job(row: aiosqlite.Row) -> PhotoAutoUploadJob:
-        return PhotoAutoUploadJob(
-            id=row["id"],
-            phone=row["phone"],
-            target_dialog_id=row["target_dialog_id"],
-            target_title=row["target_title"],
-            target_type=row["target_type"],
-            folder_path=row["folder_path"],
-            send_mode=PhotoSendMode(row["send_mode"]),
-            caption=row["caption"],
-            interval_minutes=row["interval_minutes"],
-            is_active=bool(row["is_active"]),
-            error=row["error"],
-            last_run_at=parse_datetime(row["last_run_at"]),
-            last_seen_marker=row["last_seen_marker"],
-            created_at=parse_datetime(row["created_at"]),
+        # The raw conversions — an enum by value, the timestamps — raised a
+        # bare ValueError, an error class no row reader caught: a row stored
+        # with an unknown mode or a malformed timestamp killed the whole list
+        # and locked itself out of its own repair (#2355 review). Every field
+        # now goes through the model, whose one ValidationError every reader
+        # normalizes per row.
+        return PhotoAutoUploadJob.model_validate(
+            {
+                "id": row["id"],
+                "phone": row["phone"],
+                "target_dialog_id": row["target_dialog_id"],
+                "target_title": row["target_title"],
+                "target_type": row["target_type"],
+                "folder_path": row["folder_path"],
+                "send_mode": row["send_mode"],
+                "caption": row["caption"],
+                "interval_minutes": row["interval_minutes"],
+                "is_active": row["is_active"],
+                "error": row["error"],
+                "last_run_at": row["last_run_at"],
+                "last_seen_marker": row["last_seen_marker"],
+                "created_at": row["created_at"],
+            }
         )
+
+    async def raw_auto_job(self, job_id: int) -> aiosqlite.Row | None:
+        """Сырая строка авто-задания, без чтения через модель (#2355 review).
+
+        Ремонт строки, которую модель не принимает, проверяет её stored
+        identity — папку, диалог и аккаунт знает строка, а не модель."""
+        cur = await self._db.execute("SELECT * FROM photo_auto_upload_jobs WHERE id = ?", (job_id,))
+        return await cur.fetchone()
 
     @staticmethod
     def _batch_insert_params(batch: PhotoBatch) -> tuple:
@@ -685,8 +715,15 @@ class PhotoLoaderRepository(TaskJournalMixin):
             sets.append("caption = ?")
             params.append(caption)
         if interval_minutes is not None:
+            # The column takes what it is given; the model does not (`ge=1`).
+            # A value past the model is a row no command can read (#2355) —
+            # refused here too, so no caller writes one.
+            if int(interval_minutes) < 1:
+                raise ValueError(
+                    f"interval_minutes must be greater than or equal to 1, got {interval_minutes}"
+                )
             sets.append("interval_minutes = ?")
-            params.append(interval_minutes)
+            params.append(int(interval_minutes))
         if is_active is not None:
             sets.append("is_active = ?")
             params.append(1 if is_active else 0)
@@ -708,20 +745,60 @@ class PhotoLoaderRepository(TaskJournalMixin):
         )
 
     async def get_auto_job(self, job_id: int) -> PhotoAutoUploadJob | None:
-        """Одно задание авто-загрузки по id, либо ``None``."""
+        """Одно задание авто-загрузки по id, либо ``None``.
+
+        Строка, которую модель не принимает, поднимает её ошибку: чтение одного
+        задания говорит, что с ним не так, — список же её пропускает (#2355)."""
         cur = await self._db.execute("SELECT * FROM photo_auto_upload_jobs WHERE id = ?", (job_id,))
         row = await cur.fetchone()
         return self._to_auto_job(row) if row else None
 
-    async def list_auto_jobs(self, active_only: bool = False) -> list[PhotoAutoUploadJob]:
-        """Задания авто-загрузки, новые первыми; с ``active_only`` — только активные."""
+    async def _read_auto_jobs(
+        self, active_only: bool
+    ) -> tuple[list[PhotoAutoUploadJob], list[tuple[int, str]]]:
+        """Строки заданий, прочитанные до конца (#2355): те, что модель
+        принимает, — и ``(id, причина)`` тех, что она не принимает. Строка,
+        которую модель не принимает, не поднимает ошибку здесь: она записана
+        мимо модели, и чтение списка не должно останавливаться на ней."""
         sql = "SELECT * FROM photo_auto_upload_jobs"
         params: tuple[object, ...] = ()
         if active_only:
             sql += " WHERE is_active = 1"
         sql += " ORDER BY id DESC"
         cur = await self._db.execute(sql, params)
-        return [self._to_auto_job(row) for row in await cur.fetchall()]
+        jobs: list[PhotoAutoUploadJob] = []
+        unreadable: list[tuple[int, str]] = []
+        for row in await cur.fetchall():
+            try:
+                jobs.append(self._to_auto_job(row))
+            except ValidationError as exc:
+                unreadable.append((int(row["id"]), _auto_job_row_error(exc)))
+        return jobs, unreadable
+
+    async def list_auto_jobs(self, active_only: bool = False) -> list[PhotoAutoUploadJob]:
+        """Задания авто-загрузки, новые первыми; с ``active_only`` — только активные.
+
+        Строка, которую модель не принимает, пропускается с записью в журнал
+        (#2355): одно задание, записанное мимо модели, не лишало бы списка,
+        запуска и проверки-на-двойника (#2367) все остальные."""
+        jobs, unreadable = await self._read_auto_jobs(active_only)
+        for job_id, reason in unreadable:
+            logger.warning(
+                "Photo auto upload job #%s was skipped: its row does not read (%s). "
+                "Put a valid value on it with `photo-loader auto-update %s …`, "
+                "or delete it with `photo-loader auto-delete %s`.",
+                job_id,
+                reason,
+                job_id,
+                job_id,
+            )
+        return jobs
+
+    async def unreadable_auto_jobs(self, active_only: bool = False) -> list[tuple[int, str]]:
+        """``(id, причина)`` заданий, строку которых модель не принимает, — новые
+        первыми (#2355). Список их пропускает; запуск due называет их, чтобы
+        строка, мимо которой он прошёл, не осталась незамеченной."""
+        return (await self._read_auto_jobs(active_only))[1]
 
     async def count_auto_jobs(self) -> int:
         """Count configured automatic photo-upload jobs."""

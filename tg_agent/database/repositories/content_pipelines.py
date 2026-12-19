@@ -45,6 +45,35 @@ def _refinement_steps_json(steps: Any) -> str | None:
     return json.dumps(steps, ensure_ascii=False)
 
 
+class PipelineDeleteRefusedError(RuntimeError):
+    """The delete would take a run whose work is in flight (#2350, review).
+
+    A run claimed for publishing (``moderation_status = 'publishing'``) is the
+    publisher's delivery record: removed under the send, the target it
+    delivered to is never written anywhere. A run a generation still owns
+    (``status = 'running'``) hands its rowid to the next run on reuse: the
+    stale save of the interrupted call would overwrite a foreign run. Nothing
+    is deleted; the operator waits for the work to end and deletes again.
+    """
+
+    def __init__(self, pipeline_id: int, run_id: int, stage: str = "publishing") -> None:
+        if stage == "generating":
+            message = (
+                f"Pipeline id={pipeline_id} has run id={run_id} still generating: "
+                "wait for the generation to finish, then delete again"
+            )
+        else:
+            message = (
+                f"Pipeline id={pipeline_id} has run id={run_id} claimed for publishing: "
+                "wait for the publish to finish (pipeline moderation-list --publishing), "
+                "then delete again"
+            )
+        super().__init__(message)
+        self.pipeline_id = pipeline_id
+        self.run_id = run_id
+        self.stage = stage
+
+
 class ContentPipelinesRepository:
     """CRUD контент-пайплайнов вместе с их источниками и целями публикации."""
 
@@ -305,14 +334,35 @@ class ContentPipelinesRepository:
         )
 
     async def delete(self, pipeline_id: int) -> bool:
-        """Удалить пайплайн по id (источники/цели уходят каскадом по FK); вернуть, был ли он (#1933)."""
+        """Удалить пайплайн по id вместе со всем, что ему принадлежит; вернуть, был ли он (#1933, #2350).
+
+        Одна транзакция: сама строка (источники/цели уходят каскадом по FK), его
+        запуски, леджер действий нод и активные задачи, которые его называют —
+        отменённые с причиной, чтобы воркер не подбирал их и не завершал с
+        «Pipeline id=… not found». Задачи берутся до запусков: черновые
+        уведомления находятся через ``run_id`` запуска. Запуск, взятый в
+        публикацию, или запуск, чья генерация ещё не вернулась (``running``),
+        удалять нельзя — :class:`PipelineDeleteRefusedError`, и ничего
+        не удаляется.
+        """
         assert self._database is not None, (
             "ContentPipelinesRepository.delete requires a Database reference"
         )
-        cur = await self._database.execute_write(
-            "DELETE FROM content_pipelines WHERE id = ?", (pipeline_id,)
-        )
-        return cur.rowcount > 0
+        repos = self._database.repos
+        async with self._database.transaction() as conn:
+            publishing = await repos.generation_runs.publishing_run_id(pipeline_id, conn=conn)
+            if publishing is not None:
+                raise PipelineDeleteRefusedError(pipeline_id, publishing)
+            generating = await repos.generation_runs.generating_run_id(pipeline_id, conn=conn)
+            if generating is not None:
+                raise PipelineDeleteRefusedError(pipeline_id, generating, stage="generating")
+            cur = await conn.execute("DELETE FROM content_pipelines WHERE id = ?", (pipeline_id,))
+            if not cur.rowcount:
+                return False
+            await repos.pipeline_action_log.delete_for_pipeline(pipeline_id, conn=conn)
+            await repos.tasks.cancel_pipeline_tasks(pipeline_id, conn=conn)
+            await repos.generation_runs.delete_for_pipeline(pipeline_id, conn=conn)
+        return True
 
     async def list_sources(self, pipeline_id: int) -> list[PipelineSource]:
         """Каналы-источники пайплайна (`pipeline_sources`), по возрастанию id."""

@@ -45,19 +45,14 @@ def _resolve_tool_dialog_types(ids: list[int], my_dialogs: list[dict]) -> list[t
     marked ``-100…`` form. Unknown ids fall back to ``"channel"`` → ``PeerChannel``
     (never a guessed ``"dm"`` — #842 review).
     """
-    from tg_agent.cli.commands.common import marked_id_misses_cached_peer
-
     type_by_bare = {bare_channel_id(d["channel_id"]): d["channel_type"] for d in my_dialogs}
     resolved: list[tuple[int, str]] = []
     for cid in ids:
         bare = bare_channel_id(cid)
         ctype = type_by_bare.get(bare)
-        # A negative id whose bare number carries a different peer family is a
-        # miss (#2336, #2382 review) — the row is not addressed. The #2336
-        # fallback stands: an id the cache does not hold resolves a channel.
-        if ctype is not None and marked_id_misses_cached_peer(cid, ctype):
-            ctype = "channel"
-        if ctype is None:
+        if ctype is None or (
+            cid < 0 and (ctype in ("dm", "bot", "saved") or (bare != abs(cid) and ctype == "group"))
+        ):
             ctype = "channel"
         resolved.append((cid, ctype))
     return resolved

@@ -58,6 +58,7 @@ from tg_agent.telegram.backends import (
     TelegramTransportSession,
     adapt_transport_session,
 )
+from tg_agent.telegram.collector_resolve import _dead_username_code, _transient_miss
 from tg_agent.telegram.collector_types import AllCollectionClientsFloodedError
 from tg_agent.telegram.dialog_removal import (
     DONE,
@@ -1110,7 +1111,11 @@ class DialogsMixin:
         occupied/invalid) returns the sentinel ``{"gone": True}`` instead of None,
         so callers like ``channel refresh-types`` can deactivate the channel — while
         a *transient* failure (timeout / flood / no client) still returns None and
-        the channel is left active (audit #835/8).
+        the channel is left active (audit #835/8). The sentinel carries ``code``
+        — the name of Telegram's username error — when the lookup was a username
+        Telethon reported vacant or invalid; the code rides along a gone or
+        review sentinel answered by the ``numeric_fallback`` retry too, so a
+        caller that keeps the row active can stamp it terminal (#2363).
 
         ``numeric_fallback`` guards against deactivating a *live* channel whose stored
         @username merely went stale: a ``UsernameNotOccupiedError`` only proves the
@@ -1166,7 +1171,7 @@ class DialogsMixin:
             # quarantined for human review instead of silently deactivated or skipped
             # (#875 redesign).
             retry_owner = await self._owner_phone_for(numeric_fallback)
-            return await self._resolve_channel_once(
+            retry = await self._resolve_channel_once(
                 numeric_fallback,
                 signal_gone=signal_gone,
                 gone_phone=retry_owner,
@@ -1174,6 +1179,13 @@ class DialogsMixin:
                 channel_type=channel_type,
                 propagate_throttle=propagate_throttle,
             )
+            code = result.get("code")
+            if code and isinstance(retry, dict) and not retry.get("channel_id"):
+                # Gone or uncertain by the id as well: the name's own verdict
+                # rides along, so a caller that keeps the row active stamps it
+                # with the code (#2363).
+                return {**retry, "code": code}
+            return retry
         return result
 
     async def _owner_phone_for(self, identifier: str) -> str | None:
@@ -1214,6 +1226,7 @@ class DialogsMixin:
             if signal_gone and review_on_uncertain
             else None
         )
+
         # Normalize post links: https://t.me/channel/123 → https://t.me/channel
         identifier = normalize_post_link(identifier)
 
@@ -1370,6 +1383,13 @@ class DialogsMixin:
                     )
                 return None
             except (ChannelInvalidError, ValueError, TypeError) as e:
+                # A vacant name leaves Telethon's get_entity as a ValueError chained
+                # from UsernameNotOccupiedError: the typed arm above, in the shape it
+                # has live (#2317). The same definitive not-found, read off the cause.
+                username_code = _dead_username_code(e)
+                if username_code is not None:
+                    logger.warning("resolve_channel: username not found '%s': %s", identifier, e)
+                    return {**gone, "code": username_code} if gone else None
                 # A numeric peer that Telethon cannot resolve raises a plain
                 # ValueError("Could not find the input entity ...") / ChannelInvalidError.
                 # This confirms "gone" ONLY when the lookup ran on the OWNING account
@@ -1378,9 +1398,14 @@ class DialogsMixin:
                 # cache-miss (no cached access_hash) and must NOT deactivate a live
                 # channel collected elsewhere (#875 review) — surface it for human review
                 # instead of a silent skip. A username peer always keeps the old None
-                # (transient/parse error).
+                # (transient/parse error). A gone-by-name verdict riding into this
+                # numeric fallback does not lower the bar (#2344/#2317 review): a
+                # ValueError("Request was unsuccessful …") on the owner is an
+                # exhausted transient request, not a peer miss — the collector's
+                # _transient_miss rule — and deactivating on it would kill a live
+                # channel; the uncertain verdict surfaces instead.
                 logger.warning("resolve_channel: could not resolve '%s': %s", identifier, e)
-                if gone_trusted:
+                if gone_trusted and not _transient_miss(e):
                     return gone
                 return review if numeric_peer else None
             except TelegramRateLimitedError as exc:
@@ -1470,8 +1495,16 @@ class DialogsMixin:
             except HandledFloodWaitError as exc:
                 last_refusal = exc
                 continue
-            except (UsernameNotOccupiedError, UsernameInvalidError) as e:
-                logger.warning("resolve_any_entity: username not found '%s': %s", identifier, e)
+            except (UsernameNotOccupiedError, UsernameInvalidError, ValueError) as e:
+                # An entity Telethon cannot find — a definitive miss (#2150). Its
+                # get_entity answers with a plain ValueError, never the typed error: a
+                # name nobody holds leaves the client as `No user has "…" as username`,
+                # chained from UsernameNotOccupiedError (the typed errors stay in the
+                # arm for a transport that raises them itself), a name it cannot parse
+                # as `Cannot find any entity corresponding to …`, a numeric peer still
+                # unknown after the warm as `Could not find the input entity for …`.
+                # An ordinary miss is one line, never a traceback (#2317).
+                logger.warning("resolve_any_entity: could not resolve '%s': %s", identifier, error_text(e))
                 return None
             except TelegramRateLimitedError as exc:
                 logger.info(

@@ -36,8 +36,10 @@ from tg_agent.cli.commands.common import (
     apply_startup,
     caller_path,
     cli_error,
+    positive_count,
     raise_connect_deferral,
     run_async,
+    same_channel_id,
 )
 from tg_agent.models import (
     CollectionTaskType,
@@ -386,7 +388,9 @@ async def validate_impl(
     transcript: bool = False,
 ) -> list[str]:
     scenario = _load_scenario(scenario_path)
-    if scenario.chat_channel_id != chat:
+    # Either spelling names the same chat (#2358): the scenario may carry the bare
+    # id and ``--chat`` Telegram's marked form, or the other way round.
+    if not same_channel_id(scenario.chat_channel_id, chat):
         cli_error(
             f"Сценарий для чата {scenario.chat_channel_id} не совпадает с --chat {chat} — "
             "валидация по чужому профилю даст неверный вердикт таймингов."
@@ -465,7 +469,7 @@ async def add_impl(
                 f"Тред #{thread_id} в статусе '{thread.status.value}' — сценарий "
                 "пишется только в draft (апрув/планирование — у публикатора)."
             )
-        if thread.chat_channel_id != scenario.chat_channel_id:
+        if not same_channel_id(thread.chat_channel_id, scenario.chat_channel_id):
             cli_error(
                 f"Сценарий для чата {scenario.chat_channel_id} не совпадает с тредом "
                 f"#{thread_id} (чат {thread.chat_channel_id})."
@@ -514,15 +518,14 @@ async def add_impl(
 
 
 async def list_impl(config_path: str, *, status: str | None, limit: int) -> None:
+    limit = positive_count(limit, "--limit")
     status_enum: SeedingThreadStatus | None = None
     if status is not None:
         try:
             status_enum = SeedingThreadStatus(status)
         except ValueError:
-            cli_error(
-                f"--status: неизвестный статус {status!r} "
-                "(допустимо: draft|scheduled|active|done|cancelled)"
-            )
+            allowed = "|".join(s.value for s in SeedingThreadStatus)
+            cli_error(f"--status: неизвестный статус {status!r} (допустимо: {allowed})")
     _, db = await runtime.init_db(config_path)
     try:
         threads = await db.repos.seeding.list_threads(limit=limit, status=status_enum)
@@ -614,7 +617,9 @@ async def approve_impl(config_path: str, *, thread_id: int) -> int:
     """Явное «да» владельца: тред draft→scheduled, реплики draft→approved.
 
     Атомарно (репозиторий): наполовину апрувнутого треда не бывает. Отправка
-    ещё НЕ включается — расписание ставит отдельный ``schedule``.
+    ещё НЕ включается — расписание ставит отдельный ``schedule``. Тред без
+    реплик отказывается ДО записи (#2356): он остаётся draft, и совет отказа
+    (``seeding add``) осуществим.
     """
     _, db = await runtime.init_db(config_path)
     try:
@@ -855,7 +860,11 @@ def samples_command(
 def validate_command(
     ctx: typer.Context,
     scenario_path: str = typer.Argument(..., metavar="scenario.json"),
-    chat: int = typer.Option(..., "--chat", help="Chat id whose learned stats validate the timing"),
+    chat: int = typer.Option(
+        ...,
+        "--chat",
+        help="Chat id, bare (1234567890) or Telegram-marked (-1001234567890): its stats validate the timing",
+    ),
     days: int = typer.Option(14, "--days", min=1, help="Window over collected messages"),
     start_at: str | None = typer.Option(
         None, "--start-at", help="ISO datetime (naive = UTC) — enables the quiet-hour checks"
@@ -925,7 +934,7 @@ def add_command(
 def list_command(
     ctx: typer.Context,
     status: str | None = typer.Option(None, "--status", help="Filter by thread status"),
-    limit: int = typer.Option(50, "--limit", help="Max rows"),
+    limit: int = typer.Option(50, "--limit", min=1, help="Max rows"),
 ) -> None:
     """List seeding threads with sent/total progress (fresh first)."""
     apply_startup(ctx)

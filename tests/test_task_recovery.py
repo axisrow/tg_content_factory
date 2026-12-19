@@ -85,6 +85,10 @@ class _Transport:
     async def create_channel(self, *, phone, title, about="", username="", before_send=None):
         return await self._leave(before_send, "create_channel")
 
+    async def export_invite(self, *, phone, chat_id, title=None, expire_date=None, usage_limit=None, before_send=None):
+        await self._leave(before_send, "export_invite")
+        return SimpleNamespace(phone="+7000", link="https://t.me/+t2301-link")
+
 
 @pytest.fixture
 def transport(monkeypatch) -> type[_Transport]:
@@ -134,6 +138,7 @@ async def _run_to_rest(db, command_id: int, done=_ended, pool: MagicMock | None 
             "forward",
         ),
         ("dialogs.create_channel", {"phone": "+7000", "title": "Digest"}, "create_channel"),
+        ("dialogs.export_invite", {"phone": "+7000", "chat_id": -100}, "export_invite"),
     ],
 )
 async def test_a_command_stopped_before_its_request_left_is_sent_once(db, transport, command_type, payload, what):

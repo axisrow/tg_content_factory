@@ -7,7 +7,7 @@ import random
 import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
-from typing import Any, NamedTuple, cast
+from typing import Any, NamedTuple, Sequence, cast
 
 from telethon.errors import (
     ChannelPrivateError,
@@ -139,6 +139,15 @@ def _reread(exc: BaseException) -> int:
     return 0 if cut_pass_place(exc) is not None else getattr(exc, "read_again", 0)
 
 
+def _requeue_name(task_id: int) -> str:
+    """The name of a task's delayed-requeue timer (#2349).
+
+    A clear that names its rows finds the timers of those rows by it and
+    cancels no other.
+    """
+    return f"requeue:{task_id}"
+
+
 class CollectionFailureOutcome(NamedTuple):
     """Ownership and worker-lifecycle decisions after a collection failure."""
 
@@ -193,7 +202,7 @@ class CollectionQueue:
         if isinstance(channels, Database):
             channels = ChannelBundle.from_database(channels)
         self._channels = channels
-        self._queue: asyncio.Queue[tuple[int, Channel, bool, bool]] = asyncio.Queue(maxsize=500)
+        self._queue: asyncio.Queue[tuple[int, Channel, bool, bool, int]] = asyncio.Queue(maxsize=500)
         self._supervisor: asyncio.Task | None = None
         self._workers: list[asyncio.Task] = []
         self._active_task_ids: dict[int, asyncio.Event] = {}
@@ -292,7 +301,9 @@ class CollectionQueue:
             )
             return task_id
         try:
-            self._queue.put_nowait((task_id, channel, force, full))
+            queued = await self._channels.get_collection_task(task_id)
+            generation = queued.generation if queued is not None else 0
+            self._queue.put_nowait((task_id, channel, force, full, generation))
             self._known_task_ids.add(task_id)
         except asyncio.QueueFull:
             logger.warning(
@@ -311,8 +322,40 @@ class CollectionQueue:
         self._retry_pass.pop(task_id, None)
         return await self._channels.cancel_collection_task(task_id, note=note)
 
-    async def clear_pending_tasks(self) -> int:
-        deleted = await self._channels.delete_pending_channel_tasks()
+    async def clear_pending_tasks(self, task_ids: Sequence[int] | None = None) -> int:
+        """Delete the PENDING channel-collect rows and forget them in memory.
+
+        Returns the number of rows deleted.
+
+        Without ``task_ids`` — a caller that clears in-process, or a
+        ``collection.clear_pending`` command an older CLI enqueued — every
+        PENDING row goes and the memory is drained whole (#1568). With
+        ``task_ids`` — the rows the ``scheduler clear-pending`` command saw and
+        deleted itself (#2349) — no row is deleted and only those ids leave the
+        memory, so a task enqueued after the command keeps its row and its
+        turn. The scope is for the memory alone: ``collection_tasks.id`` is a
+        plain rowid that SQLite hands to the next insert once its row is gone,
+        so a row deleted here by id may be that later task. An id the scope
+        drops while its row is still PENDING (one reused in time) is ingested
+        again by the DB pull.
+        """
+        if task_ids is not None:
+            forgotten = self._forget_in_memory(set(task_ids))
+            # The scoped path deletes no row, but the ids it drops are dead all
+            # the same (#2349 review): a pending reconnect retry keeps its
+            # marker here, and a task created on the reused id must not fail
+            # its first connection error as already retried.
+            for task_id in task_ids:
+                self._retried_tasks.discard(task_id)
+            logger.info(
+                "Forgot the cleared collection tasks in memory: %d task id(s) named, "
+                "%d queued item(s) and %d delayed requeue(s) dropped; no row deleted",
+                len(task_ids),
+                forgotten[0],
+                forgotten[1],
+            )
+            return 0
+        deleted = len(await self._channels.delete_pending_channel_tasks())
         removed_from_memory = 0
         while True:
             try:
@@ -326,6 +369,10 @@ class CollectionQueue:
             task.cancel()
         self._delayed_requeues.clear()
         self._retry_pass.clear()
+        # A reconnect requeue leaves its marker on a PENDING row (#2349 review):
+        # the marker belongs to the rows the drain deletes — a task created on a
+        # reused id must not fail its first connection error as already retried.
+        self._retried_tasks.clear()
         self._known_task_ids.clear()
         logger.info(
             "Cleared %d pending collection tasks from DB and %d queued items from memory",
@@ -333,6 +380,37 @@ class CollectionQueue:
             removed_from_memory,
         )
         return deleted
+
+    def _forget_in_memory(self, task_ids: set[int]) -> tuple[int, int]:
+        """Drop the queued items, delayed-requeue timers and retry memory of ``task_ids``.
+
+        Returns how many queued items and requeue timers went. An item of
+        another task stays and keeps its turn: the queue is drained and
+        refilled with no await in between.
+        """
+        kept: list[tuple[int, Channel, bool, bool, int]] = []
+        dropped_items = 0
+        while True:
+            try:
+                item = self._queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            self._queue.task_done()
+            if item[0] in task_ids:
+                dropped_items += 1
+            else:
+                kept.append(item)
+        for item in kept:
+            self._queue.put_nowait(item)
+        requeue_names = {_requeue_name(task_id) for task_id in task_ids}
+        dropped_requeues = 0
+        for task in list(self._delayed_requeues):
+            if task.get_name() in requeue_names and task.cancel():
+                dropped_requeues += 1
+        for task_id in task_ids:
+            self._retry_pass.pop(task_id, None)
+            self._known_task_ids.discard(task_id)
+        return dropped_items, dropped_requeues
 
     @property
     def is_paused(self) -> bool:
@@ -342,7 +420,8 @@ class CollectionQueue:
         if self._resume_gate.is_set():
             self._resume_gate.clear()
             logger.info(
-                "Collection queue paused (active tasks %s allowed to finish)",
+                "Collection queue (channel_collect) paused; active tasks %s allowed to finish — "
+                "the other task types keep running",
                 list(self._active_task_ids.keys()),
             )
 
@@ -405,6 +484,7 @@ class CollectionQueue:
         channel: Channel,
         force: bool,
         full: bool,
+        generation: int,
         run_after,
     ) -> None:
         async def _requeue_later() -> None:
@@ -415,7 +495,7 @@ class CollectionQueue:
                 self._known_task_ids.discard(task_id)
                 return
             try:
-                self._queue.put_nowait((task_id, channel, force, full))
+                self._queue.put_nowait((task_id, channel, force, full, generation))
                 self._known_task_ids.add(task_id)
             except asyncio.QueueFull:
                 logger.warning(
@@ -427,7 +507,7 @@ class CollectionQueue:
             self._ensure_worker()
 
         self._known_task_ids.add(task_id)
-        task = asyncio.create_task(_requeue_later())
+        task = asyncio.create_task(_requeue_later(), name=_requeue_name(task_id))
         self._delayed_requeues.add(task)
         task.add_done_callback(self._delayed_requeues.discard)
 
@@ -587,7 +667,7 @@ class CollectionQueue:
             if len(self._active_task_ids) >= target:
                 break
             try:
-                task_id, channel, force, full = await asyncio.wait_for(
+                task_id, channel, force, full, queued_generation = await asyncio.wait_for(
                     self._queue.get(), timeout=1.0
                 )
             except asyncio.TimeoutError:
@@ -601,9 +681,13 @@ class CollectionQueue:
             # paths inside _validate_task_pre_dispatch already call it before
             # returning None (and we `continue`, skipping the try/finally below),
             # while the dispatch path below calls it once in the finally block.
-            # Exactly one task_done() per dequeued item, never two.
+            # Exactly one task_done() per dequeued item, never two. The skip paths
+            # release the item's id with its slot (#2449), as the finally below does
+            # for a dispatched item.
             try:
-                validated = await self._validate_task_pre_dispatch(task_id, channel, force, full)
+                validated = await self._validate_task_pre_dispatch(
+                    task_id, channel, force, full, queued_generation
+                )
             except Exception:
                 # A transient read error (e.g. "database is locked") here must not
                 # strand the PENDING row: drop it from _known_task_ids so a later
@@ -634,9 +718,23 @@ class CollectionQueue:
                 resume_from = _resume_from(stored_payload)
                 saved_before = await self._saved_before(task_id, full, resumed=resume_from is not None)
                 archive_until, payload = self._archive_until(stored_payload, full=full)
-                await self._channels.update_collection_task(
-                    task_id, CollectionTaskStatus.RUNNING, payload=payload
+                # The claim is guarded by the pending state and the generation
+                # (#2349 review): the row the validate read may be gone or
+                # replaced by now (drain + a reused id), and the write lands
+                # over the row the item was queued for only — the read answers
+                # the write, nothing is collected for an item that claims
+                # nothing.
+                claimed = await self._channels.update_collection_task(
+                    task_id, CollectionTaskStatus.RUNNING, payload=payload,
+                    only_from=CollectionTaskStatus.PENDING, generation=queued_generation,
                 )
+                if claimed == 0:
+                    logger.warning(
+                        "Collection task %d is no longer claimable (drained between the read and the claim); "
+                        "nothing is collected for it",
+                        task_id,
+                    )
+                    continue
                 collect_kwargs = self._build_collect_kwargs(
                     task_id, full=full, force=force, cancel_event=cancel_event, saved_before=saved_before,
                     archive_until=archive_until, resume_from=resume_from,
@@ -649,7 +747,8 @@ class CollectionQueue:
                 self._retry_pass.pop(task_id, None)
             except Exception as exc:
                 failure = await self._handle_collection_exception(
-                    exc, task_id=task_id, channel=channel, force=force, full=full, saved_before=saved_before,
+                    exc, task_id=task_id, channel=channel, force=force, full=full,
+                    saved_before=saved_before, generation=queued_generation,
                 )
             finally:
                 self._active_task_ids.pop(task_id, None)
@@ -827,7 +926,7 @@ class CollectionQueue:
         return collect_kwargs
 
     async def _validate_task_pre_dispatch(
-        self, task_id: int, channel: Channel, force: bool, full: bool
+        self, task_id: int, channel: Channel, force: bool, full: bool, generation: int = 0
     ) -> tuple[Channel, dict[str, Any]] | None:
         """Run every pre-dispatch guard for a dequeued task.
 
@@ -835,16 +934,54 @@ class CollectionQueue:
         together with the task row's stored payload — this is the read the
         dispatch already makes of that row — or ``None`` when the task must be
         skipped — in which case this method has already marked the queue item
-        done and cancelled/requeued as needed.
+        done, released its id and cancelled/requeued as needed.
         Split out of ``_run_single_worker`` (#922).
         """
+
+        def _skip() -> None:
+            # The item ends here, and its id with it (#2449): a skipped item owns nothing,
+            # so the DB pull reads the row behind that id again — a task created on a reused
+            # id is picked up by the next tick instead of being passed by until a restart.
+            # A delayed requeue is the one skip that keeps the id: its timer owns the task.
+            self._known_task_ids.discard(task_id)
+            self._queue.task_done()
+
         task = await self._channels.get_collection_task(task_id)
         if task is None:
             logger.info("Task %d skipped: task was deleted before collection", task_id)
-            self._queue.task_done()
+            _skip()
+            return None
+        if task.generation != generation:
+            # The row this item was queued for is gone: clear-pending deleted it
+            # and SQLite handed its id to another task (#2349 review). The item's
+            # generation names the row it was created against — a replacement on
+            # the reused id answers a different one, and neither is collected
+            # from here.
+            logger.warning(
+                "Task %d skipped: the queued item names generation %d, its row is generation %d "
+                "(the row was drained and its id reused)",
+                task_id,
+                generation,
+                task.generation,
+            )
+            _skip()
+            return None
+        if task.channel_id != channel.channel_id:
+            # The row this item was queued for is gone: clear-pending deleted it
+            # and SQLite handed its id to another task (#2349 review). The item's
+            # id now names a row that collects another channel — neither the
+            # queued channel nor the row's own is addressed from here.
+            logger.warning(
+                "Task %d skipped: the queued item names channel %d, its row now names channel %d "
+                "(the row was drained and its id reused)",
+                task_id,
+                channel.channel_id,
+                task.channel_id,
+            )
+            _skip()
             return None
         if task and task.status == CollectionTaskStatus.CANCELLED:
-            self._queue.task_done()
+            _skip()
             return None
         if task.run_after is not None:
             remaining = task.run_after.timestamp() - time.time()
@@ -854,6 +991,7 @@ class CollectionQueue:
                     channel=channel,
                     force=force,
                     full=full,
+                    generation=task.generation,
                     run_after=task.run_after,
                 )
                 self._queue.task_done()
@@ -872,7 +1010,7 @@ class CollectionQueue:
                     task_id,
                     channel.channel_id,
                 )
-                self._queue.task_done()
+                _skip()
                 return None
         if fresh_channel is not None:
             channel = fresh_channel
@@ -886,12 +1024,11 @@ class CollectionQueue:
                 task_id,
                 channel.channel_id,
             )
-            self._queue.task_done()
+            _skip()
             return None
 
         if self._shutdown_requested:
-            self._known_task_ids.discard(task_id)
-            self._queue.task_done()
+            _skip()
             return None
         if not channel.is_active:
             await self._channels.cancel_collection_task(
@@ -903,7 +1040,7 @@ class CollectionQueue:
                 task_id,
                 channel.channel_id,
             )
-            self._queue.task_done()
+            _skip()
             return None
         return channel, dict(cast("dict[str, Any]", task.payload or {}))
 
@@ -1026,8 +1163,14 @@ class CollectionQueue:
             task_id, run_after=run_after, note=note, messages_collected=messages_collected, payload=payload,
         )
         if requeue:
+            # The row the deferral just wrote carries its own generation (#2349
+            # review): the in-memory wakeup claims the row it names — a row that
+            # was replaced meanwhile answers a different generation and the
+            # claim writes nothing.
+            row = await self._channels.get_collection_task(task_id)
             self._schedule_requeue_after_delay(
-                task_id=task_id, channel=channel, force=force, full=full, run_after=run_after
+                task_id=task_id, channel=channel, force=force, full=full,
+                generation=row.generation if row is not None else 0, run_after=run_after,
             )
 
     async def _payload_with_resume(self, task_id: int, payload: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -1065,7 +1208,8 @@ class CollectionQueue:
             self._full_resume_points[task_id] = saved_at
 
     async def _handle_collection_exception(
-        self, exc: Exception, *, task_id: int, channel: Channel, force: bool, full: bool, saved_before: int = 0,
+        self, exc: Exception, *, task_id: int, channel: Channel, force: bool, full: bool,
+        saved_before: int = 0, generation: int = 0,
     ) -> CollectionFailureOutcome:
         """Handle a failure raised while collecting a single channel.
 
@@ -1201,7 +1345,7 @@ class CollectionQueue:
             await self._handle_terminal_username_error(task_id, channel, terminal_code)
             return CollectionFailureOutcome()
         if isinstance(exc, ConnectionError):
-            outcome = await self._try_reconnect_and_requeue(task_id, channel, full, force, exc)
+            outcome = await self._try_reconnect_and_requeue(task_id, channel, full, force, exc, generation)
             if outcome == "requeued":
                 # Task is PENDING and back in the in-memory queue; keep it owned.
                 return CollectionFailureOutcome(keep_known_task_id=True)
@@ -1537,7 +1681,7 @@ class CollectionQueue:
         )
 
     async def _try_reconnect_and_requeue(
-        self, task_id: int, channel: Channel, full: bool, force: bool, exc: Exception
+        self, task_id: int, channel: Channel, full: bool, force: bool, exc: Exception, generation: int
     ) -> str:
         """Try to recover a ConnectionError by reconnecting and re-queueing.
 
@@ -1571,7 +1715,7 @@ class CollectionQueue:
             task_id, CollectionTaskStatus.PENDING, note="Reconnect retry", payload=payload,
         )
         try:
-            self._queue.put_nowait((task_id, channel, force, full))
+            self._queue.put_nowait((task_id, channel, force, full, generation))
             self._known_task_ids.add(task_id)
         except asyncio.QueueFull:
             logger.warning(
@@ -1625,7 +1769,15 @@ class CollectionQueue:
             # completed run gets collected a second time (CI PR #1885,
             # test_db_pull_does_not_double_ingest: assert 2 == 1).
             task_now = await self._channels.get_collection_task(task.id)
-            if task_now is None or task_now.status != CollectionTaskStatus.PENDING:
+            # The row is queued as this tick read it whole (#2449): one replaced between
+            # the two reads — drained, its id handed to another task — is left to the next
+            # tick, never queued as the old row's channel with the new row's generation.
+            if (
+                task_now is None
+                or task_now.status != CollectionTaskStatus.PENDING
+                or task_now.channel_id != task.channel_id
+                or task_now.generation != task.generation
+            ):
                 continue
             payload = cast(dict[str, Any], task.payload or {})
             force = bool(payload.get("force", False))
@@ -1639,11 +1791,12 @@ class CollectionQueue:
                     channel=channel,
                     force=force,
                     full=full,
+                    generation=task_now.generation,
                     run_after=task.run_after,
                 )
             else:
                 try:
-                    self._queue.put_nowait((task.id, channel, force, full))
+                    self._queue.put_nowait((task.id, channel, force, full, task_now.generation))
                     self._known_task_ids.add(task.id)
                 except asyncio.QueueFull:
                     logger.warning(

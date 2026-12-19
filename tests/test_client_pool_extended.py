@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from telethon.errors import FloodWaitError, UsernameInvalidError
 
-from tests.helpers import AsyncIterEmpty, FakeCliTelethonClient
+from tests.helpers import AsyncIterEmpty, FakeCliTelethonClient, telethon_miss, vacant_username_miss
 from tg_agent.models import Account, Channel
 from tg_agent.telegram.backends import TelegramTransportSession
 from tg_agent.telegram.client_pool import ClientPool
@@ -614,6 +614,53 @@ async def test_resolve_any_entity_completed_warm_miss_stays_none(mock_db, mock_a
         side_effect=lambda candidate, **_kwargs: candidate,
     ):
         assert await pool.resolve_any_entity("-100999", phone="+7001") is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("identifier", "miss"),
+    [
+        ("@nobody_2317", vacant_username_miss("nobody_2317")),
+        ("https://t.me/nobody_2317", vacant_username_miss("nobody_2317")),
+        ("zzz$$$", telethon_miss('Cannot find any entity corresponding to "zzz$$$"')),
+        (
+            "9000000123",
+            telethon_miss(
+                "Could not find the input entity for PeerUser(user_id=9000000123). Please read "
+                "https://docs.telethon.dev/en/stable/concepts/entities.html to find out more details."
+            ),
+        ),
+    ],
+    ids=["vacant-name", "vacant-t-me-link", "unparseable-name", "numeric-id-after-the-warm"],
+)
+async def test_resolve_any_entity_a_telethon_miss_is_one_line_not_a_traceback(
+    mock_db, mock_auth, caplog, identifier, miss
+):
+    """#2317: an ordinary miss — the vacant name Telethon reports as a ValueError
+    chained from UsernameNotOccupiedError (the typed arm never sees it), a name it
+    cannot parse, a numeric peer still unknown after the warm — is `None` and one
+    WARNING line. It used to fall through to the generic arm, whose traceback made a
+    miss read like a crash."""
+    session = MagicMock()
+    session.resolve_entity = AsyncMock(side_effect=miss)
+    session.warm_dialog_cache = AsyncMock(return_value=None)
+
+    pool = ClientPool(mock_auth, mock_db)
+    pool.get_client_by_phone = AsyncMock(return_value=(session, "+79000000001"))
+    pool.release_client = AsyncMock()
+
+    with (
+        patch(
+            "tg_agent.telegram.pool_dialogs.adapt_transport_session",
+            side_effect=lambda candidate, **_kwargs: candidate,
+        ),
+        caplog.at_level("WARNING", logger="tg_agent.telegram.pool_dialogs"),
+    ):
+        assert await pool.resolve_any_entity(identifier, phone="+79000000001") is None
+
+    lines = [r.getMessage() for r in caplog.records if r.name == "tg_agent.telegram.pool_dialogs"]
+    assert "Traceback" not in caplog.text
+    assert lines == [f"resolve_any_entity: could not resolve '{identifier}': {miss}"]
 
 
 @pytest.mark.anyio

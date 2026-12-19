@@ -2,7 +2,8 @@
 
 Domain: ``dialogs.*`` — message send/edit/delete/forward, pin/unpin, reactions
 (with the per-phone rate-limit gate), participants, broadcast stats, admin and
-permission edits, kick, archive/unarchive, mark-read, channel creation, cache
+permission edits, kick, the membership writes (add a member, export an invite
+link), archive/unarchive, mark-read, channel creation, cache
 refresh/clear, leave, and resolve.
 
 Two ``dialogs.*`` handlers deliberately stay on the facade class, not here:
@@ -526,7 +527,8 @@ class DialogsCommandsMixin(_Base):
             is_admin=bool(payload.get("is_admin", False)),
             title=payload.get("title") or None,
         )
-        return {"phone": result.phone}
+        # #2325: a demotion with nothing to demote sends nothing — the note rides in the row.
+        return {"phone": result.phone} | ({"detail": result.note} if result.note else {})
 
     async def _handle_dialogs_edit_permissions(self, payload: dict[str, Any]) -> dict[str, Any]:
         result = await TelegramActionService(self._pool).edit_permissions(
@@ -537,7 +539,7 @@ class DialogsCommandsMixin(_Base):
             send_messages=bool(payload["send_messages"]) if "send_messages" in payload else None,
             send_media=bool(payload["send_media"]) if "send_media" in payload else None,
         )
-        return {"phone": result.phone}
+        return {"phone": result.phone} | ({"detail": result.note} if result.note else {})
 
     async def _handle_dialogs_kick(self, payload: dict[str, Any]) -> dict[str, Any]:
         result = await TelegramActionService(self._pool).kick_participant(
@@ -545,7 +547,32 @@ class DialogsCommandsMixin(_Base):
             chat_id=payload["chat_id"],
             user_id=payload["user_id"],
         )
+        return {"phone": result.phone} | ({"detail": result.note} if result.note else {})
+
+    async def _handle_dialogs_add_member(self, payload: dict[str, Any]) -> dict[str, Any]:
+        result = await TelegramActionService(self._pool).add_member(
+            phone=str(payload["phone"]),
+            chat_id=payload["chat_id"],
+            user_id=payload["user_id"],
+        )
         return {"phone": result.phone}
+
+    async def _handle_dialogs_export_invite(
+        self, payload: dict[str, Any], steps: StepJournal | None = None
+    ) -> dict[str, Any]:
+        """A queued export is once-only (#2067, #2141): its step is marked where the request
+        leaves, so a run stopped after that is not run again — a second run is a second link.
+        The limits reach the service as the payload carries them: it refuses a bad one before a
+        client is taken."""
+        result = await TelegramActionService(self._pool).export_invite(
+            phone=str(payload["phone"]),
+            chat_id=payload["chat_id"],
+            title=payload.get("title") or None,
+            expire_date=payload.get("expire_date"),
+            usage_limit=payload.get("usage_limit"),
+            before_send=leaving(steps, "export_invite"),
+        )
+        return {"phone": result.phone, "link": result.link}
 
     async def _handle_dialogs_create_channel(
         self, payload: dict[str, Any], steps: StepJournal | None = None
