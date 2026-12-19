@@ -32,7 +32,7 @@ from tg_agent.cli.commands.common import (
     run_async,
     sync_prompt,
 )
-from tg_agent.models import DialogMessage, TelegramCommandStatus
+from tg_agent.models import MessagesResult, TelegramCommandStatus
 from tg_agent.parsers import bare_channel_id, marked_channel_id, parse_identifiers
 from tg_agent.services.account_service import resolve_default_phone
 from tg_agent.services.channel_service import ChannelService
@@ -276,14 +276,32 @@ def _resolve_dialog_targets(
     marked ``-100…`` form. Lookups normalise via ``bare_channel_id``, keeping
     the id as typed for the preview and per-dialog outcomes. Unknown ids fall
     back to ``"channel"`` → ``PeerChannel``, never a guessed ``"dm"``.
+
+    An unmarked ``-<n>`` is a basic group's id. A channel/supergroup the cache
+    keeps under the same bare number is another peer, and that fallback would
+    hand the pool this very channel — such a list is refused whole, before the
+    prompt and before any request (2382 review).
     """
     by_bare = {bare_channel_id(dialog["channel_id"]): dialog for dialog in dialogs_info}
     dialogs: list[tuple[int, str]] = []
     titles: dict[int, str] = {}
+    conflicts: list[str] = []
     for channel_id in dialog_ids:
         bare = bare_channel_id(channel_id)
         cached = by_bare.get(bare)
         ctype = cached["channel_type"] if cached else None
+        over_a_channel = (
+            cached is not None
+            and channel_id < 0
+            and bare == abs(channel_id)
+            and ctype not in ("dm", "bot", "saved", "group")
+            and cached["channel_id"] != channel_id
+        )
+        if over_a_channel:
+            # An unmarked ``-<n>`` over a channel-like row the bare key alone
+            # reached — a row kept under the very id typed is the peer the
+            # caller names: the fallback below would address that channel.
+            conflicts.append(f"{channel_id} (bare {bare}, marked {marked_channel_id(bare)})")
         # A negative id whose bare number carries a different peer family is a
         # miss (#2336, #2391 review): the marked ``-100…`` form is a channel —
         # never a cached DM/bot/Saved Messages or a legacy group under the same
@@ -301,6 +319,12 @@ def _resolve_dialog_targets(
         dialogs.append((channel_id, ctype))
         if cached is not None:
             titles[channel_id] = cached["title"]
+    if conflicts:
+        cli_error(
+            f"{', '.join(conflicts)}: a basic group's id that shares its number with a "
+            "channel/supergroup of this account — ambiguous, nothing was done. "
+            "Name the channel by its bare id or the marked form."
+        )
     return dialogs, titles
 
 
@@ -915,14 +939,22 @@ def _page_is_full(messages: list, limit: int | None) -> bool:
     return limit is not None and len(messages) >= limit
 
 
-def _print_dm_messages(messages: list[DialogMessage], fmt: str, *, limit: int | None = None) -> None:
+def _print_dm_messages(result: MessagesResult, fmt: str, *, limit: int | None = None) -> None:
     """Render live dialog history (`DialogMessage`, not the collector's `Message`).
 
     Mirrors `messages._print_messages`'s text/json/csv structure so `dialogs
     read` output feels like the rest of the CLI, but maps our own fields —
     the collector model's `channel_id`/`views`/`reactions_json` don't apply
     to a live DM/group history read.
+
+    Every machine-readable row names the chat it was read from (#2360): the
+    marked ``dialog_id`` — the key of ``dialogs export-history``, and the
+    ``chat_id`` of ``dialogs sent-list`` for a channel or supergroup — with
+    the read's ``dialog_type`` and ``dialog_title`` (null when nothing at
+    hand names it). The new keys and columns come last; the CSV also gains
+    the ``reply_to_id`` the JSON branch emits. The text output is unchanged.
     """
+    messages = result.messages
     if fmt == "json":
         items = [
             {
@@ -935,6 +967,9 @@ def _print_dm_messages(messages: list[DialogMessage], fmt: str, *, limit: int | 
                 "media_type": m.media_type,
                 "reply_to_id": m.reply_to_id,
                 "is_forward": m.is_forward,
+                "dialog_id": result.dialog_id,
+                "dialog_type": result.dialog_type,
+                "dialog_title": result.dialog_title,
             }
             for m in messages
         ]
@@ -942,13 +977,20 @@ def _print_dm_messages(messages: list[DialogMessage], fmt: str, *, limit: int | 
     elif fmt == "csv":
         buf = io.StringIO()
         writer = csv.writer(buf)
-        writer.writerow(["id", "sender_id", "sender_name", "out", "date", "text", "media_type", "is_forward"])
+        writer.writerow([
+            "id", "sender_id", "sender_name", "out", "date", "text", "media_type", "is_forward",
+            "reply_to_id", "dialog_id", "dialog_type", "dialog_title",
+        ])
         for m in messages:
             writer.writerow([
                 m.id, m.sender_id, csv_safe_cell(m.sender_name or ""), m.out,
                 m.date.isoformat() if m.date else "",
                 csv_safe_cell(m.text or ""),
                 m.media_type or "", m.is_forward,
+                m.reply_to_id, result.dialog_id,
+                # None — nothing names the chat — is an empty cell, as the other
+                # optional columns render their absence.
+                csv_safe_cell(result.dialog_type), csv_safe_cell(result.dialog_title),
             ])
         print(buf.getvalue(), end="")
     else:
@@ -996,7 +1038,7 @@ async def _dialogs_read(args, db, pool) -> None:
             limit=args.limit,
             offset_id=args.offset_id,
         )
-        _print_dm_messages(result.messages, args.format, limit=args.limit)
+        _print_dm_messages(result, args.format, limit=args.limit)
         _warn_full_page(result.messages, args.format, args.limit)
     except TelegramActionClientUnavailableError:
         cli_error(f"Client for {phone} unavailable.")
@@ -1072,10 +1114,13 @@ async def _dialogs_export_history(args, db, pool) -> None:
         return
     # A topic run says so (#2284): what it wrote is a topic, not the chat.
     exported = "topic(s)" if topic_id is not None else "chat(s)"
+    # A location that kept nothing is empty — an empty chat, or a cutoff that
+    # removed everything — and is none of the exported (#2346).
+    empty = f", {report.chats_empty} empty" if report.chats_empty else ""
     print(
         f"Exported {report.chats_processed} {exported}, "
         f"skipped {report.chats_skipped} (already exported), "
-        f"{report.messages_exported} messages -> {report.output_path}"
+        f"{report.messages_exported} messages{empty} -> {report.output_path}"
     )
 
 
@@ -2380,7 +2425,9 @@ def dialogs_export_history(
         None, "--topic-id", help="Export one forum topic of the chat by its id (1 = General), not the chat"
     ),
     resume: bool = typer.Option(
-        True, "--resume/--no-resume", help="Skip chats already present in the output file (default: resume)"
+        True, "--resume/--no-resume",
+        help="Skip chats already exported with a --limit and an --offset-date that cover this run "
+        "(default: resume)",
     ),
 ) -> None:
     """Export live chat history to a structured JSON file (read-only).
@@ -2388,7 +2435,13 @@ def dialogs_export_history(
     Walks each chat newest→oldest in pages of up to 100 messages through the
     shared read_history action — each sized to what --limit still needs — and
     writes {"chats": {...}} keyed by dialog id.
-    The output file doubles as resume state — re-run to skip exported chats.
+
+    The output file doubles as resume state: a chat the file holds, read with
+    a --limit and an --offset-date that cover this run, is skipped without a
+    request; one read under a smaller limit, under an earlier --offset-date or
+    to nothing is read again. --no-resume reads every listed chat again and
+    replaces its entry — the other chats of the file stay. A chat that yields
+    nothing is reported as empty, not as exported.
     Next to a running daemon it reads on the daemon's connection (#1868);
     otherwise it connects the account itself.
 

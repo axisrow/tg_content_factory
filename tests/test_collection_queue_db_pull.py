@@ -45,6 +45,23 @@ def _make_queue(collector: object, db: Database) -> CollectionQueue:
     return CollectionQueue(cast("Collector", collector), db)
 
 
+class _Around:
+    """The queue's channel bundle with its pending-list read wrapped; the rest delegates.
+
+    #2449: the bundle is a frozen dataclass, so a scenario that has to land between two
+    of the pull's reads is injected through a proxy around it.
+    """
+
+    def __init__(self, inner: "ChannelBundle", pending) -> None:
+        self._inner, self._pending = inner, pending
+
+    def __getattr__(self, name: str):
+        return getattr(self._inner, name)
+
+    def get_pending_channel_tasks(self):
+        return self._pending()
+
+
 async def _get_channel(db: Database, pk: int) -> Channel:
     channel = await db.repos.channels.get_channel_by_pk(pk)
     assert channel is not None
@@ -1142,6 +1159,128 @@ async def test_a_replacement_between_the_read_and_the_claim_runs_the_item_down(t
         task = await db.get_collection_task(task_id)
         assert task is not None and task.channel_id == channel_b.channel_id
         assert collector.calls == [channel_b.channel_id]  # channel A was never collected
+    finally:
+        if queue is not None:
+            await queue.shutdown()
+        await db.close()
+
+
+@pytest.mark.anyio
+async def test_a_row_replaced_between_the_pulls_two_reads_is_left_to_the_next_tick(tmp_path):
+    """#2449: the DB pull reads the pending list and then reads the row again. Between
+    the two reads clear-pending deleted task A and SQLite handed its id to task B.
+    The pull used to enqueue a mix — A's channel with B's generation — the worker
+    skipped it on the channel guard and kept the id as known, and every later tick
+    passed B by: it stayed PENDING until the worker restarted.
+
+    No timing window: the drain lands between the two reads through a proxy around
+    the queue's channel bundle. The pull queues nothing of a row it saw replaced,
+    and the next tick runs B.
+    """
+    db = Database(str(tmp_path / "queue.db"))
+    await db.initialize()
+    queue: CollectionQueue | None = None
+    bundle: ChannelBundle | None = None
+    try:
+        await _seed_channel(db, -1001)
+        await _seed_channel(db, -1002)
+        channels = await db.get_channels(active_only=True)
+        channel_a, channel_b = channels[0], channels[1]
+        collector = _FakeCollector()
+        queue = _make_queue(collector, db)
+        task_id = await _create_pending_task(db, channel_a.channel_id)
+
+        bundle = queue._channels
+        drained = []
+
+        async def _pending_then_drain_and_replace():
+            # The pull's first read of the row list; the drain and the replacement
+            # land right after it, before the pull's second read of the row.
+            rows = await bundle.get_pending_channel_tasks()
+            if rows and not drained:
+                await db.repos.tasks.delete_pending_channel_tasks()
+                reused = await db.repos.tasks.create_collection_task_if_not_active(
+                    channel_b.channel_id, "t2", channel_username=None, payload=None
+                )
+                assert reused == task_id  # SQLite handed the drained rowid to the new task
+                drained.append(reused)
+            return rows
+
+        queue._channels = _Around(bundle, _pending_then_drain_and_replace)  # type: ignore[assignment]
+
+        # Tick one saw the row whole or not at all: nothing of it is queued.
+        await queue._ingest_pending_tasks()
+        assert queue._queue.qsize() == 0
+        assert collector.calls == []
+
+        # The replacement runs on the next tick.
+        await queue._ingest_pending_tasks()
+        await asyncio.wait_for(queue._queue.join(), timeout=5)
+        assert collector.calls == [channel_b.channel_id]
+        task = await db.get_collection_task(task_id)
+        assert task is not None
+        assert (task.channel_id, task.status) == (channel_b.channel_id, CollectionTaskStatus.COMPLETED)
+    finally:
+        if queue is not None:
+            if bundle is not None:
+                queue._channels = bundle
+            await queue.shutdown()
+        await db.close()
+
+
+@pytest.mark.parametrize("stale", ["row-deleted", "generation", "channel"])
+@pytest.mark.anyio
+async def test_a_skipped_item_releases_its_id_for_the_next_pull_tick(tmp_path, stale):
+    """#2449: a queued item that no longer names its row is skipped by the pre-dispatch
+    guard — the row was deleted, or it was drained and its id handed to another task
+    (another generation, or another channel). The skip used to keep the id in the
+    known set, so the DB pull passed the PENDING row behind that id by on every
+    tick. A skipped item owns nothing: the next tick picks the row up.
+    """
+    db = Database(str(tmp_path / "queue.db"))
+    await db.initialize()
+    queue: CollectionQueue | None = None
+    try:
+        await _seed_channel(db, -1001)
+        await _seed_channel(db, -1002)
+        channels = await db.get_channels(active_only=True)
+        channel_a, channel_b = channels[0], channels[1]
+        collector = _FakeCollector()
+        queue = _make_queue(collector, db)
+        task_id = await _create_pending_task(db, channel_a.channel_id)
+        assert task_id is not None
+        first = await db.get_collection_task(task_id)
+        assert first is not None
+
+        if stale != "row-deleted":
+            # The drain and the replacement come first; the item is what a requeue
+            # queued before them still carries.
+            await db.repos.tasks.delete_pending_channel_tasks()
+            reused = await db.repos.tasks.create_collection_task_if_not_active(
+                channel_b.channel_id, "t2", channel_username=None, payload=None
+            )
+            assert reused == task_id
+        # The item carries A's channel and A's generation — except for the channel
+        # guard, which it reaches with the replacement's own generation (the next one
+        # the counter hands out).
+        generation = first.generation + 1 if stale == "channel" else first.generation
+        queue._queue.put_nowait((task_id, channel_a, False, False, generation))
+        queue._known_task_ids.add(task_id)  # what the pull does for an item it queues
+        if stale == "row-deleted":
+            await db.repos.tasks.delete_pending_channel_tasks()
+
+        queue._ensure_worker()
+        await asyncio.wait_for(queue._queue.join(), timeout=5)
+        assert collector.calls == []  # the stale item collected nothing
+
+        if stale == "row-deleted":
+            # SQLite hands the freed id to the next task.
+            assert await _create_pending_task(db, channel_a.channel_id) == task_id
+        # One tick of the pull is enough for the row now behind the id.
+        assert await queue._ingest_pending_tasks() == 1
+        await asyncio.wait_for(queue._queue.join(), timeout=5)
+        expected = channel_a.channel_id if stale == "row-deleted" else channel_b.channel_id
+        assert collector.calls == [expected]
     finally:
         if queue is not None:
             await queue.shutdown()

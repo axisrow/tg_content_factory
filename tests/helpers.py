@@ -9,6 +9,7 @@ import json
 import re
 import subprocess
 import sys
+import time
 import tomllib
 from collections.abc import Callable
 from contextlib import contextmanager
@@ -28,7 +29,7 @@ from telethon_floodgate import ResolveRateLimiter
 from tg_agent.config import AppConfig, TelegramRuntimeConfig
 from tg_agent.database import Database
 from tg_agent.models import Account, Channel, IncomingDm
-from tg_agent.telegram.client_pool import ClientPool
+from tg_agent.telegram.client_pool import ClientPool, DialogCacheEntry
 from tg_agent.telegram.resolve_guard import ResolveGuardMixin, build_resolve_rate_limiter
 from tg_shared.auth import TelegramAuth
 
@@ -296,6 +297,31 @@ def channel_member(user_id: int = 9000000001, *, admin: bool = False) -> SimpleN
             user_id=user_id, promoted_by=user_id, date=date, admin_rights=ChatAdminRights()
         )
     return SimpleNamespace(participant=member)
+
+
+def cached_dialog_lookup(phone: str, *rows) -> Any:
+    """The pool's own dialog-cache lookup (``ClientPool._get_cached_dialog``) over ``rows`` of
+    ``phone`` — the double of the local read that names a chat (#2360).
+
+    The real lookup strips the peer marker before it compares ids (#1829), so a test hands it
+    the rows the way the sweep wrote them: under the bare number. That is what a marked id of
+    any peer family is answered with — a DM cached under 1900000107 stands for the channel
+    ``-1001900000107``. A bare number no row holds answers ``None``, as an empty store does.
+    """
+    pool: Any = SimpleNamespace(
+        _dialogs_cache_ttl_sec=300,
+        _dialogs_cache={
+            (phone, "full"): DialogCacheEntry(fetched_at_monotonic=time.monotonic(), dialogs=list(rows)),
+        },
+        _db=SimpleNamespace(
+            repos=SimpleNamespace(dialog_cache=SimpleNamespace(get_dialog=AsyncMock(return_value=None)))
+        ),
+    )
+
+    async def lookup(_phone: str, dialog_id: int) -> dict | None:
+        return await ClientPool._get_cached_dialog(pool, _phone, dialog_id)
+
+    return lookup
 
 
 class FakeConversation:

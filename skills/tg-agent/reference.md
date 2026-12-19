@@ -23,8 +23,13 @@ root's paths alone: on such a file they log the refusal as a warning and keep wo
 the daemon up beside the `database.path` the file still names. A file that cannot be read or
 parsed, one that holds no mapping of sections, and a `TG_PROXY` of an unsupported scheme are
 refused the same way (#2351); `stop`, `restart` and `daemon status` keep working on them too
-— at the default store when the file names no path.
-User-supplied file paths
+— at the default store when the file names no path. `database.path` in `config.yaml` names
+a SQLite file in a directory the process can write: an empty value (SQLite would open a
+private temporary database per connection), a directory or an unwritable directory is a
+configuration error — every command that opens the database, and `worker`/`restart` before
+anything is written or stopped, exits 1 with `Error: config database.path …` on stderr and
+creates nothing (#2352). `:memory:` is a database that lives in one process only: the next
+command starts empty — never a place to keep anything. User-supplied file paths
 (`--files`, `--file`, `--manifest`, `--output/-o`, `--output-dir`, `--session-file`,
 `--project-db`, `--json-file`, `--personas`, the `channel import SOURCE` file mode
 and the `pipeline import` / `dialogs edit-message-media` FILE arguments) still mean
@@ -110,6 +115,10 @@ daemon status          # read-only: daemon up/down, PID, PID file, project/store
   double-spawn next to a daemon registered on a previous store path. The legacy `serve`
   panel's embedded worker serves no CLI relay: live commands next to it fail at once —
   run the worker daemon (`tg-agent restart`) for them.
+- A `database.path` no database can be opened at (empty, a directory, an unwritable
+  directory) refuses `worker` before the PID file is written and `restart` before its
+  stop phase — `Error: config database.path …`, exit 1, and the running daemon stays
+  up (#2352). Fix the config, then restart again.
 - A `restart` whose start phase fails prints a loud `RESTART FAILED … NO daemon is
   running now` banner — never assume a restart succeeded; verify with `daemon status`.
 - `stop --force` is the human-operator escape hatch (#1714): it overrides the
@@ -193,7 +202,10 @@ filter analyze | apply | reset | precheck | suspects | toggle | flag | purge | p
   sample of the last N posts, WITHOUT adding the channel: flags use the analyzer's own
   thresholds (engagement vs subscribers, forwards share, auto-feed, uniqueness,
   language, suspicious username). DB-history metrics (cross-channel spam) are listed
-  as not checked. Read-only live read.
+  as not checked. Read-only live read. `--json` also answers `channel_id` — the
+  resolved entity's id, the stored channel id form `channel list` prints — beside
+  `identifier` as it was typed, so a probe by username names an id the next command
+  takes (#2360).
 - `channel collect <channel-id-or-username>` — incremental collection for one channel; the
   identifier argument is required (there is no interactive selection). One-off; exit when
   done. With a live daemon the channel is queued to the daemon's collection queue.
@@ -417,6 +429,17 @@ search-query list | get | add | edit | delete | toggle | run | stats
   mutually exclusive, and `--after-id` works only with `--live`). The JSON
   envelope `{"messages": [...], "newest_id": N, "has_more": bool}` is the
   integration loop: read → process → repeat with `--after-id <newest_id>`.
+  The envelope names the chat it read (#2360), by an empty read too:
+  `dialog_id` is the marked id — `-100…` for channels and supergroups, a user
+  id for private chats, the form `dialogs export-history` and `messages wait
+  --json` use — and `dialog_type` / `dialog_title` come from the account's
+  dialog cache (`dialogs list`'s vocabulary: `channel`, `supergroup`, `dm`,
+  `bot`, `saved` …) when its row is that chat, else are the class the marked
+  id names (`channel`, `group`, `dm`) with the name the resolved peer carries,
+  `null` only when the peer carries none: a supergroup on a cold cache answers
+  `dialog_type: channel` beside a non-null `dialog_title`, so the title alone
+  does not say the type came from the cache. A channel, Saved Messages and a
+  bot chat no longer answer one shape.
   Each record carries `id`, `out` (own message), `addressed` (to the account:
   always in private chats unless own; in groups a @mention of the account or a
   reply to its message), `date` (ISO-8601), `sender` (`@username`/name/chat
@@ -1119,7 +1142,18 @@ preflight does not stop on it (#2337 review). Both `dialogs leave` and
 `dialogs delete` accept either a bare positive id or Telegram's marked `-100…`
 channel/supergroup form (as `dialogs join-status` prints) (#2336) — both
 spellings are normalized to the bare key before every check, so the own-channel
-preflight judges them identically.
+preflight judges them identically. An unmarked negative id (`-123456789`) is a
+basic group's own id: when the account's dialog cache holds a channel/supergroup
+under the same number, the id is ambiguous — `dialogs leave` and `dialogs delete`
+refuse the whole list before the prompt and before any request (exit 1, nothing
+on stdout, one stderr line: `-123456789 (bare 123456789, marked -100123456789):
+a basic group's id that shares its number with a channel/supergroup of this
+account — ambiguous, nothing was done. Name the channel by its bare id or the
+marked form.`), and the `leave_dialogs` / `delete_dialogs` tools answer with the
+same reason and send nothing. A basic group the cache keeps under that number is
+left by that id. A queued `dialogs.leave` / `dialogs.delete` item takes a marked
+`-100…` id for a channel whatever `channel_type` the payload carries — a stale
+`group` type never routes it to a basic group.
 `dialogs add-member CHAT USER [--yes]` adds one user or bot to a basic group, a supergroup
 or a channel (the account needs the right to add members there); a chat that is none of them,
 or a member that is not a user, exits 1 with nothing sent. A member is named by a positive id
@@ -1260,7 +1294,22 @@ has stored it, until then its link names the chat and the message alone.
 `dialogs participants` labels a full page the same way (#1923). With `--format json|csv` a full
 page is one stderr line instead — `Warning: --limit N reached; the chat may have more messages
 (older ones: --offset-id <the oldest id shown>, or raise --limit).` — and a short page prints
-none (#2345). `dialogs list` prints the cached
+none (#2345). `--format json` is a bare list and `--format csv` a table whose every row names
+the chat it was read from (#2360): `dialog_id` (the marked id — the `chat_id` of `dialogs
+sent-list` for a channel or supergroup, the key of `dialogs export-history`), `dialog_type` and
+`dialog_title` (from the account's dialog cache, else the resolved peer's own name, `null`
+when the resolve answered an input peer — so a cold cache can answer `null`) come last, after
+the existing fields in their order; the CSV also gains the `reply_to_id` the JSON branch emits.
+The text output is unchanged. One chat has two id spellings in the CLI's output, both
+deliberate: `channel_id` is the bare stored channel id (`channel list`, `messages read`,
+`channel probe --json`); `dialog_id` / `chat_id` is the marked id — `-(10^12 + channel_id)` for
+channels and supergroups, a user id for private chats, `-<chat id>` for basic groups
+(`dialogs read`, `messages read --live --format json`, `dialogs export-history`,
+`messages wait --json`; and the `chat_id` of `dialogs sent-list` for a channel or supergroup
+alone — the registry rows of a private chat, a bot and a basic group answer `chat_id: null`
+and are named by `recipient`; a `--chat` equal to the `dialog_id` of such a read filters the
+report to nothing — an empty answer there is the filter, not proof that nothing was sent: find
+that send by `--phone`/`--source` and read `recipient`). `dialogs list` prints the cached
 dialog snapshot and its date; an account with no cached dialogs is an error (exit 1) that names
 `dialogs refresh --phone …` (#1923). `channel list-for-import` reads the same cache across every
 account and answers an unbuilt cache the same way — exit 1 with the reason on stderr, `[]` on
@@ -1272,13 +1321,21 @@ exports live chat history to a structured JSON file ({"chats": {...}} keyed by d
 read-only: walks newest→oldest in pages of up to 100 messages through the established read
 path. `--limit` bounds messages per chat (default: full history) and sizes each history
 request to what it still lacks; `--offset-date` keeps only messages before an ISO date; the
-output file doubles as resume state — a re-run skips already-exported chats (disable with
-`--no-resume`) without a request when they are given by numeric id, and a write the disk
-refuses leaves the exported chats in place.
+output file doubles as resume state, and every entry records what its chat was read with
+(`limit`, `offset_date` beside `messages_exported`). A re-run skips a chat only when the
+file holds it read with a scope that covers the request — a stored `--limit` at least the
+requested one and a stored `--offset-date` at or before it (#2346) — without a request when
+it is given by numeric id; a chat exported under a smaller limit, under an earlier
+`--offset-date`, to zero messages, or by an older build (no scope on record) is read again.
+`--no-resume` reads every listed chat again and replaces its entry — the other chats of the
+file and its `topics` map stay. A chat that yields nothing (empty, or a cutoff older than
+every message) is reported as `N empty` and not among the `Exported N chat(s)`, exit 0; a
+write the disk refuses leaves the exported chats in place.
 `--topic-id ID` exports one forum topic of each chat instead of the chat (#2284): only that
 topic's thread is read, page by page (`1` is the General topic), and it lands under
 `{"topics": {"<dialog id>": {"<topic id>": {chat_id, topic_id, chat_title, messages_exported,
-messages}}}}`. The resume key is the pair (chat, topic): one finished topic skips neither its
+messages}}}}`. The resume key is the pair (chat, topic), judged by the same scope rule: one
+finished topic skips neither its
 chat's other topics nor the chat itself. A topic that is absent or deleted, or a chat that is
 no forum, is an error — exit 1, the reason on stderr, nothing exported for it; the summary
 line of a topic run says `topic(s)`.

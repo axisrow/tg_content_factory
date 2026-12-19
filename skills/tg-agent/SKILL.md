@@ -68,6 +68,11 @@ tg-agent --version
   `auto_delete_on_collect`, `translation_auto_on_collect`, `agent_dev_mode_enabled`, beside
   the pause gate and the scheduler keys) take true/false, yes/no, 1/0, on/off and are stored
   as `1`/`0`; any other spelling exits 1.
+- `database.path` in `config.yaml` must name a SQLite file in a directory the process can
+  write: an empty value, a directory or an unwritable directory makes every command that
+  opens the database (and `worker`/`restart`, before anything is written or stopped) exit 1 with
+  `Error: config database.path …` on stderr and create nothing (#2352). `:memory:` lives
+  in one process only — the next command starts empty — so never keep data in it.
 - If Telegram connections time out (MTProto IPs blocked on this network), set
   `TG_PROXY=socks5://user:pass@host:port` (no-auth `socks5://host:port`, or
   `http://host:port`) in `.env`. Unset/empty = direct connection. Another scheme
@@ -96,7 +101,7 @@ Task → group (details in [reference.md](reference.md)):
 | Per-channel posting style specs (local-only, never committed) | `style init|list|show --channel <id>` — voice specs live in `~/.tg-agent/designs/`; bootstrap a missing one, read it before rendering for a channel |
 | Publish an article as a telegra.ph page (long-form behind a TG post) | `telegraph login --short-name N` once (stores the account token in settings), then `telegraph create --title "..." --file article.md [--format json]` — prints the page URL to pair with `dialogs send` |
 | Channel discovery by keywords (premium search) | [discovery.md](discovery.md) — keyword sweep → candidates short-list → toggle on explicit approval |
-| Read message history | `messages read <id> [--query TEXT --date-from D --date-to D --topic-id ID --limit N --format json]`; incremental: `messages read <id> --live --after-id N --format json` → `{"messages": […], "newest_id": N, "has_more": bool}` — loop with `--after-id <newest_id>`; `id` is the Telegram message id in every mode (#2320) — the store JSON/CSV add `row_id` (the store key), as do `search --format json|csv` and `export json|csv`; a DB page that `--limit` cut is one `Warning: truncated at --limit N` line on stderr in json/csv (stdout unchanged, exit 0 — `export json|csv|rss` and `search --format csv` print the same line; a full `dialogs read` page in json/csv gets a `Warning: --limit N reached` line) |
+| Read message history | `messages read <id> [--query TEXT --date-from D --date-to D --topic-id ID --limit N --format json]`; incremental: `messages read <id> --live --after-id N --format json` → `{"messages": […], "newest_id": N, "has_more": bool}` — loop with `--after-id <newest_id>`; the envelope names the chat it read (`dialog_id` is the marked id, #2360); `id` is the Telegram message id in every mode (#2320) — the store JSON/CSV add `row_id` (the store key), as do `search --format json|csv` and `export json|csv`; a DB page that `--limit` cut is one `Warning: truncated at --limit N` line on stderr in json/csv (stdout unchanged, exit 0 — `export json|csv|rss` and `search --format csv` print the same line; a full `dialogs read` page in json/csv gets a `Warning: --limit N reached` line) |
 | Check whether a sent message was deleted (bot cleaners) | `messages wait --message-id N [--phone P] [--chat ID] [--timeout S]` — local store, no Telegram calls; exit 0 = deleted, 1 = alive |
 | Wait for a peer's reply (event-driven, no polling loop) | `messages wait --chat ID|@USER|PHONE|any [--settle-ms 6000] [--timeout 60] [--json]` — one blocking call; rapid messages arrive as ONE settled burst (`message_count`, `texts`); exit 0 = burst JSON, 1 = `{"event": false, "reason": "timeout"}` |
 | Client reports: everything we sent (what/when/account/feature + deletion status) | `messages sent [--phone P] [--chat ID] [--source SRC] [--date-from D --date-to D] [--format csv]` — local store, no Telegram calls |

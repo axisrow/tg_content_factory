@@ -16,6 +16,7 @@ import sqlite3
 import subprocess
 import sys
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 from typer.testing import CliRunner
@@ -29,6 +30,7 @@ from tg_agent.config import (
     load_config,
 )
 from tg_agent.database import Database
+from tg_agent.gateway.project import ProjectBinding
 from tg_agent.models import Account
 
 runner = CliRunner()
@@ -256,6 +258,82 @@ def test_disable_without_marker_is_a_noop(tmp_path, monkeypatch):
     result = runner.invoke(app, ["global", "disable"])
     assert result.exit_code == 0
     assert "not enabled" in result.stdout
+
+
+# --------------------------------------------------------------------------- #
+# #2352 review: the enrollment opens the database itself, not through init_db
+# --------------------------------------------------------------------------- #
+
+#: The two values the rule of #2352 refuses before the enrollment reads a PID
+#: file or writes its credential file: a directory, and an empty name.
+_UNUSABLE_DATABASE_PATHS = ['""', "data/store"]
+_REASON = {'""': "is empty", "data/store": "is a directory"}
+
+
+def _project_with_an_unusable_database_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, database_path: str
+) -> None:
+    """A fresh project whose config.yaml carries the unusable value (the directory is made)."""
+    _chdir_project(tmp_path, monkeypatch)
+    (tmp_path / "config.yaml").write_text(f"database:\n  path: {database_path}\n", encoding="utf-8")
+    if database_path != '""':
+        (tmp_path / "data" / "store").mkdir(parents=True)
+
+
+def _assert_refused_before_any_side_effect(tmp_path: Path, result, database_path: str) -> None:
+    """The configuration error's one line, exit 1 — and nothing was created in the project."""
+    assert isinstance(result.exception, SystemExit), repr(result.exception)
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    assert "Error: config database.path" in result.stderr
+    assert _REASON[database_path] in result.stderr
+    assert not (tmp_path / "data" / "gateway-project.json").exists()
+    data = tmp_path / "data"
+    if database_path == "data/store":
+        # Nothing under data/ but the directory the config names, and it is empty.
+        assert [path.relative_to(data).as_posix() for path in data.rglob("*")] == ["store"]
+    else:
+        assert not data.exists()
+
+
+@pytest.mark.parametrize("database_path", _UNUSABLE_DATABASE_PATHS)
+@pytest.mark.parametrize(
+    "argv", [["global", "enable", "--account", PHONE_A], ["account", "attach", PHONE_A]]
+)
+def test_enable_and_attach_refuse_an_unusable_database_path_before_any_side_effect(
+    tmp_path, monkeypatch, argv, database_path
+):
+    """#2352 review: `global enable` and `account attach` open the database through
+    `gateway.enrollment.enable_project`, not `init_db`, so the rule of #2352 never
+    ran there. A directory wrote `data/gateway-project.json` (a project id and a
+    token) before `Database.initialize` raised; an empty value died in
+    `pid_file_path`. The check runs first: the one line, exit 1, nothing created."""
+    _project_with_an_unusable_database_path(tmp_path, monkeypatch, database_path)
+
+    result = runner.invoke(app, argv)
+
+    _assert_refused_before_any_side_effect(tmp_path, result, database_path)
+    assert not global_marker_path().exists()
+
+
+@pytest.mark.parametrize("database_path", _UNUSABLE_DATABASE_PATHS)
+def test_disable_refuses_an_unusable_database_path(tmp_path, monkeypatch, database_path):
+    """`global disable` reaches the database through `disable_project`: the same
+    refusal, and the project's binding is left as it was."""
+    _project_with_an_unusable_database_path(tmp_path, monkeypatch, database_path)
+    global_marker_path().write_text(
+        ProjectBinding(
+            project_id=uuid4(),
+            store_root=str(global_store_root()),
+            token_file=str(tmp_path / "global" / "project-token.json"),
+        ).model_dump_json(),
+        encoding="utf-8",
+    )
+
+    result = runner.invoke(app, ["global", "disable"])
+
+    _assert_refused_before_any_side_effect(tmp_path, result, database_path)
+    assert global_marker_path().exists()
 
 
 # --------------------------------------------------------------------------- #
