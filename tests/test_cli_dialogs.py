@@ -264,6 +264,54 @@ def test_cli_dialogs_delete(cli_db, capsys):
     pool.delete_dialogs.assert_awaited_once()
 
 
+def test_cli_dialogs_leave_marked_id_uses_cached_title_and_type(cli_db, capsys):
+    """#2336: `dialogs leave -100<bare>` looks up the bare-positive dialog cache row
+    for preview title and channel_type, keeping the marked id in outcomes."""
+    bare_id, marked_id = 1900182000, -1001900182000
+    asyncio.run(
+        cli_db.repos.dialog_cache.replace_dialogs(
+            "+1234567890",
+            [{"channel_id": bare_id, "title": "Marked Group", "username": None, "channel_type": "supergroup"}],
+        )
+    )
+    pool = _mock_pool()
+    pool.leave_channels = AsyncMock(return_value={marked_id: True})
+    with patch("builtins.input", return_value="y"):
+        _run(
+            _ns(dialogs_action="leave", phone="+1234567890",
+                dialog_ids=[str(marked_id)], yes=False),
+            pool, cli_db,
+        )
+    out = capsys.readouterr().out
+    assert f"{marked_id}  Marked Group  (supergroup)" in out
+    assert f"{marked_id}: left" in out
+    pool.leave_channels.assert_awaited_once_with("+1234567890", [(marked_id, "supergroup")])
+
+
+def test_cli_dialogs_delete_marked_id_uses_cached_title_and_type(cli_db, capsys):
+    """#2336: `dialogs delete -100<bare>` looks up the bare-positive dialog cache row
+    for preview title and channel_type, keeping the marked id in outcomes."""
+    bare_id, marked_id = 1900182000, -1001900182000
+    asyncio.run(
+        cli_db.repos.dialog_cache.replace_dialogs(
+            "+1234567890",
+            [{"channel_id": bare_id, "title": "Marked Group", "username": None, "channel_type": "supergroup"}],
+        )
+    )
+    pool = _mock_pool()
+    pool.delete_dialogs = AsyncMock(return_value={marked_id: True})
+    with patch("builtins.input", return_value="y"):
+        _run(
+            _ns(dialogs_action="delete", phone="+1234567890",
+                dialog_ids=[str(marked_id)], yes=False),
+            pool, cli_db,
+        )
+    out = capsys.readouterr().out
+    assert f"{marked_id}  Marked Group  (supergroup)" in out
+    assert f"{marked_id}: deleted" in out
+    pool.delete_dialogs.assert_awaited_once_with("+1234567890", [(marked_id, "supergroup")])
+
+
 def test_cli_dialogs_join(cli_db, capsys):
     """Test `dialogs join` with auto-confirm."""
     pool = _mock_pool()

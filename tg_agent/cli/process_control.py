@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 
-from tg_agent.config import GLOBAL_DB_NAME, AppConfig, load_config, read_global_store_marker
+from tg_agent.config import GLOBAL_DB_NAME, AppConfig, load_control_config, read_global_store_marker
 from tg_agent.telegram.session_lock import SessionLock, SessionLockError
 from tg_agent.utils.process_identity import process_executable, process_start_identity, same_start_identity
 
@@ -65,9 +65,11 @@ def pid_file_candidates(config_path: str) -> list[Path]:
 
     Duplicates collapse; the current store comes first.
     """
+    # The control path: a config.yaml the loader refuses must not take away
+    # the way to stop or inspect the daemon already registered (#2353).
     candidates = [
-        pid_file_path(load_config(config_path)),
-        pid_file_path(load_config(config_path, apply_marker=False)),
+        pid_file_path(load_control_config(config_path)),
+        pid_file_path(load_control_config(config_path, apply_marker=False)),
     ]
     marker_root = read_global_store_marker()
     if marker_root is not None:

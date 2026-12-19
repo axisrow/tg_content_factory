@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from tests.agent_tools_helpers import _get_tool_handlers, _text
+from tests.helpers import channel_member
 from tg_agent.database import Database
 
 
@@ -92,6 +93,9 @@ def _make_client():
     client.edit_admin = AsyncMock()
     client.edit_permissions = AsyncMock()
     client.kick_participant = AsyncMock()
+    # A kick, a restriction or a demotion reads its target's standing first (#2325): an
+    # ordinary member, so the edit goes out as it did.
+    client.get_participant = AsyncMock(return_value=channel_member(1))
     client.get_broadcast_stats = AsyncMock()
     client.edit_folder = AsyncMock()
     client.send_read_acknowledge = AsyncMock()
@@ -491,6 +495,8 @@ class TestEditAdminErrors:
     async def test_demote_user(self, mock_db, mock_pool):
         client = _make_client()
         _setup_resolve_entity(mock_pool, client)
+        # A demotion has an admin to demote (#2325).
+        client.get_participant = AsyncMock(return_value=channel_member(1, admin=True))
 
         handlers = _get_tool_handlers(mock_db, client_pool=mock_pool)
         result = await handlers["edit_admin"]({

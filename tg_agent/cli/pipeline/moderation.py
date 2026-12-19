@@ -30,6 +30,17 @@ async def _pipeline_queue(args: requests.PipelineQueueCommand, db, config, svc: 
 async def _pipeline_moderation_list(
     args: requests.PipelineModerationListCommand, db, config, svc: PipelineService
 ) -> None:
+    if args.pipeline_id is not None and await svc.get(args.pipeline_id) is None:
+        # The lookup its sibling ``queue`` makes (#2347): an id that is no pipeline
+        # is a refusal, not «No pending moderation runs.» over every other pipeline's.
+        cli_error(f"Pipeline id={args.pipeline_id} not found")
+    if args.publishing:
+        # A claimed run is in no moderation queue (#2344): this is where it is found.
+        publishing = await db.repos.generation_runs.list_publishing(
+            pipeline_id=args.pipeline_id,
+            limit=args.limit,
+        )
+        return responses.render_pipeline_publishing(publishing)
     runs = await db.repos.generation_runs.list_pending_moderation(
         pipeline_id=args.pipeline_id,
         limit=args.limit,
@@ -41,7 +52,14 @@ async def _pipeline_moderation_view(
     args: requests.PipelineModerationViewCommand, db, config, svc: PipelineService
 ) -> None:
     run = await db.repos.generation_runs.get(args.run_id)
-    return responses.render_pipeline_moderation_view(args, run)
+    orphaned = run is not None and await db.repos.generation_runs.orphaned(run)
+    return responses.render_pipeline_moderation_view(args, run, orphaned=orphaned)
+
+
+async def _refuse_orphaned(db, run) -> None:
+    """A run whose pipeline is gone is neither approved nor published (#2350)."""
+    if await db.repos.generation_runs.orphaned(run):
+        cli_error(responses.orphaned_run_reason(run))
 
 
 async def _single_moderate(
@@ -51,6 +69,9 @@ async def _single_moderate(
     run = await db.repos.generation_runs.get(args.run_id)
     if run is None:
         cli_error(f"Run id={args.run_id} not found")
+    if status == "approved":
+        # An orphan is never approved; rejecting one closes it and sends nothing (#2350).
+        await _refuse_orphaned(db, run)
     changed = await db.repos.generation_runs.set_moderation_status(args.run_id, status, origin="human", actor="cli")
     if not changed:
         # The store keeps a run that is publishing/published as it is (#1234). The
@@ -89,10 +110,15 @@ async def _bulk_moderate(
     # so a mid-batch failure rolls back instead of half-applying.
     existing_ids: list[int] = []
     missing_ids: list[int] = []
+    orphaned: list = []
     for run_id in args.run_ids:
         run = await db.repos.generation_runs.get(run_id)
         if run is None:
             missing_ids.append(run_id)
+            continue
+        if status == "approved" and await db.repos.generation_runs.orphaned(run):
+            # Left out by name, like a missing run: an orphan is never approved (#2350).
+            orphaned.append(run)
             continue
         existing_ids.append(run_id)
     skipped = await db.repos.generation_runs.set_moderation_status_bulk(
@@ -101,11 +127,12 @@ async def _bulk_moderate(
     # An operator (human-origin) decision is refused only for runs already
     # publishing/published (#1234) — report them instead of counting them.
     print(f"Bulk {label}: {len(existing_ids) - len(skipped)}/{len(args.run_ids)}")
-    if missing_ids or skipped:
+    if missing_ids or skipped or orphaned:
         # The summary stays on stdout; what was left undone goes to stderr with
         # exit 1, so a caller never takes a partial batch for a complete one (#1951).
         reasons = [f"run id={run_id} not found" for run_id in missing_ids]
         reasons += [f"run id={run_id} is publishing/published" for run_id in skipped]
+        reasons += [responses.orphaned_run_reason(run, subject="run") for run in orphaned]
         cli_error(f"{len(reasons)} of {len(args.run_ids)} run(s) were not {label}: " + "; ".join(reasons))
 
 
@@ -126,6 +153,8 @@ async def _pipeline_publish(
         cli_error(f"Run id={args.run_id} not found")
     if run.pipeline_id is None:
         cli_error(f"Run id={args.run_id} has no pipeline")
+    # Refused here, before a pool is opened: an orphan reaches no Telegram (#2350).
+    await _refuse_orphaned(db, run)
 
     pipeline = await svc.get(run.pipeline_id)
     if pipeline is None:

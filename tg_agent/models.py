@@ -433,6 +433,9 @@ class DmReplyDraft(BaseModel):
     created_at: datetime | None = None
     updated_at: datetime | None = None
     sent_message_id: int | None = None
+    # Версия попытки (#2377 review): клейм неподтверждённого черновика продвигает
+    # её; сверка чата привязывает клейм и подтверждение к прочитанной версии.
+    attempt_version: int = 0
 
 
 # Входящее старше порога не получает автоматического черновика — защита от
@@ -708,6 +711,11 @@ class CollectionTask(BaseModel):
     # task and since when; a RUNNING task is reclaimable once the lease expires.
     claimed_by: str | None = None
     claimed_at: datetime | None = None
+    # Non-reusable identity of the row's current pending life (#2349 review):
+    # every insert takes MAX(generation)+1, so a task created on a reused id
+    # never shares the generation the queued item carried — the claim is bound
+    # to it atomically.
+    generation: int = 0
 
 
 class ChannelStats(BaseModel):
@@ -1291,13 +1299,16 @@ class SeedingThreadStatus(StrEnum):
 
     `draft` — сценарий сочинён композером, но не подтверждён; `scheduled` —
     подтверждён и ждёт запуска; `active` — публикатор рассылает реплики;
-    `done`/`cancelled` — терминальные.
+    `done` — все реплики терминальны и хоть одна отправлена; `failed` — все
+    терминальны, ни одна не отправлена (#2356); `cancelled` — отменён
+    владельцем. `done`/`failed`/`cancelled` — терминальные.
     """
 
     DRAFT = "draft"
     SCHEDULED = "scheduled"
     ACTIVE = "active"
     DONE = "done"
+    FAILED = "failed"
     CANCELLED = "cancelled"
 
 

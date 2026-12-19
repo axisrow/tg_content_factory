@@ -63,6 +63,17 @@ class _TransactionWrites:
         yield self.connection
 
 
+_INSERT_MESSAGE_BATCH_SQL = """INSERT OR IGNORE INTO messages
+   (channel_id, message_id, sender_id, sender_name,
+    sender_first_name, sender_last_name, sender_username,
+    text, message_kind, media_type, service_action_raw,
+    service_action_semantic, service_action_payload_json, sender_kind,
+    topic_id, reactions_json, entities_json,
+    views, forwards, reply_count, date, detected_lang,
+    forward_from_channel_id, premium_search_query)
+   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"""
+
+
 class MessagesRepository(MessageEmbeddingsMixin, MessageSearchMixin, MessageAnalyticsMixin):
     """Вставка, поиск и аналитика сообщений (`messages` + сайдкары реакций/эмбеддингов)."""
 
@@ -287,8 +298,12 @@ class MessagesRepository(MessageEmbeddingsMixin, MessageSearchMixin, MessageAnal
 
         Дубликаты по ``UNIQUE(channel_id, message_id)`` пропускаются вставкой и
         затем обновляются (просмотры/реакции/язык). ``premium_search_query`` тегирует
-        строки, добытые Premium-поиском (для последующей очистки). Транзиентная
-        блокировка пробрасывается наружу, как и в :meth:`insert_message`.
+        строки, добытые Premium-поиском (для последующей очистки). Запись без
+        тега — коллекционная: вставка и снятие чужого тега с ключей батча идут
+        одной транзакцией, поэтому гонка с параллельным живым поиском
+        (#2415 review) не оставляет тег на собранном посте, как бы ни лёг
+        пре-фетч. Транзиентная блокировка пробрасывается наружу, как и в
+        :meth:`insert_message`.
         """
         assert self._database is not None, (
             "MessagesRepository.insert_messages_batch requires a Database reference"
@@ -341,33 +356,57 @@ class MessagesRepository(MessageEmbeddingsMixin, MessageSearchMixin, MessageAnal
         # is fully initialized, so the import here is safe and cheap (cached).
         from tg_agent.database import DatabaseBusyError
 
+        if premium_search_query is None:
+            # A collection write. The prefetch above can go stale against a
+            # concurrent live search (#2415 review): on another connection
+            # the search commits its tagged row between the prefetch and
+            # this write, INSERT OR IGNORE then skips the row, and the
+            # prefetch-driven refresh never sees the key — the row keeps
+            # the search tag and `--purge-cache` deletes a collected post.
+            # The insert and the tag clear share one transaction, so this
+            # write itself leaves no tag on its own posts whatever another
+            # connection wrote in the window; a purge either ran before it
+            # (the INSERT re-creates the row untagged) or waits for it (the
+            # tag is already NULL). The write fails closed (#2415 review): a
+            # cached-only batch's only effect is the tag clear, and the rows
+            # may already exist — so a swallowed failure would let the
+            # collector's ID verification pass while the clear rolled back,
+            # and the cursor would advance over rows `--purge-cache` then
+            # deletes.
+            try:
+                async with self._database.transaction() as conn:
+                    cur = await conn.executemany(_INSERT_MESSAGE_BATCH_SQL, data)
+                    await self._clear_batch_search_tags(conn, messages)
+            except DatabaseBusyError:
+                # Transient lock — let the caller decide (the collector reverts
+                # last_collected_id and re-collects next cycle). Swallowing this
+                # into return 0 masks it as a false "Failed to persist" error.
+                raise
+            except Exception as exc:
+                logger.error(
+                    "Failed the collection batch write of %d messages: %s", len(messages), exc
+                )
+                raise
+        else:
+            try:
+                cur = await self._database.executemany_write(_INSERT_MESSAGE_BATCH_SQL, data)
+            except DatabaseBusyError:
+                raise
+            except Exception as exc:
+                logger.error("Failed to insert batch of %d messages: %s", len(messages), exc)
+                if self._strict_writes:
+                    raise
+                return 0
+        count = cur.rowcount if cur.rowcount >= 0 else len(messages)
+        # Дельты справочника — только по реально новым строкам: дубликат,
+        # пропущенный INSERT OR IGNORE, не должен надувать счётчики.
+        # При сбое пре-фетча existing_keys пуст → считаем всё новыми
+        # (возможен завысивший счётчик; лечится `filter analyze --rebuild`).
+        new_messages = [
+            m for m in messages if (m.channel_id, m.message_id) not in existing_keys
+        ]
         try:
-            cur = await self._database.executemany_write(
-                """INSERT OR IGNORE INTO messages
-                   (channel_id, message_id, sender_id, sender_name,
-                    sender_first_name, sender_last_name, sender_username,
-                    text, message_kind, media_type, service_action_raw,
-                    service_action_semantic, service_action_payload_json, sender_kind,
-                    topic_id, reactions_json, entities_json,
-                    views, forwards, reply_count, date, detected_lang,
-                    forward_from_channel_id, premium_search_query)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                data,
-            )
-            count = cur.rowcount if cur.rowcount >= 0 else len(messages)
-            # Дельты справочника — только по реально новым строкам: дубликат,
-            # пропущенный INSERT OR IGNORE, не должен надувать счётчики.
-            # При сбое пре-фетча existing_keys пуст → считаем всё новыми
-            # (возможен завысивший счётчик; лечится `filter analyze --rebuild`).
-            new_messages = [
-                m for m in messages if (m.channel_id, m.message_id) not in existing_keys
-            ]
             await self._apply_stats_deltas(new_messages)
-        except DatabaseBusyError:
-            # Transient lock — let the caller decide (the collector reverts
-            # last_collected_id and re-collects next cycle). Swallowing this
-            # into return 0 masks it as a false "Failed to persist" error.
-            raise
         except Exception as exc:
             logger.error("Failed to insert batch of %d messages: %s", len(messages), exc)
             if self._strict_writes:
@@ -444,6 +483,30 @@ class MessagesRepository(MessageEmbeddingsMixin, MessageSearchMixin, MessageAnal
             rows = await cur.fetchall()
             existing.update((row["channel_id"], row["message_id"]) for row in rows)
         return existing
+
+    async def _clear_batch_search_tags(
+        self, conn, messages: list[Message]
+    ) -> None:
+        """Clear the premium-search mark on this batch's rows inside the caller's transaction.
+
+        The `IS NOT NULL` guard makes this a no-op on every row the batch just
+        inserted (a collection write inserts untagged); it only fires on rows
+        that already carried a mark — the ones a concurrent live search wrote
+        between the caller's prefetch and its INSERT (#2415 review).
+        """
+        if not messages:
+            return
+        unique_keys = list({(m.channel_id, m.message_id) for m in messages})
+        chunk_size = 400
+        for start in range(0, len(unique_keys), chunk_size):
+            chunk = unique_keys[start : start + chunk_size]
+            predicates = " OR ".join("(channel_id = ? AND message_id = ?)" for _ in chunk)
+            params = [value for key in chunk for value in key]
+            await conn.execute(
+                f"UPDATE messages SET premium_search_query = NULL "
+                f"WHERE premium_search_query IS NOT NULL AND ({predicates})",
+                params,
+            )
 
     async def _refresh_existing_messages(
         self,
@@ -622,14 +685,15 @@ class MessagesRepository(MessageEmbeddingsMixin, MessageSearchMixin, MessageAnal
         return rowcount
 
     async def delete_premium_search_results(self, query: str) -> int:
-        """Delete messages cached solely by a Premium global search for *query*.
+        """Delete messages cached by a live search for *query*.
 
-        Only rows tagged with ``premium_search_query`` are removed — messages that
-        already existed (collected by the worker or a prior search) are skipped by
-        ``INSERT OR IGNORE`` and never receive the tag, and later normal collection
-        refreshes clear stale tags, so user data is never touched.
-        Used by the live Premium-search test to clean up after itself. Returns the
-        number of deleted rows.
+        Every live search mode — the Premium global one, ``my_chats`` and
+        ``channel`` — marks the rows it inserts with ``premium_search_query``
+        (#2333), and only rows carrying that mark for *query* are removed.
+        Messages that already existed (collected by the worker or a prior
+        search) are skipped by ``INSERT OR IGNORE`` and never receive the tag,
+        and later normal collection refreshes clear stale tags, so user data is
+        never touched. Returns the number of deleted rows.
         """
         assert self._database is not None, (
             "MessagesRepository.delete_premium_search_results requires a Database reference"

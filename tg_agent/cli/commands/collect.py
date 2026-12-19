@@ -14,7 +14,9 @@ from tg_agent.cli.commands.common import (
     apply_startup,
     cli_error,
     interrupted_collect_advice,
+    positive_count,
     run_async,
+    same_channel_id,
     stop_on_termination,
     stopped_collect_error,
 )
@@ -83,12 +85,15 @@ async def collect_impl(
         try:
             if channel_id:
                 channels = await db.get_channels()
-                channel = next((ch for ch in channels if ch.channel_id == channel_id), None)
-                if channel is None and await report_pending_approval(db, str(channel_id)):
-                    return
+                # Either spelling names the row, on both sides (#2358).
+                channel = next(
+                    (ch for ch in channels if same_channel_id(ch.channel_id, channel_id)), None
+                )
                 if channel is None:
+                    # A pending-approval row is the refusal itself (#1701): it exits 1 there.
+                    await report_pending_approval(db, str(channel_id))
                     cli_error(f"Channel {channel_id} not found in DB")
-                elif channel.is_filtered:
+                if channel.is_filtered:
                     cli_error(f"Channel {channel_id} is filtered and excluded from collection")
                 else:
                     await _handoff_collect_to_worker(
@@ -117,10 +122,12 @@ async def collect_impl(
 
         if channel_id:
             channels = await db.get_channels()
-            channel = next((ch for ch in channels if ch.channel_id == channel_id), None)
-            if channel is None and await report_pending_approval(db, str(channel_id)):
-                return
+            channel = next(
+                (ch for ch in channels if same_channel_id(ch.channel_id, channel_id)), None
+            )
             if not channel:
+                # A pending-approval row is the refusal itself (#1701): it exits 1 there.
+                await report_pending_approval(db, str(channel_id))
                 cli_error(f"Channel {channel_id} not found in DB")
             if channel.is_filtered:
                 cli_error(f"Channel {channel_id} is filtered and excluded from collection")
@@ -205,6 +212,7 @@ async def collect_sample_impl(config_path: str, *, channel_id: int, limit: int =
     Shared async body for the ``collect sample`` sub-command (both CLI entry
     points). Driven through ``run_async`` by its callers.
     """
+    limit = positive_count(limit, "--limit")
     config, db = await runtime.init_db(config_path)
     _, pool = await runtime.init_pool(config, db)
     try:
@@ -264,7 +272,7 @@ def collect(
     channel_id: int | None = typer.Option(
         None,
         "--channel-id",
-        help="Collect single channel by channel_id (incremental by default)",
+        help="Collect single channel by channel id, bare or marked -100… (incremental by default)",
     ),
     full: bool = typer.Option(
         False,
@@ -285,7 +293,7 @@ def collect(
 def collect_sample(
     ctx: typer.Context,
     channel_id: int = typer.Argument(..., help="Channel ID (numeric)"),
-    limit: int = typer.Option(10, "--limit", help="Number of messages to preview (default: 10)"),
+    limit: int = typer.Option(10, "--limit", min=1, help="Number of messages to preview (default: 10)"),
 ) -> None:
     """Preview last N messages without saving to DB."""
     apply_startup(ctx)

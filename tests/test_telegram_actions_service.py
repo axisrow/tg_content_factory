@@ -13,11 +13,14 @@ from telethon.tl.functions.messages import EditMessageRequest
 from telethon.tl.types import Channel, ChatPhotoEmpty, InputPeerChannel, InputPeerUser
 
 from tg_agent.services.telegram_actions import (
+    DeleteDialogsResult,
+    LeaveDialogsResult,
     TelegramActionClientUnavailableError,
     TelegramActionEntityResolutionError,
     TelegramActionMessageNotFoundError,
     TelegramActionService,
 )
+from tg_agent.telegram.dialog_removal import DialogRemoval, RemovalOutcomes
 from tg_agent.telegram.relay import error_payload, rebuild_error
 
 
@@ -255,6 +258,58 @@ async def test_delete_dialogs_delegates_to_pool_delete_dialogs():
     assert result.success_count == 1
     assert result.failed_count == 1
     pool.delete_dialogs.assert_awaited_once_with("+1", [(100, "channel"), (200, "supergroup")])
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("method", "result_type", "pool_method"),
+    [
+        ("leave_dialogs", LeaveDialogsResult, "leave_channels"),
+        ("delete_dialogs", DeleteDialogsResult, "delete_dialogs"),
+    ],
+)
+async def test_dialogs_result_keeps_the_pool_outcomes(method, result_type, pool_method):
+    """#2337: the typed per-dialog outcome of the pool reaches the caller — the
+    status and its reason — while ``results`` keeps the booleans the callers
+    that only counts read."""
+    deferred = DialogRemoval(False, "deferred_by_gate", "deferred by gate: channel_lifecycle, retry in 91 s")
+    left = DialogRemoval(True, "done")
+    answered = RemovalOutcomes()
+    answered.record(100, deferred)
+    answered.record(200, left)
+    pool = MagicMock()
+    setattr(pool, pool_method, AsyncMock(return_value=answered))
+
+    result = await getattr(TelegramActionService(pool), method)(
+        phone="+1", dialogs=[(100, "channel"), (200, "supergroup")]
+    )
+
+    assert isinstance(result, result_type)
+    assert result.results == {100: False, 200: True}
+    assert result.outcomes == {100: deferred, 200: left}
+    assert (result.success_count, result.failed_count) == (1, 0)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("method", "pool_method"),
+    [("leave_dialogs", "leave_channels"), ("delete_dialogs", "delete_dialogs")],
+)
+async def test_dialogs_result_of_a_boolean_pool_double_derives_its_outcomes(method, pool_method):
+    """#2337: a pool that answers plain booleans is still served — ``True`` is a
+    removal that went out and ``False`` a failure, as before."""
+    pool = MagicMock()
+    setattr(pool, pool_method, AsyncMock(return_value={100: True, 200: False}))
+
+    result = await getattr(TelegramActionService(pool), method)(
+        phone="+1", dialogs=[(100, "channel"), (200, "supergroup")]
+    )
+
+    assert result.outcomes == {
+        100: DialogRemoval(True, "done"),
+        200: DialogRemoval(False, "failed", "failed"),
+    }
+    assert (result.success_count, result.failed_count) == (1, 1)
 
 
 @pytest.mark.anyio

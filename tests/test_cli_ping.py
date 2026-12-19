@@ -8,15 +8,27 @@ run-due `runtime.init_pool`) патчится на cli_db.
 from __future__ import annotations
 
 import asyncio
+import re
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import typer
+from telethon_floodgate import TelegramRateLimitedError
+from typer.testing import CliRunner
 
+from tests.helpers import vacant_username_miss
 from tg_agent.cli.commands import ping as ping_cli
-from tg_agent.models import CollectionTaskType, DialogMessage, MessagesResult
+from tg_agent.cli.typer_app import app
+from tg_agent.database.repositories.accounts import AccountSessionDecryptError
+from tg_agent.models import (
+    Account,
+    AccountSessionStatus,
+    CollectionTaskType,
+    DialogMessage,
+    MessagesResult,
+)
 from tg_agent.services.telegram_actions import TelegramActionService
 
 NOW = datetime(2026, 10, 17, 12, 0, tzinfo=timezone.utc)
@@ -28,9 +40,24 @@ def _reopen(db):
         asyncio.run(db.initialize())
 
 
+def _seed_legacy_fixture(db) -> None:
+    """The account and the DM dialog the CRUD fixtures below name: #2364 checks
+    both where they are given, so a create over an empty store is refused."""
+    if asyncio.run(db.get_account_summaries(active_only=False)):
+        return
+    asyncio.run(db.add_account(Account(phone="+1234", session_string="")))
+    asyncio.run(
+        db.repos.dialog_cache.replace_dialogs(
+            "+1234",
+            [{"channel_id": 777, "title": "Contact", "username": None, "channel_type": "dm"}],
+        )
+    )
+
+
 def _run_ping_impl(coro_factory, cli_db, capsys, *, config_path="cfg"):
     """impl закрывает БД в finally — каждый вызов начинает с переоткрытия."""
     _reopen(cli_db)
+    _seed_legacy_fixture(cli_db)
 
     async def fake_init_db(_):
         return None, cli_db
@@ -100,6 +127,9 @@ def test_cli_create_requires_dialog_or_username(cli_db, capsys):
 
 def test_cli_create_resolves_username_via_pool(cli_db, capsys):
     pool = MagicMock()
+    # With a live pool the account must be connected too (#2364).
+    pool.clients = {"+1234": object()}
+    pool.get_client_by_phone = AsyncMock(return_value=(MagicMock(), "+1234"))
     pool.resolve_any_entity = AsyncMock(
         return_value={"channel_id": 555, "title": "@friend", "channel_type": "dm"}
     )
@@ -108,10 +138,11 @@ def test_cli_create_resolves_username_via_pool(cli_db, capsys):
     async def fake_init_db(_):
         return None, cli_db
 
-    async def fake_init_pool(_config, _db):
+    async def fake_init_pool(_config, _db, **_kwargs):
         return None, pool
 
     _reopen(cli_db)
+    _seed_legacy_fixture(cli_db)
     with (
         patch("tg_agent.cli.commands.ping.runtime.init_db", side_effect=fake_init_db),
         patch("tg_agent.cli.commands.ping.runtime.init_pool", side_effect=fake_init_pool),
@@ -131,6 +162,53 @@ def test_cli_create_resolves_username_via_pool(cli_db, capsys):
     pool.disconnect_all.assert_awaited_once()
 
 
+def test_cli_create_vacant_username_is_a_miss_without_a_traceback(cli_db, capsys, caplog):
+    """#2317: `ping create --username` resolves through the same `resolve_any_entity`
+    arm as `dialogs resolve`. A name nobody holds — Telethon's plain ValueError, not
+    the typed error — is the ordinary miss there too: `could not resolve`, exit 1,
+    no monitor, and the log names it in one line instead of a traceback."""
+    from tg_agent.telegram.client_pool import ClientPool
+
+    pool = ClientPool(MagicMock(api_id=1, api_hash="hash", proxy=None), MagicMock())
+    pool.clients = {"+79000000001": object()}  # #2364: connected in this pool
+    pool.get_client_by_phone = AsyncMock(return_value=(MagicMock(), "+79000000001"))
+    pool.release_client = AsyncMock()
+    pool.disconnect_all = AsyncMock()
+    pool.resolve_entity_with_warm = AsyncMock(  # type: ignore[method-assign]
+        side_effect=vacant_username_miss("nobody_2317")
+    )
+
+    async def fake_init_db(_):
+        return None, cli_db
+
+    async def fake_init_pool(_config, _db, **_kwargs):
+        return None, pool
+
+    _reopen(cli_db)
+    # #2364: the phone the command pins must be an account of this project.
+    asyncio.run(cli_db.add_account(Account(phone="+79000000001", session_string="sess")))
+    with (
+        patch("tg_agent.cli.commands.ping.runtime.init_db", side_effect=fake_init_db),
+        patch("tg_agent.cli.commands.ping.runtime.init_pool", side_effect=fake_init_pool),
+        caplog.at_level("WARNING", logger="tg_agent.telegram.pool_dialogs"),
+        pytest.raises(typer.Exit) as excinfo,
+    ):
+        ping_cli.run_async(
+            ping_cli.create_impl(
+                "cfg", phone="+79000000001", dialog_id=None, username="@nobody_2317",
+                text="ping", days=30, title=None,
+            )
+        )
+
+    assert excinfo.value.exit_code == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == "Error: could not resolve: @nobody_2317\n"
+    assert "Traceback" not in captured.err + caplog.text
+    assert _monitors(cli_db) == []
+    pool.disconnect_all.assert_awaited_once()
+
+
 def test_cli_create_username_refused_is_not_could_not_resolve(cli_db, capsys):
     """#2150: a lookup the guard refused leaves `create_impl` for main()'s
     `Refused:` receipt (exit 1). It is not folded into "could not resolve",
@@ -138,16 +216,20 @@ def test_cli_create_username_refused_is_not_could_not_resolve(cli_db, capsys):
     from telethon_floodgate import TelegramRateLimitedError
 
     pool = MagicMock()
+    pool.clients = {"+1234": object()}
+    # connected: the refusal below is the lookup's own
+    pool.get_client_by_phone = AsyncMock(return_value=(MagicMock(), "+1234"))
     pool.resolve_any_entity = AsyncMock(side_effect=TelegramRateLimitedError("+1234", "default", 497.0))
     pool.disconnect_all = AsyncMock()
 
     async def fake_init_db(_):
         return None, cli_db
 
-    async def fake_init_pool(_config, _db):
+    async def fake_init_pool(_config, _db, **_kwargs):
         return None, pool
 
     _reopen(cli_db)
+    _seed_legacy_fixture(cli_db)
     with (
         patch("tg_agent.cli.commands.ping.runtime.init_db", side_effect=fake_init_db),
         patch("tg_agent.cli.commands.ping.runtime.init_pool", side_effect=fake_init_pool),
@@ -180,16 +262,20 @@ def test_cli_create_username_transport_failure_is_curated(cli_db, capsys, failur
     uses), exit 1, no traceback, no monitor. A refusal keeps its own receipt
     (the test above); a miss stays `could not resolve`."""
     pool = MagicMock()
+    pool.clients = {"+1234": object()}
+    # connected: the failure below is the lookup's own
+    pool.get_client_by_phone = AsyncMock(return_value=(MagicMock(), "+1234"))
     pool.resolve_any_entity = AsyncMock(side_effect=failure)
     pool.disconnect_all = AsyncMock()
 
     async def fake_init_db(_):
         return None, cli_db
 
-    async def fake_init_pool(_config, _db):
+    async def fake_init_pool(_config, _db, **_kwargs):
         return None, pool
 
     _reopen(cli_db)
+    _seed_legacy_fixture(cli_db)
     with (
         patch("tg_agent.cli.commands.ping.runtime.init_db", side_effect=fake_init_db),
         patch("tg_agent.cli.commands.ping.runtime.init_pool", side_effect=fake_init_pool),
@@ -303,7 +389,7 @@ def test_cli_run_due_invokes_service_and_reports(cli_db, capsys):
     async def fake_init_db(_):
         return None, cli_db
 
-    async def fake_init_pool(_config, _db):
+    async def fake_init_pool(_config, _db, **_kwargs):
         return None, pool
 
     _reopen(cli_db)
@@ -352,7 +438,7 @@ def test_cli_run_due_in_a_gateway_project_respects_the_dialog_owner(cli_db, caps
     async def fake_init_db(_):
         return SimpleNamespace(gateway={"project_id": "project-a"}), cli_db
 
-    async def fake_init_pool(_config, _db):
+    async def fake_init_pool(_config, _db, **_kwargs):
         return None, pool
 
     _reopen(cli_db)
@@ -384,7 +470,7 @@ def test_cli_run_due_hands_off_to_running_worker(cli_db, capsys):
     async def fake_init_db(_):
         return None, cli_db
 
-    async def fake_init_pool(_config, _db):
+    async def fake_init_pool(_config, _db, **_kwargs):
         raise AssertionError("must not open a pool while the daemon owns the sessions")
 
     _reopen(cli_db)
@@ -403,3 +489,406 @@ def test_cli_run_due_hands_off_to_running_worker(cli_db, capsys):
     pool.disconnect_all.assert_not_awaited()
     _reopen(cli_db)
     assert asyncio.run(cli_db.repos.tasks.has_active_task(CollectionTaskType.PING_DUE))
+
+
+# --------------------------------------------------------------------------- #
+# #2364: the account and the dialog are checked where they are given
+# --------------------------------------------------------------------------- #
+
+ACCOUNT = "+79000000001"  # the project's one account
+STRANGER = "+79000000009"  # a number that is not an account of the project
+CONTACT = 900000001  # a personal dialog of ACCOUNT (a user id)
+NOBODY = 900000002  # an id that is no dialog of ACCOUNT
+NEWS = 1900182  # a broadcast channel in ACCOUNT's dialog list (bare id)
+FORUM = 2000000001  # a supergroup in ACCOUNT's dialog list
+
+
+def _seed_account_dialogs(db, dialogs=((CONTACT, "dm", "Contact"),)) -> None:
+    """ACCOUNT with this dialog cache; no other number is an account."""
+    _reopen(db)
+    asyncio.run(db.add_account(Account(phone=ACCOUNT, session_string="")))
+    asyncio.run(
+        db.repos.dialog_cache.replace_dialogs(
+            ACCOUNT,
+            [
+                {"channel_id": dialog_id, "title": title, "username": None, "channel_type": kind}
+                for dialog_id, kind, title in dialogs
+            ],
+        )
+    )
+
+
+def _create(*, phone=ACCOUNT, dialog_id=None, username=None):
+    return ping_cli.create_impl(
+        "cfg", phone=phone, dialog_id=dialog_id, username=username, text="ping", days=30, title=None,
+    )
+
+
+def _pool(*phones, resolve=None):
+    """A pool double: ``phones`` are its connected accounts, ``resolve`` is what a lookup answers."""
+    pool = MagicMock()
+    pool.clients = dict.fromkeys(phones, object())
+    pool.disconnect_all = AsyncMock()
+    pool.resolve_any_entity = AsyncMock(return_value=resolve)
+    # A connected account with no flood wait leases normally (#2364 review).
+    pool.get_client_by_phone = AsyncMock(return_value=(MagicMock(), phones[0] if phones else None))
+    return pool
+
+
+def _run(coro, db, *, pool=None, open_pool=None):
+    """Run a create body over *db*; ``open_pool`` is what opening a pool answers
+    (by default ``pool``)."""
+    _reopen(db)
+
+    async def fake_init_db(_):
+        return None, db
+
+    if open_pool is None:
+
+        async def open_pool(_config, _db, **_kwargs):
+            return None, pool
+
+    with (
+        patch("tg_agent.cli.commands.ping.runtime.init_db", side_effect=fake_init_db),
+        patch("tg_agent.cli.commands.ping.runtime.init_pool", side_effect=open_pool),
+    ):
+        ping_cli.run_async(coro)
+
+
+def test_cli_create_refuses_a_phone_that_is_no_account(cli_db, capsys):
+    """#2364: `--phone` is checked where it is given. A number that is no account
+    got a monitor that `run-due` could only fail with `client unavailable` — at exit 0."""
+    with pytest.raises(typer.Exit) as excinfo:
+        _run(_create(phone=STRANGER, dialog_id=CONTACT), cli_db)
+
+    assert excinfo.value.exit_code == 1
+    captured = capsys.readouterr()
+    assert f"Account {STRANGER} is not an account of this project." in captured.err
+    assert captured.out == ""
+    assert _monitors(cli_db) == []
+
+
+def test_cli_create_refuses_a_dialog_the_account_does_not_have(cli_db, capsys):
+    """The issue's second step: an id that is no dialog is named, not stored as a healthy monitor."""
+    _seed_account_dialogs(cli_db)
+
+    with pytest.raises(typer.Exit) as excinfo:
+        _run(_create(dialog_id=NOBODY), cli_db)
+
+    assert excinfo.value.exit_code == 1
+    captured = capsys.readouterr()
+    assert f"Dialog {NOBODY} is not a dialog of account {ACCOUNT}" in captured.err
+    assert f"`dialogs refresh --phone {ACCOUNT}`" in captured.err
+    assert captured.out == ""
+    assert _monitors(cli_db) == []
+
+
+@pytest.mark.parametrize(
+    ("dialog_id", "kind"),
+    [
+        (-1001900000107, "channel"),
+        (-1900183, "group"),
+        (NEWS, "channel"),
+        (FORUM, "supergroup"),
+    ],
+    ids=["marked-channel", "marked-group", "bare-channel", "bare-supergroup"],
+)
+def test_cli_create_refuses_a_channel_or_group_dialog_id(cli_db, capsys, dialog_id, kind):
+    """A channel or group id is a usage error naming the type — by the marked form
+    of the id, or by the dialog cache, where a bare channel id is told from a user
+    id by nothing else. The nudge path resolves with `is_user=True`: it can never
+    reach a channel, and a bare channel id read as a user id asks for a user who
+    may exist."""
+    _seed_account_dialogs(
+        cli_db,
+        dialogs=((CONTACT, "dm", "Contact"), (NEWS, "channel", "News"), (FORUM, "supergroup", "Forum")),
+    )
+
+    with pytest.raises(typer.BadParameter) as excinfo:
+        _run(_create(dialog_id=dialog_id), cli_db)
+
+    assert kind in excinfo.value.message
+    assert excinfo.value.param_hint == "--dialog-id"
+    assert _monitors(cli_db) == []
+
+
+def test_cli_create_refuses_a_username_that_is_no_person(cli_db, capsys):
+    """The comment's `--username @<a public channel>`: the resolver answers the
+    `Channel` entity, and its id is not stored as a DM."""
+    _seed_account_dialogs(cli_db)
+    pool = _pool(
+        ACCOUNT,
+        resolve={"channel_id": NEWS, "title": "News", "username": "news", "channel_type": "channel"},
+    )
+
+    with pytest.raises(typer.BadParameter) as excinfo:
+        _run(_create(username="@news"), cli_db, pool=pool)
+
+    assert "channel" in excinfo.value.message
+    assert excinfo.value.param_hint == "--username"
+    assert _monitors(cli_db) == []
+    pool.disconnect_all.assert_awaited_once()
+
+
+def test_cli_create_username_refuses_a_phone_that_is_no_account_before_the_pool_opens(cli_db, capsys):
+    """The refusal makes no Telegram request: the number is named before any account connects."""
+
+    async def open_pool(_config, _db):
+        raise AssertionError("the phone is checked before the pool is built")
+
+    with pytest.raises(typer.Exit) as excinfo:
+        _run(_create(phone=STRANGER, username="@friend"), cli_db, open_pool=open_pool)
+
+    assert excinfo.value.exit_code == 1
+    captured = capsys.readouterr()
+    assert f"Account {STRANGER} is not an account of this project." in captured.err
+    assert captured.out == ""
+    assert _monitors(cli_db) == []
+
+
+def test_cli_create_username_refuses_an_account_that_is_not_connected(cli_db, capsys):
+    """With a live pool `is an account` is also connected (#2237): the lookup used to
+    fall back to any available client and store the monitor under a phone with none."""
+    _seed_account_dialogs(cli_db)
+    pool = _pool()
+
+    with pytest.raises(typer.Exit) as excinfo:
+        _run(_create(username="@friend"), cli_db, pool=pool)
+
+    assert excinfo.value.exit_code == 1
+    captured = capsys.readouterr()
+    assert f"Account {ACCOUNT} not connected." in captured.err
+    assert captured.out == ""
+    pool.resolve_any_entity.assert_not_awaited()
+    assert _monitors(cli_db) == []
+    pool.disconnect_all.assert_awaited_once()
+
+
+def test_cli_create_username_names_a_deferred_connect_as_the_wait(cli_db, capsys):
+    """#2238: a connect the flood guard deferred leaves as itself for main()'s
+    `Refused:` line with the deadline — never as `not connected`."""
+    _seed_account_dialogs(cli_db)
+    pool = _pool()
+    deferral = TelegramRateLimitedError(ACCOUNT, "default", 497.0)
+    pool._connect_deferrals = {ACCOUNT: deferral}
+
+    with pytest.raises(TelegramRateLimitedError) as excinfo:
+        _run(_create(username="@friend"), cli_db, pool=pool)
+
+    assert excinfo.value is deferral
+    assert "not connected" not in capsys.readouterr().err
+    assert _monitors(cli_db) == []
+    pool.disconnect_all.assert_awaited_once()
+
+
+def test_cli_create_username_refuses_a_flood_waited_account_without_a_traceback(cli_db, capsys):
+    """#2364 review: ACCOUNT is connected but its account-wide flood wait is
+    active — the resolve's own lease attempt leaves as a bare
+    RuntimeError("no_client"), a traceback before. Only that exact refusal
+    becomes the pinned account's verdict with its future deadline; the healthy
+    STRANGER — whose session nothing here can read, as the summaries need no
+    session material — is never taken and no monitor row is created. The
+    command itself acquires no lease: the resolver owns it."""
+    _reopen(cli_db)
+    wait_until = datetime.now(timezone.utc) + timedelta(minutes=7)
+    asyncio.run(cli_db.add_account(Account(phone=ACCOUNT, session_string="")))
+    # The neighbour's session is a genuinely undecryptable value (#2364 review
+    # blocker): add_account would encrypt a plain string into a row its own
+    # key reads, so the corrupted ciphertext is written raw — the pattern of
+    # tests/test_session_string_io_1143. Before the CLI runs, the fixture is
+    # pinned: the summaries judge STRANGER DECRYPT_FAILED without decrypting,
+    # and the strict reader would refuse the store outright.
+    asyncio.run(
+        cli_db.execute_write(
+            "INSERT INTO accounts (phone, session_string, is_active) VALUES (?, ?, 1)"
+            " ON CONFLICT(phone) DO UPDATE SET session_string = excluded.session_string",
+            (STRANGER, "enc:v2:not-decryptable"),
+        )
+    )
+    summaries = asyncio.run(cli_db.get_account_summaries())
+    by_phone = {s.phone: s for s in summaries}
+    assert by_phone[ACCOUNT].session_status == AccountSessionStatus.OK
+    assert by_phone[STRANGER].session_status == AccountSessionStatus.DECRYPT_FAILED
+    with pytest.raises(AccountSessionDecryptError):
+        asyncio.run(cli_db.get_accounts())
+    asyncio.run(
+        cli_db.execute_write(
+            "UPDATE accounts SET flood_wait_until = ? WHERE phone = ?",
+            (wait_until.isoformat(), ACCOUNT),
+        )
+    )
+
+    pool = _pool(ACCOUNT)  # connected in this pool
+    pool.get_client_by_phone = AsyncMock(
+        side_effect=AssertionError("create_impl must not acquire a lease on its own")
+    )
+    pool.get_available_client = AsyncMock(side_effect=AssertionError("must not fall back to B"))
+    pool.resolve_any_entity = AsyncMock(side_effect=RuntimeError("no_client"))
+
+    with pytest.raises(typer.Exit) as excinfo:
+        _run(_create(username="@nobody_2317"), cli_db, pool=pool)
+
+    assert excinfo.value.exit_code == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert f"Account {ACCOUNT} is in a flood wait until" in captured.err
+    assert "Traceback" not in captured.err
+    assert STRANGER not in captured.err
+    pool.get_client_by_phone.assert_not_awaited()
+    pool.get_available_client.assert_not_awaited()
+    assert _monitors(cli_db) == []
+    pool.disconnect_all.assert_awaited_once()
+
+
+def test_cli_create_username_names_an_expired_wait_as_unavailable(cli_db, capsys):
+    """#2364 review: a deadline already past is no wait — the clean
+    unavailable-account refusal stands, no deadline is shown."""
+    _reopen(cli_db)
+    expired = datetime.now(timezone.utc) - timedelta(minutes=7)
+    asyncio.run(cli_db.add_account(Account(phone=ACCOUNT, session_string="")))
+    asyncio.run(
+        cli_db.execute_write(
+            "UPDATE accounts SET flood_wait_until = ? WHERE phone = ?",
+            (expired.isoformat(), ACCOUNT),
+        )
+    )
+
+    pool = _pool(ACCOUNT)
+    pool.resolve_any_entity = AsyncMock(side_effect=RuntimeError("no_client"))
+
+    with pytest.raises(typer.Exit) as excinfo:
+        _run(_create(username="@nobody_2317"), cli_db, pool=pool)
+
+    assert excinfo.value.exit_code == 1
+    captured = capsys.readouterr()
+    assert f"Account {ACCOUNT} is not connected/available." in captured.err
+    assert "flood wait" not in captured.err
+    assert _monitors(cli_db) == []
+
+
+def test_cli_create_username_leaves_the_lease_to_the_resolver(cli_db, capsys):
+    """The command acquires no lease of its own (#2364 review): a normal
+    lookup succeeds through the resolver's own balanced acquire-release, and
+    nothing in create_impl touches the pool's lease API."""
+    _seed_account_dialogs(cli_db)
+    pool = _pool(ACCOUNT, resolve={"channel_id": CONTACT, "title": "Contact", "channel_type": "dm"})
+    pool.get_client_by_phone = AsyncMock(
+        side_effect=AssertionError("create_impl must not acquire a lease on its own")
+    )
+
+    _run(_create(username="@contact"), cli_db, pool=pool)
+
+    assert "Created ping monitor" in capsys.readouterr().out
+    pool.get_client_by_phone.assert_not_awaited()
+
+
+def _flat(rendered: str) -> str:
+    """A usage error as a person reads it: no colour, the box drawn as spaces, one line.
+    Rich colours the box under CI and wraps it at the terminal's width — a raw ``in``
+    on the rendering holds on one machine and fails on another."""
+    text = re.sub(r"\x1b\[[0-9;]*m", "", rendered)
+    return " ".join(re.sub(r"[╭╮╰╯│─╱]", " ", text).split())
+
+
+def _ping(cli_env, *argv):
+    # The command body closes the DB in its ``finally``; one DB for every call of a test.
+    with patch.object(cli_env, "close", new=AsyncMock()):
+        return CliRunner().invoke(app, ["ping", "create", *argv])
+
+
+@pytest.mark.parametrize(
+    ("option", "value", "kind"),
+    [
+        ("--dialog-id", str(NEWS), "channel"),
+        ("--dialog-id", "-1001900000107", "channel"),
+        ("--username", "@news", "channel"),
+    ],
+    ids=["dialog-id", "marked-dialog-id", "username"],
+)
+def test_a_channel_is_a_usage_error_on_the_terminal(cli_env, option, value, kind):
+    """Exit 2 as the terminal renders it. The type is read off the flattened text
+    and the message off the error raised outside the standalone mode."""
+    _seed_account_dialogs(cli_env, dialogs=((NEWS, "channel", "News"),))
+    pool = _pool(
+        ACCOUNT,
+        resolve={"channel_id": NEWS, "title": "News", "username": "news", "channel_type": "channel"},
+    )
+    argv = ["--phone", ACCOUNT, option, value, "--text", "ping"]
+
+    with patch("tg_agent.cli.runtime.init_pool", AsyncMock(return_value=(None, pool))):
+        shown = _ping(cli_env, *argv)
+        raised = CliRunner().invoke(app, ["ping", "create", *argv], standalone_mode=False)
+
+    assert shown.exit_code == 2
+    assert shown.stdout == ""
+    shown_text = _flat(shown.output)
+    assert f"Invalid value for {option}" in shown_text
+    assert kind in shown_text
+    assert isinstance(raised.exception, typer.BadParameter)
+    assert raised.exception.param_hint == option
+    assert _monitors(cli_env) == []
+
+
+def test_cli_create_accepts_a_phone_a_fresh_gateway_grant_attached(cli_db, monkeypatch):
+    """#2364 review: the account mirror answers the check, and a stale mirror
+    judged a grant attached after the last sync «not an account of this
+    project». The catalog is refreshed where the reference is judged; offline,
+    the cached copy decides, as before."""
+    from tg_agent.cli import runtime
+    from tg_agent.cli.commands.common import require_account_phone
+
+    refreshed = {"count": 0}
+
+    async def _fresh_grant(_config, db, **_kwargs):
+        refreshed["count"] += 1
+        await db.add_account(Account(phone=STRANGER, session_string="session-1", is_primary=False))
+        return [{"phone": STRANGER}]
+
+    async def _offline(_config, _db, **_kwargs):
+        refreshed["count"] += 1
+        return None  # the gateway is down: the cached mirror keeps what it had
+
+    gateway_config = SimpleNamespace(gateway={"root": "/tmp/qa-gateway"})
+
+    # Offline: the refresh answers nothing new, the cached mirror still refuses.
+    monkeypatch.setattr(runtime, "refresh_gateway_catalog", _offline)
+    with pytest.raises(typer.Exit) as refused:
+        asyncio.run(require_account_phone(gateway_config, cli_db, STRANGER))
+    assert refused.value.exit_code == 1
+    assert refreshed["count"] == 1
+
+    # A grant lands in the mirror between the syncs: the refresh brings it, the
+    # phone that was no account of the project is one now.
+    monkeypatch.setattr(runtime, "refresh_gateway_catalog", _fresh_grant)
+    asyncio.run(require_account_phone(gateway_config, cli_db, STRANGER))
+    assert refreshed["count"] == 2
+
+    # A project with no gateway section refreshes nothing: the store alone answers.
+    refreshed["count"] = 0
+    asyncio.run(require_account_phone(SimpleNamespace(), cli_db, STRANGER))
+    assert refreshed["count"] == 0
+
+
+def test_require_account_phone_never_launches_a_stopped_gateway(cli_db, tmp_path, monkeypatch):
+    """#2364 review: the pre-check refresh goes through an already-running
+    gateway alone. A stopped one is not started — ``ensure_gateway`` would
+    connect its active accounts before the phone is judged — and the cached
+    mirror answers instead. The real refresh is on the hook, not a mock of it."""
+    from tg_agent.cli.commands.common import require_account_phone
+    from tg_agent.gateway import runtime as gateway_runtime
+
+    asyncio.run(cli_db.add_account(Account(phone="+79000000001", session_string="sess")))
+
+    def _forbidden(*_args, **_kwargs):
+        raise AssertionError("a stopped gateway must not be launched by the phone check")
+
+    monkeypatch.setattr(gateway_runtime, "ensure_gateway", _forbidden)
+    gateway_config = SimpleNamespace(gateway={"root": str(tmp_path / "quiet-gateway")})
+
+    # The gateway is down (no endpoint record): the mirror judges, unknown refused.
+    with pytest.raises(typer.Exit) as refused:
+        asyncio.run(require_account_phone(gateway_config, cli_db, "+79000000009"))
+    assert refused.value.exit_code == 1
+
+    # And a phone the mirror knows passes with the gateway still down.
+    asyncio.run(require_account_phone(gateway_config, cli_db, "+79000000001"))

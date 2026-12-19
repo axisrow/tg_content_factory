@@ -335,14 +335,14 @@ def register(db: Any, client_pool: Any, embedding_service: Any, **kwargs: Any) -
     tools.append(search_hybrid)
 
     # ------------------------------------------------------------------
-    # purge_search_cache  (DELETE — Premium search cache by query)
+    # purge_search_cache  (DELETE — live search cache by query)
     # ------------------------------------------------------------------
 
     @tool(
         "purge_search_cache",
-        "⚠️ DANGEROUS: Delete messages cached solely by a Premium global search for a given query. "
-        "Only premium-search-tagged rows are removed; collected user data is never touched. "
-        "Requires confirm=true.",
+        "⚠️ DANGEROUS: Delete messages cached by a live search (telegram, my_chats, channel) "
+        "for a given query. Only search-marked rows are removed; collected user data is never "
+        "touched. Requires confirm=true.",
         {
             "query": Annotated[str, "Поисковый запрос, кэш которого нужно очистить"],
             "confirm": Annotated[bool, "Установите true для подтверждения действия"],
@@ -354,12 +354,12 @@ def register(db: Any, client_pool: Any, embedding_service: Any, **kwargs: Any) -
             query = arg_str(args, "query", required=True)
         except ToolInputError as exc:
             return exc.to_response()
-        gate = require_confirmation(f"очистит кэш Premium-поиска по запросу '{query}'", args)
+        gate = require_confirmation(f"очистит кэш поиска (telegram/my_chats/channel) по запросу '{query}'", args)
         if gate:
             return gate
         try:
             deleted = await db.repos.messages.delete_premium_search_results(query)
-            return _text_response(f"Удалено из кэша Premium-поиска: {deleted} сообщений (запрос '{query}').")
+            return _text_response(f"Удалено из кэша поиска: {deleted} сообщений (запрос '{query}').")
         except Exception as e:
             return _text_response(f"Ошибка очистки кэша поиска: {e}")
 

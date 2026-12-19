@@ -9,14 +9,32 @@ from tg_agent.utils.introspection import explicit_pool_method
 
 __all__ = [
     "DialogKind",
+    "MESSAGE_ID_RANGE_END",
     "chat_id_and_type",
     "describe_dialog",
     "entity_title",
     "is_channel_peer_id",
     "marked_dialog_type",
     "marked_peer_id",
+    "message_id_out_of_range",
     "normalize_utc",
 ]
+
+#: Where the message-id range ends for a request (#2319). Telegram carries
+#: message ids as 32-bit signed integers, and Telethon sends a forward cursor
+#: as ``min_id + 1``: an id at or above this value cannot be sent, and nothing
+#: has it — it names no message.
+MESSAGE_ID_RANGE_END = 2**31 - 1
+
+
+def message_id_out_of_range(value: int | None) -> bool:
+    """Whether a message id is at or above the end of the range a request can name (#2319).
+
+    Telethon hands such an id to its serializer unchecked, and the read fails
+    there — ``'i' format requires …`` — before any request leaves. ``None``
+    (the option not given) is in range.
+    """
+    return value is not None and value >= MESSAGE_ID_RANGE_END
 
 
 def is_channel_peer_id(chat_id: int | None) -> bool:

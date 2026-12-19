@@ -529,7 +529,7 @@ async def test_worker_parks_when_no_free_slot_is_available_for_active_task():
     channels = MagicMock()
     queue = CollectionQueue(collector, channels)
     queue._active_task_ids[99] = asyncio.Event()
-    queue._queue.put_nowait((1, Channel(channel_id=-8001, title="queued"), False, False))
+    queue._queue.put_nowait((1, Channel(channel_id=-8001, title="queued"), False, False, 0))
 
     await queue._run_single_worker()
 
@@ -559,7 +559,7 @@ async def test_worker_starts_replacement_when_free_slot_exists_for_active_task()
     queue = CollectionQueue(collector, channels)
     queue._active_task_ids[99] = asyncio.Event()
     queued = Channel(channel_id=-8002, title="queued")
-    queue._queue.put_nowait((1, queued, False, False))
+    queue._queue.put_nowait((1, queued, False, False, task.generation))
 
     await queue._run_single_worker()
 

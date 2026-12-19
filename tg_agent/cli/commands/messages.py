@@ -7,6 +7,7 @@ import io
 import json
 import sys
 import time
+from typing import Any
 
 import typer
 from telethon_floodgate import (
@@ -19,12 +20,15 @@ from tg_agent.cli import runtime
 from tg_agent.cli.commands.common import (
     _NEG_ID_POSITIONAL,
     OutputFormat,
+    SentMessageSource,
     apply_startup,
     cli_error,
+    positive_count,
     raise_connect_deferral,
     resolve_channel,
     resolve_date_bounds,
     run_async,
+    warn_truncated_page,
 )
 from tg_agent.models import Message
 from tg_agent.parsers import marked_channel_id
@@ -40,7 +44,13 @@ from tg_agent.telegram.reactions import (
     normalize_reaction_users_limit,
     parse_reactions_json,
 )
-from tg_agent.telegram.utils import DialogKind, chat_id_and_type, describe_dialog, marked_peer_id
+from tg_agent.telegram.utils import (
+    DialogKind,
+    chat_id_and_type,
+    describe_dialog,
+    marked_peer_id,
+    message_id_out_of_range,
+)
 from tg_agent.utils.errors import error_text
 from tg_agent.utils.text_safety import csv_safe_cell
 
@@ -146,6 +156,16 @@ def _print_messages(messages: list[Message], fmt: str, total: int, has_more: boo
             print(f"[{date_str}] {' '.join(fields)}")
             print(f"  {preview}")
             print()
+
+
+def _warn_cut_page(page, fmt: str, limit: int) -> None:
+    """A DB read's JSON array and CSV grid carry no envelope for ``has_more`` (#2345).
+
+    The text mode prints ``Total: N+ messages (showing N)``; these two cannot,
+    so a page that ``--limit`` cut is one stderr line — stdout keeps its schema.
+    """
+    if fmt in ("json", "csv") and page.has_more:
+        warn_truncated_page(limit=limit, shown=len(page.messages), bound=page.total)
 
 
 def _print_live_messages(collected: list, reaction_users_by_message_id: dict[int, str] | None = None) -> None:
@@ -283,6 +303,58 @@ def _refuse_db_only_filters_live(query: str, date_from: str | None, date_to: str
         )
 
 
+async def _read_live_page(
+    client: Any,
+    entity: Any,
+    *,
+    pool: Any,
+    phone: str,
+    limit: int,
+    offset_id: int | None,
+    after_id: int | None,
+    topic_id: int | None,
+) -> list:
+    """One page of ``entity``'s history through ``iter_messages``, under the flood wrapper.
+
+    ``limit + 1`` messages are asked for: a page that fetched its full window
+    plus one more message is truncated (``has_more``, #1872).
+
+    The ids are judged before they become request arguments (#2319) — the one
+    place the live read's ``--after-id``, ``--offset-id`` and ``--topic-id``
+    leave for Telegram. Telegram carries message ids as 32-bit integers, so
+    one at or above the range used to fail in the serializer after the peer
+    was resolved. Such an id names no message, and the page it asks for needs
+    no request: a forward cursor or a topic that high is an empty page; an
+    offset that high leaves every message before it, so the page is read from
+    the newest.
+    """
+    if message_id_out_of_range(after_id) or message_id_out_of_range(topic_id):
+        return []
+    kwargs: dict[str, Any] = {"limit": limit + 1}
+    if offset_id and not message_id_out_of_range(offset_id):
+        kwargs["offset_id"] = offset_id
+    if after_id is not None:
+        # Forward cursor: ids strictly above after_id, oldest
+        # first — Telethon's forward-pagination form.
+        kwargs["min_id"] = after_id
+        kwargs["reverse"] = True
+    if topic_id:
+        kwargs["reply_to"] = topic_id
+    collected: list = []
+
+    async def _read_messages() -> None:
+        async for msg in client.iter_messages(entity, **kwargs):
+            collected.append(msg)
+
+    await run_with_flood_wait(
+        _read_messages(),
+        operation="cli_messages_read",
+        phone=phone,
+        pool=pool,
+    )
+    return collected
+
+
 async def messages_read_impl(
     config_path: str,
     *,
@@ -310,8 +382,11 @@ async def messages_read_impl(
     ``--after-id`` is the live forward cursor (#1872): only messages with id
     strictly above it, oldest first — the mirror of the backwards
     ``--offset-id``. JSON live output is an envelope with ``newest_id`` and
-    ``has_more`` so callers loop ``read --after-id <newest_id>``.
+    ``has_more`` so callers loop ``read --after-id <newest_id>``. An id at or
+    above the message-id range is answered without the history request
+    (#2319, ``_read_live_page``).
     """
+    limit = positive_count(limit, "--limit")
     config, db = await runtime.init_db(config_path)
     pool = None
     try:
@@ -400,28 +475,16 @@ async def messages_read_impl(
                     )
                 # limit+1 detects has_more exactly (#1872): a page that
                 # fetched its full window plus one more message is truncated.
-                kwargs = {"limit": limit + 1}
-                if offset_id:
-                    kwargs["offset_id"] = offset_id
-                if after_id is not None:
-                    # Forward cursor: ids strictly above after_id, oldest
-                    # first — Telethon's forward-pagination form.
-                    kwargs["min_id"] = after_id
-                    kwargs["reverse"] = True
-                if topic_id:
-                    kwargs["reply_to"] = topic_id
-                collected: list = []
-
-                async def _read_messages() -> None:
-                    async for msg in client.iter_messages(entity, **kwargs):
-                        collected.append(msg)
-
                 try:
-                    await run_with_flood_wait(
-                        _read_messages(),
-                        operation="cli_messages_read",
-                        phone=phone,
+                    collected = await _read_live_page(
+                        client,
+                        entity,
                         pool=pool,
+                        phone=phone,
+                        limit=limit,
+                        offset_id=offset_id,
+                        after_id=after_id,
+                        topic_id=topic_id,
                     )
                 except HandledFloodWaitError as exc:
                     cli_error(f"Flood wait: {exc.info.detail}")
@@ -522,6 +585,7 @@ async def messages_read_impl(
                 return
             # Empty json/csv still honor the declared format ([] / header-only).
             _print_messages(messages, output_format, page.total, has_more=page.has_more)
+            _warn_cut_page(page, output_format, limit)
     finally:
         if pool:
             await pool.disconnect_all()
@@ -759,6 +823,7 @@ async def messages_sent_impl(
     once the deletion-capture pipeline records the message; NULL means the
     message is alive or the deletion fell out of the 7-day window.
     """
+    limit = positive_count(limit, "--limit")
     _, db = await runtime.init_db(config_path)
     try:
         # Both id forms are accepted (#1926): the store keeps -100… rows.
@@ -811,7 +876,7 @@ messages_app = typer.Typer(no_args_is_help=True, help="Read messages from DB or 
 def messages_read(
     ctx: typer.Context,
     identifier: str = typer.Argument(..., help="Channel pk, channel_id, @username, or dialog ID"),
-    limit: int = typer.Option(50, "--limit", help="Max messages (default: 50)"),
+    limit: int = typer.Option(50, "--limit", min=1, help="Max messages (default: 50)"),
     live: bool = typer.Option(False, "--live", help="Read from Telegram instead of DB"),
     phone: str | None = typer.Option(
         None, "--phone", help="Account phone for --live (default: primary account)"
@@ -941,7 +1006,7 @@ def messages_sent(
     chat: int | None = typer.Option(
         None, "--chat", help="Channel id, bare (e.g. 1900000107) or marked (-100…)"
     ),
-    source: str | None = typer.Option(
+    source: SentMessageSource | None = typer.Option(
         None,
         "--source",
         help="Sending feature: dialogs_send, dialogs_queue, dialogs_forward,"
@@ -950,7 +1015,7 @@ def messages_sent(
     ),
     date_from: str | None = typer.Option(None, "--date-from", help="Start date YYYY-MM-DD"),
     date_to: str | None = typer.Option(None, "--date-to", help="End date YYYY-MM-DD"),
-    limit: int = typer.Option(200, "--limit", help="Max rows (newest first)"),
+    limit: int = typer.Option(200, "--limit", min=1, help="Max rows (newest first)"),
     output_format: OutputFormat = typer.Option(
         OutputFormat.text, "--format", help="Output format (default: text)"
     ),
@@ -963,7 +1028,7 @@ def messages_sent(
             ctx.obj.config,
             phone=phone,
             chat=chat,
-            source=source,
+            source=source.value if source else None,
             date_from=date_from_bound,
             date_to=date_to_bound,
             limit=limit,

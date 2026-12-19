@@ -47,8 +47,9 @@ def _terminal_defer_active(channel: Channel, defer_days: int, now: datetime) -> 
 async def terminal_defer_days(db: Database) -> int:
     """Configured terminal-defer window (#1783), defaulting to 30 days.
 
-    Shared by the bulk enqueue (TaskEnqueuer) and the bulk refresh-card pass
-    (#1787) so both consumers honor the same window from the same setting.
+    Shared by the bulk enqueue (TaskEnqueuer), the bulk refresh-card pass
+    (#1787) and the other channel bulk passes (#2363) so every consumer
+    honors the same window from the same setting.
     """
     raw = await db.repos.settings.get_setting(TERMINAL_DEFER_DAYS_SETTING)
     if not raw:
@@ -189,7 +190,7 @@ class CollectionService:
         """
         if self._queue is not None:
             return await self._queue.clear_pending_tasks()
-        return await self._channels.delete_pending_channel_tasks()
+        return len(await self._channels.delete_pending_channel_tasks())
 
     def _require_collector(self) -> Collector:
         """Return the collector, or explain why this call needs one.

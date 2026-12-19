@@ -16,7 +16,7 @@ from tg_agent.cli.process_control import (
     pid_file_candidates,
     pid_file_path,
 )
-from tg_agent.config import load_config
+from tg_agent.config import load_control_config
 from tg_agent.utils.errors import error_text
 
 
@@ -24,7 +24,7 @@ def status_impl(config_path: str) -> None:
     # Module-attribute access: test fakes patch process_control members in place.
     from tg_agent.cli import process_control as control
 
-    current = pid_file_path(load_config(config_path))
+    current = pid_file_path(load_control_config(config_path))
     live = False
     for candidate in pid_file_candidates(config_path):
         label = "current store" if candidate == current else "previous store"
