@@ -13,6 +13,7 @@ import typer
 
 from tg_agent.cli.typer_app import apply_startup as _apply_startup
 from tg_agent.cli.typer_app import run_async as _run_async
+from tg_agent.database.connection import DatabasePathError, check_database_path
 from tg_agent.database.live_accounts import account_row_exists
 from tg_agent.parsers import bare_channel_id, marked_channel_id
 from tg_agent.services.telegram_command_service import TelegramCommandService
@@ -324,6 +325,20 @@ def warn_truncated_page(
         f"Warning: truncated at --limit {limit}: {shown} of {bound}+ messages included ({advice}).",
         file=sys.stderr,
     )
+
+
+def refuse_unusable_database_path(db_path: str) -> None:
+    """Refuse a ``database.path`` no database can be opened at (#2352).
+
+    The configuration error's one CLI rendering: :func:`check_database_path`'s
+    reason through :func:`cli_error`. Called before anything is opened, built
+    or stopped for the path — by ``init_db``, and by the daemon entries before
+    the PID file is written and before a restart's stop phase.
+    """
+    try:
+        check_database_path(db_path)
+    except DatabasePathError as exc:
+        cli_error(f"Error: {error_text(exc)}")
 
 
 async def enqueue_scheduler_reconcile(db, requested_by: str) -> None:

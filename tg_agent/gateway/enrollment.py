@@ -16,6 +16,7 @@ import yaml
 from tg_agent.cli.process_control import is_expected_server_process, pid_file_path, read_pid
 from tg_agent.config import global_marker_path, global_store_root, load_config
 from tg_agent.database import Database
+from tg_agent.database.connection import check_database_path
 from tg_agent.gateway.catalog import GatewayAdministrator, ProjectAccountCatalog
 from tg_agent.gateway.client import TelegramGatewayClient
 from tg_agent.gateway.project import ProjectBinding, read_binding, write_private_json
@@ -88,6 +89,9 @@ async def disable_project(config_path: str):
     if binding is None:
         raise ValueError("Project is not connected to a version 2 gateway")
     config = load_config(config_path)
+    # #2352: this path opens the database itself, not through init_db — the rule
+    # runs here, before the PID file is read.
+    check_database_path(config.database.path)
     pid = read_pid(pid_file_path(config))
     if pid is not None and is_expected_server_process(pid):
         raise ValueError(f"Stop this project's worker (PID {pid}) before detaching it")
@@ -116,8 +120,14 @@ async def enable_project(config_path: str, phones: list[str], *, database_path: 
     # inert pointer since the redirect removal — enable simply replaces it
     # with a binding. The project database stays local either way.
     config = load_config(config_path, apply_marker=False)
+    # #2352: the enrollment opens the database itself, not through init_db. The
+    # rule runs before the PID file is read and before the credential file is
+    # written: with a directory named, that file (a project id and a token)
+    # used to land first and the database to refuse the path after it.
+    check_database_path(config.database.path)
     target = database_path or (Path(existing.database_path) if existing and existing.database_path else None)
     db_path = await asyncio.to_thread(lambda: (target or Path(config.database.path)).expanduser().absolute())
+    check_database_path(str(db_path))
     pid = read_pid(pid_file_path(config))
     if existing is None and pid is not None and is_expected_server_process(pid):
         raise ValueError(f"Stop this project's worker (PID {pid}) before changing its account store")

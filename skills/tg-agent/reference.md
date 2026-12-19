@@ -17,8 +17,13 @@ refuses — `scheduler.collect_interval_minutes` below 1 — exits 1 from every 
 loads it, `worker` and `serve` included, with `Error: <file>: invalid configuration —
 <key> = <value>: …` (#2353). `stop`, `restart` (its stop half) and `daemon status` need the
 root's paths alone: on such a file they log the refusal as a warning and keep working, looking
-the daemon up beside the `database.path` the file still names.
-User-supplied file paths
+the daemon up beside the `database.path` the file still names. `database.path` in `config.yaml`
+names a SQLite file in a directory the process can write: an empty value (SQLite would open a
+private temporary database per connection), a directory or an unwritable directory is a
+configuration error — every command that opens the database, and `worker`/`restart` before
+anything is written or stopped, exits 1 with `Error: config database.path …` on stderr and
+creates nothing (#2352). `:memory:` is a database that lives in one process only: the next
+command starts empty — never a place to keep anything. User-supplied file paths
 (`--files`, `--file`, `--manifest`, `--output/-o`, `--output-dir`, `--session-file`,
 `--project-db`, `--json-file`, `--personas`, the `channel import SOURCE` file mode
 and the `pipeline import` / `dialogs edit-message-media` FILE arguments) still mean
@@ -103,6 +108,10 @@ daemon status          # read-only: daemon up/down, PID, PID file, project/store
   double-spawn next to a daemon registered on a previous store path. The legacy `serve`
   panel's embedded worker serves no CLI relay: live commands next to it fail at once —
   run the worker daemon (`tg-agent restart`) for them.
+- A `database.path` no database can be opened at (empty, a directory, an unwritable
+  directory) refuses `worker` before the PID file is written and `restart` before its
+  stop phase — `Error: config database.path …`, exit 1, and the running daemon stays
+  up (#2352). Fix the config, then restart again.
 - A `restart` whose start phase fails prints a loud `RESTART FAILED … NO daemon is
   running now` banner — never assume a restart succeeded; verify with `daemon status`.
 - `stop --force` is the human-operator escape hatch (#1714): it overrides the
