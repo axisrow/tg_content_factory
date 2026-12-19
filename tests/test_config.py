@@ -667,8 +667,8 @@ def test_load_config_refuses_a_file_that_is_not_text(tmp_path):
 
 @pytest.mark.parametrize(
     "body",
-    ["null\n", "~\n", "Null\n", "NULL\n", "---\n# a marker, a comment, then the word\nnull\n"],
-    ids=["null", "tilde", "capitalised", "upper", "after-a-marker"],
+    ["null\n", "~\n", "Null\n", "NULL\n", "---\n# a marker, a comment, then the word\nnull\n", "\ufeffnull\n"],
+    ids=["null", "tilde", "capitalised", "upper", "after-a-marker", "behind-a-bom"],
 )
 def test_load_config_refuses_a_file_that_says_null(tmp_path, body):
     """#2351 review: `yaml.safe_load` answers None for an explicit `null` / `~`
@@ -693,11 +693,31 @@ def test_load_config_refuses_a_file_that_says_null(tmp_path, body):
 
 @pytest.mark.parametrize(
     "body",
-    ["", "\n", "# a comment and nothing else\n", "# one comment\n# another\n", "---\n", "---\n# a marker, a comment\n"],
-    ids=["empty", "blank-line", "comment", "comments", "marker", "marker-and-comment"],
+    [
+        "",
+        "\n",
+        "# a comment and nothing else\n",
+        "# one comment\n# another\n",
+        "---\n",
+        "---\n# a marker, a comment\n",
+        "\ufeff# a comment behind a byte-order mark\n",
+        "\ufeff\n",
+    ],
+    ids=[
+        "empty",
+        "blank-line",
+        "comment",
+        "comments",
+        "marker",
+        "marker-and-comment",
+        "bom-and-comment",
+        "bom-alone",
+    ],
 )
 def test_load_config_keeps_the_defaults_for_an_absent_document(tmp_path, body):
-    """An empty file and a comments-only one hold no document: the default configuration."""
+    """An empty file and a comments-only one hold no document: the default
+    configuration — a UTF-8 byte-order mark in front included (an editor writes
+    one, and the YAML parser skips it)."""
     path = tmp_path / "absent.yaml"
     path.write_text(body, encoding="utf-8")
 

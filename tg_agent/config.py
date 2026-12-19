@@ -574,9 +574,10 @@ def _holds_no_document(text: str) -> bool:
 
     Only comments and document markers (``---``, ``…``, ``%`` directives) may
     remain once every line is cut at its comment. An explicit ``null`` / ``~``
-    leaves its word behind — and is no default configuration.
+    leaves its word behind — and is no default configuration. A UTF-8 byte-order
+    mark in front is no content: an editor writes one, and the parser skips it.
     """
-    for line in text.splitlines():
+    for line in text.lstrip("\ufeff").splitlines():
         content = line.split("#", 1)[0].strip()
         if content and content not in ("---", "...") and not content.startswith("%"):
             return False
