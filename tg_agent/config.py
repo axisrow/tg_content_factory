@@ -247,7 +247,10 @@ def parse_proxy_url(url: str) -> dict | None:
             f"TG_PROXY: unsupported scheme {parsed.scheme!r} (expected socks5:// or http://)"
         )
     if not parsed.hostname:
-        raise ValueError(f"TG_PROXY: missing host in {url!r}")
+        # The URL itself stays out (#2351 review): it carries the proxy's user and
+        # password, and this refusal is printed as the command's Error line and
+        # written to app.log by the control commands.
+        raise ValueError(f"TG_PROXY: missing host in the {parsed.scheme} proxy URL")
     proxy: dict = {
         "proxy_type": parsed.scheme,
         "addr": parsed.hostname,
@@ -566,6 +569,20 @@ def _validated_config(path: Path, data: object) -> AppConfig:
     return config
 
 
+def _holds_no_document(text: str) -> bool:
+    """Whether a YAML text that parses to ``None`` holds no document at all (#2351 review).
+
+    Only comments and document markers (``---``, ``…``, ``%`` directives) may
+    remain once every line is cut at its comment. An explicit ``null`` / ``~``
+    leaves its word behind — and is no default configuration.
+    """
+    for line in text.splitlines():
+        content = line.split("#", 1)[0].strip()
+        if content and content not in ("---", "...") and not content.startswith("%"):
+            return False
+    return True
+
+
 def _read_config_source(path: Path) -> dict:
     """The mapping of sections `path` holds, or `ConfigError` naming the file (#2351).
 
@@ -579,7 +596,8 @@ def _read_config_source(path: Path) -> dict:
     source = path.resolve()
     try:
         with open(path) as f:
-            raw = yaml.safe_load(f)
+            text = f.read()
+        raw = yaml.safe_load(text)
     except OSError as exc:
         reason = exc.strerror or error_text(exc)
         raise ConfigError(f"Cannot read config file {source}: {reason}. The file was not loaded.") from exc
@@ -591,8 +609,8 @@ def _read_config_source(path: Path) -> dict:
         raise ConfigError(
             f"Invalid YAML in config file {source}: {yaml_error_text(exc)}. The file was not loaded."
         ) from exc
-    if raw is None:
-        raw = {}  # an absent document is the default configuration; a false/0/[] one is not (#2351)
+    if raw is None and _holds_no_document(text):
+        raw = {}  # an absent document is the default configuration; a null or a false one is not (#2351)
     if not isinstance(raw, dict):
         raise ConfigError(
             f"{source}: invalid configuration — the file holds one {type(raw).__name__} value, "
