@@ -281,6 +281,33 @@ class TestDialogsToolLeaveDialogs:
         assert "-1000000000107" in text
 
     @pytest.mark.anyio
+    async def test_addresses_a_channel_row_kept_under_the_id_typed(self, mock_db):
+        """The other side of that rule: a channel row the cache keeps under the
+        very id typed is the peer the caller names — not a conflict, the #2336
+        fallback answers it as before."""
+        mock_db.get_accounts = AsyncMock(
+            return_value=[SimpleNamespace(phone="+79001234567", is_primary=True)]
+        )
+        mock_db.get_setting = AsyncMock(return_value=None)
+        ch_svc = MagicMock()
+        ch_svc.get_my_dialogs = AsyncMock(
+            return_value=[{"channel_id": -100111, "channel_type": "channel", "title": "C"}]
+        )
+        action = MagicMock()
+        action.leave_dialogs = AsyncMock(
+            return_value=SimpleNamespace(success_count=1, results={-100111: True})
+        )
+        with (
+            patch("tg_agent.services.channel_service.ChannelService", return_value=ch_svc),
+            patch("tg_agent.agent.tools.dialogs.TelegramActionService", return_value=action),
+        ):
+            handlers = _get_tool_handlers(mock_db, client_pool=MagicMock())
+            await handlers["leave_dialogs"](
+                {"phone": "+79001234567", "dialog_ids": "-100111", "confirm": True}
+            )
+        assert action.leave_dialogs.await_args.kwargs["dialogs"] == [(-100111, "channel")]
+
+    @pytest.mark.anyio
     async def test_lists_each_dialog_the_gate_deferred_with_its_deadline(self, mock_db):
         """#2337: a leave the local gate refused before anything left is listed
         per dialog with its deadline — not folded into a failure count."""
