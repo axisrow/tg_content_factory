@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections.abc import Sequence
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -1112,12 +1113,18 @@ _QUOTA_OK = SimpleNamespace(total_daily=100, remains=10, wait_till=None, query_i
 
 
 def _premium_transport(
-    calls: list[str], *, flooded: str, wait: int, flood_once: bool = False
+    calls: list[str],
+    *,
+    flooded: str,
+    wait: int,
+    flood_once: bool = False,
+    messages: Sequence = (),
+    chats: Sequence = (),
 ) -> FakeCliTelethonClient:
     """A Premium account's transport: ``flooded`` waits, everything else answers.
 
     It keeps refusing ``flooded`` — the issue's stub server — unless
-    ``flood_once`` is set.
+    ``flood_once`` is set. ``SearchPostsRequest`` answers ``messages`` and their ``chats``.
     """
     refusing = True
 
@@ -1131,7 +1138,9 @@ def _premium_transport(
             err = FloodWaitError(request=None, capture=0)
             err.seconds = wait
             raise err
-        return _QUOTA_OK if name == "CheckSearchPostsFloodRequest" else _make_search_response([])
+        if name == "CheckSearchPostsFloodRequest":
+            return _QUOTA_OK
+        return _make_search_response(list(messages), chats=list(chats))
 
     return FakeCliTelethonClient(
         me=SimpleNamespace(premium=True), invoke_side_effect=_invoke
@@ -1352,6 +1361,94 @@ def test_cli_premium_search_pause_is_kept_by_the_next_run(tmp_path, telethon_cli
     envelope = json.loads(out)
     assert envelope["messages"] == [] and "Flood Wait" in envelope["error"]
     assert "Flood Wait" in err
+
+
+# ---------------------------------------------------------------------------
+# A live hit names its media (#2361)
+#
+# Two wirings set the class on a live hit — the Premium search builds its
+# hits itself, the channel read converts them — and neither had a test
+# reading it.
+# ---------------------------------------------------------------------------
+
+
+def test_cli_premium_search_hit_carries_the_media_class_of_the_live_message(
+    tmp_path, telethon_cli_spy, capsys
+):
+    """#2361: a Premium-search hit carries the media class read off the live message —
+    `photo` for a photo post, `null` for a text post — as the last field, in the
+    vocabulary the store outputs print."""
+    from telethon.tl.types import MessageMediaPhoto
+
+    channel = MagicMock()
+    channel.id = 1900000109
+    channel.title = "Synthetic Channel"
+    channel.username = None
+    photo = _make_mock_api_message(channel_id=1900000109, msg_id=7001, text="a caption")
+    photo.media = MessageMediaPhoto(photo=MagicMock(), ttl_seconds=None)
+    text_post = _make_mock_api_message(channel_id=1900000109, msg_id=7002, text="plain words")
+    db_path = str(tmp_path / "cli.db")
+    calls: list[str] = []
+    client = _premium_transport(
+        calls, flooded="NothingIsFloodedRequest", wait=0, messages=[photo, text_post], chats=[channel]
+    )
+    telethon_cli_spy.bind(PRIMARY_PHONE, client)
+    asyncio.run(
+        _seed_cli_db(
+            db_path,
+            Account(
+                phone=PRIMARY_PHONE,
+                session_string="premium-session",
+                is_primary=True,
+                is_premium=True,
+            ),
+        )
+    )
+    config = _cli_config(tmp_path)
+
+    code, out, err = _run_search_cli(db_path, config, capsys, query="needle", mode="telegram")
+
+    assert code == 0, err
+    hits = {hit["message_id"]: hit for hit in json.loads(out)["messages"]}
+    assert hits[7001]["media_type"] == "photo"
+    assert hits[7002]["media_type"] is None
+    assert list(hits[7001])[-1] == "media_type"  # additive: last key
+
+
+def test_cli_channel_search_hit_carries_the_media_class_of_the_live_message(
+    tmp_path, telethon_cli_spy, capsys
+):
+    """#2361: the channel search converts its hits by another wiring; run through
+    `main()`, a photo hit prints `photo` as the last key, a text hit `null`."""
+    from telethon.tl.types import MessageMediaPhoto
+
+    photo = _hit(703, text="a needle under a photo")
+    photo.media = MessageMediaPhoto(photo=MagicMock(), ttl_seconds=None)
+    text_post = _hit(704)
+    db_path = str(tmp_path / "cli.db")
+    asyncio.run(_seed_search_store(db_path))
+    config = _search_account(db_path, tmp_path, telethon_cli_spy, photo, text_post)
+
+    code = _run_search_command(
+        db_path,
+        config,
+        _PURGE_WORD,
+        "--mode",
+        "channel",
+        "--channel-id",
+        str(_PURGE_CHANNEL),
+        "--limit",
+        "50",
+        "--format",
+        "json",
+    )
+    captured = capsys.readouterr()
+
+    assert code == 0, captured.err
+    hits = {hit["message_id"]: hit for hit in json.loads(captured.out)["messages"]}
+    assert hits[703]["media_type"] == "photo"
+    assert hits[704]["media_type"] is None
+    assert list(hits[703])[-1] == "media_type"  # additive: last key
 
 
 @pytest.mark.parametrize("pause_family", ["resolve", "history"])

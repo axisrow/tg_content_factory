@@ -421,6 +421,15 @@ search-query list | get | add | edit | delete | toggle | run | stats
   `--after-id` take — with `message_id` beside it; the store row's primary key
   is `row_id` (CSV: its own column, right before the sender block). The text
   output is unchanged.
+- **The store output names a post's media (#2361):** the store JSON carries
+  `media_type` — the stored media class, `photo`, `video`, `video_note`,
+  `voice`, `audio`, `gif`, `sticker`, `document`, `web_page` (a link preview,
+  not an attachment), `location`, `poll` … — as the last key, `null` for a
+  text post; the CSV has the column right before `row_id`; the text output
+  marks it on the preview line as `[media: photo]` — after a caption, alone
+  for a photo without one, the live text mode's marker. A photo post and a
+  text post no longer render alike. The store keeps no album id (`grouped_id`)
+  and no `reply_to` for a collected message, so neither is a field here.
 - **Store rows name the author (#1914):** JSON and CSV carry `sender_id`,
   `sender_name`, `sender_username`, `sender_kind`; JSON also has `sender`
   (`@username` or name — the live envelope's shape); text prints
@@ -656,6 +665,8 @@ search-query list | get | add | edit | delete | toggle | run | stats
   always wrote; it used to be the row primary key. `id` is unique within one
   channel only: an export that spans channels keys a record by `row_id`, or by
   `channel_id` with `id` — the row primary key used to make `id` unique there.
+  `media_type` is the last field/column — the stored media class (`photo`,
+  `video`, `document` …), `null` / an empty cell for a text post (#2361).
   `export json|csv|rss
   --channel-id` is a read of the channel it names: its stored posts are
   exported whatever its filter flag, as `messages read` answers it (#1917,
@@ -1016,6 +1027,9 @@ search-query list | get | add | edit | delete | toggle | run | stats
   there. The JSON
   envelope carries `has_more`; a CSV page that `--limit` cut says so with one
   stderr line instead (`Warning: truncated at --limit N: …`, #2345).
+  `media_type` is the last field/column — the media class (`photo`, `video`,
+  `document` …), `null` / an empty cell for a text post (#2361); a Premium-search
+  hit carries the class read off the live message.
 - **`--channel-id` scopes every mode that accepts it (#2374):** on the DB modes
   (`local`/`semantic`/`hybrid`) it constrains the hits to that one stored channel —
   the answer never carries other channels' posts — and it is the channel of

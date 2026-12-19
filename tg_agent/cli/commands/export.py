@@ -304,7 +304,11 @@ async def _poll_export_task(db, task_id: int, *, timeout: float = 600.0, interva
 
 
 def _export_json(messages) -> str:
-    """Flat JSON export: ``id`` is the Telegram message id, ``row_id`` the store key (#2320)."""
+    """Flat JSON export: ``id`` is the Telegram message id, ``row_id`` the store key (#2320).
+
+    ``media_type`` (#2361) is the stored media class — ``photo``, ``video``,
+    ``document`` … ; ``None`` for a text post — the last field.
+    """
     items = []
     for msg in messages:
         items.append({
@@ -316,15 +320,21 @@ def _export_json(messages) -> str:
             "views": msg.views,
             "forwards": msg.forwards,
             "row_id": msg.id,
+            "media_type": msg.media_type,
         })
     return json.dumps(items, ensure_ascii=False, indent=2)
 
 
 def _export_csv(messages) -> str:
-    """Flat CSV export: ``id`` is the Telegram message id, ``row_id`` the store key (#2320)."""
+    """Flat CSV export: ``id`` is the Telegram message id, ``row_id`` the store key (#2320).
+
+    ``media_type`` (#2361) is the last column; a text post leaves its cell empty.
+    """
     buf = io.StringIO()
     writer = csv.writer(buf)
-    writer.writerow(["id", "channel_id", "message_id", "date", "text", "views", "forwards", "row_id"])
+    writer.writerow(
+        ["id", "channel_id", "message_id", "date", "text", "views", "forwards", "row_id", "media_type"]
+    )
     for msg in messages:
         writer.writerow([
             msg.message_id, msg.channel_id, msg.message_id,
@@ -332,6 +342,7 @@ def _export_csv(messages) -> str:
             csv_safe_cell(msg.text or ""),
             msg.views, msg.forwards,
             msg.id,
+            msg.media_type or "",
         ])
     return buf.getvalue()
 
