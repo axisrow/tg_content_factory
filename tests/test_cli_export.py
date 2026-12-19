@@ -9,7 +9,7 @@ import os
 import xml.etree.ElementTree as ET
 from datetime import timedelta
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import typer
@@ -374,6 +374,74 @@ def test_telegram_export_with_media_takes_the_media_options(export_db, capsys, m
     assert tasks[0].payload.max_file_size_mb == 1
     assert tasks[0].payload.with_media is True
     assert polled.await_count == 1  # --wait is honoured: the command waited for the task
+
+
+def test_telegram_export_media_options_reach_the_worker(export_db, tmp_path, capsys, monkeypatch):
+    """#2348 review: a queued export is read by the worker as the CLI wrote it.
+    The task `--with-media --wait --max-file-size 1` queues is processed by the
+    export handler (a stand-in account downloads the photo) before the waiting
+    command looks again: the limit reaches the download as bytes, the small file
+    lands in the published tree and `--wait` reports the terminal result."""
+    from tests.test_export_task_handler import _context
+    from tg_agent.cli.commands import export as export_module
+    from tg_agent.models import CollectionTaskStatus
+    from tg_agent.services.task_handlers.export import ExportTaskHandler
+    from tg_agent.services.telegram_actions import MediaDownloadOutcome
+
+    limits = []
+
+    class FakeActionService:
+        def __init__(self, pool):
+            pass
+
+        async def download_media_sized(self, *, phone, chat_id, message_id, output_dir, max_size_bytes):
+            limits.append(max_size_bytes)
+            photo = Path(output_dir) / "photos" / f"{message_id}.jpg"
+            photo.parent.mkdir(parents=True, exist_ok=True)
+            photo.write_bytes(b"small picture")
+            return MediaDownloadOutcome(
+                phone=phone, kind="photo", subdir="photos",
+                rel_path=f"photos/{message_id}.jpg", size_bytes=14,
+            )
+
+    monkeypatch.setattr("tg_agent.services.telegram_actions.TelegramActionService", FakeActionService)
+    poll = export_module._poll_export_task
+
+    async def worker_then_poll(db, task_id, **kwargs):
+        """The worker's turn: the queued export is processed before the CLI polls."""
+        pool = MagicMock()
+        pool.clients = {"+79000000001": object()}
+        task = await db.repos.tasks.get_collection_task(task_id)
+        await ExportTaskHandler(_context(db, client_pool=pool)).handle(task)
+        return await poll(db, task_id, **kwargs)
+
+    monkeypatch.setattr(export_module, "_poll_export_task", worker_then_poll)
+    _add_channel(export_db, channel_id=100)
+    asyncio.run(
+        export_db.insert_message(
+            Message(channel_id=100, message_id=1, text="pic", media_type="photo", date=NOW)
+        )
+    )
+    out_dir = tmp_path / "out"
+
+    asyncio.run(
+        telegram_impl(
+            "config.yaml",
+            channel_id=100,
+            with_media=True,
+            wait=True,
+            max_file_size=1,
+            output=str(out_dir),
+        )
+    )
+
+    captured = capsys.readouterr()
+    assert "Export task #1 completed" in captured.err
+    assert "media: 1 ok / 0 skipped" in captured.err
+    assert limits == [1024 * 1024]  # --max-file-size 1, as the worker hands it to the download
+    assert (out_dir / "photos" / "1.jpg").read_bytes() == b"small picture"
+    tasks = asyncio.run(export_db.repos.tasks.get_collection_tasks())
+    assert [(t.status, t.payload.max_file_size_mb) for t in tasks] == [(CollectionTaskStatus.COMPLETED, 1)]
 
 
 # ── an export that names a channel reads that channel (#2375) ──────────────
