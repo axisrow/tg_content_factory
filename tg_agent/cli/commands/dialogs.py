@@ -33,7 +33,7 @@ from tg_agent.cli.commands.common import (
     stored_channel_row,
     sync_prompt,
 )
-from tg_agent.models import DialogMessage, TelegramCommandStatus
+from tg_agent.models import MessagesResult, TelegramCommandStatus
 from tg_agent.parsers import bare_channel_id, marked_channel_id, parse_identifiers
 from tg_agent.services.account_service import resolve_default_phone
 from tg_agent.services.channel_service import ChannelService
@@ -916,14 +916,22 @@ def _page_is_full(messages: list, limit: int | None) -> bool:
     return limit is not None and len(messages) >= limit
 
 
-def _print_dm_messages(messages: list[DialogMessage], fmt: str, *, limit: int | None = None) -> None:
+def _print_dm_messages(result: MessagesResult, fmt: str, *, limit: int | None = None) -> None:
     """Render live dialog history (`DialogMessage`, not the collector's `Message`).
 
     Mirrors `messages._print_messages`'s text/json/csv structure so `dialogs
     read` output feels like the rest of the CLI, but maps our own fields —
     the collector model's `channel_id`/`views`/`reactions_json` don't apply
     to a live DM/group history read.
+
+    Every machine-readable row names the chat it was read from (#2360): the
+    marked ``dialog_id`` — the key of ``dialogs export-history``, and the
+    ``chat_id`` of ``dialogs sent-list`` for a channel or supergroup — with
+    the read's ``dialog_type`` and ``dialog_title`` (null when nothing at
+    hand names it). The new keys and columns come last; the CSV also gains
+    the ``reply_to_id`` the JSON branch emits. The text output is unchanged.
     """
+    messages = result.messages
     if fmt == "json":
         items = [
             {
@@ -936,6 +944,9 @@ def _print_dm_messages(messages: list[DialogMessage], fmt: str, *, limit: int | 
                 "media_type": m.media_type,
                 "reply_to_id": m.reply_to_id,
                 "is_forward": m.is_forward,
+                "dialog_id": result.dialog_id,
+                "dialog_type": result.dialog_type,
+                "dialog_title": result.dialog_title,
             }
             for m in messages
         ]
@@ -943,13 +954,20 @@ def _print_dm_messages(messages: list[DialogMessage], fmt: str, *, limit: int | 
     elif fmt == "csv":
         buf = io.StringIO()
         writer = csv.writer(buf)
-        writer.writerow(["id", "sender_id", "sender_name", "out", "date", "text", "media_type", "is_forward"])
+        writer.writerow([
+            "id", "sender_id", "sender_name", "out", "date", "text", "media_type", "is_forward",
+            "reply_to_id", "dialog_id", "dialog_type", "dialog_title",
+        ])
         for m in messages:
             writer.writerow([
                 m.id, m.sender_id, csv_safe_cell(m.sender_name or ""), m.out,
                 m.date.isoformat() if m.date else "",
                 csv_safe_cell(m.text or ""),
                 m.media_type or "", m.is_forward,
+                m.reply_to_id, result.dialog_id,
+                # None — nothing names the chat — is an empty cell, as the other
+                # optional columns render their absence.
+                csv_safe_cell(result.dialog_type), csv_safe_cell(result.dialog_title),
             ])
         print(buf.getvalue(), end="")
     else:
@@ -1002,7 +1020,7 @@ async def _dialogs_read(args, db, pool) -> None:
             limit=args.limit,
             offset_id=args.offset_id,
         )
-        _print_dm_messages(result.messages, args.format, limit=args.limit)
+        _print_dm_messages(result, args.format, limit=args.limit)
         _warn_full_page(result.messages, args.format, args.limit)
     except TelegramActionClientUnavailableError:
         cli_error(f"Client for {phone} unavailable.")

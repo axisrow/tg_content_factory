@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+import csv
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -973,11 +975,10 @@ def test_cli_dialogs_archive_history_a_requested_dialog_that_is_not_personal_fai
 
 
 def test_print_dm_messages_csv_keeps_full_text(capsys):
-    import csv as csv_mod
     from datetime import datetime, timezone
 
     from tg_agent.cli.commands.dialogs import _print_dm_messages
-    from tg_agent.models import DialogMessage
+    from tg_agent.models import DialogMessage, MessagesResult
 
     long_text = "START|" + "0123456789" * 55 + "|END: this part must survive CSV export"
     msgs = [
@@ -990,7 +991,120 @@ def test_print_dm_messages_csv_keeps_full_text(capsys):
             text=long_text,
         )
     ]
-    _print_dm_messages(msgs, "csv")
+    _print_dm_messages(MessagesResult(phone="+79000000001", dialog_id=100, messages=msgs), "csv")
     out = capsys.readouterr().out
-    row = next(csv_mod.reader(out.splitlines()[1:]))
+    row = next(csv.reader(out.splitlines()[1:]))
     assert row[5] == long_text
+
+
+# ---------------------------------------------------------------------------
+# #2360 — a machine-readable `dialogs read` names the chat it read: the marked
+# dialog id (the key of `dialogs export-history`; the `chat_id` of
+# `dialogs sent-list` for a channel or supergroup) with the type and title the
+# read has; the CSV also gains the `reply_to_id` the JSON branch emits.
+# ---------------------------------------------------------------------------
+
+READ_PHONE = "+79000000001"
+READ_MARKED_ID = -1001900000107
+_CHAT_FIELDS = ["dialog_id", "dialog_type", "dialog_title"]
+#: The JSON keys: the existing ones in their order, the chat's last.
+_READ_JSON_KEYS = [
+    "id", "sender_id", "sender_name", "out", "date", "text", "media_type",
+    "reply_to_id", "is_forward", *_CHAT_FIELDS,
+]
+#: The CSV header: the existing columns in their places, the new ones last.
+_READ_CSV_HEADER = [
+    "id", "sender_id", "sender_name", "out", "date", "text", "media_type",
+    "is_forward", "reply_to_id", *_CHAT_FIELDS,
+]
+
+
+def _read_history_result(**kind):
+    """Two messages of one chat as ``read_history`` answers them, naming the chat."""
+    from datetime import datetime, timezone
+
+    from tg_agent.models import DialogMessage, MessagesResult
+
+    at = datetime(2026, 10, 20, 12, 0, tzinfo=timezone.utc)
+    return MessagesResult(
+        phone=READ_PHONE,
+        dialog_id=READ_MARKED_ID,
+        messages=[
+            DialogMessage(
+                id=11, dialog_id=READ_MARKED_ID, sender_id=9000000042, sender_name="Ann",
+                date=at, text="first",
+            ),
+            DialogMessage(
+                id=12, dialog_id=READ_MARKED_ID, sender_id=9000000042, out=True,
+                date=at, text="answer", reply_to_id=11,
+            ),
+        ],
+        **{"dialog_type": "supergroup", "dialog_title": "Probe Room", **kind},
+    )
+
+
+def _run_read(cli_db, fmt, **kind):
+    """One ``dialogs read`` over a ``read_history`` double that names its chat."""
+    pool = _mock_pool()
+    pool.clients = {READ_PHONE: MagicMock()}
+    read_history = AsyncMock(return_value=_read_history_result(**kind))
+    with patch("tg_agent.cli.commands.dialogs.TelegramActionService") as service:
+        service.return_value.read_history = read_history
+        _run(
+            _ns(dialogs_action="read", chat_id="@probe_room", phone=None, limit=50, offset_id=0, format=fmt),
+            pool, cli_db,
+        )
+    read_history.assert_awaited_once_with(
+        phone=READ_PHONE, chat_id="@probe_room", limit=50, offset_id=0
+    )
+
+
+def test_cli_dialogs_read_json_names_the_chat_it_read(cli_db, capsys):
+    """#2360: every JSON row carries the marked dialog id of the chat it was read
+    from with the read's type and title, after the existing fields in their order."""
+    _run_read(cli_db, "json")
+
+    items = json.loads(capsys.readouterr().out)
+    assert [list(item) for item in items] == [_READ_JSON_KEYS] * 2
+    for item in items:
+        assert item["dialog_id"] == READ_MARKED_ID
+        assert item["dialog_type"] == "supergroup"
+        assert item["dialog_title"] == "Probe Room"
+    assert items[1]["reply_to_id"] == 11
+
+
+def test_cli_dialogs_read_csv_names_the_chat_and_the_reply(cli_db, capsys):
+    """#2360: the CSV gains the dialog columns and the ``reply_to_id`` the JSON
+    branch emits; the existing columns keep their places (the text stays sixth)."""
+    _run_read(cli_db, "csv")
+
+    header, *rows = csv.reader(capsys.readouterr().out.splitlines())
+    assert header == _READ_CSV_HEADER
+    assert [row[5] for row in rows] == ["first", "answer"]
+    assert [row[8:] for row in rows] == [
+        ["", str(READ_MARKED_ID), "supergroup", "Probe Room"],
+        ["11", str(READ_MARKED_ID), "supergroup", "Probe Room"],
+    ]
+
+
+def test_cli_dialogs_read_json_leaves_an_unnamed_chat_null(cli_db, capsys):
+    """#2360: a chat nothing names stays null in the JSON — never the string "None"."""
+    _run_read(cli_db, "json", dialog_type=None, dialog_title=None)
+    item = json.loads(capsys.readouterr().out)[0]
+    assert (item["dialog_id"], item["dialog_type"], item["dialog_title"]) == (READ_MARKED_ID, None, None)
+
+
+def test_cli_dialogs_read_csv_leaves_an_unnamed_chat_empty(cli_db, capsys):
+    """#2360: a chat nothing names is an empty CSV cell, as an absent reply is."""
+    _run_read(cli_db, "csv", dialog_type=None, dialog_title=None)
+    header, row, _ = csv.reader(capsys.readouterr().out.splitlines())
+    assert row[header.index("dialog_id"):] == [str(READ_MARKED_ID), "", ""]
+
+
+def test_cli_dialogs_read_text_output_gains_no_field(cli_db, capsys):
+    """#2360: the text output is unchanged — the new fields are machine-readable alone."""
+    _run_read(cli_db, "text")
+
+    out = capsys.readouterr().out
+    assert "Total: 2 messages" in out
+    assert "dialog_id" not in out

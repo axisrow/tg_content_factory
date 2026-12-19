@@ -1446,6 +1446,8 @@ async def probe_impl(
     and runs the analyzer's own thresholds over the sample
     (``tg_agent/filters/probe.py``). Metrics that need collected history
     (cross-channel spam, subscriber/message ratio) are reported as not checked.
+    ``--json`` names what it probed (#2360): ``channel_id`` is the resolved
+    entity's id, beside ``identifier`` as it was typed.
     """
     limit = positive_count(limit, "--limit")
     config, db = await runtime.init_db(config_path)
@@ -1527,6 +1529,10 @@ async def probe_impl(
                 safe_json_dumps(
                     {
                         "identifier": identifier,
+                        # The id of what was probed (#2360): the resolved entity's id,
+                        # the stored channel id form `channel list` prints — a probe
+                        # by username names an id the next command takes.
+                        "channel_id": getattr(entity, "id", None),
                         "title": title,
                         "username": username,
                         "participants_count": participants,
