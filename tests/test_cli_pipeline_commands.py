@@ -1410,6 +1410,16 @@ class TestPipelineRefinementStepsRW:
         out = capsys.readouterr().out
         assert f"Set 2 refinement step(s) for pipeline id={pid}" in out
 
+    def test_a_pipeline_without_steps_reads_as_an_empty_json_array(self, tmp_path, cli_init_patch, capsys):
+        """#2348: the read answers a JSON document whatever the pipeline holds — `[]`
+        for one without steps, not a sentence a parser of the output fails on."""
+        db_path = _empty_db_path(tmp_path, "pipeline_refine_none.db")
+        pid = _seed_minimal_pipeline(db_path)
+
+        _pipeline_cli_run(db_path, cli_init_patch, _pipeline_ns("refinement-steps", id=pid))
+
+        assert json.loads(capsys.readouterr().out) == []
+
     @pytest.mark.parametrize(
         "steps_json",
         [

@@ -458,6 +458,10 @@ search-query list | get | add | edit | delete | toggle | run | stats
   with the burst record: `{"event": true, "chat_id", "name", "phone",
   "message_count", "first_message_id", "last_message_id", "message_ids",
   "texts", "senders", "dates"}` — usually no follow-up read is needed.
+  A run refused before the window opens — a chat the account cannot resolve, an
+  account that is not connected — answers the same way under `--json` (#2348):
+  exit **1** with `{"event": false, "reason": "<the reason>"}` on stdout, the
+  reason itself on stderr; without `--json` the reason is on stderr alone.
   `senders[i]` is the sender as `messages read --live` names it (`@username`,
   else the display name); `name` is the chat title — `null` in a private
   chat. Telegram delivers a private-chat message without its sender entity, so
@@ -585,7 +589,10 @@ search-query list | get | add | edit | delete | toggle | run | stats
   empty search (#1961).
   `export` gives an unknown `--channel-id` exit 1 before anything is queued
   or written; a known channel without messages keeps exit 0 and, with
-  `--output`, a valid empty export (#2018). In `export json|csv` a record's
+  `--output`, a valid empty export (#2018). `export telegram --wait` or
+  `--max-file-size` without `--with-media` is refused the same way (#2348) —
+  both are read by the media export alone — each flag named, before the store
+  is opened. In `export json|csv` a record's
   `id` is the Telegram message id and `row_id` the store key (#2320) — the
   contract of `messages read` and `search`, and the id `export telegram`
   always wrote; it used to be the row primary key. `id` is unique within one
@@ -1602,7 +1609,9 @@ two variants, nothing to auto-select`) — nothing is selected and no score is w
 default stub's 0.5 never picks a variant (#2366).
 
 `pipeline export` carries the account chosen for the pipeline (`account_phone`) and
-`pipeline import` restores it (#2032). `pipeline edit` changes only the options it is
+`pipeline import` restores it (#2032). `pipeline refinement-steps ID` reads the
+steps as one JSON document — `[]` for a pipeline without steps (#2348); `--set`
+replaces them and answers with a line. `pipeline edit` changes only the options it is
 given: the account, the publish times (`publish_times`) and every other field it has no
 option for keep their stored value (#2109), and so does the `edit_pipeline` tool for the
 arguments it is not given. Neither `edit` nor `add` takes an option for the account or
@@ -1617,7 +1626,8 @@ queued for that pipeline is said on stdout and is not an error (#2034).
 scheduler start | trigger | status | stop | job-toggle | set-interval | task-cancel
 scheduler start    # writes scheduler_autostart=1 + reconciles the running worker; exits
 scheduler clear-pending | queue-pause | queue-resume
-scheduler queue-status [--format json]    # live collection queue: remaining, throughput, ETA; other types' pending tasks
+scheduler queue-status [--format text|json]    # live collection queue: remaining, throughput, ETA; other types' pending tasks
+# any other --format value is a usage error (exit 2), never the text report (#2348)
 # scheduler status: shows live worker state from runtime_snapshots (heartbeat age, is_running,
 # next-run per job, queue paused/running) when a worker publishes; config-only otherwise.
 worker    # long-lived process: collection queue, scheduler, dispatchers — run in background
@@ -1728,6 +1738,12 @@ tier-C echoes are not coverage, and one channel counts once per topic, so a
 single channel can never be "most of the links". Default is a dry-run report;
 `--apply` merges tier tags into existing channel tags (stale `auth:*`
 replaced, e.g. `keep` kept). DB-only: no live Telegram, no LLM.
+
+Under `--json` both reports answer in JSON on an empty store as well (#2348),
+exit 0: `analytics usefulness --json` prints `[]`, `analytics authority --json`
+the report's envelope with zero counts and no rows (`--apply` writes nothing
+there). The text reports keep their one-line notice (`No channels with
+collected posts found.` / `No posts found in the last N days.`).
 
 ## plugins — installed plugin tools
 
