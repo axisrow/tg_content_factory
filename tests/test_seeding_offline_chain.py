@@ -643,7 +643,7 @@ def test_the_dialogue_goes_out_when_due_in_order_with_its_reply_chain(stand):
     # re-applied (at least 20 s, at most 10 min) — never back-to-back (#2357); the dialogue's
     # order and the reply chain hold.
     late = planned[7] + timedelta(minutes=1)
-    assert [(c["text"], c["reply_to"]) for c in _tick(stand, late)] == [(TEXTS[2], None)]
+    assert [(c["text"], c["reply_to"]) for c in _tick(stand, late) or []] == [(TEXTS[2], None)]
     assert [t["run_after"] for t in _seed_due_tasks(stand) if t["status"] == "pending"] == [
         (late + (planned[3] - planned[2])).isoformat()
     ]
@@ -657,7 +657,7 @@ def test_the_dialogue_goes_out_when_due_in_order_with_its_reply_chain(stand):
     ):
         clock += planned[index] - planned[index - 1]
         assert _tick(stand, clock - timedelta(seconds=1)) is None  # the planned gap holds
-        assert [(c["text"], c["reply_to"]) for c in _tick(stand, clock)] == [(text, reply_to)]
+        assert [(c["text"], c["reply_to"]) for c in _tick(stand, clock) or []] == [(text, reply_to)]
     assert [(r.status.value, r.tg_message_id) for r in _rows(stand, thread_id)] == [
         ("sent", 5000 + i) for i in range(1, 9)
     ]
@@ -869,7 +869,7 @@ def test_task_cancel_settles_the_thread_and_the_retry_schedules(stand):
     assert [task["status"] for task in _seed_due_tasks(stand)] == ["cancelled", "pending"]
     assert [r.status.value for r in _rows(stand, thread_id)] == ["scheduled"] * 8
     assert _tick(stand, planned[0] - timedelta(seconds=1)) is None
-    assert [c["text"] for c in _tick(stand, planned[0] + timedelta(seconds=1))] == [TEXTS[0]]
+    assert [c["text"] for c in _tick(stand, planned[0] + timedelta(seconds=1)) or []] == [TEXTS[0]]
 
 
 def test_startup_reconcile_rearms_a_schedule_its_dead_worker_left_running(stand):
@@ -898,9 +898,9 @@ def test_startup_reconcile_rearms_a_schedule_its_dead_worker_left_running(stand)
         stand.db.repos.tasks.fail_running_generic_tasks_on_startup(late, ["seed_due"], error="interrupted")
     )
     assert failed == 1
-    assert [(c["text"], c["reply_to"]) for c in _tick(stand, late)] == [(TEXTS[0], None)]
+    assert [(c["text"], c["reply_to"]) for c in _tick(stand, late) or []] == [(TEXTS[0], None)]
     assert _tick(stand, late + timedelta(seconds=95)) is None  # the planned 96 s gap, not a burst
-    assert [c["text"] for c in _tick(stand, late + timedelta(seconds=96))] == [TEXTS[1]]
+    assert [c["text"] for c in _tick(stand, late + timedelta(seconds=96)) or []] == [TEXTS[1]]
 
 
 def test_a_restart_between_two_overdue_sends_keeps_the_gap(stand):
@@ -914,7 +914,7 @@ def test_a_restart_between_two_overdue_sends_keeps_the_gap(stand):
     thread_id = _approved(stand, start)
     _ok(_schedule(stand, thread_id))
     late = planned[7] + timedelta(minutes=1)  # the whole dialogue is overdue
-    assert [(c["text"], c["reply_to"]) for c in _tick(stand, late)] == [(TEXTS[0], None)]
+    assert [(c["text"], c["reply_to"]) for c in _tick(stand, late) or []] == [(TEXTS[0], None)]
 
     floor = late + (planned[1] - planned[0])  # the paced gap the first run armed
     assert [(t["status"], t["run_after"]) for t in _seed_due_tasks(stand)] == [
@@ -938,7 +938,7 @@ def test_a_restart_between_two_overdue_sends_keeps_the_gap(stand):
     ]
 
     # At the floor the catch-up continues with its planned gap, one replica per run.
-    assert [c["text"] for c in _tick(stand, floor + timedelta(seconds=1))] == [TEXTS[1]]
+    assert [c["text"] for c in _tick(stand, floor + timedelta(seconds=1)) or []] == [TEXTS[1]]
     assert [(r.position, r.status.value) for r in _rows(stand, thread_id)][:2] == [
         (1, "sent"), (2, "sent"),
     ]
@@ -966,7 +966,7 @@ def test_a_cancel_landing_after_the_sent_write_keeps_the_thread_scheduled(stand)
 
     with pytest.MonkeyPatch.context() as patcher:
         patcher.setattr(SeedingPublisherService, "_sync_thread_status", _cancel_in_the_window)
-        assert [(c["text"], c["reply_to"]) for c in _tick(stand, planned[0] + timedelta(seconds=1))] == [
+        assert [(c["text"], c["reply_to"]) for c in _tick(stand, planned[0] + timedelta(seconds=1)) or []] == [
             (TEXTS[0], None)
         ]
 
@@ -979,6 +979,6 @@ def test_a_cancel_landing_after_the_sent_write_keeps_the_thread_scheduled(stand)
     assert [(t["status"], t["run_after"]) for t in _seed_due_tasks(stand) if t["status"] == "pending"] == [
         ("pending", planned[1].isoformat()),
     ]
-    assert [(c["text"], c["reply_to"]) for c in _tick(stand, planned[1] + timedelta(seconds=1))] == [
+    assert [(c["text"], c["reply_to"]) for c in _tick(stand, planned[1] + timedelta(seconds=1)) or []] == [
         (TEXTS[1], 5001)
     ]
