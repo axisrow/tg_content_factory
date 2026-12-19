@@ -13,11 +13,14 @@ name: CI
 # --cov anywhere, no fail_under ratchet (#1052 retired), no PR/push leg split
 # (#1456 retired) — every event runs the same bare commands, and the test jobs
 # carry a wall BUDGET: a test job past its budget reds CI instead of quietly
-# growing the wall. smoke/serial keep the five-minute budget; the shards budget
-# was raised to ten minutes (owner decision, 2026-10-24) on measured data: the
+# growing the wall. smoke keeps the five-minute budget; the shards budget was
+# raised to ten minutes (owner decision, 2026-10-24) on measured data: the
 # slowest shard hit 297s of the old 300s budget (run 38687643910, 2026-10-15)
 # and 271-278s repeatedly, i.e. 1-10% headroom, while ubuntu-latest migrates
-# to Ubuntu 26 (actions/runner-images#14748).
+# to Ubuntu 26 (actions/runner-images#14748). The serial lane followed from
+# five to ten minutes (owner decision, 2026-12-18): a slow runner takes its
+# job to 4m46s-5m14s; the old budget cut it at 5m13s and 5m14s with every
+# test passed.
 # Dropped the old `fix/**` / `codex/**` push triggers: they double-ran CI (once
 # for the branch push, once for the PR) and burned runners on intermediate,
 # draft, PR-less pushes. A push to a feature branch with no open PR no longer
@@ -379,10 +382,13 @@ jobs:
   # were measurable only locally so far, this collects them per CI run for
   # free.
   # timeout-minutes is a BUDGET (owner decision, 2026-10-08), like the other
-  # test jobs.
+  # test jobs. Raised from five to ten minutes (owner decision, 2026-12-18): a
+  # slow runner takes the job to 4m46s-5m14s, and the old 300s budget cut it
+  # with every test passed (runs 50073853466, 50310680258); the lane keeps
+  # growing. About 2x the measured slow case, still a creep guard.
   tests-serial:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7

@@ -24,11 +24,14 @@ python -m tg_agent.main collect sample CHANNEL_ID --limit 10  # превью б�
 
 ## Управление
 
+Канал в этих командах — позиционный аргумент-идентификатор (pk записи, `channel_id`
+или `@username`), опции `--channel-id` у них нет:
+
 ```bash
 python -m tg_agent.main channel list
-python -m tg_agent.main channel toggle --channel-id ID
-python -m tg_agent.main channel delete --channel-id ID
-python -m tg_agent.main channel stats --channel-id ID
+python -m tg_agent.main channel toggle ID
+python -m tg_agent.main channel delete ID
+python -m tg_agent.main channel stats ID
 python -m tg_agent.main channel refresh-types
 python -m tg_agent.main channel refresh-meta         # about, linked_chat_id
 python -m tg_agent.main channel refresh-card         # все открытые метаданные: title, username, type, about, linked_chat_id, has_comments

@@ -259,6 +259,26 @@ def test_worker_register_failure_exits():
             run(_args())
 
 
+def test_worker_refuses_a_config_the_loader_refuses(tmp_path):
+    """The worker loads the same config as every command (#2353): an interval below
+    one minute never reaches the runtime that clamped it to a pass every minute."""
+    from tg_agent.cli.commands.worker import serve_worker
+    from tg_agent.config import ConfigError
+
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text("scheduler:\n  collect_interval_minutes: -5\n")
+    with (
+        patch("tg_agent.runtime.worker.run_worker") as mock_run_worker,
+        patch("tg_agent.cli.commands.worker.register_current_process") as mock_reg,
+        pytest.raises(ConfigError) as excinfo,
+    ):
+        serve_worker(str(config_file))
+
+    mock_reg.assert_not_called()
+    mock_run_worker.assert_not_called()
+    assert "scheduler.collect_interval_minutes = -5" in str(excinfo.value)
+
+
 # ---------------------------------------------------------------------------
 # stop
 # ---------------------------------------------------------------------------

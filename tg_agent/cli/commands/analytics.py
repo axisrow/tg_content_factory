@@ -13,6 +13,7 @@ from tg_agent.cli.commands.common import (
     AnalyticsUseful,
     apply_startup,
     cli_error,
+    positive_count,
     resolve_date_bounds,
     run_async,
     stored_channel_id,
@@ -42,9 +43,9 @@ from tg_agent.utils.errors import error_text
 
 async def top_impl(config_path: str, *, limit: int, date_from: str | None, date_to: str | None) -> None:
     """Top messages by reactions."""
+    limit = min(positive_count(limit, "--limit"), 100)
     _, db = await runtime.init_db(config_path)
     try:
-        limit = max(1, min(limit, 100))
         rows = await db.get_top_messages(limit=limit, date_from=date_from, date_to=date_to)
         if not rows:
             print("No messages with reactions found.")
@@ -149,6 +150,7 @@ async def pipeline_stats_impl(config_path: str, *, pipeline_id: int | None) -> N
 
 async def daily_impl(config_path: str, *, days: int, pipeline_id: int | None) -> None:
     """Daily generation stats."""
+    days = positive_count(days, "--days")
     _, db = await runtime.init_db(config_path)
     try:
         from tg_agent.services.content_analytics_service import ContentAnalyticsService
@@ -177,6 +179,8 @@ async def daily_impl(config_path: str, *, days: int, pipeline_id: int | None) ->
 
 async def trending_topics_impl(config_path: str, *, days: int, limit: int) -> None:
     """Trending topics/keywords."""
+    days = positive_count(days, "--days")
+    limit = positive_count(limit, "--limit")
     _, db = await runtime.init_db(config_path)
     try:
         from tg_agent.services.trend_service import TrendService
@@ -197,6 +201,8 @@ async def trending_topics_impl(config_path: str, *, days: int, limit: int) -> No
 
 async def trending_channels_impl(config_path: str, *, days: int, limit: int) -> None:
     """Top channels by activity."""
+    days = positive_count(days, "--days")
+    limit = positive_count(limit, "--limit")
     _, db = await runtime.init_db(config_path)
     try:
         from tg_agent.services.trend_service import TrendService
@@ -218,6 +224,7 @@ async def trending_channels_impl(config_path: str, *, days: int, limit: int) -> 
 
 async def velocity_impl(config_path: str, *, days: int) -> None:
     """Message volume per day."""
+    days = positive_count(days, "--days")
     _, db = await runtime.init_db(config_path)
     try:
         from tg_agent.services.trend_service import TrendService
@@ -258,6 +265,7 @@ async def peak_hours_impl(config_path: str) -> None:
 
 async def calendar_impl(config_path: str, *, limit: int, pipeline_id: int | None) -> None:
     """Upcoming scheduled publications."""
+    limit = positive_count(limit, "--limit")
     _, db = await runtime.init_db(config_path)
     try:
         from tg_agent.services.content_calendar_service import ContentCalendarService
@@ -285,6 +293,8 @@ async def calendar_impl(config_path: str, *, limit: int, pipeline_id: int | None
 
 async def trending_emojis_impl(config_path: str, *, days: int, limit: int) -> None:
     """Trending emojis in messages."""
+    days = positive_count(days, "--days")
+    limit = positive_count(limit, "--limit")
     _, db = await runtime.init_db(config_path)
     try:
         from tg_agent.services.trend_service import TrendService
@@ -302,6 +312,7 @@ async def trending_emojis_impl(config_path: str, *, days: int, limit: int) -> No
 
 async def channel_impl(config_path: str, *, channel_id: int, days: int) -> None:
     """Per-channel statistics overview."""
+    days = positive_count(days, "--days")
     _, db = await runtime.init_db(config_path)
     try:
         from tg_agent.services.channel_analytics_service import ChannelAnalyticsService
@@ -387,12 +398,12 @@ async def channel_rating_impl(
     config_path: str, *, useful: str | None, genre: str | None, limit: int
 ) -> None:
     """Channel ratings (usefulness × genre)."""
+    limit = min(positive_count(limit, "--limit"), 1000)
     _, db = await runtime.init_db(config_path)
     try:
         from tg_agent.services.channel_analysis_service import ChannelAnalysisService
 
         svc = ChannelAnalysisService(db)
-        limit = max(1, min(limit, 1000))
         ratings = await svc.list_ratings(useful=useful, genre=genre, limit=limit)
         if not ratings:
             print("No channel ratings found.")
@@ -497,6 +508,7 @@ async def usefulness_impl(config_path: str, *, limit: int, as_json: bool) -> Non
     сообщения не пишутся, провайдер не вызывается. LLM-судья (`channel-rate`) —
     отдельный калибровочный контур и сюда не входит.
     """
+    limit = positive_count(limit, "--limit")
     _, db = await runtime.init_db(config_path)
     try:
         samples = await db.filter_repo.fetch_recent_post_samples(
@@ -523,10 +535,8 @@ async def usefulness_impl(config_path: str, *, limit: int, as_json: bool) -> Non
                 }
             )
         rows.sort(key=lambda r: (TIER_ORDER[r["tier"]], -r["water_score"], -r["rewrite_share"]))
-        # Clamp like the sibling impls (top_impl, channel_rating_impl): a
-        # negative --limit must not become a negative slice index —
-        # rows[:-n] silently drops the tail of the report.
-        limit = max(1, min(limit, len(rows)))
+        # No more rows than there are: a --limit below 1 was refused at the entry (#2369).
+        limit = min(limit, len(rows))
         rows = rows[:limit]
 
         if as_json:
@@ -563,6 +573,8 @@ async def authority_impl(
     Без --apply только отчёт (dry-run); --apply сливает тиры в теги каналов,
     не трогая прочие теги (например keep). Без живого Telegram и LLM.
     """
+    days = positive_count(days, "--days")
+    limit = positive_count(limit, "--limit")
     _, db = await runtime.init_db(config_path)
     try:
         posts = await collect_window_posts(db, days=days)
@@ -602,7 +614,7 @@ async def authority_impl(
         tier_counts = {"A": 0, "B": 0, "C": 0}
         for tier in tiers.values():
             tier_counts[tier] += 1
-        limit = max(1, min(limit, len(rows)))
+        limit = min(limit, len(rows))
         shown = rows[:limit]
         if as_json:
             print(
@@ -756,7 +768,7 @@ analytics_app = typer.Typer(no_args_is_help=True, help="Message analytics")
 @analytics_app.command("top")
 def analytics_top(
     ctx: typer.Context,
-    limit: int = typer.Option(20, "--limit", help="Number of results (default: 20)"),
+    limit: int = typer.Option(20, "--limit", min=1, help="Number of results (default: 20)"),
     date_from: str | None = typer.Option(None, "--date-from", help="Start date (YYYY-MM-DD)"),
     date_to: str | None = typer.Option(None, "--date-to", help="End date (YYYY-MM-DD)"),
 ) -> None:
@@ -800,7 +812,7 @@ def analytics_summary(ctx: typer.Context) -> None:
 @analytics_app.command("daily")
 def analytics_daily(
     ctx: typer.Context,
-    days: int = typer.Option(30, "--days", help="Number of days (default: 30)"),
+    days: int = typer.Option(30, "--days", min=1, help="Number of days (default: 30)"),
     pipeline_id: int | None = typer.Option(None, "--pipeline-id"),
 ) -> None:
     """Daily generation stats."""
@@ -821,8 +833,8 @@ def analytics_pipeline_stats(
 @analytics_app.command("trending-topics")
 def analytics_trending_topics(
     ctx: typer.Context,
-    days: int = typer.Option(7, "--days", help="Number of days (default: 7)"),
-    limit: int = typer.Option(20, "--limit"),
+    days: int = typer.Option(7, "--days", min=1, help="Number of days (default: 7)"),
+    limit: int = typer.Option(20, "--limit", min=1),
 ) -> None:
     """Trending topics/keywords."""
     apply_startup(ctx)
@@ -832,8 +844,8 @@ def analytics_trending_topics(
 @analytics_app.command("trending-channels")
 def analytics_trending_channels(
     ctx: typer.Context,
-    days: int = typer.Option(7, "--days", help="Number of days (default: 7)"),
-    limit: int = typer.Option(20, "--limit"),
+    days: int = typer.Option(7, "--days", min=1, help="Number of days (default: 7)"),
+    limit: int = typer.Option(20, "--limit", min=1),
 ) -> None:
     """Top channels by activity."""
     apply_startup(ctx)
@@ -843,7 +855,7 @@ def analytics_trending_channels(
 @analytics_app.command("velocity")
 def analytics_velocity(
     ctx: typer.Context,
-    days: int = typer.Option(30, "--days", help="Number of days (default: 30)"),
+    days: int = typer.Option(30, "--days", min=1, help="Number of days (default: 30)"),
 ) -> None:
     """Message volume per day."""
     apply_startup(ctx)
@@ -860,7 +872,7 @@ def analytics_peak_hours(ctx: typer.Context) -> None:
 @analytics_app.command("calendar")
 def analytics_calendar(
     ctx: typer.Context,
-    limit: int = typer.Option(20, "--limit"),
+    limit: int = typer.Option(20, "--limit", min=1),
     pipeline_id: int | None = typer.Option(None, "--pipeline-id"),
 ) -> None:
     """Upcoming scheduled publications."""
@@ -871,8 +883,8 @@ def analytics_calendar(
 @analytics_app.command("trending-emojis")
 def analytics_trending_emojis(
     ctx: typer.Context,
-    days: int = typer.Option(7, "--days", help="Number of days (default: 7)"),
-    limit: int = typer.Option(20, "--limit"),
+    days: int = typer.Option(7, "--days", min=1, help="Number of days (default: 7)"),
+    limit: int = typer.Option(20, "--limit", min=1),
 ) -> None:
     """Trending emojis in messages."""
     apply_startup(ctx)
@@ -885,7 +897,7 @@ def analytics_channel(
     channel_id: int = typer.Argument(
         ..., help="Channel id: bare (1001900183) or Telegram-marked (-1001001900183)"
     ),
-    days: int = typer.Option(30, "--days", help="Time window in days (default: 30)"),
+    days: int = typer.Option(30, "--days", min=1, help="Time window in days (default: 30)"),
 ) -> None:
     """Per-channel statistics overview."""
     apply_startup(ctx)
@@ -897,7 +909,7 @@ def analytics_channel_rating(
     ctx: typer.Context,
     useful: AnalyticsUseful | None = typer.Option(None, "--useful", help="Filter by usefulness axis"),
     genre: AnalyticsGenre | None = typer.Option(None, "--genre", help="Filter by genre axis"),
-    limit: int = typer.Option(50, "--limit", help="Max rows (default: 50)"),
+    limit: int = typer.Option(50, "--limit", min=1, help="Max rows (default: 50)"),
 ) -> None:
     """Channel ratings (usefulness × genre)."""
     apply_startup(ctx)
@@ -938,7 +950,7 @@ def analytics_channel_rate(
 @analytics_app.command("usefulness")
 def analytics_usefulness(
     ctx: typer.Context,
-    limit: int = typer.Option(100, "--limit", help="Max rows (default: 100)"),
+    limit: int = typer.Option(100, "--limit", min=1, help="Max rows (default: 100)"),
     as_json: bool = typer.Option(False, "--json", help="Output as JSON"),
 ) -> None:
     """Content-usefulness rating per channel (water vs useful) — no LLM."""
@@ -950,13 +962,13 @@ def analytics_usefulness(
 def analytics_authority(
     ctx: typer.Context,
     days: int = typer.Option(
-        DEFAULT_WINDOW_DAYS, "--days", help="Collection window in days (default: 30)"
+        DEFAULT_WINDOW_DAYS, "--days", min=1, help="Collection window in days (default: 30)"
     ),
     apply: bool = typer.Option(
         False, "--apply", help="Write tier tags (auth:A/B/C) to channels; default is a dry-run"
     ),
     as_json: bool = typer.Option(False, "--json", help="Output as JSON"),
-    limit: int = typer.Option(100, "--limit", help="Max rows (default: 100)"),
+    limit: int = typer.Option(100, "--limit", min=1, help="Max rows (default: 100)"),
 ) -> None:
     """Per-channel authority rating (scoop/noise) — digest source tiers (#1748).
 

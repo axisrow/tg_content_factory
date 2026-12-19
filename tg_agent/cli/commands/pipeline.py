@@ -10,11 +10,13 @@ import typer
 from tg_agent.cli import runtime
 from tg_agent.cli.commands.common import (
     GenerationBackend,
+    GenerationRunStatus,
     PublishMode,
     SinceUnit,
     TriBool,
     apply_startup,
     caller_path,
+    positive_count,
     run_async,
 )
 from tg_agent.cli.pipeline import crud, generation, graph, moderation, requests
@@ -86,6 +88,21 @@ _SERVICE_ACTIONS = frozenset(["generate", "generate-stream", "publish", "run"])
 
 async def _dispatch(args: requests.PipelineCommand) -> None:
     """Own one DB/pool lifecycle for the typed command execution."""
+    if isinstance(
+        args,
+        (
+            requests.PipelineRunsCommand,
+            requests.PipelineQueueCommand,
+            requests.PipelineModerationListCommand,
+            # The source window of a generation is a count too (#2369 review): 0
+            # generated without a context, -1 read as no limit at all.
+            requests.PipelineRunCommand,
+            requests.PipelineGenerateStreamCommand,
+        ),
+    ):
+        # The Typer options refuse a count below 1 while parsing; the argparse adapter
+        # builds the request directly, so the body asks the same question (#2369).
+        positive_count(args.limit, "--limit")
     config, db = await runtime.init_db(args.config)
     pool = None
     try:
@@ -265,7 +282,7 @@ def pipeline_run(
     id: int = typer.Argument(..., help="Pipeline id"),
     preview: bool = typer.Option(False, "--preview"),
     publish: bool = typer.Option(False, "--publish"),
-    limit: int = typer.Option(8, "--limit"),
+    limit: int = typer.Option(8, "--limit", min=1),
     max_tokens: int = typer.Option(256, "--max-tokens"),
     temperature: float = typer.Option(0.0, "--temperature"),
 ) -> None:
@@ -311,7 +328,7 @@ def pipeline_generate_stream(
     model: str | None = typer.Option(None, "--model"),
     max_tokens: int = typer.Option(256, "--max-tokens"),
     temperature: float = typer.Option(0.0, "--temperature"),
-    limit: int = typer.Option(8, "--limit"),
+    limit: int = typer.Option(8, "--limit", min=1),
 ) -> None:
     """Generate content for a pipeline, streaming JSON-Lines updates."""
     _run_pipeline(
@@ -326,11 +343,13 @@ def pipeline_generate_stream(
 def pipeline_runs(
     ctx: typer.Context,
     id: int = typer.Argument(..., help="Pipeline id"),
-    limit: int = typer.Option(20, "--limit"),
-    status: str | None = typer.Option(None, "--status"),
+    limit: int = typer.Option(20, "--limit", min=1),
+    status: GenerationRunStatus | None = typer.Option(None, "--status"),
 ) -> None:
     """List generation runs."""
-    _run_pipeline(ctx, requests.PipelineRunsCommand(id=id, limit=limit, status=status))
+    _run_pipeline(
+        ctx, requests.PipelineRunsCommand(id=id, limit=limit, status=status.value if status else None)
+    )
 
 
 @pipeline_app.command("run-show")
@@ -365,7 +384,7 @@ def pipeline_auto_select(ctx: typer.Context, run_id: int = typer.Argument(..., h
 def pipeline_queue(
     ctx: typer.Context,
     id: int = typer.Argument(..., help="Pipeline id"),
-    limit: int = typer.Option(20, "--limit"),
+    limit: int = typer.Option(20, "--limit", min=1),
 ) -> None:
     """Show pending moderation queue for a pipeline."""
     _run_pipeline(ctx, requests.PipelineQueueCommand(id=id, limit=limit))
@@ -375,10 +394,16 @@ def pipeline_queue(
 def pipeline_moderation_list(
     ctx: typer.Context,
     pipeline_id: int | None = typer.Option(None, "--pipeline-id"),
-    limit: int = typer.Option(20, "--limit"),
+    limit: int = typer.Option(20, "--limit", min=1),
+    publishing: bool = typer.Option(
+        False, "--publishing", help="List the runs claimed for publishing instead of the moderation queue"
+    ),
 ) -> None:
     """List pending moderation runs."""
-    _run_pipeline(ctx, requests.PipelineModerationListCommand(pipeline_id=pipeline_id, limit=limit))
+    _run_pipeline(
+        ctx,
+        requests.PipelineModerationListCommand(pipeline_id=pipeline_id, limit=limit, publishing=publishing),
+    )
 
 
 @pipeline_app.command("moderation-view")

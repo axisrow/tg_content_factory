@@ -26,6 +26,7 @@ Troubleshooting
 
 - Duplicate jobs: the scheduler uses deterministic job ids (`content_generate_{id}`) and `replace_existing=True` when registering jobs. If duplicate behavior is observed, verify there are not multiple scheduler instances running against the same DB state.
 - No runs being processed: confirm the worker daemon is up (`tg-agent daemon status`) and processing CONTENT_GENERATE tasks. Check UnifiedDispatcher logs (`tg-agent debug logs`) for errors.
+- A `scheduler.reconcile` command queued while the worker was down (after `pipeline add`/`delete`, `scheduler job-toggle`, …) is applied at the next start once the startup's own scheduler start has finished; it is never `failed` with `Scheduler is already running` (#2373). `tg-agent dialogs queue status` shows its row `succeeded` with `detail=` saying what was done.
 - Missing provider configuration: generation tasks will fail early and be marked `failed` if provider configuration is missing.
 
 Maintenance

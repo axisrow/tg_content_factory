@@ -48,15 +48,17 @@ if TYPE_CHECKING:
     from tg_agent.database.facade import Database
 
 
-# A command whose one run is one new thing on Telegram: a message in a chat, a channel.
-# Interrupted before it could store its result, it is not run again — the message may
-# already be out, the channel already created, and a second run is a second one (#2067).
-# Everything else is safe to pick up where it stopped. `dm.send_reply` decides a re-send
-# at its own draft claim (#1429, `claim_for_send`).
-ONCE_ONLY_COMMAND_TYPES = frozenset({"dialogs.send", "dialogs.forward_messages", "dialogs.create_channel"})
+# A command whose one run is one new thing on Telegram: a message in a chat, a channel,
+# an invite link. Interrupted before it could store its result, it is not run again — the
+# message may already be out, the channel already created, the link already exported, and a
+# second run is a second one (#2067, #2301). Everything else is safe to pick up where it
+# stopped. `dm.send_reply` decides a re-send at its own draft claim (#1429, `claim_for_send`).
+ONCE_ONLY_COMMAND_TYPES = frozenset(
+    {"dialogs.send", "dialogs.forward_messages", "dialogs.create_channel", "dialogs.export_invite"}
+)
 INTERRUPTED_ONCE_ONLY_ERROR = (
     "interrupted before its result was stored; not run again — "
-    "the message may already be out or the channel already created"
+    "the message may already be out, the channel already created or the invite link already exported"
 )
 INTERRUPTED_ONCE_ONLY_RESULT = {"state": "interrupted", "delivery_state": "uncertain"}
 
@@ -66,7 +68,13 @@ INTERRUPTED_ONCE_ONLY_RESULT = {"state": "interrupted", "delivery_state": "uncer
 #: these types that holds no journal was left by the older version and keeps
 #: the rule of ``ONCE_ONLY_COMMAND_TYPES``.
 STEP_JOURNALED_COMMAND_TYPES = frozenset(
-    {"dialogs.send", "dialogs.forward_messages", "dialogs.create_channel", "photo.send_now"}
+    {
+        "dialogs.send",
+        "dialogs.forward_messages",
+        "dialogs.create_channel",
+        "dialogs.export_invite",
+        "photo.send_now",
+    }
 )
 
 _TERMINAL = (TelegramCommandStatus.SUCCEEDED, TelegramCommandStatus.FAILED, TelegramCommandStatus.CANCELLED)

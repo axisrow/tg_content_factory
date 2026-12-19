@@ -27,7 +27,7 @@ from tg_agent.cli.commands.common import (
     run_async,
 )
 from tg_agent.database import Database
-from tg_agent.models import CollectionTaskType
+from tg_agent.models import CollectionTaskType, SeedingMessageStatus
 from tg_agent.services.runtime_diagnostics import evaluate_worker_heartbeat
 from tg_agent.services.telegram_command_service import TelegramCommandService
 from tg_agent.utils.datetime import parse_datetime
@@ -141,7 +141,9 @@ async def status_impl(config_path: str) -> None:
         print("Scheduler config:")
         print(f"  Interval: {interval} min")
         print(f"  Autostart: {'yes' if autostart == '1' else 'no'}")
-        print(f"  Queue paused: {'yes' if queue_paused == '1' else 'no'}")
+        # The pause gates the collection queue alone (#2349): the generic
+        # dispatcher's tasks keep running under it.
+        print(f"  channel_collect queue paused: {'yes' if queue_paused == '1' else 'no'}")
         settings = await db.repos.settings.list_all()
         disabled_jobs = [
             (k.removeprefix("scheduler_job_disabled:"), v)
@@ -255,10 +257,34 @@ async def task_cancel_impl(config_path: str, *, task_id: int) -> None:
     The DB flip covers the PENDING case; the ``collection.cancel_task`` command
     makes the worker set the in-flight cancel event, so a RUNNING task stops at
     the collector's next check instead of finishing the whole channel.
+
+    A SEED_DUE task takes its schedule with it (#2357): the chain task is one
+    global row, and a thread whose task was cancelled stayed ``scheduled`` with
+    nothing to run it — the rails refuse a re-schedule of anything but
+    ``approved``. When no active SEED_DUE is left, the ``scheduled`` replicas of
+    the threads that have not sent yet return to ``approved`` in the same
+    transaction: the state ``seeding schedule`` accepts again. What an
+    ``active`` thread still has ``scheduled`` stays so — the next worker start
+    re-arms it — and the command says that too.
+
+    Nothing is released while a replica is ``sending``: the run of the task
+    just cancelled as RUNNING is in flight, and its own tail re-arms the rest
+    — the release would turn the rest ``approved`` under a thread that send
+    is about to make ``active``, where no verb lifts it.
     """
     _, db = await runtime.init_db(config_path)
     try:
-        ok = await db.repos.tasks.cancel_collection_task(task_id)
+        task = await db.repos.tasks.get_collection_task(task_id)
+        if task is None:
+            cli_error(f"Task {task_id} not found or already completed.")
+        released = kept = in_flight = 0
+        async with db.transaction() as conn:
+            ok = await db.repos.tasks.cancel_collection_task(task_id, conn=conn)
+            if ok and task.task_type is CollectionTaskType.SEED_DUE:
+                repo = db.repos.seeding
+                released = await repo.release_scheduled_without_task(conn=conn)
+                kept = await repo.count_by_status(SeedingMessageStatus.SCHEDULED, conn=conn)
+                in_flight = await repo.count_by_status(SeedingMessageStatus.SENDING, conn=conn)
         if not ok:
             cli_error(f"Task {task_id} not found or already completed.")
         command_id = await TelegramCommandService(db).enqueue(
@@ -269,35 +295,61 @@ async def task_cancel_impl(config_path: str, *, task_id: int) -> None:
         print(
             f"Task {task_id} cancelled (command #{command_id} interrupts a live run)."
         )
+        if released:
+            print(
+                f"{released} seeding replicas returned to approved — "
+                "seeding schedule <thread> arms them again."
+            )
+        if in_flight and kept:
+            print(
+                f"a seeding send is in flight: {kept} scheduled replica(s) stay scheduled — "
+                "the chain re-arms them (the next run, or the next worker start); "
+                "seeding cancel <thread> stops a thread."
+            )
+        elif kept:
+            print(
+                f"{kept} scheduled replica(s) of active threads stay — the next worker start "
+                "re-arms them (seeding cancel <thread> stops a thread)."
+            )
     finally:
         await db.close()
 
 
 async def clear_pending_impl(config_path: str) -> None:
-    """Clear pending collection tasks and drain the live worker queue (#1568).
+    """Clear the pending channel_collect tasks and have the worker forget them (#1568, #2349).
 
-    The DB delete covers PENDING rows immediately; the ``collection.clear_pending``
-    command makes the worker drop its in-memory queue, flood-wait requeue timers
-    and known-task ids — previously those survived until a worker restart.
+    The command is about the collection queue alone: the other task types of
+    ``collection_tasks`` (stats_all, seed_due, photo_due, pipeline runs, …) are
+    not touched, and ``scheduler queue-status`` lists them. The DB delete
+    covers the PENDING rows at once. The ``collection.clear_pending`` command
+    carries their ids, and the worker drops exactly those from its in-memory
+    queue, flood-wait requeue timers and known-task ids — previously those
+    survived until a worker restart, and the command wiped every row that was
+    pending when the worker got to it, a task enqueued after this command
+    included.
     """
     _, db = await runtime.init_db(config_path)
     try:
-        deleted = await db.repos.tasks.delete_pending_channel_tasks()
+        # One atomic DELETE … RETURNING: the ids the payload names are the rows
+        # this call deleted — a pending row a worker enqueued mid-call cannot
+        # slip out of the list and later run against a reused rowid (#2349).
+        task_ids = await db.repos.tasks.delete_pending_channel_tasks()
         command_id = await TelegramCommandService(db).enqueue(
             "collection.clear_pending",
-            payload={},
+            payload={"task_ids": task_ids},
             requested_by="cli:scheduler.clear-pending",
         )
         print(
-            f"Cleared {deleted} pending collection tasks "
-            f"(command #{command_id} drains the live worker queue)."
+            f"Cleared {len(task_ids)} pending channel_collect tasks "
+            f"(command #{command_id} drains the live worker queue); "
+            "other task types are untouched — scheduler queue-status lists them."
         )
     finally:
         await db.close()
 
 
 async def queue_pause_impl(config_path: str) -> None:
-    """Pause the collection queue (queued tasks stay pending)."""
+    """Pause the collection queue alone (queued tasks stay pending)."""
     _, db = await runtime.init_db(config_path)
     try:
         await db.set_setting("collection_queue_paused", "1")
@@ -309,11 +361,28 @@ async def queue_pause_impl(config_path: str) -> None:
             "collection.pause", payload={}, requested_by="cli:scheduler.queue-pause"
         )
         print(
-            "Collection queue paused. The running worker stops pulling new tasks; "
-            "queued tasks remain pending."
+            "Collection queue paused (channel_collect only). The running worker stops "
+            "pulling new channel_collect tasks; queued tasks remain pending. "
+            "Other task types (seed_due, photo_due, ping_due, …) keep running."
         )
     finally:
         await db.close()
+
+
+def _other_pending_line(other_active: dict[str, tuple[int, int]]) -> str | None:
+    """The active tasks of every type but the collection queue's (#2349), or ``None``.
+
+    ``clear-pending`` is about ``channel_collect`` alone; a stats or seeding
+    task that waits in the same table is named here instead of hiding behind
+    the queue's «empty».
+    """
+    if not other_active:
+        return None
+    listed = ", ".join(
+        f"{task_type}={pending} pending" + (f"/{running} running" if running else "")
+        for task_type, (pending, running) in other_active.items()
+    )
+    return f"Other pending tasks (not cleared by clear-pending): {listed}"
 
 
 async def queue_resume_impl(config_path: str) -> None:
@@ -336,6 +405,10 @@ async def queue_status_impl(config_path: str, *, output_format: str = "text") ->
 
     Число — только из данных: rate = завершения за последнее окно (по умолчанию
     5 мин); без завершений ETA не выдумываем («warming up or stalled»).
+
+    Отчёт — об очереди ``channel_collect``. Активные задачи остальных видов
+    (stats_all, seed_due, photo_due…) он перечисляет отдельной строкой (#2349):
+    их ``clear-pending`` не трогает, и «empty» здесь — не «в таблице пусто».
     """
     _, db = await runtime.init_db(config_path)
     try:
@@ -343,6 +416,8 @@ async def queue_status_impl(config_path: str, *, output_format: str = "text") ->
         window_min = 5
         snap = await db.repos.tasks.queue_snapshot(task_type, window_min=window_min)
         paused = (await db.get_setting("collection_queue_paused") or "0") == "1"
+        other_active = await db.repos.tasks.count_active_by_type()
+        other_active.pop(task_type, None)
         finished_window = snap.completed_window + snap.failed_window
         # Rate по фактической длительности наблюдения: делить на всё окно,
         # когда сбор идёт первую минуту, занижает скорость в разы (ETA ~×5).
@@ -371,15 +446,22 @@ async def queue_status_impl(config_path: str, *, output_format: str = "text") ->
                         "rate_per_min": round(rate, 2),
                         "eta_min": eta_min,
                         "paused": paused,
+                        "other_pending": {
+                            other_type: {"pending": pending, "running": running}
+                            for other_type, (pending, running) in other_active.items()
+                        },
                     },
                     ensure_ascii=False,
                 )
             )
             return
 
+        other_line = _other_pending_line(other_active)
         paused_mark = " [PAUSED]" if paused else ""
         if snap.remaining == 0:
             print(f"Collection queue ({task_type}): empty.{paused_mark}")
+            if other_line:
+                print(other_line)
             return
         print(
             f"Collection queue ({task_type}): {snap.remaining} remaining "
@@ -399,6 +481,8 @@ async def queue_status_impl(config_path: str, *, output_format: str = "text") ->
             )
         else:
             print(f"ETA: ~{eta_min} min")
+        if other_line:
+            print(other_line)
     finally:
         await db.close()
 
@@ -507,14 +591,14 @@ def scheduler_task_cancel(
 
 @scheduler_app.command("clear-pending")
 def scheduler_clear_pending(ctx: typer.Context) -> None:
-    """Clear all pending collection tasks."""
+    """Clear pending channel_collect tasks (the collection queue alone)."""
     apply_startup(ctx)
     run_async(clear_pending_impl(ctx.obj.config))
 
 
 @scheduler_app.command("queue-pause")
 def scheduler_queue_pause(ctx: typer.Context) -> None:
-    """Pause the collection queue (queued tasks stay pending)."""
+    """Pause the channel_collect queue (queued tasks stay pending; other task types keep running)."""
     apply_startup(ctx)
     run_async(queue_pause_impl(ctx.obj.config))
 
@@ -531,6 +615,6 @@ def scheduler_queue_status(
     ctx: typer.Context,
     format: str = typer.Option("text", "--format", help="Output format: text or json"),
 ) -> None:
-    """Show collection queue progress and an ETA from measured throughput."""
+    """Show collection queue progress, an ETA, and the other types' pending tasks."""
     apply_startup(ctx)
     run_async(queue_status_impl(ctx.obj.config, output_format=format))

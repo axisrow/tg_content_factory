@@ -753,9 +753,23 @@ class ContentGenerationService:
             await ab_service.save_variants(run_id, variants)
 
             if pipeline.ab_auto_select:
+                # The choice is persisted: it is scored strictly (#2366 review).
+                # A scorer the caller handed over is its caller's contract; one
+                # built here — or replacing a lenient one — refuses instead of
+                # recording the stub's 0.5 as variant 0's quality, and a failure
+                # of the whole path leaves the base text.
+                scoring_service = self._quality_service
+                if scoring_service is None or not scoring_service.strict:
+                    from tg_agent.services.quality_scoring_service import QualityScoringService
+
+                    scoring_service = QualityScoringService(
+                        self._db,
+                        provider_service=self._provider_service,
+                        strict=True,
+                    )
                 best_index = await ab_service.auto_select_best(
                     run_id,
-                    scoring_service=self._quality_service,
+                    scoring_service=scoring_service,
                 )
                 return variants[best_index]
             return base_text
