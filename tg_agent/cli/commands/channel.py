@@ -1364,9 +1364,10 @@ def _probe_refusal(as_json: bool, identifier: str, channel_id: int | None, messa
     stderr line — exit 1 either way (#2326).
 
     The object names the identifier as given, the ``channel_id`` when one is known
-    (a stored row the number named) and the ``error`` reason, and carries nothing
-    else — a caller parses it where a raw traceback over an empty stdout used to
-    land. The text form is the way ``channel add`` refuses: ``cli_error``.
+    (a stored row the number named, or the channel a name resolved to) and the
+    ``error`` reason, and carries nothing else — a caller parses it where a raw
+    traceback over an empty stdout used to land. The text form is the way
+    ``channel add`` refuses: ``cli_error``.
     """
     if as_json:
         payload: dict = {"identifier": identifier}
@@ -1446,6 +1447,8 @@ async def probe_impl(
     """
     config, db = await runtime.init_db(config_path)
     pool = None
+    # None until a stored row or the resolve names a channel.
+    channel_id: int | None = None
     try:
         # A number naming a stored channel row — its pk, or its channel id in
         # either spelling — is that channel (#2359): the card is read from the
@@ -1473,14 +1476,16 @@ async def probe_impl(
         session = adapt_transport_session(
             client, disconnect_on_close=False, phone=phone, pool=pool
         )
+        # Taken before the card is read: a refusal of the card read names the
+        # channel the resolve answered, as a stored row's refusal names its own.
+        if channel_id is None:
+            channel_id = getattr(entity, "id", None)
         try:
             participants, collected = await _probe_card(session, client, pool, phone, entity, limit=limit)
         except Exception as exc:
             # main() renders only a few classes cleanly: anything else that
             # escapes here is a raw traceback over an empty --json stdout.
             _probe_refusal(as_json, identifier, channel_id, probe_card_refusal(exc))
-        if channel_id is None:
-            channel_id = getattr(entity, "id", None)
         snapshots = [
             ProbeMessage(
                 text=msg.text,
