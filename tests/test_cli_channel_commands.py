@@ -12,9 +12,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import typer
 
+from tests.helpers import AsyncIterMessages, fake_asyncio_run, make_cli_config, make_cli_db
 from tests.helpers import cli_add_channel as _add_channel
 from tests.helpers import cli_ns as _ns
-from tests.helpers import fake_asyncio_run, make_cli_config, make_cli_db
 from tg_agent.cli.commands.channel import _handle_tag, run, tag_add_impl, tag_get_impl, tag_set_impl
 from tg_agent.database import Database
 
@@ -69,6 +69,86 @@ async def test_channel_add_lets_a_local_refusal_reach_the_receipt(capsys):
     captured = capsys.readouterr()
     assert "Could not resolve channel" not in captured.out + captured.err
     assert "No connected accounts" not in captured.out + captured.err
+
+
+def _probe_pool(entity):
+    """The pool ``probe_impl`` reads through; its resolver records the identifier it
+    is asked for."""
+    client = SimpleNamespace(
+        iter_messages=lambda _entity, *, limit: AsyncIterMessages([
+            SimpleNamespace(text="пост", views=10, fwd_from=None, entities=None),
+            SimpleNamespace(text="ещё пост", views=12, fwd_from=None, entities=None),
+        ]),
+    )
+    return SimpleNamespace(
+        clients={"+79000000001": object()},
+        get_native_client_by_phone=AsyncMock(return_value=(client, "+79000000001")),
+        resolve_entity_with_warm=AsyncMock(return_value=entity),
+        disconnect_all=AsyncMock(),
+    )
+
+
+def _run_probe(pool, identifier: str):
+    """``channel probe <identifier>`` over ``pool``; the transport double it read."""
+    from tg_agent.cli import runtime
+    from tg_agent.cli.commands import channel
+
+    async def fake_init_pool(_config, _db, **_kwargs):
+        return MagicMock(), pool
+
+    session = SimpleNamespace(
+        fetch_full_channel=AsyncMock(
+            return_value=SimpleNamespace(full_chat=SimpleNamespace(participants_count=5))
+        )
+    )
+    with patch.object(runtime, "init_pool", fake_init_pool), patch.object(
+        channel, "adapt_transport_session", return_value=session
+    ):
+        asyncio.run(channel.probe_impl("config.yaml", identifier=identifier))
+    return session
+
+
+def test_channel_probe_with_a_channel_pk_reads_that_channel(cli_env, capsys):
+    """#2359: `channel probe <pk>` — the local pk of a stored channel row — reads
+    that channel's peer, the one `messages read <pk> --live` addresses (#2249);
+    the number used to go to Telegram as a bare user id."""
+    from telethon.tl.types import Channel as TLChannel
+    from telethon.tl.types import ChatPhotoEmpty, PeerChannel
+
+    pk = _add_channel(cli_env, channel_id=1900000107, title="PkCh")
+    entity = TLChannel(
+        id=1900000107, title="PkCh", photo=ChatPhotoEmpty(), date=datetime(2026, 1, 1, tzinfo=timezone.utc)
+    )
+    pool = _probe_pool(entity)
+
+    session = _run_probe(pool, str(pk))
+
+    assert pool.resolve_entity_with_warm.await_args.args[2] == PeerChannel(1900000107)
+    assert session.fetch_full_channel.await_args.args[0] is entity
+    assert "PkCh (@—) — 5 subscribers, last 2 posts" in capsys.readouterr().out
+
+
+def test_channel_probe_with_a_stored_username_resolves_live(cli_env, capsys):
+    """#2359: the name branch of the stored-channel lookup. `channel probe @name`
+    with a stored row answering that name asks the pool for the string as given
+    — a stored username may be stale, and the row's peer stands in for a number
+    alone."""
+    from telethon.tl.types import Channel as TLChannel
+    from telethon.tl.types import ChatPhotoEmpty
+
+    from tg_agent.models import Channel
+
+    entity = TLChannel(
+        id=1900000107, title="PkCh", username="pkch", photo=ChatPhotoEmpty(),
+        date=datetime(2026, 1, 1, tzinfo=timezone.utc),
+    )
+    pool = _probe_pool(entity)
+    asyncio.run(cli_env.add_channel(Channel(channel_id=1900000107, title="PkCh", username="pkch")))
+
+    _run_probe(pool, "@pkch")
+
+    assert pool.resolve_entity_with_warm.await_args.args[2] == "@pkch"
+    assert "PkCh (@pkch) — 5 subscribers, last 2 posts" in capsys.readouterr().out
 
 
 # ---------------------------------------------------------------------------
@@ -655,6 +735,9 @@ async def test_channel_probe_json_answers_the_resolved_channel_id(identifier, ch
     pool.disconnect_all = AsyncMock()
     db = MagicMock()
     db.get_account_summaries = AsyncMock(return_value=[])
+    # #2359: the probe asks the store whether the identifier names a channel
+    # row; this store holds none.
+    db.get_channels = AsyncMock(return_value=[])
     db.get_setting = AsyncMock(return_value=None)
     db.close = AsyncMock()
     full = SimpleNamespace(full_chat=SimpleNamespace(participants_count=321))

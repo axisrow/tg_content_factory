@@ -6,7 +6,7 @@ import csv
 import io
 
 from tg_agent.cli import runtime
-from tg_agent.cli.commands.common import cli_error, positive_count, warn_truncated_page
+from tg_agent.cli.commands.common import cli_error, positive_count, resolve_channel, warn_truncated_page
 from tg_agent.parsers import bare_channel_id
 from tg_agent.search.engine import (
     DATE_BOUNDED_SEARCH_MODES,
@@ -282,6 +282,14 @@ async def search_impl(
         # here while no provider can be built, before the engine is asked.
         if mode in SEMANTIC_SEARCH_MODES:
             await _require_embeddings_provider(db, config)
+        if mode == "channel" and channel_id is not None:
+            # A number naming a stored channel row — its pk, or its channel id
+            # in either spelling — is that channel (#2359): the live search
+            # reads the row's channel, the one ``messages read <pk> --live``
+            # addresses (#2249), never a bare id Telegram looks up as a user.
+            stored = resolve_channel(await db.get_channels(), str(channel_id))
+            if stored is not None:
+                channel_id = stored.channel_id
 
         engine = SearchEngine(db, pool, config=config)
 

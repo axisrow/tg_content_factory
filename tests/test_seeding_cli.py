@@ -1605,3 +1605,47 @@ def test_samples_live_unresolvable_chat_without_a_message_names_the_class(cli_db
         )
     err = capsys.readouterr().err
     assert f"Cannot resolve chat {MARKED_CHAT_ID} via account +79990000001: TimeoutError." in err
+
+
+TRACKED_CHANNEL_ID = 1900000107
+
+
+def _tracked_channel_pk(db) -> int:
+    """A stored channel row whose pk differs from its Telegram id; the row's pk."""
+    return asyncio.run(db.add_channel(Channel(channel_id=TRACKED_CHANNEL_ID, title="PkCh")))
+
+
+def test_samples_live_channel_pk_reads_that_channel(cli_db, capsys, monkeypatch):
+    """#2359: ``--chat <pk>`` naming a stored channel row is that channel — the live
+    read addresses the row's peer and the samples speak the row's channel id, never
+    a bare user id built from the local pk (the rule of ``messages read <pk> --live``,
+    #2249)."""
+    from telethon.tl.types import PeerChannel
+
+    pk = _tracked_channel_pk(cli_db)
+    pool = _FakeNativePool(_raw_native_msgs(7))
+    _patch_live_pools(monkeypatch, cli_db, pool)
+
+    samples = seeding_cli.run_async(
+        seeding_cli.samples_impl("cfg", chat=pk, days=1, live=True, min_messages=4, min_speakers=3)
+    )
+
+    assert pool.resolved_target == PeerChannel(TRACKED_CHANNEL_ID)
+    assert samples.chat_channel_id == TRACKED_CHANNEL_ID
+    assert samples.message_count == 7
+    assert f"Chat {TRACKED_CHANNEL_ID}:" in capsys.readouterr().out
+
+
+def test_stats_live_channel_pk_reads_that_channel(cli_db, capsys, monkeypatch):
+    """#2359: the same rule for ``seeding stats <pk> --live``."""
+    from telethon.tl.types import PeerChannel
+
+    pk = _tracked_channel_pk(cli_db)
+    pool = _FakeNativePool(_raw_native_msgs(7))
+    _patch_live_pools(monkeypatch, cli_db, pool)
+
+    stats = seeding_cli.run_async(seeding_cli.stats_impl("cfg", chat=pk, days=14, live=True, limit=5))
+
+    assert pool.resolved_target == PeerChannel(TRACKED_CHANNEL_ID)
+    assert stats.chat_channel_id == TRACKED_CHANNEL_ID
+    assert stats.message_count == 5

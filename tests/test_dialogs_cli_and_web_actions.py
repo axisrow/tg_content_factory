@@ -1042,6 +1042,65 @@ class TestCliRead:
             })
         assert "Error reading history" in capsys.readouterr().err
 
+    def _pool_with_dialog_funnel(self, messages):
+        """The read harness with the pool's numeric funnel explicit, as the real pool's
+        is: it records the dialog id the action funnel is asked for."""
+        pool, _client = self._client_with_history(messages)
+        entity = SimpleNamespace(id=1)
+        pool.resolve_dialog_entity = AsyncMock(return_value=entity)
+        pool.resolve_entity_with_warm = AsyncMock(return_value=entity)
+        return pool
+
+    def _read(self, pool, cli_db, chat_id):
+        _run_cli("read", pool, cli_db, {
+            "phone": _PHONE, "chat_id": chat_id, "limit": 50, "offset_id": 0, "format": "text",
+        })
+
+    def test_read_a_stored_channel_pk_reads_that_channel(self, cli_db, capsys):
+        """#2359: `dialogs read <pk>` — the local pk of a stored channel row — reads that
+        channel: its action funnel is handed the row's channel id, the one `dialogs read
+        <channel id>` reads. The pk used to go in as a bare id, tried as `PeerChannel(pk)`
+        and then as `PeerUser(pk)`."""
+        import datetime as dt
+
+        from tg_agent.models import Channel
+
+        msg = SimpleNamespace(
+            id=5, sender_id=42, out=False, date=dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc),
+            text="hello there", media=None, reply_to=None, forward=None, sender=None,
+        )
+        pool = self._pool_with_dialog_funnel([msg])
+        pk = asyncio.run(cli_db.add_channel(Channel(channel_id=1900000107, title="PkCh")))
+        assert pk != 1900000107
+
+        self._read(pool, cli_db, str(pk))
+
+        assert pool.resolve_dialog_entity.await_args.args[2] == 1900000107
+        assert "hello there" in capsys.readouterr().out
+
+    def test_read_a_stored_username_is_resolved_live(self, cli_db, capsys):
+        """#2359: the name branch of the stored-channel lookup. `dialogs read @name` with a
+        stored row answering that name asks the pool for the string as given — a stored
+        username may be stale, and the row stands in for a number alone."""
+        import datetime as dt
+
+        from tg_agent.models import Channel
+
+        msg = SimpleNamespace(
+            id=5, sender_id=42, out=False, date=dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc),
+            text="hello there", media=None, reply_to=None, forward=None, sender=None,
+        )
+        pool = self._pool_with_dialog_funnel([msg])
+        asyncio.run(
+            cli_db.add_channel(Channel(channel_id=1900000107, title="PkCh", username="pkch"))
+        )
+
+        self._read(pool, cli_db, "@pkch")
+
+        pool.resolve_dialog_entity.assert_not_awaited()
+        assert pool.resolve_entity_with_warm.await_args.args[2] == "@pkch"
+        assert "hello there" in capsys.readouterr().out
+
 
 class TestCliExportHistory:
     """CLI dialogs export-history over the real read seam (#2064).
