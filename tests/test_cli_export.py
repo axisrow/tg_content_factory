@@ -633,8 +633,10 @@ def test_export_json_through_the_typer_command_says_so_on_stderr(export_db):
 # ── a failed write keeps the previous export (#2026) ───────────────────────
 
 
-def test_export_write_failure_keeps_previous_file(export_db, tmp_path):
-    """A write that fails part-way leaves the previous export untouched, with no temp left."""
+def test_export_write_failure_keeps_previous_file(export_db, tmp_path, capsys):
+    """A write that fails part-way leaves the previous export untouched, with no
+    temp left — and is a refusal naming the output and the system's reason
+    (exit 1), not an OSError traceback (#2351)."""
     _add_channel(export_db, channel_id=100)
     _add_message(export_db, channel_id=100, message_id=1, text="previous export")
     out_dir = tmp_path / "out"
@@ -642,12 +644,17 @@ def test_export_write_failure_keeps_previous_file(export_db, tmp_path):
     output_path = str(out_dir / "export.json")
     _export("json", channel_id=100, output=output_path)
     previous = Path(output_path).read_bytes()
+    capsys.readouterr()
     _add_channel(export_db, channel_id=200)
     _add_message(export_db, channel_id=200, message_id=2, text="x" * 5000)
 
-    with disk_full(out_dir), pytest.raises(OSError, match="File too large"):
+    with disk_full(out_dir), pytest.raises(typer.Exit) as excinfo:
         _export("json", channel_id=200, output=output_path)
 
+    captured = capsys.readouterr()
+    assert excinfo.value.exit_code == 1
+    assert captured.out == ""
+    assert captured.err == f"Error: cannot write {output_path}: File too large\n"
     assert Path(output_path).read_bytes() == previous
     assert [p.name for p in out_dir.iterdir()] == ["export.json"]
 

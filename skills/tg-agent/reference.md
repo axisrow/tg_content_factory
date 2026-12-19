@@ -8,7 +8,10 @@ must name an existing file, an absent one is refused (`Error: tg-agent root not 
 --config …`, exit 1, nothing written; a project without `config.yaml` is named with
 `--root`/`TG_AGENT_ROOT`); otherwise `--root` / `TG_AGENT_ROOT` names it; otherwise
 `~/.tg-agent` when it holds `config.yaml`; otherwise the command fails with a one-line cause
-and writes nothing. From the
+and writes nothing. A
+`config.yaml` that cannot be read or parsed, that holds no mapping of sections, and a root
+the process cannot write its log file or data directories into are refused the same way —
+one `Error:` line naming the file or the root, exit 1 (#2351). From the
 root come `config.yaml`, `.env`, the database, `data/` and the PID files — the same target no
 matter which directory the command was launched from. A key or section of `config.yaml` that
 nothing reads is ignored with one WARNING on stderr naming the key and the file (a typo such as
@@ -17,8 +20,11 @@ refuses — `scheduler.collect_interval_minutes` below 1 — exits 1 from every 
 loads it, `worker` and `serve` included, with `Error: <file>: invalid configuration —
 <key> = <value>: …` (#2353). `stop`, `restart` (its stop half) and `daemon status` need the
 root's paths alone: on such a file they log the refusal as a warning and keep working, looking
-the daemon up beside the `database.path` the file still names. `database.path` in `config.yaml`
-names a SQLite file in a directory the process can write: an empty value (SQLite would open a
+the daemon up beside the `database.path` the file still names. A file that cannot be read or
+parsed, one that holds no mapping of sections, and a `TG_PROXY` of an unsupported scheme are
+refused the same way (#2351); `stop`, `restart` and `daemon status` keep working on them too
+— at the default store when the file names no path. `database.path` in `config.yaml` names
+a SQLite file in a directory the process can write: an empty value (SQLite would open a
 private temporary database per connection), a directory or an unwritable directory is a
 configuration error — every command that opens the database, and `worker`/`restart` before
 anything is written or stopped, exits 1 with `Error: config database.path …` on stderr and
@@ -31,7 +37,8 @@ and the `pipeline import` / `dialogs edit-message-media` FILE arguments) still m
 takes over, and relative paths inside a `batch-create` manifest are anchored to the
 manifest's own directory. `TG_PROXY=socks5://user:pass@host:port`
 (or `http://...`) routes all Telegram traffic through that proxy when MTProto is blocked;
-unset = direct.
+unset = direct. Another scheme is refused in every command of the root — `Error: TG_PROXY:
+unsupported scheme 'ftp' (expected socks5:// or http://)`, exit 1 (#2351).
 `TG_CATCH_UP_INTERVAL=<seconds>` (min 30; unset/0 = off) makes the worker daemon re-poll missed
 updates every N seconds after connection gaps, instead of relying on reconnect-time catch-up.
 
@@ -395,6 +402,9 @@ search-query list | get | add | edit | delete | toggle | run | stats
   `--query`, `--date-from` and `--date-to` filter the DB read alone: with
   `--live` they are refused by name — the option on stderr, exit 1, no Telegram
   request (#2252); a live read is a window of history, unfiltered.
+  `--limit` is 1 or more, up to the largest page the store answers: `--limit 0`,
+  a negative one (SQLite reads it as no limit) and `--limit 100000000000000000000`
+  are usage errors, exit 2 (#2351).
 - **`id` is the Telegram message id in every mode (#2320):** the store JSON
   (a bare list) and CSV of `messages read` put the Telegram message id in `id`
   — the same value the live envelope and the text `#N` carry, and the one
@@ -610,6 +620,20 @@ search-query list | get | add | edit | delete | toggle | run | stats
   provider by name and exits 1 with the reason when the catalog could not be
   fetched (a missing key, an HTTP error) — `No models found` is then a real
   empty search (#1961).
+  **Broken input is refused, never a traceback (#2351):** a `config.yaml` that
+  cannot be read or parsed or is no mapping of sections, a `.env` naming a proxy
+  of an unsupported scheme, and a root the process cannot write into end every
+  command with one `Error:` line (exit 1). An integer option outside its range
+  is a usage error (exit 2) before the body runs: `--days` of `analytics daily`
+  and `analytics authority` (1 up to as far back as a date goes —
+  `--days 1000000000` overflowed the window arithmetic) and `--limit` of
+  `messages read` and `debug logs` (1 or more). `export json|csv|rss -o FILE`
+  names a missing or unwritable directory (`Error: cannot write FILE: …`,
+  exit 1, nothing written); `pipeline import` and `pipeline add --json-file`
+  name a file that is missing, not valid JSON or not an object, and
+  `photo-loader batch-create --manifest` names a manifest that cannot be
+  parsed, is no list of mappings or carries `files` as a string — exit 1, and
+  no pipeline or batch is written.
   `export` gives an unknown `--channel-id` exit 1 before anything is queued
   or written; a known channel without messages keeps exit 0 and, with
   `--output`, a valid empty export (#2018). `export telegram --wait` or
@@ -827,6 +851,10 @@ search-query list | get | add | edit | delete | toggle | run | stats
   a `batch-create` manifest is read from the manifest's own directory and
   stored absolute (#2090, anchored since #1959) — the item is sent from the
   worker's directory.
+  The manifest is
+  a list of mappings (`files` — a list of paths; `at`): one that cannot be
+  parsed, a list of anything but mappings, or `files` given as a string is
+  refused naming the manifest, exit 1, and no batch is stored (#2351).
   A photo schedule needs lead (#2077): Telegram publishes a time less than ten
   seconds ahead at once, so `photo-loader schedule-send` and the
   `schedule_photos` tool refuse a time closer than 15 seconds — also when the
@@ -1712,6 +1740,11 @@ exit 1 from the CLI) and for a run with fewer than two variants (`Run id=N has f
 two variants, nothing to auto-select`) — nothing is selected and no score is written; the
 default stub's 0.5 never picks a variant (#2366).
 
+`pipeline import FILE` and `pipeline add NAME --json-file FILE` read a file that
+must be readable JSON holding an object (the export for the first, the graph for
+the second): one that is missing, not valid JSON or an array is refused naming
+the file — `Error: … cannot be read: …` / `is not valid JSON: …` / `must hold a
+JSON object, not a list` — exit 1, and no pipeline is written (#2351).
 `pipeline export` carries the account chosen for the pipeline (`account_phone`) and
 `pipeline import` restores it (#2032). `pipeline refinement-steps ID` reads the
 steps as one JSON document — `[]` for a pipeline without steps (#2348); `--set`
@@ -1806,6 +1839,11 @@ title is headed by its username or its id (#2041). `<channel_id>` is the bare id
 Telegram's marked `-100…` form — both name the stored row (#2358). `Channel <id>
 not found` (exit 1) is only for an id the store has no row for; the agent tool
 `get_channel_analytics` decides the same way.
+
+`analytics daily [--days N] [--pipeline-id ID]` — daily generation stats over the
+window. `--days` of `daily` and of `authority` is 1 or more, up to as far back
+as a date goes; outside that it is a usage error (exit 2) — `--days 1000000000`
+used to end in `OverflowError: date value out of range` (#2351).
 
 `analytics trending-emojis [--days N] [--limit N]` — the most-used reactions of
 the window (default 7 days) over the channels that are not excluded from
@@ -1951,10 +1989,13 @@ settings get | set | info | server-time | agent | filter-criteria | reactions | 
 # take a whole number of minutes within 1–1440 (the range of scheduler set-interval) and
 # enqueue it too. Any other value exits 1 with the reason on stderr: nothing is stored
 # and nothing is enqueued (#2050, #2051).
+# export json|csv|rss -o FILE: the directory must exist and be writable — otherwise
+# `Error: cannot write FILE: …`, exit 1, nothing written (#2351).
 export json | csv | rss
 translate stats | detect | run | message
 image generate | models | providers | generated
 provider list | add | delete | probe | refresh | test-all
+# debug logs --limit N: 1 or more (any other value is a usage error, exit 2; #2351).
 debug logs | memory | timing
 test all | read | write | telegram | benchmark
 test-db build                            # fixture test DB from committed seeds (#1770)

@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+from datetime import datetime, timezone
 
 import typer
 
@@ -28,6 +29,13 @@ from tg_agent.filters.authority import (
 from tg_agent.filters.criteria import USEFULNESS_SAMPLE_SIZE
 from tg_agent.filters.usefulness import TIER_ORDER, score_channel
 from tg_agent.utils.errors import error_text
+
+#: The longest ``--days`` window a report counts back from today (#2351).
+#: ``analytics daily`` walks one row per day back from today and ``analytics
+#: authority`` cuts its window out of the dates, and a ``datetime`` has no day
+#: before 0001-01-01: a longer window overflowed the arithmetic in a traceback.
+#: The reach grows by a day each day; it is read once, as the commands are declared.
+MAX_ANALYTICS_DAYS = (datetime.now(timezone.utc) - datetime(1, 1, 1, tzinfo=timezone.utc)).days
 
 # --------------------------------------------------------------------------- #
 # Per-action impls (epic #959, Wave 4 — issue #1124)
@@ -817,7 +825,9 @@ def analytics_summary(ctx: typer.Context) -> None:
 @analytics_app.command("daily")
 def analytics_daily(
     ctx: typer.Context,
-    days: int = typer.Option(30, "--days", min=1, help="Number of days (default: 30)"),
+    days: int = typer.Option(
+        30, "--days", min=1, max=MAX_ANALYTICS_DAYS, help="Number of days (default: 30)"
+    ),
     pipeline_id: int | None = typer.Option(None, "--pipeline-id"),
 ) -> None:
     """Daily generation stats."""
@@ -967,7 +977,11 @@ def analytics_usefulness(
 def analytics_authority(
     ctx: typer.Context,
     days: int = typer.Option(
-        DEFAULT_WINDOW_DAYS, "--days", min=1, help="Collection window in days (default: 30)"
+        DEFAULT_WINDOW_DAYS,
+        "--days",
+        min=1,
+        max=MAX_ANALYTICS_DAYS,
+        help="Collection window in days (default: 30)",
     ),
     apply: bool = typer.Option(
         False, "--apply", help="Write tier tags (auth:A/B/C) to channels; default is a dry-run"
