@@ -85,6 +85,18 @@ def normalize_post_link(identifier: str) -> str:
     return _POST_LINK_RE.sub(r"\1", identifier)
 
 
+def probe_peer_id(entity: object) -> int | None:
+    """The channel a resolved entity names — or ``None`` for a user or a bot (#2326).
+
+    A channel, a basic group and a ``ChannelForbidden`` — a private channel this
+    account cannot read — carry a ``title`` and their id; a user (the account's
+    own id, a bot) carries neither and names no channel. The id is known from
+    the resolve on: it is the card's ``channel_id``, and the one every refusal
+    after the resolve carries.
+    """
+    return getattr(entity, "id", None) if hasattr(entity, "title") else None
+
+
 def probe_peer_refusal(entity: object) -> str | None:
     """Why a resolved entity cannot be probed as a channel — or ``None`` when it can (#2326).
 
@@ -99,7 +111,7 @@ def probe_peer_refusal(entity: object) -> str | None:
     """
     if isinstance(entity, ChannelForbidden):
         return "private channel the account cannot read"
-    if not hasattr(entity, "title"):
+    if probe_peer_id(entity) is None:
         return "not a channel: a user or a bot has no card to probe"
     return None
 

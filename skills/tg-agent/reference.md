@@ -154,9 +154,9 @@ filter analyze | apply | reset | precheck | suspects | toggle | flag | purge | p
   refusal with exit 1 — a name nobody uses, an id that is no channel, a user id or a
   bot, a private channel the account cannot read, a flood wait (the retry deadline in
   the reason): one line on stderr, and under `--json` one object `{"identifier",
-  "channel_id" (when the channel is known: a tracked channel was named, or the name
-  resolved to one), "error"}` and nothing else — never a traceback over an empty
-  stdout. `--limit` is a positive integer.
+  "channel_id" (when the channel is known: a tracked channel was named, or the
+  resolve answered a channel — a private one included), "error"}` and nothing else —
+  never a traceback over an empty stdout. `--limit` is a positive integer.
 - `channel collect <channel-id-or-username>` — incremental collection for one channel; the
   identifier argument is required (there is no interactive selection). One-off; exit when
   done. With a live daemon the channel is queued to the daemon's collection queue.

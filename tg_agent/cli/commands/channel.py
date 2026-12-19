@@ -62,7 +62,7 @@ from tg_agent.telegram.collector import (
 )
 from tg_agent.telegram.collector_resolve import TRANSIENT_REVIEW_REASONS
 from tg_agent.telegram.collector_types import ChannelCollectionTerminalError
-from tg_agent.telegram.pool_dialogs import probe_card_refusal, probe_peer_refusal
+from tg_agent.telegram.pool_dialogs import probe_card_refusal, probe_peer_id, probe_peer_refusal
 from tg_agent.utils.errors import error_text
 from tg_agent.utils.json import safe_json_dumps
 
@@ -1364,10 +1364,10 @@ def _probe_refusal(as_json: bool, identifier: str, channel_id: int | None, messa
     stderr line — exit 1 either way (#2326).
 
     The object names the identifier as given, the ``channel_id`` when one is known
-    (a stored row the number named, or the channel a name resolved to) and the
-    ``error`` reason, and carries nothing else — a caller parses it where a raw
-    traceback over an empty stdout used to land. The text form is the way
-    ``channel add`` refuses: ``cli_error``.
+    (a stored row the number named, or the channel the resolve answered — a
+    private one included) and the ``error`` reason, and carries nothing else — a
+    caller parses it where a raw traceback over an empty stdout used to land.
+    The text form is the way ``channel add`` refuses: ``cli_error``.
     """
     if as_json:
         payload: dict = {"identifier": identifier}
@@ -1403,7 +1403,11 @@ async def _probe_card(session, client, pool, phone, entity, *, limit: int) -> tu
 
 
 async def _probe_entity(pool, client, phone, peer, identifier: str, channel_id, as_json: bool):
-    """Resolve ``identifier``'s peer and answer an entity a card can be read from.
+    """Resolve ``identifier``'s peer and answer the entity a card can be read from,
+    with the channel it names: the stored row's id, else the resolved one's.
+
+    The id is taken here, right after the resolve, so the card and every refusal
+    after it name the channel — a private channel the resolve forbids included.
 
     A failed resolve, a flood refusal, or an entity that is not a channel — a
     user, a bot, a private channel this account cannot read — is the command's
@@ -1422,11 +1426,15 @@ async def _probe_entity(pool, client, phone, peer, identifier: str, channel_id, 
             as_json, identifier, channel_id,
             f"Could not resolve channel {identifier}: {error_text(exc)}",
         )
+    if channel_id is None:
+        # Known from the resolve on, whatever the card read answers; a user or
+        # a bot names no channel.
+        channel_id = probe_peer_id(entity)
     not_channel = probe_peer_refusal(entity)
     if not_channel is not None:
         # The way `channel add` refuses one — before any request leaves.
         _probe_refusal(as_json, identifier, channel_id, f"{identifier}: {not_channel}")
-    return entity
+    return entity, channel_id
 
 
 async def probe_impl(
@@ -1472,14 +1480,10 @@ async def probe_impl(
         if result is None:
             cli_error(f"Client for {phone} unavailable (flood-wait or not connected).")
         client, _ = result
-        entity = await _probe_entity(pool, client, phone, peer, identifier, channel_id, as_json)
+        entity, channel_id = await _probe_entity(pool, client, phone, peer, identifier, channel_id, as_json)
         session = adapt_transport_session(
             client, disconnect_on_close=False, phone=phone, pool=pool
         )
-        # Taken before the card is read: a refusal of the card read names the
-        # channel the resolve answered, as a stored row's refusal names its own.
-        if channel_id is None:
-            channel_id = getattr(entity, "id", None)
         try:
             participants, collected = await _probe_card(session, client, pool, phone, entity, limit=limit)
         except Exception as exc:
