@@ -30,7 +30,7 @@ python -m tg_agent.main collect sample CHANNEL_ID --limit 10 # превью
 ## Статистика
 
 ```bash
-python -m tg_agent.main channel stats --channel-id ID   # статистика одного канала
+python -m tg_agent.main channel stats ID                 # статистика одного канала (pk, channel_id или @username)
 python -m tg_agent.main analytics velocity              # сообщений в день
 ```
 

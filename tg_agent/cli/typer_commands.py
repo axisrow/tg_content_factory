@@ -254,13 +254,18 @@ def search(
     query: list[str] = typer.Argument(
         None, help="Search query (repeat positionally for batch mode: search \"q1\" \"q2\")"
     ),
-    limit: int = typer.Option(20, "--limit", help="Max results"),
+    limit: int = typer.Option(20, "--limit", min=1, help="Max results"),
     mode: SearchMode = typer.Option(
         SearchMode.local,
         "--mode",
         help="Search mode: local, semantic, hybrid, telegram (alias: tg), my_chats, channel",
     ),
-    channel_id: int | None = typer.Option(None, "--channel-id", help="Channel ID for --mode=channel"),
+    channel_id: int | None = typer.Option(
+        None,
+        "--channel-id",
+        help="Channel ID (bare or -100… marked): scopes local/semantic/hybrid to one stored channel; "
+        "required for --mode=channel",
+    ),
     min_length: int | None = typer.Option(None, "--min-length", help="Min message length"),
     max_length: int | None = typer.Option(None, "--max-length", help="Max message length"),
     fts: bool = typer.Option(False, "--fts", help="Use FTS5 boolean syntax"),
@@ -285,7 +290,7 @@ def search(
     purge_cache: bool = typer.Option(
         False,
         "--purge-cache",
-        help="Delete messages cached by a previous Premium global search for <query> and exit",
+        help="Delete messages cached by a previous live search (telegram/my_chats/channel) for <query> and exit",
     ),
 ) -> None:
     """Search messages."""

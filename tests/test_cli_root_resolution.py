@@ -12,7 +12,10 @@ contract:
   fails with a one-line cause and writes nothing;
 * ``--root`` / ``TG_AGENT_ROOT`` names the project (DB, dotenv, relative
   paths all resolve there) from any cwd;
-* a deliberate ``--config`` still works from any cwd;
+* a deliberate ``--config`` still works from any cwd — and names an existing
+  file: an absent one is refused before anything is written (#2316), while a
+  root named without ``config.yaml`` (``--root`` / ``TG_AGENT_ROOT``) keeps the
+  defaults;
 * ``~/.tg-agent`` is the default root only when it holds ``config.yaml``.
 
 Offline: two synthetic SQLite databases in tmp projects, no Telegram, no
@@ -197,6 +200,125 @@ class TestOverrides:
 
 
 # --------------------------------------------------------------------------- #
+# A deliberate --config names an existing file (#2316)
+# --------------------------------------------------------------------------- #
+
+
+class TestExplicitConfigAbsentFile:
+    """The resolver verified the parent directory only.
+
+    ``--config <existing dir>/config.json`` — a mistyped path — made that
+    directory the root, read and wrote the default database under it, and the
+    command reported an empty project with exit 0: a problem answered as an
+    empty success (the #2240 shape). A file somebody named must be there.
+    """
+
+    @pytest.mark.parametrize("command", [("account", "list"), ("channel", "list")])
+    def test_absent_file_refuses_before_anything_is_created(self, monkeypatch, tmp_path, command):
+        """The issue's steps, both commands it was reproduced with."""
+        qa_root = tmp_path / "qa-root"  # an existing directory that holds no config file
+        qa_root.mkdir()
+        neutral = tmp_path / "neutral"
+        neutral.mkdir()
+        monkeypatch.chdir(neutral)
+        named = qa_root / "config.json"
+
+        result = _invoke("--config", str(named), *command)
+
+        assert result.exit_code != 0
+        message = _message(result)
+        assert message.startswith("tg-agent root not found: --config")
+        assert str(named) in message
+        # No empty project was reported, and nothing was invented — no default
+        # database under the named root, no data tree in the invocation cwd.
+        assert result.output == ""
+        assert list(qa_root.iterdir()) == []
+        assert not (neutral / "data").exists()
+
+    def test_relative_absent_file_is_refused_from_its_own_directory(self, monkeypatch, tmp_path):
+        """``--config conf/prod.yaml`` (#2202's shape) with the file missing."""
+        proj = tmp_path / "proj"
+        (proj / "conf").mkdir(parents=True)
+        monkeypatch.chdir(proj)
+
+        result = _invoke("--config", "conf/prod.yaml", "settings", "set", PROBE_KEY, "x")
+
+        assert result.exit_code != 0
+        assert _message(result).startswith("tg-agent root not found: --config conf/prod.yaml")
+        assert not (proj / "data").exists()
+        assert not (proj / "conf" / "data").exists()
+
+    def test_directory_named_by_config_is_refused(self, monkeypatch, tmp_path):
+        """``--config <dir>`` names no file: the directory's parent never becomes
+        the root — a refusal, not a crash after the root was taken."""
+        outer = tmp_path / "outer"
+        proj = outer / "proj"
+        proj.mkdir(parents=True)
+        neutral = tmp_path / "neutral"
+        neutral.mkdir()
+        monkeypatch.chdir(neutral)
+
+        result = _invoke("--config", str(proj), "settings", "set", PROBE_KEY, "x")
+
+        assert result.exit_code != 0
+        assert _message(result).startswith(f"tg-agent root not found: --config {proj} is not a file")
+        assert list(outer.iterdir()) == [proj]
+        assert not (neutral / "data").exists()
+
+    def test_empty_config_argument_is_refused_even_with_an_existing_root(self, monkeypatch, tmp_path):
+        """``--config ""`` is an explicit argument, not the absence of one (#2316).
+
+        Spelled falsy it slipped past the file check, the explicit-option path
+        resolved "" to the caller directory, and the refusal came late from
+        load_config opening a directory — after the startup tree was created.
+        With a valid --root the refusal must come first, from the resolver.
+        """
+        proj = tmp_path / "proj"
+        proj.mkdir()
+        neutral = tmp_path / "neutral"
+        neutral.mkdir()
+        monkeypatch.chdir(neutral)
+
+        result = _invoke("--config", "", "--root", str(proj), "settings", "set", PROBE_KEY, "x")
+
+        assert result.exit_code != 0
+        assert _message(result).startswith("tg-agent root not found: --config")
+        assert "is not a file" in _message(result)
+        assert result.output == ""
+        assert not (neutral / "data").exists()
+        assert not (proj / "data").exists()
+
+    def test_resolve_cli_root_empty_config_is_not_the_named_root(self, tmp_path):
+        """Unit seam: an empty config argument never falls through to --root."""
+        proj, _ = _make_project(tmp_path, "proj")
+        with pytest.raises(CliRootNotFoundError, match="is not a file"):
+            resolve_cli_root(config="", root=str(proj))
+
+
+class TestRootWithoutConfigFile:
+    """The #2316 boundary: the refusal is for a path somebody named.
+
+    ``--root`` / ``TG_AGENT_ROOT`` name a directory, never a config file. A
+    project that never had ``config.yaml`` keeps running on the defaults — the
+    tolerance the issue's Expected keeps for it.
+    """
+
+    def test_root_without_config_yaml_keeps_running_on_defaults(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("TGCF_DISABLE_TEST_DB_FALLBACK", "1")  # the default DB, not the fixture
+        bare = tmp_path / "bare"
+        bare.mkdir()
+        neutral = tmp_path / "neutral"
+        neutral.mkdir()
+        monkeypatch.chdir(neutral)
+
+        result = _invoke("--root", str(bare), "settings", "set", PROBE_KEY, "bare")
+
+        assert result.exit_code == 0, result.output
+        assert _setting(bare / "data" / "tg_search.db") == "bare"
+        assert not (neutral / "data").exists()
+
+
+# --------------------------------------------------------------------------- #
 # User-supplied file paths stay caller-relative across the chdir (#1959 review)
 # --------------------------------------------------------------------------- #
 
@@ -350,6 +472,16 @@ class TestResolveCliRoot:
     def test_explicit_config_into_missing_dir_fails(self, tmp_path):
         with pytest.raises(CliRootNotFoundError, match="missing directory"):
             resolve_cli_root(config=str(tmp_path / "nope" / "config.yaml"))
+
+    def test_explicit_config_naming_no_file_fails(self, tmp_path):
+        """#2316: the parent directory alone is not a root — the named file must exist."""
+        with pytest.raises(CliRootNotFoundError, match="does not exist"):
+            resolve_cli_root(config=str(tmp_path / "config.json"))
+
+    def test_explicit_config_naming_a_directory_fails(self, tmp_path):
+        """#2316: a directory is no config file; its parent never becomes the root."""
+        with pytest.raises(CliRootNotFoundError, match="is not a file"):
+            resolve_cli_root(config=str(tmp_path))
 
     def test_named_root_must_exist(self, tmp_path):
         with pytest.raises(CliRootNotFoundError, match="does not exist"):

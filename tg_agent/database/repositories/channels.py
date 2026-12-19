@@ -74,7 +74,9 @@ class ChannelsRepository:
 
         При конфликте обновляет метаданные, но сохраняет уже накопленные
         ``about``/``linked_chat_id``/``created_at`` (COALESCE — не затирает их
-        значениями NULL из частичного апдейта).
+        значениями NULL из частичного апдейта) и известный ``channel_type``
+        (#2362): NULL от апдейта, который тип не узнал, значит «неизвестно
+        здесь», а не «типа нет».
 
         Возвращает `cur.lastrowid`: надёжный pk только на ветке вставки; при
         конфликте-обновлении lastrowid остаётся от последней вставки в
@@ -91,7 +93,7 @@ class ChannelsRepository:
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(channel_id) DO UPDATE
                SET title=excluded.title, username=excluded.username,
-                   channel_type=excluded.channel_type,
+                   channel_type=COALESCE(excluded.channel_type, channels.channel_type),
                    is_active=CASE WHEN channels.active_origin = 'human'
                                   THEN channels.is_active ELSE excluded.is_active END,
                    filtered_origin=CASE WHEN channels.filtered_origin = 'human'

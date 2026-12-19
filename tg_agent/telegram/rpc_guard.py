@@ -69,12 +69,29 @@ _RPC_OPERATION_TAGS: dict[str, str] = {
     # this policy instead after the #2287 hand-off and would fall to the permissive default.
     "AddChatUserRequest": "rpc_admin_action",
     "ExportChatInviteRequest": "rpc_admin_action",
+    # A channel's or a basic group's full info (#2342): channel add, add-bulk,
+    # import, probe, refresh-card, refresh-meta, a live search and test telegram
+    # read it for every peer they meet. One-shot meta reads, at the tag floodgate
+    # prices GetChannelsRequest and GetUsersRequest with.
+    "GetFullChannelRequest": "rpc_default",
+    "GetFullChatRequest": "rpc_default",
+    # The drafts of every chat at once: dialogs draft-list (#2342).
+    "GetAllDraftsRequest": "rpc_default",
+    # One channel's statistics: dialogs broadcast-stats (#2342), a meta read.
+    "GetBroadcastStatsRequest": "rpc_default",
+    # Writes to what a chat shows of itself (#2342): dialogs draft-save, and
+    # dialogs unpin-message without --message-id (Telethon's wrapper sends
+    # messages.unpinAllMessages for it). The budget of their registered siblings
+    # (EditMessageRequest, UpdatePinnedMessageRequest) and of the access layer's
+    # own rows, telegram_save_draft and telegram_unpin_message.
+    "SaveDraftRequest": "rpc_send",
+    "UnpinAllMessagesRequest": "rpc_send",
 }
 
 #: Read RPCs the installed floodgate does not list as read-only (``rpc_gate._READ_ONLY_NAMES``).
 #: Their FloodWait is scoped to the family by this guard alone — never the account-wide
 #: pause. Drop a name here once a floodgate release lists it (premium search: #2101).
-_UNLISTED_READ_RPCS = PREMIUM_SEARCH_RPCS | {"GetParticipantRequest"}
+_UNLISTED_READ_RPCS = PREMIUM_SEARCH_RPCS | {"GetParticipantRequest", "GetBroadcastStatsRequest"}
 
 #: The policy every owned guard runs: floodgate's table plus the gap rows.
 GAP_RPC_POLICY = RpcDispatchPolicy(operations={**_RPC_OPERATION_TAGS, **DEFAULT_RPC_OPERATIONS})

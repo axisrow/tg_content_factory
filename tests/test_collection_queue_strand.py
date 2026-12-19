@@ -52,7 +52,9 @@ async def test_validation_read_error_does_not_strand_pending_task(tmp_path, monk
         # Put the task on the in-memory queue exactly as enqueue() would, without
         # auto-starting workers.
         channel = Channel(channel_id=-1001, title="t", is_active=True)
-        queue._queue.put_nowait((task_id, channel, False, False))
+        task = await db.get_collection_task(task_id)
+        assert task is not None
+        queue._queue.put_nowait((task_id, channel, False, False, task.generation))
         queue._known_task_ids.add(task_id)
 
         async def _boom(*args, **kwargs):

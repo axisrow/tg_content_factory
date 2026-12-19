@@ -60,6 +60,19 @@ def _payload_channel_type(item: dict[str, Any]) -> str:
     return "channel"
 
 
+def _payload_outcomes(result: Any) -> dict[str, str]:
+    """Each dialog's outcome of a queued leave/delete as ``"<status>: <reason>"`` (#2337).
+
+    A deferral by the local gate is not a failure of the command: the row is
+    ``succeeded`` and the result says, per dialog, what became of it — the
+    deadline included. Keyed by the id as text, the form the stored JSON keeps.
+    """
+    outcomes = getattr(result, "outcomes", None)
+    if not isinstance(outcomes, dict):
+        return {}
+    return {str(channel_id): removal.as_queue_word() for channel_id, removal in outcomes.items()}
+
+
 class DialogsCommandsMixin(_Base):
     """``dialogs.*`` command handlers and the reaction rate-limit machinery."""
 
@@ -103,7 +116,7 @@ class DialogsCommandsMixin(_Base):
             for item in payload.get("dialogs", [])
         ]
         result = await TelegramActionService(self._pool).leave_dialogs(phone=phone, dialogs=dialogs)
-        return {"left": result.success_count, "failed": result.failed_count}
+        return {"left": result.success_count, "failed": result.failed_count, "outcomes": _payload_outcomes(result)}
 
     async def _handle_dialogs_delete(self, payload: dict[str, Any]) -> dict[str, Any]:
         phone = str(payload["phone"])
@@ -112,7 +125,11 @@ class DialogsCommandsMixin(_Base):
             for item in payload.get("dialogs", [])
         ]
         result = await TelegramActionService(self._pool).delete_dialogs(phone=phone, dialogs=dialogs)
-        return {"deleted": result.success_count, "failed": result.failed_count}
+        return {
+            "deleted": result.success_count,
+            "failed": result.failed_count,
+            "outcomes": _payload_outcomes(result),
+        }
 
     async def _handle_dialogs_send(
         self, payload: dict[str, Any], steps: StepJournal | None = None
@@ -510,7 +527,8 @@ class DialogsCommandsMixin(_Base):
             is_admin=bool(payload.get("is_admin", False)),
             title=payload.get("title") or None,
         )
-        return {"phone": result.phone}
+        # #2325: a demotion with nothing to demote sends nothing — the note rides in the row.
+        return {"phone": result.phone} | ({"detail": result.note} if result.note else {})
 
     async def _handle_dialogs_edit_permissions(self, payload: dict[str, Any]) -> dict[str, Any]:
         result = await TelegramActionService(self._pool).edit_permissions(
@@ -521,7 +539,7 @@ class DialogsCommandsMixin(_Base):
             send_messages=bool(payload["send_messages"]) if "send_messages" in payload else None,
             send_media=bool(payload["send_media"]) if "send_media" in payload else None,
         )
-        return {"phone": result.phone}
+        return {"phone": result.phone} | ({"detail": result.note} if result.note else {})
 
     async def _handle_dialogs_kick(self, payload: dict[str, Any]) -> dict[str, Any]:
         result = await TelegramActionService(self._pool).kick_participant(
@@ -529,7 +547,7 @@ class DialogsCommandsMixin(_Base):
             chat_id=payload["chat_id"],
             user_id=payload["user_id"],
         )
-        return {"phone": result.phone}
+        return {"phone": result.phone} | ({"detail": result.note} if result.note else {})
 
     async def _handle_dialogs_add_member(self, payload: dict[str, Any]) -> dict[str, Any]:
         result = await TelegramActionService(self._pool).add_member(

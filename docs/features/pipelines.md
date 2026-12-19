@@ -15,7 +15,11 @@ Pipeline config
 ## Создание пайплайна
 
 ```bash
-python -m tg_agent.main pipeline add
+# name — позиционный аргумент; --prompt-template обязателен, если pipeline не собран
+# из --json-file или --node. Источник — числовой channel_id; цель — PHONE|DIALOG_ID
+# (диалог должен быть в кеше диалогов этого аккаунта); обе опции повторяются
+python -m tg_agent.main pipeline add my_pipeline --prompt-template "Напиши пост по постам: {source_messages}" \
+  --source 1900000107 --target "+79000000001|1900000107"
 python -m tg_agent.main pipeline list
 python -m tg_agent.main pipeline show 1
 ```
@@ -32,7 +36,8 @@ python -m tg_agent.main pipeline run-show 42     # детали запуска
 ## Модерация
 
 ```bash
-python -m tg_agent.main pipeline queue          # очередь на модерацию
+python -m tg_agent.main pipeline queue 1       # очередь на модерацию пайплайна
+python -m tg_agent.main pipeline moderation-list  # очередь на модерацию всех пайплайнов
 python -m tg_agent.main pipeline approve 42     # одобрить
 python -m tg_agent.main pipeline reject 42      # отклонить
 python -m tg_agent.main pipeline publish 42     # опубликовать

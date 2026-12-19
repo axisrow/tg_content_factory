@@ -207,7 +207,9 @@ CLI_REAL_TG_MANUAL_OR_EXCLUDED_COMMANDS: dict[tuple[str, ...], str] = {
     ("dm", "drafts", "reject"): "local dm_reply_drafts decision — DB-only mutation (#1429)",
     ("dm", "drafts", "send"): (
         "enqueues the worker-only dm.send_reply command (DB-only mutation); the "
-        "Telegram send itself is covered by dispatcher tests with a fake client (#1429)"
+        "Telegram send itself and the chat-history check that precedes the resend "
+        "of an unconfirmed draft are covered by dispatcher tests with a fake client "
+        "(#1429, #2377)"
     ),
     ("dm", "status"): (
         "list-only local view of runtime_snapshots + settings (#1581); "

@@ -7,11 +7,14 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from tg_agent.config import AppConfig
 from tg_agent.models import Message
 from tg_agent.services.embedding_service import (
     LAST_EMBEDDED_ID_SETTING,
+    EmbeddingProviderError,
     EmbeddingRuntimeConfig,
     EmbeddingService,
+    EmbeddingsNotConfiguredError,
 )
 
 
@@ -185,7 +188,7 @@ async def test_embedding_service_get_embeddings_provider_not_installed(db):
 
 @pytest.mark.anyio
 async def test_embedding_service_get_embeddings_init_exception(db):
-    """Test _get_embeddings when initialization fails with non-import error."""
+    """A client the provider cannot build is the typed refusal, with the how-to (#2322)."""
     service = EmbeddingService(db)
     mock_init = MagicMock(side_effect=ValueError("Invalid configuration"))
     langchain_module = types.ModuleType("langchain")
@@ -200,9 +203,42 @@ async def test_embedding_service_get_embeddings_init_exception(db):
             "langchain.embeddings": embeddings_module,
         },
     ):
-        with pytest.raises(RuntimeError, match="Failed to initialize embeddings: Invalid configuration"):
-            await service._get_embeddings()
+        with pytest.raises(EmbeddingsNotConfiguredError, match="Invalid configuration") as excinfo:
+            await service.require_provider()
+    assert "Semantic search is not configured" in str(excinfo.value)
+    assert "settings semantic --provider" in str(excinfo.value)
+    assert isinstance(excinfo.value, RuntimeError)  # the callers that catch one still do
     mock_init.assert_called_once()
+
+
+@pytest.mark.anyio
+async def test_embedding_service_get_embeddings_without_credentials(db, monkeypatch):
+    """The issue's own state: the default provider, no key in the store, the config or the
+    environment. The real ``init_embeddings`` refuses locally — nothing is sent."""
+    for name in ("OPENAI_API_KEY", "OPENAI_ADMIN_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    service = EmbeddingService(db, AppConfig())
+
+    with pytest.raises(EmbeddingsNotConfiguredError, match="'openai:text-embedding-3-small'") as excinfo:
+        await service.require_provider()
+    assert "credentials" in str(excinfo.value)
+    assert "settings semantic --provider" in str(excinfo.value)
+
+
+@pytest.mark.anyio
+async def test_embed_query_wraps_a_failed_provider_call(db):
+    """A built provider that refuses the request leaves as the typed failure, the SDK's words
+    inside — not as the SDK's own exception (#2322)."""
+    class RefusingEmbeddings:
+        async def aembed_query(self, query: str) -> list[float]:
+            raise RuntimeError("401 invalid api key")
+
+    service = EmbeddingService(db)
+    with patch.object(service, "_get_embeddings", AsyncMock(return_value=RefusingEmbeddings())):
+        with pytest.raises(EmbeddingProviderError, match="401 invalid api key") as excinfo:
+            await service.embed_query("query")
+    assert isinstance(excinfo.value, RuntimeError)
+    assert isinstance(excinfo.value.__cause__, RuntimeError)
 
 
 @pytest.mark.anyio
