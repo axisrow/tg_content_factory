@@ -7,7 +7,7 @@ import io
 import json
 import sys
 import time
-from typing import Any
+from typing import Any, NoReturn
 
 import typer
 from telethon_floodgate import (
@@ -596,6 +596,18 @@ async def messages_read_impl(
 _WAIT_POLL_SEC = 1.0
 
 
+def _refuse_incoming_wait(json_output: bool, message: str) -> NoReturn:
+    """Refuse an incoming ``messages wait`` (#2348).
+
+    A ``--json`` run answers in JSON whatever happened: the refusal is a record
+    with the timeout's keys and the reason inside, on stdout. The reason itself
+    goes to stderr with exit 1, as every refusal.
+    """
+    if json_output:
+        print(json.dumps({"event": False, "reason": message}, ensure_ascii=False))
+    cli_error(message)
+
+
 async def messages_wait_incoming_impl(
     config_path: str,
     *,
@@ -615,6 +627,7 @@ async def messages_wait_incoming_impl(
     relay op — a relayed client never sees updates; without a daemon this process
     attaches the Telethon handler to its own client. ``--timeout`` bounds the wait
     for the *first* match; the settle tail may run past it (that is the debounce).
+    A refusal is ``_refuse_incoming_wait``: under ``--json`` it answers in JSON too.
     """
     from tg_agent.telegram import incoming_wait
     from tg_agent.telegram.relay import RelayError, RelayRemoteError
@@ -626,17 +639,22 @@ async def messages_wait_incoming_impl(
         # only that account; a connect refusal of its own is the failure reason.
         _, pool = await runtime.init_pool(config, db, phones=[phone] if phone else None)
         if not pool.clients:
-            cli_error(f"Account {phone} not connected." if phone else "No connected accounts.")
+            _refuse_incoming_wait(
+                json_output,
+                f"Account {phone} not connected." if phone else "No connected accounts.",
+            )
         if not phone:
             phone = await resolve_default_phone(db, connected=set(pool.clients))
         if phone is None:
-            cli_error("No connected accounts.")
+            _refuse_incoming_wait(json_output, "No connected accounts.")
         if phone not in pool.clients:
             raise_connect_deferral(pool, phone)
-            cli_error(f"Account {phone} not connected.")
+            _refuse_incoming_wait(json_output, f"Account {phone} not connected.")
         result = await pool.get_native_client_by_phone(phone)
         if result is None:
-            cli_error(f"Client for {phone} unavailable (flood-wait or not connected).")
+            _refuse_incoming_wait(
+                json_output, f"Client for {phone} unavailable (flood-wait or not connected)."
+            )
         client, _ = result
 
         target_chat_id: int | None = None
@@ -663,9 +681,10 @@ async def messages_wait_incoming_impl(
                     client, phone, resolve_target, operation="cli_messages_wait_resolve"
                 )
             except Exception as exc:
-                cli_error(
+                _refuse_incoming_wait(
+                    json_output,
                     f"Cannot resolve '{chat}' via account {phone}: {error_text(exc)}. "
-                    "The dialog may live on another account — retry with --phone."
+                    "The dialog may live on another account — retry with --phone.",
                 )
             target_chat_id = marked_peer_id(entity)
 
@@ -687,13 +706,16 @@ async def messages_wait_incoming_impl(
                 raise typer.Exit(1) from None
             except RelayRemoteError as exc:
                 if "unknown relay operation" in str(exc):
-                    cli_error(
+                    _refuse_incoming_wait(
+                        json_output,
                         f"The session owner does not serve the wait.messages relay op: {error_text(exc)}. "
-                        "Restart it once: `tg-agent restart`."
+                        "Restart it once: `tg-agent restart`.",
                     )
-                cli_error(f"messages wait failed: {error_text(exc)}")
+                _refuse_incoming_wait(json_output, f"messages wait failed: {error_text(exc)}")
             except (RelayError, ConnectionError, OSError) as exc:
-                cli_error(f"messages wait failed: the session owner went away: {error_text(exc)}")
+                _refuse_incoming_wait(
+                    json_output, f"messages wait failed: the session owner went away: {error_text(exc)}"
+                )
         if json_output:
             print(json.dumps(burst.to_json(), ensure_ascii=False, indent=2))
         else:
