@@ -396,7 +396,10 @@ def test_channel_probe_json_refuses_a_card_read_that_raised(cli_env):
 def test_channel_probe_json_refuses_a_private_channel_the_resolve_answers_forbidden(cli_env):
     """#2326: a private channel the account cannot read may be answered by the
     resolve itself as `ChannelForbidden` — refused there, before any request
-    leaves, nothing read from it."""
+    leaves, nothing read from it. The refusal names the channel all the same
+    (review): a forbidden peer is a channel and carries its id, so one private
+    channel gets `channel_id` whether Telegram refuses at the resolve or at the
+    card read. A user or a bot still gets none."""
     from telethon.tl.types import ChannelForbidden
 
     pool, session = _probe_pool(
@@ -408,8 +411,9 @@ def test_channel_probe_json_refuses_a_private_channel_the_resolve_answers_forbid
     assert result.exit_code == 1
     card = json.loads(result.stdout)
     assert card["identifier"] == "@probe_private_2326"
+    assert card["channel_id"] == _PROBE_CHANNEL_ID
     assert card["error"] == "@probe_private_2326: private channel the account cannot read"
-    assert set(card) == {"identifier", "error"}
+    assert set(card) == {"identifier", "channel_id", "error"}
     session.fetch_full_channel.assert_not_awaited()
 
 
