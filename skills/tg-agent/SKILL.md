@@ -144,7 +144,10 @@ Sending a wrong message or kicking a wrong member is not reversible by you.
   less than that — a bot that should only publish in a channel — pass the rights:
   `dialogs edit-admin CHAT @bot --rights post_messages --yes` switches every other right off
   and reads back what Telegram recorded (exit 1 when the record differs; `other` in the record
-  is Telegram's own beside any right — printed, not counted).
+  is Telegram's own beside any right — printed, not counted). `kick`, `edit-permissions` and a
+  demote (`edit-admin --no-admin`) read the target's standing first (#2325):
+  `<user> is not a member of <chat> — nothing to change.` (exit 0) means nothing was sent and
+  nothing needed to be — do not retry it; the creator of the chat is refused with exit 1.
   `dialogs add-member CHAT USER` adds one user or bot to a group or channel and confirms
   unless `--yes`: name the chat and the user exactly, as for `kick`.
 - **Invite links** (`dialogs export-invite CHAT`, #2301): exports a **new** link and prints

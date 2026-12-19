@@ -1133,6 +1133,19 @@ a list are still tried after a deferral. The queued `dialogs.leave` /
 `deferred_by_gate: deferred by gate: channel_lifecycle, retry in 91 s`) beside
 `left`/`deleted` and `failed`, and the `leave_dialogs` / `delete_dialogs` tools
 list them under the count.
+
+`dialogs kick`, `dialogs edit-permissions` and a demotion (`edit-admin --no-admin`) read the
+target's standing in the chat first (#2325) — one `channels.getParticipant` before any request
+leaves, as `delete-message` reads its ids before it deletes. A user who is not in the chat (never
+joined, left, banned and gone) answers `<user> is not a member of <chat> — nothing to change.`
+on stdout, exit 0, nothing on stderr, and nothing is sent: Telegram would take the request and
+change nothing. A demotion of a member who is no admin answers
+`<user> is not an admin in <chat> — nothing to demote.` the same way. The creator of the chat —
+the account itself in its own channel included — is refused with exit 1 and nothing on stdout:
+`Error …: <user> is the creator of <chat> — a creator cannot be kicked. Nothing was sent.`
+(`… cannot be demoted.`, `… a creator's permissions cannot be changed.` for the other two). A
+promotion (`--is-admin`) is not read first — a broadcast channel takes an admin who is not a
+member — and a basic group has no standing to ask: there the request goes out as before.
 `dialogs topics --channel-id <id>` reads forum topics live; rows served from
 the local store (live read empty or failed) are labeled `(stored)` in the
 output header, and a failed live read exits 1 with the reason on stderr even

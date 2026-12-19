@@ -302,6 +302,15 @@ run would be a second link.
 Both commands need a telethon-cli that lists `chats add-member` / `chats export-invite`; an
 older package is refused with nothing sent (#2301).
 
+`dialogs kick`, `dialogs edit-permissions` and a demotion (`dialogs edit-admin --no-admin`) read
+the target's standing in the chat before any request leaves, as `delete-message` reads its ids
+before it deletes (#2195): a user who is not in the chat answers
+`<user> is not a member of <chat> — nothing to change.` (exit 0, nothing sent — Telegram would
+take the request and change nothing), a demotion of a member who is no admin
+`… — nothing to demote.`, and the creator of the chat is refused with exit 1
+(`<user> is the creator of <chat> — a creator cannot be kicked. Nothing was sent.`). A promotion
+(`--is-admin`) is not read first; a basic group is sent as before (#2325).
+
 ## notification
 
 ```bash

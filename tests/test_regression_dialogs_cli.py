@@ -12,6 +12,7 @@ import pytest
 import typer
 from typer.testing import CliRunner
 
+from tests.helpers import channel_member
 from tg_agent.config import AppConfig
 from tg_agent.database import Database
 
@@ -718,6 +719,7 @@ class TestMyTelegramActions:
     def test_edit_permissions_action(self, capsys):
         pool = _make_pool_with_clients()
         mock_client = AsyncMock()
+        mock_client.get_participant = AsyncMock(return_value=channel_member(42))  # a member (#2325)
         pool.get_native_client_by_phone = AsyncMock(return_value=(mock_client, "+1111"))
         self._run_action(
             "edit-permissions", pool=pool,
@@ -747,6 +749,7 @@ class TestMyTelegramActions:
     def test_kick_action(self, capsys):
         pool = _make_pool_with_clients()
         mock_client = AsyncMock()
+        mock_client.get_participant = AsyncMock(return_value=channel_member(42))  # a member (#2325)
         pool.get_native_client_by_phone = AsyncMock(return_value=(mock_client, "+1111"))
         self._run_action("kick", pool=pool, extra_args={"chat_id": "@ch", "user_id": "@u"})
         out = capsys.readouterr().out

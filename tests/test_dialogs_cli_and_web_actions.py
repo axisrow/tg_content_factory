@@ -21,7 +21,7 @@ from telethon.tl.types import PeerChannel
 from telethon.utils import get_peer_id
 from telethon_floodgate import FloodWaitInfo, HandledFloodWaitError, TelegramRpcDeferredError
 
-from tests.helpers import cli_ns
+from tests.helpers import channel_member, cli_ns
 from tg_agent.config import AppConfig, TelegramRuntimeConfig
 from tg_agent.models import Account
 from tg_agent.services.telegram_actions import (
@@ -89,6 +89,9 @@ _FAKE_DIALOGS = [
 def _mock_pool(*, clients=None, native_result=None, get_forum_topics=None):
     """Build a mock ClientPool with common defaults."""
     mock_client = AsyncMock()
+    # A kick, a restriction or a demotion reads its target's standing first (#2325): an
+    # ordinary member, so the edit goes out as it did.
+    mock_client.get_participant = AsyncMock(return_value=channel_member(1))
     # The production shape of a message lookup (#2195): a plain call returning
     # an async iterator whose every id belongs to this conversation.
     async def _iter_messages(conversation, ids=None, **_kwargs):

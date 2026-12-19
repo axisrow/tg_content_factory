@@ -22,6 +22,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from telethon.errors import UsernameNotOccupiedError
 from telethon.tl.functions.updates import GetStateRequest
+from telethon.tl.types import ChannelParticipant, ChannelParticipantAdmin, ChatAdminRights
 from telethon_floodgate import ResolveRateLimiter
 
 from tg_agent.config import AppConfig, TelegramRuntimeConfig
@@ -258,6 +259,20 @@ class AsyncIterMessages:
             return next(self._iter)
         except StopIteration as exc:
             raise StopAsyncIteration from exc
+
+
+def channel_member(user_id: int = 9000000001, *, admin: bool = False) -> SimpleNamespace:
+    """What ``channels.getParticipant`` answers for a member of a supergroup — an ordinary one,
+    or an admin — in the shape the transport returns it: the double of the read a kick, a
+    restriction or a demotion pays before its request (#2325)."""
+
+    date = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    member: Any = ChannelParticipant(user_id=user_id, date=date)
+    if admin:
+        member = ChannelParticipantAdmin(
+            user_id=user_id, promoted_by=user_id, date=date, admin_rights=ChatAdminRights()
+        )
+    return SimpleNamespace(participant=member)
 
 
 class FakeConversation:
