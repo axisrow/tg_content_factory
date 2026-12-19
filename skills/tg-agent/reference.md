@@ -186,7 +186,10 @@ filter analyze | apply | reset | precheck | suspects | toggle | flag | purge | p
   sample of the last N posts, WITHOUT adding the channel: flags use the analyzer's own
   thresholds (engagement vs subscribers, forwards share, auto-feed, uniqueness,
   language, suspicious username). DB-history metrics (cross-channel spam) are listed
-  as not checked. Read-only live read.
+  as not checked. Read-only live read. `--json` also answers `channel_id` — the
+  resolved entity's id, the stored channel id form `channel list` prints — beside
+  `identifier` as it was typed, so a probe by username names an id the next command
+  takes (#2360).
 - `channel collect <channel-id-or-username>` — incremental collection for one channel; the
   identifier argument is required (there is no interactive selection). One-off; exit when
   done. With a live daemon the channel is queued to the daemon's collection queue.
@@ -407,6 +410,17 @@ search-query list | get | add | edit | delete | toggle | run | stats
   mutually exclusive, and `--after-id` works only with `--live`). The JSON
   envelope `{"messages": [...], "newest_id": N, "has_more": bool}` is the
   integration loop: read → process → repeat with `--after-id <newest_id>`.
+  The envelope names the chat it read (#2360), by an empty read too:
+  `dialog_id` is the marked id — `-100…` for channels and supergroups, a user
+  id for private chats, the form `dialogs export-history` and `messages wait
+  --json` use — and `dialog_type` / `dialog_title` come from the account's
+  dialog cache (`dialogs list`'s vocabulary: `channel`, `supergroup`, `dm`,
+  `bot`, `saved` …) when its row is that chat, else are the class the marked
+  id names (`channel`, `group`, `dm`) with the name the resolved peer carries,
+  `null` only when the peer carries none: a supergroup on a cold cache answers
+  `dialog_type: channel` beside a non-null `dialog_title`, so the title alone
+  does not say the type came from the cache. A channel, Saved Messages and a
+  bot chat no longer answer one shape.
   Each record carries `id`, `out` (own message), `addressed` (to the account:
   always in private chats unless own; in groups a @mention of the account or a
   reply to its message), `date` (ISO-8601), `sender` (`@username`/name/chat
@@ -1091,7 +1105,18 @@ preflight does not stop on it (#2337 review). Both `dialogs leave` and
 `dialogs delete` accept either a bare positive id or Telegram's marked `-100…`
 channel/supergroup form (as `dialogs join-status` prints) (#2336) — both
 spellings are normalized to the bare key before every check, so the own-channel
-preflight judges them identically.
+preflight judges them identically. An unmarked negative id (`-123456789`) is a
+basic group's own id: when the account's dialog cache holds a channel/supergroup
+under the same number, the id is ambiguous — `dialogs leave` and `dialogs delete`
+refuse the whole list before the prompt and before any request (exit 1, nothing
+on stdout, one stderr line: `-123456789 (bare 123456789, marked -100123456789):
+a basic group's id that shares its number with a channel/supergroup of this
+account — ambiguous, nothing was done. Name the channel by its bare id or the
+marked form.`), and the `leave_dialogs` / `delete_dialogs` tools answer with the
+same reason and send nothing. A basic group the cache keeps under that number is
+left by that id. A queued `dialogs.leave` / `dialogs.delete` item takes a marked
+`-100…` id for a channel whatever `channel_type` the payload carries — a stale
+`group` type never routes it to a basic group.
 `dialogs delete` is permanent, and what it destroys follows the type the dialog
 cache holds for each id (`dialogs list` prints it; the preview before the prompt repeats it),
 not the wording of the request: a channel or supergroup this account created is deleted itself
@@ -1244,7 +1269,22 @@ has stored it, until then its link names the chat and the message alone.
 `dialogs participants` labels a full page the same way (#1923). With `--format json|csv` a full
 page is one stderr line instead — `Warning: --limit N reached; the chat may have more messages
 (older ones: --offset-id <the oldest id shown>, or raise --limit).` — and a short page prints
-none (#2345). `dialogs list` prints the cached
+none (#2345). `--format json` is a bare list and `--format csv` a table whose every row names
+the chat it was read from (#2360): `dialog_id` (the marked id — the `chat_id` of `dialogs
+sent-list` for a channel or supergroup, the key of `dialogs export-history`), `dialog_type` and
+`dialog_title` (from the account's dialog cache, else the resolved peer's own name, `null`
+when the resolve answered an input peer — so a cold cache can answer `null`) come last, after
+the existing fields in their order; the CSV also gains the `reply_to_id` the JSON branch emits.
+The text output is unchanged. One chat has two id spellings in the CLI's output, both
+deliberate: `channel_id` is the bare stored channel id (`channel list`, `messages read`,
+`channel probe --json`); `dialog_id` / `chat_id` is the marked id — `-(10^12 + channel_id)` for
+channels and supergroups, a user id for private chats, `-<chat id>` for basic groups
+(`dialogs read`, `messages read --live --format json`, `dialogs export-history`,
+`messages wait --json`; and the `chat_id` of `dialogs sent-list` for a channel or supergroup
+alone — the registry rows of a private chat, a bot and a basic group answer `chat_id: null`
+and are named by `recipient`; a `--chat` equal to the `dialog_id` of such a read filters the
+report to nothing — an empty answer there is the filter, not proof that nothing was sent: find
+that send by `--phone`/`--source` and read `recipient`). `dialogs list` prints the cached
 dialog snapshot and its date; an account with no cached dialogs is an error (exit 1) that names
 `dialogs refresh --phone …` (#1923). `channel list-for-import` reads the same cache across every
 account and answers an unbuilt cache the same way — exit 1 with the reason on stderr, `[]` on
