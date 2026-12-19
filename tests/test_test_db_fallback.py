@@ -450,6 +450,53 @@ async def test_cli_build_impl_missing_seeds_exits_1(tmp_path, monkeypatch):
         await build_impl(_config_file(tmp_path, tmp_path / "tg_search.db"))
 
 
+async def test_cli_build_impl_refuses_a_directory_before_deriving_the_fixture(tmp_path, capsys):
+    """#2352 review: `build` reached the fixture through `test_db_path` alone, so the
+    rule of #2352 never ran for it. A directory built the fixture under its parent
+    (`<parent>/test/…`), printed `Test DB ready` and exited 0 — while the runtime
+    refuses that very config. The rule runs first: the line, exit 1, no `test/`."""
+    store = tmp_path / "data" / "store"
+    store.mkdir(parents=True)
+
+    with pytest.raises(typer.Exit):
+        await build_impl(_config_file(tmp_path, store))
+
+    captured = capsys.readouterr()
+    assert "Error: config database.path" in captured.err
+    assert "Test DB ready" not in captured.out
+    assert not (tmp_path / "data" / "test").exists()
+    assert list(store.iterdir()) == []
+
+
+@pytest.mark.skipif(_RUNNING_AS_ROOT, reason="root writes into any directory: W_OK is reported anyway")
+async def test_cli_build_impl_refuses_an_unwritable_directory(tmp_path, capsys):
+    """The second variant: the `test/` directory would be created by a raw `mkdir`
+    — refused with nothing created."""
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    locked.chmod(0o555)
+    try:
+        with pytest.raises(typer.Exit):
+            await build_impl(_config_file(tmp_path, locked / "tg_search.db"))
+        assert "not writable" in capsys.readouterr().err
+        assert list(locked.iterdir()) == []
+    finally:
+        locked.chmod(0o755)
+
+
+async def test_cli_build_impl_refuses_an_empty_path_with_the_common_wording(tmp_path, capsys):
+    """An empty value used to get the `:memory:` sentence; it is the rule's own line now."""
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text('database:\n  path: ""\n', encoding="utf-8")
+
+    with pytest.raises(typer.Exit):
+        await build_impl(str(cfg))
+
+    err = capsys.readouterr().err
+    assert "Error: config database.path is empty" in err
+    assert "nothing to build" not in err
+
+
 # --------------------------------------------------------------------------- #
 # seed hygiene pins (rule #1453; data prepared in #1794)
 # --------------------------------------------------------------------------- #
