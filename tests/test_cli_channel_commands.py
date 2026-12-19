@@ -337,6 +337,28 @@ def test_channel_probe_json_refuses_a_private_channel(cli_env):
     assert "Traceback" not in result.stderr
 
 
+def test_channel_probe_json_names_the_resolved_channel_when_the_card_read_fails(cli_env):
+    """#2326 review: a name that resolved to a channel is a channel the probe
+    knows before the card is read. A card read that fails after it names that
+    channel in the error object — the way a stored row's refusal names its own;
+    the id used to be taken only once the card and the history had succeeded,
+    so the object left out the id the resolve had just answered."""
+    from telethon.errors import ChannelPrivateError
+
+    pool, session = _probe_pool(_probe_channel_entity(username="probe_ch_2326"))
+    session.fetch_full_channel = AsyncMock(side_effect=ChannelPrivateError(request=None))
+
+    result = _run_probe(cli_env, pool, session, "@probe_ch_2326", "--json")
+
+    assert result.exit_code == 1
+    card = json.loads(result.stdout)
+    assert card["identifier"] == "@probe_ch_2326"
+    assert card["channel_id"] == _PROBE_CHANNEL_ID
+    assert "private" in card["error"]
+    assert set(card) == {"identifier", "channel_id", "error"}
+    assert "Traceback" not in result.stderr
+
+
 def test_channel_probe_json_refuses_a_card_read_that_raised(cli_env):
     """#2326: a legacy basic group answers the resolve but the card request
     (`channels.getFullChannel`) casts with the issue's own `Cannot cast
@@ -409,7 +431,9 @@ def test_channel_probe_json_refuses_a_flood_wait(cli_env):
     assert card["error"].startswith("Telegram FloodWait")
     assert "rpc=GetFullChannelRequest" in card["error"]
     assert "retry in 17s" in card["error"]
-    assert set(card) == {"identifier", "error"}
+    # The name resolved to a channel before the refusal: that channel is named.
+    assert card["channel_id"] == _PROBE_CHANNEL_ID
+    assert set(card) == {"identifier", "channel_id", "error"}
     assert "Flood wait:" not in result.stdout
 
 
