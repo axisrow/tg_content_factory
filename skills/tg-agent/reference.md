@@ -1487,7 +1487,22 @@ instead of validating against an empty profile or rejecting on "quiet hours".
 «name → account_phone» in `personas_json`); `add` records the scenario as
 `seeding_messages` rows with `status=draft` and `planned_at` = `--start-at`
 + cumulative `delay_seconds` (draft schedule visible immediately).
-Scenario writes are accepted only while the thread is in `draft`.
+Scenario writes are accepted only while the thread is in `draft`. Every
+persona's `account_phone` must be an ACTIVE account of this project, spelled
+as `account list` stores it (with the `+`) — the worker sends each replica
+from its persona's account: `thread-create` and `add` refuse another number
+before any write (exit 1, `Personas: … аккаунт <phone> (<name>) — не аккаунт
+этого проекта` / `… — аккаунт проекта выключен (Active=No; сверь account list:
+…)`, then `аккаунты проекта: <phones>`; for an account that differs only
+by the `+` the line adds `в проекте есть <phone> — пиши номер так, как его
+хранит account list`), and `approve` refuses a thread whose personas do
+(#2339). The advice of a switched-off account goes by the switches: in a
+gateway project an account has two (#2242) and `account toggle` flips this
+project's own switch alone — under a switched-off shared switch it would
+switch that one off too — so the line sends the operator to `account list`
+first (`Project=No` → `account toggle`; `Shared=No` → the gateway
+administrator's `gateway account enable --shared`; no `Project`/`Shared`
+columns, a project without a gateway → `account toggle`).
 
 Publisher half (#1757), each publish run gated on explicit owner consent:
 
@@ -1495,21 +1510,41 @@ Publisher half (#1757), each publish run gated on explicit owner consent:
   messages `draft→approved` (atomic). Not sending yet. A thread without
   replicas is refused before any write (`Тред #<id> без реплик — нечего
   утверждать (запиши сценарий: seeding add).`, exit 1) and stays `draft`, so
-  the advice it gives holds (#2356).
+  the advice it gives holds (#2356). A thread whose persona names a number
+  that is not an active account of this project is refused before the
+  transition the same way (exit 1, the `Personas:` text above; the thread
+  stays `draft`) — its personas do not change: `thread-create` a fresh one.
 - `seeding schedule <thread-id>` — safety rails, then messages
   `approved→scheduled` and a SEED_DUE worker task of its own, armed at the
   earliest `planned_at` across threads (a task already pending for a later time
   never stands in for it); the command names this thread's first send (UTC).
-  Rails REJECT the whole scheduling on: any link in any text (spam-reportable),
+  Rails REJECT the whole scheduling on: a replica whose account is not an
+  active account of this project (`Scenario INVALID — … аккаунт <phone>
+  (<name>) — не аккаунт этого проекта` and `аккаунты проекта: <phones>` —
+  nothing is scheduled and no SEED_DUE task is armed for a number that cannot
+  send, #2339), any link in any text (spam-reportable),
   a gap < 20s between consecutive messages of different accounts, any message
   planned more than 5 minutes in the past (an overdue prefix would fire as one
   burst — the machine pattern the rails exist to prevent; re-record the
   scenario with a future `--start-at`), a per-account daily total > 12 replicas
   (UTC day, all threads), or any message landing in the chat's learned quiet
-  hours. There is NO scheduler automation: SEED_DUE is created only by `seeding schedule`, by the resume chain of an already
+  hours. The account rail runs twice: the rails judge the accounts before they
+  load the daily counts and the chat history, so the schedule's own transaction
+  reads them again under its `BEGIN IMMEDIATE` — an account another CLI
+  switched off or removed in between refuses the write, the replicas stay
+  `approved` and nothing is armed. There is NO scheduler automation: SEED_DUE is created only by `seeding schedule`, by the resume chain of an already
   approved schedule, or by worker-startup reconcile (stuck `sending` replicas
   fail with an error instead of re-sending — a restart mid-send never
-  duplicates; sent replicas are idempotent by `tg_message_id`). One SEED_DUE
+  duplicates; sent replicas are idempotent by `tg_message_id`). A replica the
+  pool had no client for fails naming its account: `аккаунт <phone> (<name>)
+  — не аккаунт этого проекта (client unavailable)` when the store does not
+  hold the number or holds it switched off, `аккаунт <phone> не подключён у
+  воркера (client unavailable)` for an account the project does hold — in
+  `error_text` and in the `Seeding send failed for message #N (thread T,
+  account <phone>): …` log line; `seeding show` prints a failed replica's
+  stored reason on its line (#2339). That account lookup is a diagnostic:
+  when the store read fails, the reason still names the phone and the original
+  refusal and the run goes on — the replica is `failed`, the tail is armed. One SEED_DUE
   run sends one replica and arms the next on the remaining `planned_at`; when
   the run came back late (downtime, a restart), the next run is armed on the
   planned gap — at least 20 s, at most 10 min — so an overdue schedule is never

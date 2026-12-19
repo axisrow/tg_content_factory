@@ -9,12 +9,14 @@ guarded-исход: повторный due-прогон не может отпр
 from __future__ import annotations
 
 import asyncio
+import logging
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
 
 from tg_agent.models import (
+    Account,
     Channel,
     CollectionTaskStatus,
     CollectionTaskType,
@@ -29,12 +31,26 @@ from tg_agent.services.seeding_publisher import (
     PER_ACCOUNT_DAILY_LIMIT,
     SeedingPublisherService,
     _learn_chat_stats,
+    check_persona_accounts,
     validate_schedule_rails,
 )
+from tg_agent.services.telegram_actions import TelegramActionClientUnavailableError
 
 CHAT_ID = -1001234
 PHONE_A = "+111"
 PHONE_B = "+222"
+#: Аккаунт проекта и номер, которого в проекте нет (вид +7900000000N, правило #1453).
+PROJECT_PHONE = "+79000000001"
+FOREIGN_PHONE = "+79000000009"
+#: Совет при выключенном аккаунте: ``account toggle`` переворачивает только проектный
+#: переключатель, общий — администратора шлюза (#2242); в проекте без шлюза колонок Project
+#: и Shared нет.
+SWITCHED_OFF_ADVICE = (
+    "(Active=No; сверь account list: Project=No — включи: account toggle, он переворачивает "
+    "только проектный переключатель; Shared=No — аккаунт выключен общим переключателем шлюза, "
+    "его включает администратор: gateway account enable --shared; без колонок Project и Shared "
+    "— включи: account toggle)"
+)
 
 
 class FakeActions:
@@ -84,9 +100,24 @@ async def _make_thread(db, *, chat: int = CHAT_ID, personas: dict[str, str] | No
     )
 
 
-async def _approved_thread(db, rows: list[SeedingMessage], **kwargs) -> int:
-    """Тред в состоянии этапа schedule: scheduled + approved реплики."""
+async def _seed_accounts(db, *phones: str, active: bool = True) -> None:
+    """Аккаунты проекта: строка ``accounts`` — то, что подключает пул (#2339)."""
+    for phone in phones:
+        await db.repos.accounts.add_account(
+            Account(phone=phone, session_string="synthetic-session", is_active=active)
+        )
+
+
+async def _approved_thread(
+    db, rows: list[SeedingMessage], *, known_accounts: bool = True, **kwargs
+) -> int:
+    """Тред в состоянии этапа schedule: scheduled + approved реплики.
+
+    ``known_accounts`` — номера реплик заведены в ``accounts`` как аккаунты проекта
+    (рельсы с #2339 требуют этого); ``False`` — номер, которого в проекте нет."""
     thread_id = await _make_thread(db, **kwargs)
+    if known_accounts:
+        await _seed_accounts(db, *(row.account_phone for row in rows))
     await db.repos.seeding.create_messages(thread_id, rows)
     assert await db.repos.seeding.approve_thread(thread_id) == len(rows)
     return thread_id
@@ -97,6 +128,32 @@ async def _armed_thread(db, rows: list[SeedingMessage], **kwargs) -> int:
     thread_id = await _approved_thread(db, rows, **kwargs)
     assert await db.repos.seeding.schedule_thread_messages(thread_id) == len(rows)
     return thread_id
+
+
+class NoClientActions:
+    """Контракт ``TelegramActionService.send_message`` при отказе пула дать клиента (#2339):
+    то, что поднимает ``TelegramActionService._client`` для номера без подключения."""
+
+    async def send_message(
+        self, *, phone, recipient, text, link_preview=False, reply_to=None, source="unknown", ref=None
+    ):
+        raise TelegramActionClientUnavailableError("client unavailable")
+
+
+class UnavailableOnceActions(FakeActions):
+    """Тот же отказ пула — один раз: следующая отправка уходит."""
+
+    def __init__(self):
+        super().__init__()
+        self.refused = False
+
+    async def send_message(
+        self, *, phone, recipient, text, link_preview=False, reply_to=None, source="unknown", ref=None
+    ):
+        if not self.refused:
+            self.refused = True
+            raise TelegramActionClientUnavailableError("client unavailable")
+        return await super().send_message(phone=phone, recipient=recipient, text=text, reply_to=reply_to)
 
 
 async def _seed_chat_profile(db, *, base: datetime) -> None:
@@ -248,6 +305,84 @@ async def test_send_failure_with_empty_message_falls_back_to_class_name(db):
     msg = (await db.repos.seeding.list_messages_for_thread(thread_id))[0]
     assert msg.status is SeedingMessageStatus.FAILED
     assert msg.error_text == "SilentError"
+
+
+@pytest.mark.anyio
+async def test_a_replica_on_a_number_that_is_no_account_fails_naming_it(db, caplog):
+    """#2339: реплика, вооружённая на номере, которого нет среди аккаунтов проекта, падает на
+    отправке с «client unavailable» — ни строки, ни лог не говорили, чей это номер. Хранимая причина
+    и строка лога называют аккаунт."""
+    now = datetime.now(timezone.utc)
+    thread_id = await _armed_thread(
+        db,
+        [_row(1, planned_at=now - timedelta(minutes=5), phone=FOREIGN_PHONE)],
+        known_accounts=False,
+    )
+    reason = f"аккаунт {FOREIGN_PHONE} (Боря) — не аккаунт этого проекта (client unavailable)"
+
+    with caplog.at_level(logging.WARNING, logger="tg_agent.services.seeding_publisher"):
+        assert await SeedingPublisherService(db, NoClientActions()).run_due(now=now) == 0
+
+    msg = (await db.repos.seeding.list_messages_for_thread(thread_id))[0]
+    assert msg.status is SeedingMessageStatus.FAILED
+    assert msg.error_text == reason
+    assert (
+        f"Seeding send failed for message #1 (thread {thread_id}, account {FOREIGN_PHONE}): {reason}"
+        in caplog.text
+    )
+
+
+@pytest.mark.anyio
+async def test_a_project_account_left_without_a_client_fails_naming_it_as_not_connected(db):
+    """Аккаунт проекта, на который пул не дал клиента (занят, не подключился): причина называет
+    его как неподключённый, а не как чужой номер."""
+    now = datetime.now(timezone.utc)
+    thread_id = await _armed_thread(
+        db, [_row(1, planned_at=now - timedelta(minutes=5), phone=PROJECT_PHONE)]
+    )
+
+    assert await SeedingPublisherService(db, NoClientActions()).run_due(now=now) == 0
+
+    msg = (await db.repos.seeding.list_messages_for_thread(thread_id))[0]
+    assert msg.error_text == f"аккаунт {PROJECT_PHONE} не подключён у воркера (client unavailable)"
+
+
+@pytest.mark.anyio
+async def test_a_failed_account_lookup_leaves_the_refusal_named_and_the_tail_armed(
+    db, monkeypatch, caplog
+):
+    """Ревью #2339: чтение хранилища за причиной отказа — диагностика. Откажи оно — реплика всё
+    равно падёт с причиной, где есть номер и исходный отказ, а хвост получит свою задачу:
+    ждущая за ней реплика уходит следующим прогоном."""
+    now = datetime.now(timezone.utc)
+    thread_id = await _armed_thread(
+        db,
+        [
+            _row(1, planned_at=now - timedelta(minutes=5), phone=PROJECT_PHONE),
+            _row(2, planned_at=now - timedelta(minutes=5)),
+        ],
+    )
+
+    async def unreadable(**kwargs):
+        raise RuntimeError("disk I/O error")
+
+    monkeypatch.setattr(db.repos.accounts, "get_account_summaries", unreadable)
+    publisher = SeedingPublisherService(db, UnavailableOnceActions())
+
+    with caplog.at_level(logging.WARNING, logger="tg_agent.services.seeding_publisher"):
+        assert await publisher.run_due(now=now) == 0
+
+    first, second = await db.repos.seeding.list_messages_for_thread(thread_id)
+    assert first.status is SeedingMessageStatus.FAILED  # written, not left `sending`
+    assert first.error_text == f"аккаунт {PROJECT_PHONE} не подключён у воркера (client unavailable)"
+    assert second.status is SeedingMessageStatus.SCHEDULED
+    assert "disk I/O error" in caplog.text
+    assert [t["status"] for t in await _list_seed_due_tasks(db)] == ["pending"]
+    assert await _last_run_after(db) == (now + timedelta(seconds=CROSS_PERSONA_MIN_GAP_SECONDS)).isoformat()
+
+    assert await publisher.run_due(now=now + timedelta(seconds=CROSS_PERSONA_MIN_GAP_SECONDS)) == 1
+    second = (await db.repos.seeding.list_messages_for_thread(thread_id))[1]
+    assert second.status is SeedingMessageStatus.SENT
 
 
 @pytest.mark.anyio
@@ -867,6 +1002,96 @@ async def test_rails_reject_quiet_hours(db):
     violations = await validate_schedule_rails(db, thread_id, now=base)
     assert len(violations) == 1
     assert "тихие часы" in violations[0]
+
+
+@pytest.mark.anyio
+async def test_rails_refuse_a_number_that_is_no_account_of_the_project(db):
+    """#2339: рельса аккаунтов — реплика уходит от аккаунта персоны, и номер, которого нет среди
+    аккаунтов проекта, не ставится в расписание. Нарушение называет номер и аккаунты проекта."""
+    base = _at(10)
+    await _seed_chat_profile(db, base=base)
+    thread_id = await _approved_thread(
+        db, [_row(1, planned_at=_at(10, 30), phone=FOREIGN_PHONE)], known_accounts=False
+    )
+
+    violations = await validate_schedule_rails(db, thread_id, now=base)
+
+    assert violations == [
+        f"аккаунт {FOREIGN_PHONE} (Боря) — не аккаунт этого проекта",
+        "аккаунты проекта: нет (account add)",
+    ]
+
+
+@pytest.mark.anyio
+async def test_rails_name_the_project_account_behind_a_number_spelled_without_the_plus(db):
+    """Вариант комментария (#2339): номер подключённого аккаунта без «+» — тот же отказ, и он
+    называет аккаунт проекта, который стоит за этим номером."""
+    base = _at(10)
+    await _seed_chat_profile(db, base=base)
+    await _seed_accounts(db, PROJECT_PHONE)
+    bare = PROJECT_PHONE.lstrip("+")
+    thread_id = await _approved_thread(
+        db, [_row(1, planned_at=_at(10, 30), phone=bare)], known_accounts=False
+    )
+
+    violations = await validate_schedule_rails(db, thread_id, now=base)
+
+    assert violations == [
+        f"аккаунт {bare} (Боря) — не аккаунт этого проекта; в проекте есть {PROJECT_PHONE} — "
+        "пиши номер так, как его хранит account list",
+        f"аккаунты проекта: {PROJECT_PHONE}",
+    ]
+
+
+@pytest.mark.anyio
+async def test_rails_refuse_a_switched_off_account(db):
+    """Выключенный аккаунт пул не подключает — рельса отказывает и ему."""
+    base = _at(10)
+    await _seed_chat_profile(db, base=base)
+    await _seed_accounts(db, PROJECT_PHONE, active=False)
+    thread_id = await _approved_thread(
+        db, [_row(1, planned_at=_at(10, 30), phone=PROJECT_PHONE)], known_accounts=False
+    )
+
+    violations = await validate_schedule_rails(db, thread_id, now=base)
+
+    assert violations == [
+        f"аккаунт {PROJECT_PHONE} (Боря) — аккаунт проекта выключен {SWITCHED_OFF_ADVICE}",
+        "аккаунты проекта: нет (account add)",
+    ]
+
+
+@pytest.mark.anyio
+async def test_an_account_off_by_the_shared_gateway_switch_gets_the_switch_advice(db):
+    """Ревью #2339: в проекте на шлюзе у аккаунта два переключателя (#2242), и ``account toggle``
+    переворачивает только проектный. Под выключенным общим аккаунт читается выключенным при
+    включённом проектном — и toggle выключил бы проектный. Отказ гейта и причина упавшей реплики
+    посылают к ``account list`` и называют команду общего переключателя — администратора шлюза."""
+    now = datetime.now(timezone.utc)
+    thread_id = await _armed_thread(
+        db, [_row(1, planned_at=now - timedelta(minutes=5), phone=PROJECT_PHONE)]
+    )
+    # The gateway switched the account off everywhere; this project's own switch is still on.
+    await db.repos.accounts.sync_gateway_catalog(
+        [
+            {
+                "id": "acc-" + PROJECT_PHONE, "phone": PROJECT_PHONE, "active": False,
+                "project_active": True, "shared_active": False, "flood_until": 0, "is_primary": True,
+            }
+        ]
+    )
+
+    verdict = await check_persona_accounts(db, [("Боря", PROJECT_PHONE)])
+
+    assert verdict.unsendable == [
+        f"аккаунт {PROJECT_PHONE} (Боря) — аккаунт проекта выключен {SWITCHED_OFF_ADVICE}"
+    ]
+    assert verdict.active_phones == []
+
+    assert await SeedingPublisherService(db, NoClientActions()).run_due(now=now) == 0
+
+    msg = (await db.repos.seeding.list_messages_for_thread(thread_id))[0]
+    assert msg.error_text == f"{verdict.unsendable[0]} (client unavailable)"
 
 
 @pytest.mark.anyio

@@ -9,9 +9,10 @@ SEED_DUE-ран (#1757): воркер атомарно захватывает du
 не в ``scheduled``, отправка без ``tg_message_id`` невоспроизводима.
 
 Рельсы безопасности — ``validate_schedule_rails``, этап ``seeding schedule``
-(CLI отклоняет сам, не надеясь на композер): запрет ссылок, минимальный
-зазор между аккаунтами, дневной лимит реплик на аккаунт, тихие часы чата
-(выученный профиль, как в композере #1756).
+(CLI отклоняет сам, не надеясь на композер): аккаунты персон — активные
+аккаунты проекта (#2339), запрет ссылок, минимальный зазор между аккаунтами,
+дневной лимит реплик на аккаунт, тихие часы чата (выученный профиль, как в
+композере #1756).
 
 Автоматизации планировщика НЕТ: SEED_DUE ставится только явными действиями
 владельца (``seeding schedule``) или resume-цепочкой уже апрувнутого
@@ -22,8 +23,9 @@ SEED_DUE-ран (#1757): воркер атомарно захватывает du
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterable
 from datetime import datetime, timedelta, timezone
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from tg_agent.models import (
     CollectionTaskType,
@@ -39,6 +41,7 @@ from tg_agent.services.seeding_composer import (
     compute_chat_statistics,
     load_chat_messages,
 )
+from tg_agent.services.telegram_actions import TelegramActionClientUnavailableError
 from tg_agent.utils.errors import error_text
 
 if TYPE_CHECKING:
@@ -91,6 +94,97 @@ _TERMINAL_MESSAGE_STATUSES = frozenset({
 })
 
 
+class PersonaAccounts(NamedTuple):
+    """Вердикт гейта аккаунтов персон (#2339)."""
+
+    #: По строке на персону, чей номер не отправит реплику; пусто — отправит каждая.
+    unsendable: list[str]
+    #: Активные аккаунты проекта — то, что подключает пул и чем отправляет воркер.
+    active_phones: list[str]
+
+
+#: Совет при выключенном аккаунте. В проекте на шлюзе у аккаунта два переключателя (#2242), и
+#: ``account toggle`` переворачивает только проектный — под выключенным общим он выключил бы и
+#: проектный. Поэтому совет ведёт к ``account list``: проектный включает владелец, общий —
+#: администратор шлюза; в проекте без шлюза колонок Project и Shared нет.
+_SWITCHED_OFF_ADVICE = (
+    "(Active=No; сверь account list: Project=No — включи: account toggle, он переворачивает "
+    "только проектный переключатель; Shared=No — аккаунт выключен общим переключателем шлюза, "
+    "его включает администратор: gateway account enable --shared; без колонок Project и Shared "
+    "— включи: account toggle)"
+)
+
+
+async def check_persona_accounts(
+    db: "Database", personas: Iterable[tuple[str, str]]
+) -> PersonaAccounts:
+    """Каждая персона — на активном аккаунте этого проекта? (#2339)
+
+    ``personas`` — пары «имя, номер». Публикатор отправляет реплику от аккаунта
+    её персоны, и пул подключает активные строки ``accounts``. Номер вне их —
+    персона композера до сопоставления с реальным аккаунтом посева, или аккаунт
+    проекта, записанный без «+» — не отправит ничего, а узнаётся это было лишь
+    в воркере: реплика падала в своё плановое время с «client unavailable».
+    Строка отказа называет номер; аккаунт проекта, отличающийся лишь «+», —
+    тоже, чтобы номер записали так, как его хранит ``account list``. Строка
+    выключенного аккаунта советует по переключателям (``_SWITCHED_OFF_ADVICE``).
+    """
+    accounts = await db.repos.accounts.get_account_summaries()
+    by_phone = {account.phone: account for account in accounts}
+    unsendable: list[str] = []
+    for name, phone in sorted(set(personas)):
+        account = by_phone.get(phone)
+        if account is None:
+            line = f"аккаунт {phone} ({name}) — не аккаунт этого проекта"
+            twin = next(
+                (
+                    known
+                    for known in sorted(by_phone)
+                    if known != phone and known.lstrip("+") == phone.lstrip("+")
+                ),
+                None,
+            )
+            if twin is not None:
+                line += f"; в проекте есть {twin} — пиши номер так, как его хранит account list"
+            unsendable.append(line)
+        elif not account.is_active:
+            unsendable.append(
+                f"аккаунт {phone} ({name}) — аккаунт проекта выключен {_SWITCHED_OFF_ADVICE}"
+            )
+    return PersonaAccounts(
+        unsendable, sorted(account.phone for account in accounts if account.is_active)
+    )
+
+
+def describe_project_accounts(active_phones: list[str]) -> str:
+    """Строка об аккаунтах проекта в отказе гейта аккаунтов (#2339)."""
+    if active_phones:
+        return f"аккаунты проекта: {', '.join(active_phones)}"
+    return "аккаунты проекта: нет (account add)"
+
+
+async def thread_account_violations(db: "Database", thread_id: int) -> list[str]:
+    """Строки отказа по аккаунтам approved-реплик треда (#2339); пусто — отправит каждая.
+
+    Судья расписания в двух местах: первая рельса и — ещё раз — транзакция самой
+    постановки. Рельсы идут до дневных счётчиков и загрузки истории чата, и за это
+    время другой CLI мог выключить аккаунт или удалить его: под ``BEGIN IMMEDIATE``
+    записи решение читается заново, и отказ откатывает постановку целиком.
+    """
+    messages = await db.repos.seeding.list_messages_for_thread(thread_id)
+    accounts = await check_persona_accounts(
+        db,
+        [
+            (m.persona_name, m.account_phone)
+            for m in messages
+            if m.status is SeedingMessageStatus.APPROVED
+        ],
+    )
+    if not accounts.unsendable:
+        return []
+    return [*accounts.unsendable, describe_project_accounts(accounts.active_phones)]
+
+
 async def validate_schedule_rails(
     db: "Database",
     thread_id: int,
@@ -101,11 +195,12 @@ async def validate_schedule_rails(
     """Рельсы безопасности на этапе ``seeding schedule``; пустой список = проход.
 
     Применяются к апрувнутому (``scheduled`` тред, ``approved`` реплики)
-    сценарию с уже проставленным ``planned_at`` (#1756 add): ссылки,
-    межаккаунтный зазор, просроченные planned_at (залповый префикс — ровно
-    машинный паттерн, от которого рельсы защищают), дневной лимит на аккаунт
-    (по всем тредам), тихие часы выученного профиля чата. CLI отклоняет
-    запуск по непустому списку. ``now`` — точка отсчёта past-рельса (тесты).
+    сценарию с уже проставленным ``planned_at`` (#1756 add): аккаунты персон —
+    активные аккаунты проекта (#2339), ссылки, межаккаунтный зазор,
+    просроченные planned_at (залповый префикс — ровно машинный паттерн, от
+    которого рельсы защищают), дневной лимит на аккаунт (по всем тредам),
+    тихие часы выученного профиля чата. CLI отклоняет запуск по непустому
+    списку. ``now`` — точка отсчёта past-рельса (тесты).
     """
     repo = db.repos.seeding
     thread = await repo.get_thread(thread_id)
@@ -131,6 +226,10 @@ async def validate_schedule_rails(
     ordered = sorted(messages, key=lambda m: m.position)
     now = now or datetime.now(timezone.utc)
     past_cutoff = now - timedelta(seconds=PAST_SCHEDULE_TOLERANCE_SECONDS)
+
+    # 0. Аккаунты персон — активные аккаунты этого проекта (#2339): реплику
+    # отправляет её аккаунт, и номер вне хранилища аккаунтов не отправит ничего.
+    violations.extend(await thread_account_violations(db, thread_id))
 
     # 1. Ссылки запрещены эпиком (spam-reportable) — ретроспективная проверка:
     # композер мог быть обойдён прямой записью в БД.
@@ -275,16 +374,18 @@ class SeedingPublisherService:
         try:
             tg_message_id = await self._send_one(msg)
         except Exception as exc:
+            reason = await self._failure_reason(msg, exc)
             logger.warning(
-                "Seeding send failed for message #%s (thread %s): %s",
+                "Seeding send failed for message #%s (thread %s, account %s): %s",
                 msg.position,
                 msg.thread_id,
-                exc,
+                msg.account_phone,
+                reason,
             )
             await self._db.repos.seeding.set_message_status(
                 msg.id,
                 SeedingMessageStatus.FAILED,
-                error_text=error_text(exc),
+                error_text=reason,
             )
             return False
         await self._db.repos.seeding.set_message_status(
@@ -293,6 +394,34 @@ class SeedingPublisherService:
             tg_message_id=tg_message_id,
         )
         return True
+
+    async def _failure_reason(self, msg: SeedingMessage, exc: Exception) -> str:
+        """Причина отказа на строке реплики (#2339): «нет клиента» называет аккаунт,
+        от которого реплика должна была уйти. Хранилище знает, чем этот номер не
+        подходит проекту (его там нет, он выключен) — иначе аккаунт на месте, и
+        это воркер его не подключил.
+
+        Чтение хранилища — диагностика, и только: откажись оно, причина всё равно
+        назовёт номер и исходный отказ — реплика падёт, а хвост получит свою
+        задачу, как при любом другом сбое отправки."""
+        reason = error_text(exc)
+        if not isinstance(exc, TelegramActionClientUnavailableError):
+            return reason
+        not_connected = f"аккаунт {msg.account_phone} не подключён у воркера ({reason})"
+        try:
+            accounts = await check_persona_accounts(self._db, [(msg.persona_name, msg.account_phone)])
+        except Exception as lookup_error:
+            logger.warning(
+                "Seeding account lookup failed for message #%s (thread %s, account %s): %s",
+                msg.position,
+                msg.thread_id,
+                msg.account_phone,
+                error_text(lookup_error),
+            )
+            return not_connected
+        if accounts.unsendable:
+            return f"{accounts.unsendable[0]} ({reason})"
+        return not_connected
 
     async def _send_one(self, msg: SeedingMessage) -> int:
         thread = await self._db.repos.seeding.get_thread(msg.thread_id)
