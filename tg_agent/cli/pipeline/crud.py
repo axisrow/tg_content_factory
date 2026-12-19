@@ -331,13 +331,11 @@ async def _pipeline_refinement_steps(
             cli_error(error_text(exc))
         print(f"Set {len(steps)} refinement step(s) for pipeline id={args.id}.")
     else:
-        steps = pipeline.refinement_steps or []
-        if not steps:
-            print(f"Pipeline id={args.id} has no refinement steps.")
-        else:
-            import json
+        # The read answers a JSON document whatever the pipeline holds (#2348):
+        # `[]` for one without steps, never a sentence a parser fails on.
+        import json
 
-            print(json.dumps(steps, ensure_ascii=False, indent=2))
+        print(json.dumps(pipeline.refinement_steps or [], ensure_ascii=False, indent=2))
 
 
 async def _pipeline_export(args: requests.PipelineExportCommand, db, config, svc: PipelineService) -> None:
