@@ -130,11 +130,13 @@ filter analyze | apply | reset | precheck | suspects | toggle | flag | purge | p
   `channel add -100…` stores the bare id, so the row is addressed the same way by
   all of them; a "not found" refusal echoes the id as it was given.
 - The same rule on the live reads that take a channel (#2359): `messages wait --chat`,
-  `seeding samples|stats --chat --live`, `search --mode channel --channel-id` and
-  `channel probe` read a number that names a stored channel row — its pk, or its
-  channel id in either spelling — as that channel, by the row's own peer (a tracked
-  channel is a `PeerChannel` even on a cold entity cache); a number naming no row
-  stays a dialog id. A local pk is never sent to Telegram as a bare user id.
+  `dialogs read`, `seeding samples|stats --chat --live`, `search --mode channel
+  --channel-id` and `channel probe` read a number that names a stored channel row —
+  its pk, or its channel id in either spelling — as that channel (a tracked channel
+  is a `PeerChannel` even on a cold entity cache); a number naming no row stays a
+  dialog id, and a name resolves live. A local pk is never sent to Telegram as a
+  bare user id. The other `dialogs` actions still take a chat id: give them the
+  channel id, not the pk.
 - `channel import FILE_OR_TEXT`: in a file, a line holding exactly one value is read as the
   text argument reads it — `@name`, `name` without `@`, a `t.me/` link, an id — and a `#`
   line is a comment. Any other line (a csv row, prose) and a spreadsheet are scanned for the
@@ -1247,7 +1249,9 @@ has stored it, until then its link names the chat and the message alone.
 `dialogs participants` labels a full page the same way (#1923). With `--format json|csv` a full
 page is one stderr line instead — `Warning: --limit N reached; the chat may have more messages
 (older ones: --offset-id <the oldest id shown>, or raise --limit).` — and a short page prints
-none (#2345). `dialogs list` prints the cached
+none (#2345). `dialogs read <id>` takes a chat id or `@username`; a number naming a
+stored channel row — its pk, or its channel id in either spelling — is that channel
+(#2359). `dialogs list` prints the cached
 dialog snapshot and its date; an account with no cached dialogs is an error (exit 1) that names
 `dialogs refresh --phone …` (#1923). `channel list-for-import` reads the same cache across every
 account and answers an unbuilt cache the same way — exit 1 with the reason on stderr, `[]` on

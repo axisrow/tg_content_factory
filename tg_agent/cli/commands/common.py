@@ -689,21 +689,29 @@ def resolve_channel(channels: list, identifier: str):
     return next((c for c in channels if (c.username or "").lower() == uname), None)
 
 
-def stored_channel_peer(channels: list, identifier: str):
-    """The MTProto peer of the stored channel row a numeric identifier names — or ``None`` (#2359).
+def stored_channel_row(channels: list, identifier: str):
+    """The stored channel row a numeric identifier names — or ``None`` (#2359).
 
     The rule ``messages read --live`` follows since #2249, for every live read
     that takes a numeric identifier: a number naming a local channel row — by
     ``resolve_channel``'s precedence, the pk first and then the channel id in
-    either spelling — is that channel, addressed by the peer of its stored
-    type (``_channel_peer``: a legacy basic group is a ``PeerChat``, not a
-    ``PeerChannel``). A number naming no row answers ``None`` and the caller
-    keeps its dialog-id path; a name is not this helper's — it resolves live.
-    A local pk is thereby never sent to Telegram as a bare user id.
+    either spelling — is that channel. A number naming no row and a name answer
+    ``None``: the caller keeps its own path, and a name resolves live.
     """
     try:
         int(identifier)
     except ValueError:
         return None
-    local = resolve_channel(channels, identifier)
+    return resolve_channel(channels, identifier)
+
+
+def stored_channel_peer(channels: list, identifier: str):
+    """The MTProto peer of the stored channel row a numeric identifier names — or ``None`` (#2359).
+
+    The row :func:`stored_channel_row` names, addressed by the peer of its
+    stored type (``_channel_peer``: a legacy basic group is a ``PeerChat``,
+    not a ``PeerChannel``). A local pk is thereby never sent to Telegram as a
+    bare user id.
+    """
+    local = stored_channel_row(channels, identifier)
     return _channel_peer(local, local.channel_id) if local is not None else None
