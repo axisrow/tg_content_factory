@@ -11,7 +11,7 @@ from tg_agent.cli.process_control import (
     pid_file_candidates,
     stop_server,
 )
-from tg_agent.config import load_config
+from tg_agent.config import load_control_config
 from tg_agent.utils.errors import error_text
 
 _GRACEFUL_STOP_NOTICE = (
@@ -80,8 +80,11 @@ def restart_web(config_path: str) -> None:
     zero-daemon machine.
     """
     # #2352: a config that cannot start a worker is refused before the stop —
-    # it must not take the running daemon down with it.
-    refuse_unusable_database_path(load_config(config_path).database.path)
+    # it must not take the running daemon down with it. The path is read the
+    # way `stop` reads it (#2353, `load_control_config`): a file the strict
+    # loader refuses for another value keeps its stop half — the daemon is
+    # stopped, and the start phase says that refusal.
+    refuse_unusable_database_path(load_control_config(config_path).database.path)
     _stop_managed_server(config_path, _GRACEFUL_RESTART_NOTICE)
     try:
         worker.serve_worker(config_path)
