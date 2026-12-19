@@ -270,7 +270,7 @@ async def run_due_impl(config_path: str) -> None:
             TelegramActionService(pool, db=db),
             auto_reply_guard=guard,
         )
-        result = await service.run_due()
+        result = await service.run_due(log_failures=False)
         if result.failures:
             # A failed check is the command's failure (#2365): the summary counts
             # it, each monitor is one line on stderr with its reason, exit 1 — as

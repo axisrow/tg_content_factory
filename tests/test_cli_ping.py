@@ -8,7 +8,9 @@ run-due `runtime.init_pool`) патчится на cli_db.
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
+import sys
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -966,6 +968,26 @@ def test_cli_run_due_reports_a_failed_check_and_exits_one(cli_db, capsys):
     assert "Checked 2 ping monitor(s): 1 ok, 1 failed." in captured.out
     assert f"Ping monitor #2 (phone {ACCOUNT}, dialog {NOBODY}): {NO_DIALOG}" in captured.err
     assert [monitor.error for monitor in _monitors(cli_db)] == ["", NO_DIALOG]
+
+
+def test_cli_run_due_prints_one_single_line_diagnostic_with_console_logging(cli_db, capsys):
+    _seed_monitors(cli_db, NOBODY)
+    actions = _actions()
+    actions.read_history.side_effect = ValueError("history failed\n  channel unavailable")
+    service_logger = logging.getLogger("tg_agent.services.ping_monitor_service")
+    console = logging.StreamHandler(sys.stderr)
+    service_logger.addHandler(console)
+    try:
+        with pytest.raises(typer.Exit) as excinfo:
+            _run_due(cli_db, actions=actions)
+    finally:
+        service_logger.removeHandler(console)
+
+    assert excinfo.value.exit_code == 1
+    assert capsys.readouterr().err.splitlines() == [
+        f"Ping monitor #1 (phone {ACCOUNT}, dialog {NOBODY}): history failed channel unavailable"
+    ]
+    assert [monitor.error for monitor in _monitors(cli_db)] == ["history failed channel unavailable"]
 
 
 def test_cli_run_due_clean_run_keeps_its_summary_and_exit_zero(cli_db, capsys):

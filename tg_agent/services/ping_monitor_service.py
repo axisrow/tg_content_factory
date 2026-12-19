@@ -98,8 +98,10 @@ def _failure_reason(exc: BaseException) -> str:
     (`error_text`, #1968).
     """
     if isinstance(exc, (HandledFloodWaitError, TelegramRateLimitedError)):
-        return describe_rpc_failure(exc)
-    return error_text(exc)
+        reason = describe_rpc_failure(exc)
+    else:
+        reason = error_text(exc)
+    return " ".join(reason.split())
 
 
 def _next_threshold_days(base_days: int, cycle_count: int) -> int:
@@ -143,7 +145,7 @@ class PingMonitorService:
     async def delete_monitor(self, monitor_id: int) -> None:
         await self._repo.delete(monitor_id)
 
-    async def run_due(self) -> PingRunResult:
+    async def run_due(self, *, log_failures: bool = True) -> PingRunResult:
         """Проверить все активные мониторы; вернуть исход прогона (#2365).
 
         Ошибка на одном мониторе пишется в его `error`, входит в отчёт прогона
@@ -159,15 +161,16 @@ class PingMonitorService:
                 await self._check_monitor(monitor, now)
             except Exception as exc:
                 reason = _failure_reason(exc)
-                # One line with the reason — the run reports the failure itself
-                # (`ping run-due`, the PING_DUE task); the log needs no traceback.
-                logger.warning(
-                    "Ping monitor check failed: monitor_id=%s phone=%s dialog_id=%s: %s",
-                    monitor_id,
-                    monitor.phone,
-                    monitor.dialog_id,
-                    reason,
-                )
+                # The foreground CLI prints the result itself. Background
+                # callers retain the per-monitor diagnostic in their log.
+                if log_failures:
+                    logger.warning(
+                        "Ping monitor check failed: monitor_id=%s phone=%s dialog_id=%s: %s",
+                        monitor_id,
+                        monitor.phone,
+                        monitor.dialog_id,
+                        reason,
+                    )
                 await self._repo.update(monitor_id, error=reason, last_checked_at=now)
                 failures.append(PingCheckFailure(monitor_id, monitor.phone, monitor.dialog_id, reason))
                 continue

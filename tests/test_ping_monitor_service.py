@@ -374,9 +374,10 @@ async def test_several_outgoing_messages_in_the_window_confirm_nothing():
         _own(59, message_id=12),  # a minute before it: inside the clock slack
     )
 
-    checked = await PingMonitorService(repo, actions).run_due()
+    result = await PingMonitorService(repo, actions).run_due()
 
-    assert checked == 1
+    assert result.checked == 1
+    assert result.failures == ()
     actions.read_history.assert_awaited_once_with(phone="+1234", chat_id=777, limit=_LOOKBACK)
     actions.send_message.assert_not_awaited()
     assert not _marker_cleared(repo)
@@ -400,9 +401,10 @@ async def test_our_message_sent_long_after_the_attempt_does_not_blur_the_nudge(c
     )
 
     with caplog.at_level("WARNING", logger="tg_agent.services.ping_monitor_service"):
-        checked = await PingMonitorService(repo, actions).run_due()
+        result = await PingMonitorService(repo, actions).run_due()
 
-    assert checked == 1
+    assert result.checked == 1
+    assert result.failures == ()
     actions.send_message.assert_not_awaited()
     delivered = _delivered_state(repo)
     assert [kwargs["cycle_count"] for kwargs in delivered] == [1]
