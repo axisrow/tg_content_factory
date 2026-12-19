@@ -311,7 +311,10 @@ CLI_REAL_TG_MANUAL_OR_EXCLUDED_COMMANDS: dict[tuple[str, ...], str] = {
     ("dialogs", "add-member"): "Telegram-visible membership mutation",
     ("dialogs", "export-invite"): "Telegram-visible invite-link creation",
     ("dialogs", "delete"): "cleanup-only live CLI command; permanently deletes a channel/group created during the test",
-    ("dialogs", "leave"): "cleanup-only live CLI command; leaves/deletes a channel created during the test",
+    ("dialogs", "leave"): (
+        "not run live: since #2341 the creator of a channel is refused and the scratch "
+        "cleanups delete instead; covered by offline CLI tests (test_dialogs_cli_and_web_actions.py)"
+    ),
     ("dialogs", "queue", "cancel"): "local telegram_commands queue cancel — DB-only mutation",
     ("dialogs", "queue", "clear-pending"): "local telegram_commands queue cancel — DB-only mutation",
     ("dialogs", "queue", "status"): "list-only but depends on mutable telegram_commands queue",
