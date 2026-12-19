@@ -10,6 +10,7 @@ from typing import cast
 import aiosqlite
 
 from tg_agent.database.udf import sq_excluded_udf
+from tg_agent.utils.errors import error_text
 
 logger = logging.getLogger(__name__)
 
@@ -130,6 +131,67 @@ def maybe_wrap_profiling(conn: aiosqlite.Connection) -> aiosqlite.Connection:
     return conn
 
 
+class DatabasePathError(ValueError):
+    """``database.path`` names no place a SQLite database file can live at (#2352).
+
+    Raised before anything is opened or created. An empty name is no path at
+    all: SQLite opens it as a private temporary database, one per connection —
+    the schema lands in one, the next finds no tables, and every write vanishes
+    with the process. A directory, or a file in a directory nobody can write,
+    ended as a raw ``unable to open database file`` at the first connection.
+    """
+
+
+def check_database_path(db_path: str) -> None:
+    """Refuse a ``database.path`` no database can be opened at (#2352).
+
+    ``:memory:`` passes: one connection in one process, by contract (the read
+    pool is the write connection). An empty name, a directory, and a file whose
+    first existing ancestor is no writable directory raise
+    :class:`DatabasePathError`; a path the process cannot probe is refused with
+    the OS reason — SQLite cannot open inside it either.
+
+    The one rule, run where the runtime resolves its startup path (before the
+    #1770 fallback builds anything) and at the hand-off below, so no caller
+    opens a private temporary database.
+    """
+    if db_path == ":memory:":
+        return
+    if not db_path:
+        raise DatabasePathError(
+            "config database.path is empty — SQLite would open a private temporary database: "
+            "writes vanish with the process and the next connection finds no tables; set a file "
+            "path in config.yaml (data/tg_search.db) or ':memory:' for a database that lives in "
+            "one process"
+        )
+    if "\x00" in db_path:
+        raise DatabasePathError(
+            f"config database.path {db_path!r} holds a NUL byte — no file can carry that name"
+        )
+    try:
+        path = Path(db_path)
+        if path.is_dir():
+            raise DatabasePathError(
+                f"config database.path {db_path} is a directory — name the database file inside it"
+            )
+        # open_connection creates the missing directories: the database and its
+        # -wal/-shm files land under the first ancestor that exists today.
+        parent = path.parent
+        while not parent.exists() and parent != parent.parent:
+            parent = parent.parent
+        if not parent.is_dir():
+            raise DatabasePathError(f"config database.path {db_path}: {parent} is not a directory")
+        if not os.access(parent, os.W_OK | os.X_OK):
+            raise DatabasePathError(
+                f"config database.path {db_path}: directory {parent} is not writable — the "
+                "database and its -wal/-shm files are created there"
+            )
+    except DatabasePathError:
+        raise
+    except OSError as exc:
+        raise DatabasePathError(f"config database.path {db_path}: {error_text(exc)}") from exc
+
+
 async def open_connection(
     db_path: str, *, role: str = "write", tuning: ConnectionTuning = DEFAULT_TUNING
 ) -> aiosqlite.Connection:
@@ -137,6 +199,7 @@ async def open_connection(
 
     Used both for the lone write connection and for each reader in the pool (#760).
     """
+    check_database_path(db_path)
     if db_path != ":memory:":
         Path(db_path).parent.mkdir(parents=True, exist_ok=True)
     conn = await aiosqlite.connect(db_path, timeout=10.0, isolation_level=None)
