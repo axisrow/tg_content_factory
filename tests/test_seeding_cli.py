@@ -1104,6 +1104,15 @@ SECOND_SEEDING_ACCOUNT = "+79000000002"
 #: Так выглядит персона композера, пока её не сопоставили с реальным аккаунтом посева.
 FOREIGN_PHONE = "+79000000009"
 FOREIGN_LINE = f"аккаунт {FOREIGN_PHONE} (Мота) — не аккаунт этого проекта"
+#: Совет при выключенном аккаунте: ``account toggle`` переворачивает только проектный
+#: переключатель, общий — администратора шлюза (#2242); в проекте без шлюза колонок Project
+#: и Shared нет.
+SWITCHED_OFF_ADVICE = (
+    "(Active=No; сверь account list: Project=No — включи: account toggle, он переворачивает "
+    "только проектный переключатель; Shared=No — аккаунт выключен общим переключателем шлюза, "
+    "его включает администратор: gateway account enable --shared; без колонок Project и Shared "
+    "— включи: account toggle)"
+)
 
 
 def _personas_file_for(tmp_path: Path, *personas: tuple[str, str], name: str = "personas.json") -> str:
@@ -1176,7 +1185,8 @@ def test_thread_create_refuses_the_account_spelled_without_the_plus(cli_db, caps
 def test_thread_create_refuses_before_the_write_a_persona_on_a_switched_off_account(
     cli_db, capsys, tmp_path
 ):
-    """Выключенный аккаунт пул не подключает — его номер реплику тоже не отправит."""
+    """Выключенный аккаунт пул не подключает — его номер реплику тоже не отправит. Совет ведёт к
+    ``account list`` и обоим переключателям: ``account toggle`` включает только проектный."""
     _add_accounts(cli_db, SEEDING_ACCOUNT, active=False)
     path = _personas_file_for(tmp_path, ("Аня", SEEDING_ACCOUNT))
 
@@ -1184,7 +1194,9 @@ def test_thread_create_refuses_before_the_write_a_persona_on_a_switched_off_acco
         _thread_create(cli_db, capsys, path)
 
     err = capsys.readouterr().err
-    assert f"аккаунт {SEEDING_ACCOUNT} (Аня) — аккаунт проекта выключен" in err
+    assert (
+        f"аккаунт {SEEDING_ACCOUNT} (Аня) — аккаунт проекта выключен {SWITCHED_OFF_ADVICE}" in err
+    )
     assert _threads(cli_db) == []
 
 

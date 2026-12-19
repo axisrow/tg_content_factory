@@ -29,6 +29,7 @@ from tg_agent.cli.typer_app import app
 from tg_agent.config import load_config
 from tg_agent.database import Database
 from tg_agent.models import Account, Channel, CollectionTaskStatus, Message, SeedingMessage, SeedingThread
+from tg_agent.services import seeding_publisher
 from tg_agent.services.seeding_publisher import SeedingPublisherService
 from tg_agent.services.telegram_actions import TelegramActionClientUnavailableError
 
@@ -47,7 +48,7 @@ SECRET = "test-session-encryption-key"
 SCENARIO = json.loads((FIXTURES / "synthetic_scenario.json").read_text(encoding="utf-8"))
 TEXTS = [m["text"] for m in SCENARIO["messages"]]
 DELAYS = [m["delay_seconds"] for m in SCENARIO["messages"]]
-PHONES = {p["name"]: p["account_phone"] for p in SCENARIO["personas"]}
+PHONES: dict[str, str] = {p["name"]: p["account_phone"] for p in SCENARIO["personas"]}
 
 runner = CliRunner()
 
@@ -102,7 +103,7 @@ def stand(tmp_path, monkeypatch):
 
     monkeypatch.setattr(seeding_cli.runtime, "init_db", init_db)
     monkeypatch.setattr(db, "close", keep_open)
-    yield SimpleNamespace(caller=caller, db=db, transport=_FakeTransport())
+    yield SimpleNamespace(caller=caller, db=db, db_path=db_path, transport=_FakeTransport())
     asyncio.run(close())
 
 
@@ -414,15 +415,19 @@ def test_approve_of_a_thread_without_a_scenario_is_refused_before_the_write(stan
 
 
 def _rows_past_the_composer(
-    stand, replicas: list[tuple], *, chat: int = BARE_CHAT_ID, phones: dict[str, str] | None = None
+    stand,
+    replicas: list[tuple[str, str, datetime]],
+    *,
+    chat: int = BARE_CHAT_ID,
+    phones: dict[str, str] | None = None,
 ) -> int:
     """A thread whose ``(persona, text, planned_at)`` rows went straight to the store — the
     only way a set the composer refuses can reach the schedule rails. ``phones`` gives a persona
     a number other than the fixture's: one nobody mapped to an account of the project (#2339)."""
-    phones = phones or {}
+    numbers: dict[str, str] = phones or {}
     thread = SeedingThread(
         chat_channel_id=chat,
-        personas={persona: phones.get(persona, PHONES[persona]) for persona, _, _ in replicas},
+        personas={persona: numbers.get(persona, PHONES[persona]) for persona, _, _ in replicas},
     )
 
     async def _write() -> int:
@@ -431,7 +436,7 @@ def _rows_past_the_composer(
             thread_id,
             [
                 SeedingMessage(
-                    thread_id=thread_id, position=position, account_phone=phones.get(persona, PHONES[persona]),
+                    thread_id=thread_id, position=position, account_phone=numbers.get(persona, PHONES[persona]),
                     persona_name=persona, text=text, planned_at=planned_at,
                 )
                 for position, (persona, text, planned_at) in enumerate(replicas, start=1)
@@ -442,7 +447,7 @@ def _rows_past_the_composer(
     return asyncio.run(_write())
 
 
-def _approved_rows_past_the_composer(stand, replicas: list[tuple], **kwargs) -> int:
+def _approved_rows_past_the_composer(stand, replicas: list[tuple[str, str, datetime]], **kwargs) -> int:
     """The same thread, approved through the command: what stands at the schedule rails."""
     thread_id = _rows_past_the_composer(stand, replicas, **kwargs)
     _ok(_cli(stand, "seeding", "approve", str(thread_id)))
@@ -569,6 +574,48 @@ def test_a_thread_armed_before_the_check_fails_its_replica_naming_the_account(st
     assert "status=failed" in status and "0/1 sent, 1 failed" in status
     shown = _ok(_cli(stand, "seeding", "show", str(recorded)))
     assert f"{UNMAPPED_LINE} (client unavailable)" in shown
+
+
+def test_schedule_reads_the_accounts_again_under_its_write_after_a_toggle_past_the_rails(
+    stand, monkeypatch
+):
+    """The review of #2339: the rails judge the accounts before the daily counts and the chat
+    history load. Another CLI switched a persona's account off in between — its own connection,
+    committed before the schedule's transaction. The write reads the accounts again under its
+    own BEGIN IMMEDIATE: the command refuses, the replicas stay `approved`, nothing is armed."""
+    thread_id = _approved(stand, _next_utc(10))
+    learn = seeding_publisher._learn_chat_stats
+    persona = SCENARIO["messages"][-1]["persona"]
+    phone = PHONES[persona]
+    switched = []
+
+    async def learn_while_another_cli_switches_the_account(*args, **kwargs):
+        """The rails' work after their account check — and the toggle that lands meanwhile, as
+        `account toggle` writes it: the project's own switch, a human decision."""
+        other = Database(str(stand.db_path), session_encryption_secret=SECRET)
+        try:
+            await other.initialize()
+            account = next(a for a in await other.repos.accounts.get_account_summaries() if a.phone == phone)
+            assert account.id is not None
+            switched.append(
+                await other.repos.accounts.set_account_active(account.id, False, origin="human", actor="cli")
+            )
+        finally:
+            await other.close()
+        return await learn(*args, **kwargs)
+
+    monkeypatch.setattr(seeding_publisher, "_learn_chat_stats", learn_while_another_cli_switches_the_account)
+
+    refused = _refused(_schedule(stand, thread_id))
+
+    assert switched == [1]
+    assert "Scenario INVALID" in refused
+    assert f"аккаунт {phone} ({persona}) — аккаунт проекта выключен" in refused
+    assert f"аккаунты проекта: {', '.join(sorted(set(PHONES.values()) - {phone}))}" in refused
+    assert [r.status.value for r in _rows(stand, thread_id)] == ["approved"] * 8
+    assert _thread_status(stand, thread_id) == "scheduled"
+    assert _seed_due_tasks(stand) == []  # nothing is armed for an account that cannot send
+    assert stand.transport.calls == []
 
 
 def test_the_dialogue_goes_out_when_due_in_order_with_its_reply_chain(stand):

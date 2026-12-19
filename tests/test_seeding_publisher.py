@@ -31,6 +31,7 @@ from tg_agent.services.seeding_publisher import (
     PER_ACCOUNT_DAILY_LIMIT,
     SeedingPublisherService,
     _learn_chat_stats,
+    check_persona_accounts,
     validate_schedule_rails,
 )
 from tg_agent.services.telegram_actions import TelegramActionClientUnavailableError
@@ -41,6 +42,15 @@ PHONE_B = "+222"
 #: Аккаунт проекта и номер, которого в проекте нет (вид +7900000000N, правило #1453).
 PROJECT_PHONE = "+79000000001"
 FOREIGN_PHONE = "+79000000009"
+#: Совет при выключенном аккаунте: ``account toggle`` переворачивает только проектный
+#: переключатель, общий — администратора шлюза (#2242); в проекте без шлюза колонок Project
+#: и Shared нет.
+SWITCHED_OFF_ADVICE = (
+    "(Active=No; сверь account list: Project=No — включи: account toggle, он переворачивает "
+    "только проектный переключатель; Shared=No — аккаунт выключен общим переключателем шлюза, "
+    "его включает администратор: gateway account enable --shared; без колонок Project и Shared "
+    "— включи: account toggle)"
+)
 
 
 class FakeActions:
@@ -128,6 +138,22 @@ class NoClientActions:
         self, *, phone, recipient, text, link_preview=False, reply_to=None, source="unknown", ref=None
     ):
         raise TelegramActionClientUnavailableError("client unavailable")
+
+
+class UnavailableOnceActions(FakeActions):
+    """Тот же отказ пула — один раз: следующая отправка уходит."""
+
+    def __init__(self):
+        super().__init__()
+        self.refused = False
+
+    async def send_message(
+        self, *, phone, recipient, text, link_preview=False, reply_to=None, source="unknown", ref=None
+    ):
+        if not self.refused:
+            self.refused = True
+            raise TelegramActionClientUnavailableError("client unavailable")
+        return await super().send_message(phone=phone, recipient=recipient, text=text, reply_to=reply_to)
 
 
 async def _seed_chat_profile(db, *, base: datetime) -> None:
@@ -319,6 +345,44 @@ async def test_a_project_account_left_without_a_client_fails_naming_it_as_not_co
 
     msg = (await db.repos.seeding.list_messages_for_thread(thread_id))[0]
     assert msg.error_text == f"аккаунт {PROJECT_PHONE} не подключён у воркера (client unavailable)"
+
+
+@pytest.mark.anyio
+async def test_a_failed_account_lookup_leaves_the_refusal_named_and_the_tail_armed(
+    db, monkeypatch, caplog
+):
+    """Ревью #2339: чтение хранилища за причиной отказа — диагностика. Откажи оно — реплика всё
+    равно падёт с причиной, где есть номер и исходный отказ, а хвост получит свою задачу:
+    ждущая за ней реплика уходит следующим прогоном."""
+    now = datetime.now(timezone.utc)
+    thread_id = await _armed_thread(
+        db,
+        [
+            _row(1, planned_at=now - timedelta(minutes=5), phone=PROJECT_PHONE),
+            _row(2, planned_at=now - timedelta(minutes=5)),
+        ],
+    )
+
+    async def unreadable(**kwargs):
+        raise RuntimeError("disk I/O error")
+
+    monkeypatch.setattr(db.repos.accounts, "get_account_summaries", unreadable)
+    publisher = SeedingPublisherService(db, UnavailableOnceActions())
+
+    with caplog.at_level(logging.WARNING, logger="tg_agent.services.seeding_publisher"):
+        assert await publisher.run_due(now=now) == 0
+
+    first, second = await db.repos.seeding.list_messages_for_thread(thread_id)
+    assert first.status is SeedingMessageStatus.FAILED  # written, not left `sending`
+    assert first.error_text == f"аккаунт {PROJECT_PHONE} не подключён у воркера (client unavailable)"
+    assert second.status is SeedingMessageStatus.SCHEDULED
+    assert "disk I/O error" in caplog.text
+    assert [t["status"] for t in await _list_seed_due_tasks(db)] == ["pending"]
+    assert await _last_run_after(db) == (now + timedelta(seconds=CROSS_PERSONA_MIN_GAP_SECONDS)).isoformat()
+
+    assert await publisher.run_due(now=now + timedelta(seconds=CROSS_PERSONA_MIN_GAP_SECONDS)) == 1
+    second = (await db.repos.seeding.list_messages_for_thread(thread_id))[1]
+    assert second.status is SeedingMessageStatus.SENT
 
 
 @pytest.mark.anyio
@@ -992,9 +1056,42 @@ async def test_rails_refuse_a_switched_off_account(db):
     violations = await validate_schedule_rails(db, thread_id, now=base)
 
     assert violations == [
-        f"аккаунт {PROJECT_PHONE} (Боря) — аккаунт проекта выключен (Active=No; включи: account toggle)",
+        f"аккаунт {PROJECT_PHONE} (Боря) — аккаунт проекта выключен {SWITCHED_OFF_ADVICE}",
         "аккаунты проекта: нет (account add)",
     ]
+
+
+@pytest.mark.anyio
+async def test_an_account_off_by_the_shared_gateway_switch_gets_the_switch_advice(db):
+    """Ревью #2339: в проекте на шлюзе у аккаунта два переключателя (#2242), и ``account toggle``
+    переворачивает только проектный. Под выключенным общим аккаунт читается выключенным при
+    включённом проектном — и toggle выключил бы проектный. Отказ гейта и причина упавшей реплики
+    посылают к ``account list`` и называют команду общего переключателя — администратора шлюза."""
+    now = datetime.now(timezone.utc)
+    thread_id = await _armed_thread(
+        db, [_row(1, planned_at=now - timedelta(minutes=5), phone=PROJECT_PHONE)]
+    )
+    # The gateway switched the account off everywhere; this project's own switch is still on.
+    await db.repos.accounts.sync_gateway_catalog(
+        [
+            {
+                "id": "acc-" + PROJECT_PHONE, "phone": PROJECT_PHONE, "active": False,
+                "project_active": True, "shared_active": False, "flood_until": 0, "is_primary": True,
+            }
+        ]
+    )
+
+    verdict = await check_persona_accounts(db, [("Боря", PROJECT_PHONE)])
+
+    assert verdict.unsendable == [
+        f"аккаунт {PROJECT_PHONE} (Боря) — аккаунт проекта выключен {SWITCHED_OFF_ADVICE}"
+    ]
+    assert verdict.active_phones == []
+
+    assert await SeedingPublisherService(db, NoClientActions()).run_due(now=now) == 0
+
+    msg = (await db.repos.seeding.list_messages_for_thread(thread_id))[0]
+    assert msg.error_text == f"{verdict.unsendable[0]} (client unavailable)"
 
 
 @pytest.mark.anyio
