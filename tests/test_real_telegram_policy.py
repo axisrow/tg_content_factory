@@ -137,6 +137,9 @@ _CLI_CLEANUP_COMMAND_PRODUCERS = {
     ("agent", "thread-delete"): {("agent", "chat")},
     ("agent", "threads"): {("agent", "chat")},
     ("dialogs", "archive"): {("dialogs", "unarchive")},
+    # The creator of a channel cannot leave it (#2341): a channel the test created is
+    # cleaned up with `dialogs delete`, from the same producers as `dialogs leave`.
+    ("dialogs", "delete"): {("dialogs", "create-channel"), ("dialogs", "create-group")},
     ("dialogs", "delete-message"): {
         ("dialogs", "send"),
         ("dialogs", "forward"),

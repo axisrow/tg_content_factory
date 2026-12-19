@@ -243,6 +243,7 @@ python -m tg_agent.main dialogs list [--phone PHONE]
 python -m tg_agent.main dialogs refresh [--phone PHONE]
 python -m tg_agent.main dialogs resolve IDENTIFIER [--phone PHONE]
 python -m tg_agent.main dialogs leave DIALOG_ID [DIALOG_ID ...] [--phone PHONE] [--yes]   # a channel/supergroup this account created is refused — a cache match stops the whole list before any request; a live match the cache missed is refused by that item alone; a legacy group never blocks (#2341); each dialog is reported by its outcome — a deferral by the local gate names its deadline, a chat the account is not in exits 0 (#2337)
+python -m tg_agent.main dialogs delete DIALOG_ID [DIALOG_ID ...] [--phone PHONE] [--yes]   # permanent: an owned channel itself, a private dialog's history, all of Saved Messages (#2372)
 python -m tg_agent.main dialogs topics --channel-id ID [--phone PHONE]
 python -m tg_agent.main dialogs export-history CHAT_IDS --output FILE [--limit N] [--offset-date ISO] [--topic-id ID] [--no-resume] [--phone PHONE]   # live chat history to a JSON file that doubles as resume state — a chat is skipped only when the file holds it read with a --limit/--offset-date covering the run (#2346), --no-resume keeps the other chats; --topic-id takes one forum topic of each chat (#2284)
 python -m tg_agent.main dialogs cache-status
@@ -278,6 +279,13 @@ rights Telegram recorded are read back and printed — the ten, and the flags be
 are on. `other` is Telegram's own: it sets that flag beside any right it grants, so a post-only
 bot's record reads `other, post_messages` and is a success. A record that differs from the
 request, or cannot be read, exits 1 and names both sets (#2282).
+
+`dialogs leave` and `dialogs delete` act by the dialog's cached type, not by the verb: a
+channel/supergroup this account created is refused by `leave` (above) and deleted itself for
+all members by `delete`; a private dialog (`dm`, `bot`) and Saved Messages (`saved`) get the
+same request from both — the conversation history is cleared for this account, and for
+`saved` that is all of Saved Messages (#2372). The preview before the prompt names each id's
+type; `--yes` skips it, so read the types in `dialogs list` first.
 
 `dialogs add-member` adds one user or bot to a basic group, a supergroup or a channel
 (`messages.addChatUser` / `channels.inviteToChannel`); the account needs the right to add

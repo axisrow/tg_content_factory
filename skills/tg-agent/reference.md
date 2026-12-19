@@ -1126,6 +1126,18 @@ same reason and send nothing. A basic group the cache keeps under that number is
 left by that id. A queued `dialogs.leave` / `dialogs.delete` item takes a marked
 `-100…` id for a channel whatever `channel_type` the payload carries — a stale
 `group` type never routes it to a basic group.
+`dialogs delete` is permanent, and what it destroys follows the type the dialog
+cache holds for each id (`dialogs list` prints it; the preview before the prompt repeats it),
+not the wording of the request: a channel or supergroup this account created is deleted itself
+for all members (`channels.DeleteChannel` — only its creator can), a legacy small group is
+deleted (`messages.DeleteChat`), a private dialog (`dm`, `bot`) loses its conversation history
+for this account (`messages.DeleteHistory`; the other side keeps its copy), and `saved` —
+Saved Messages — loses its whole history (#2372). `dialogs leave` sends that same
+`messages.DeleteHistory` for `dm`, `bot` and `saved`: a private chat is not left, its history
+is cleared for this account, and for `saved` that is all of Saved Messages. The preview names
+each id with its type — a line that reads `(saved)`, `(dm)` or `(bot)` is a history wipe under
+either verb — and `--yes` skips the preview, so read the types in `dialogs list` first. A chat
+the user only wants out of the way takes `dialogs archive`, which touches no history.
 `dialogs add-member CHAT USER [--yes]` adds one user or bot to a basic group, a supergroup
 or a channel (the account needs the right to add members there); a chat that is none of them,
 or a member that is not a user, exits 1 with nothing sent. A member is named by a positive id
