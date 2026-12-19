@@ -924,11 +924,11 @@ def _print_dm_messages(result: MessagesResult, fmt: str, *, limit: int | None = 
     to a live DM/group history read.
 
     Every machine-readable row names the chat it was read from (#2360): the
-    marked ``dialog_id`` — the ``chat_id`` of ``dialogs sent-list``, the key of
-    ``dialogs export-history`` — with the read's ``dialog_type`` and
-    ``dialog_title`` (null when nothing at hand names it). The new keys and
-    columns come last; the CSV also gains the ``reply_to_id`` the JSON branch
-    emits. The text output is unchanged.
+    marked ``dialog_id`` — the key of ``dialogs export-history``, and the
+    ``chat_id`` of ``dialogs sent-list`` for a channel or supergroup — with
+    the read's ``dialog_type`` and ``dialog_title`` (null when nothing at
+    hand names it). The new keys and columns come last; the CSV also gains
+    the ``reply_to_id`` the JSON branch emits. The text output is unchanged.
     """
     messages = result.messages
     if fmt == "json":

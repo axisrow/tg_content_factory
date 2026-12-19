@@ -999,9 +999,9 @@ def test_print_dm_messages_csv_keeps_full_text(capsys):
 
 # ---------------------------------------------------------------------------
 # #2360 — a machine-readable `dialogs read` names the chat it read: the marked
-# dialog id (the `chat_id` of `dialogs sent-list`, the key of
-# `dialogs export-history`) with the type and title the read has; the CSV
-# also gains the `reply_to_id` the JSON branch emits.
+# dialog id (the key of `dialogs export-history`; the `chat_id` of
+# `dialogs sent-list` for a channel or supergroup) with the type and title the
+# read has; the CSV also gains the `reply_to_id` the JSON branch emits.
 # ---------------------------------------------------------------------------
 
 READ_PHONE = "+79000000001"

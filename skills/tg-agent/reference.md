@@ -415,9 +415,12 @@ search-query list | get | add | edit | delete | toggle | run | stats
   id for private chats, the form `dialogs export-history` and `messages wait
   --json` use — and `dialog_type` / `dialog_title` come from the account's
   dialog cache (`dialogs list`'s vocabulary: `channel`, `supergroup`, `dm`,
-  `bot`, `saved` …), else from the resolved peer (`channel`, `group`, `dm`;
-  `null` title), so a channel, Saved Messages and a bot chat no longer answer
-  one shape.
+  `bot`, `saved` …) when its row is that chat, else are the class the marked
+  id names (`channel`, `group`, `dm`) with the name the resolved peer carries,
+  `null` only when the peer carries none: a supergroup on a cold cache answers
+  `dialog_type: channel` beside a non-null `dialog_title`, so the title alone
+  does not say the type came from the cache. A channel, Saved Messages and a
+  bot chat no longer answer one shape.
   Each record carries `id`, `out` (own message), `addressed` (to the account:
   always in private chats unless own; in groups a @mention of the account or a
   reply to its message), `date` (ISO-8601), `sender` (`@username`/name/chat
@@ -1245,15 +1248,20 @@ page is one stderr line instead — `Warning: --limit N reached; the chat may ha
 (older ones: --offset-id <the oldest id shown>, or raise --limit).` — and a short page prints
 none (#2345). `--format json` is a bare list and `--format csv` a table whose every row names
 the chat it was read from (#2360): `dialog_id` (the marked id — the `chat_id` of `dialogs
-sent-list`, the key of `dialogs export-history`), `dialog_type` and `dialog_title` (from the
-account's dialog cache, else the resolved peer; `null` when nothing names it) come last, after
+sent-list` for a channel or supergroup, the key of `dialogs export-history`), `dialog_type` and
+`dialog_title` (from the account's dialog cache, else the resolved peer's own name, `null`
+when the resolve answered an input peer — so a cold cache can answer `null`) come last, after
 the existing fields in their order; the CSV also gains the `reply_to_id` the JSON branch emits.
 The text output is unchanged. One chat has two id spellings in the CLI's output, both
 deliberate: `channel_id` is the bare stored channel id (`channel list`, `messages read`,
 `channel probe --json`); `dialog_id` / `chat_id` is the marked id — `-(10^12 + channel_id)` for
 channels and supergroups, a user id for private chats, `-<chat id>` for basic groups
-(`dialogs read`, `messages read --live --format json`, `dialogs sent-list`,
-`dialogs export-history`, `messages wait --json`). `dialogs list` prints the cached
+(`dialogs read`, `messages read --live --format json`, `dialogs export-history`,
+`messages wait --json`; and the `chat_id` of `dialogs sent-list` for a channel or supergroup
+alone — the registry rows of a private chat, a bot and a basic group answer `chat_id: null`
+and are named by `recipient`; a `--chat` equal to the `dialog_id` of such a read filters the
+report to nothing — an empty answer there is the filter, not proof that nothing was sent: find
+that send by `--phone`/`--source` and read `recipient`). `dialogs list` prints the cached
 dialog snapshot and its date; an account with no cached dialogs is an error (exit 1) that names
 `dialogs refresh --phone …` (#1923). `channel list-for-import` reads the same cache across every
 account and answers an unbuilt cache the same way — exit 1 with the reason on stderr, `[]` on
