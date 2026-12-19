@@ -248,6 +248,39 @@ class TestDialogsToolLeaveDialogs:
         assert passed[1900182999] == "channel"
 
     @pytest.mark.anyio
+    async def test_refuses_an_unmarked_negative_id_over_a_cached_channel(self, mock_db):
+        """#2382 review: ``-107`` is a basic group's id; a channel cached under the
+        same number is not what it names, and the fallback would hand the pool
+        ``PeerChannel(107)``. The tool refuses before the service is asked, so no
+        dialog of the list is touched."""
+        mock_db.get_accounts = AsyncMock(
+            return_value=[SimpleNamespace(phone="+79001234567", is_primary=True)]
+        )
+        mock_db.get_setting = AsyncMock(return_value=None)
+        ch_svc = MagicMock()
+        ch_svc.get_my_dialogs = AsyncMock(
+            return_value=[
+                {"channel_id": 107, "channel_type": "channel", "title": "C"},
+                {"channel_id": 1900182000, "channel_type": "supergroup", "title": "S"},
+            ]
+        )
+        action = MagicMock()
+        action.leave_dialogs = AsyncMock()
+        with (
+            patch("tg_agent.services.channel_service.ChannelService", return_value=ch_svc),
+            patch("tg_agent.agent.tools.dialogs.TelegramActionService", return_value=action),
+        ):
+            handlers = _get_tool_handlers(mock_db, client_pool=MagicMock())
+            result = await handlers["leave_dialogs"](
+                {"phone": "+79001234567", "dialog_ids": "-107,1900182000", "confirm": True}
+            )
+        action.leave_dialogs.assert_not_awaited()
+        text = _text(result)
+        assert "ничего не отправлено" in text
+        assert "голым id 107" in text
+        assert "-1000000000107" in text
+
+    @pytest.mark.anyio
     async def test_lists_each_dialog_the_gate_deferred_with_its_deadline(self, mock_db):
         """#2337: a leave the local gate refused before anything left is listed
         per dialog with its deadline — not folded into a failure count."""
@@ -330,6 +363,39 @@ class TestDialogsToolDeleteDialogs:
         assert passed[-1001900182000] == "supergroup"
         # Unknown id falls back to "channel" (parity with leave).
         assert passed[1900182999] == "channel"
+
+    @pytest.mark.anyio
+    async def test_refuses_an_unmarked_negative_id_over_a_cached_channel(self, mock_db):
+        """#2382 review: ``-107`` is a basic group's id; a channel cached under the
+        same number is not what it names — ``dialogs delete`` of it would delete
+        that channel. The tool refuses before the service is asked, so no dialog
+        of the list is touched."""
+        mock_db.get_accounts = AsyncMock(
+            return_value=[SimpleNamespace(phone="+79001234567", is_primary=True)]
+        )
+        mock_db.get_setting = AsyncMock(return_value=None)
+        ch_svc = MagicMock()
+        ch_svc.get_my_dialogs = AsyncMock(
+            return_value=[
+                {"channel_id": 107, "channel_type": "supergroup", "title": "S"},
+                {"channel_id": 1900182000, "channel_type": "channel", "title": "C"},
+            ]
+        )
+        action = MagicMock()
+        action.delete_dialogs = AsyncMock()
+        with (
+            patch("tg_agent.services.channel_service.ChannelService", return_value=ch_svc),
+            patch("tg_agent.agent.tools.dialogs.TelegramActionService", return_value=action),
+        ):
+            handlers = _get_tool_handlers(mock_db, client_pool=MagicMock())
+            result = await handlers["delete_dialogs"](
+                {"phone": "+79001234567", "dialog_ids": "-107,1900182000", "confirm": True}
+            )
+        action.delete_dialogs.assert_not_awaited()
+        text = _text(result)
+        assert "ничего не отправлено" in text
+        assert "голым id 107" in text
+        assert "-1000000000107" in text
 
     @pytest.mark.anyio
     async def test_lists_each_dialog_that_was_not_deleted_with_its_word(self, mock_db):
