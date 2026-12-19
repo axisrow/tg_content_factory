@@ -365,11 +365,18 @@ def test_channel_probe_json_refuses_a_card_read_that_raised(cli_env):
     InputPeerChat to any kind of InputChannel`; whatever the card read raises
     is the refusal's reason, never a traceback. The stored channel the number
     named is in the object."""
-    from telethon.tl.types import Chat
+    from telethon.tl.types import Chat, ChatPhotoEmpty
 
     _add_channel(cli_env, channel_id=_PROBE_CHANNEL_ID, title="Grp")
     pool, session = _probe_pool(
-        Chat(id=_PROBE_CHANNEL_ID, title="Grp", photo=0, date=0, participants_count=3, version=0)
+        Chat(
+            id=_PROBE_CHANNEL_ID,
+            title="Grp",
+            photo=ChatPhotoEmpty(),
+            date=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            participants_count=3,
+            version=0,
+        )
     )
     session.fetch_full_channel = AsyncMock(
         side_effect=TypeError("Cannot cast InputPeerChat to any kind of InputChannel.")
