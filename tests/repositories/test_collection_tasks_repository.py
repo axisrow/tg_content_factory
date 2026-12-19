@@ -848,11 +848,64 @@ async def test_delete_pending_channel_tasks_only_removes_pending_channel_collect
 
     deleted = await collection_tasks_repo.delete_pending_channel_tasks()
 
-    assert deleted == 1
+    assert deleted == [pending_id]
     assert await collection_tasks_repo.get_collection_task(pending_id) is None
     assert (await collection_tasks_repo.get_collection_task(running_id)).status == CollectionTaskStatus.RUNNING
     assert (await collection_tasks_repo.get_collection_task(completed_id)).status == CollectionTaskStatus.COMPLETED
     assert (await collection_tasks_repo.get_collection_task(stats_id)).task_type == CollectionTaskType.STATS_ALL
+
+
+# delete_pending_channel_tasks / count_active_by_type — the scope of `scheduler clear-pending` (#2349)
+
+
+async def test_delete_pending_channel_tasks_returns_deleted_ids_in_order(collection_tasks_repo):
+    """#2349: the ids the command deletes and names — pending channel_collect rows alone."""
+    first_id = await collection_tasks_repo.create_collection_task(1900000101, "Pending 1")
+    second_id = await collection_tasks_repo.create_collection_task(1900000102, "Pending 2")
+    running_id = await collection_tasks_repo.create_collection_task(1900000103, "Running")
+    await collection_tasks_repo.update_collection_task(running_id, CollectionTaskStatus.RUNNING)
+    stats_id = await collection_tasks_repo.create_stats_task(StatsAllTaskPayload(channel_ids=[1900000101]))
+
+    assert await collection_tasks_repo.delete_pending_channel_tasks() == [first_id, second_id]
+    # The rows are gone; other task types and non-pending rows stay.
+    assert await collection_tasks_repo.get_collection_task(first_id) is None
+    assert await collection_tasks_repo.get_collection_task(second_id) is None
+    assert (await collection_tasks_repo.get_collection_task(running_id)).status == CollectionTaskStatus.RUNNING
+    assert (await collection_tasks_repo.get_collection_task(stats_id)).task_type == CollectionTaskType.STATS_ALL
+
+
+async def test_delete_pending_channel_tasks_and_insert_cannot_interleave_rowids(collection_tasks_repo):
+    """#2349 review: one DELETE … RETURNING — a row enqueued between the old
+    SELECT and DELETE could be deleted without its id ever reaching the
+    `collection.clear_pending` payload, and its in-memory queue item would run
+    against a reused rowid. The delete and the id list are one operation, so
+    the ids a caller holds are exactly the rows gone, whatever was enqueued
+    before or after the call."""
+    first_id = await collection_tasks_repo.create_collection_task(1900000101, "Pending 1")
+    deleted = await collection_tasks_repo.delete_pending_channel_tasks()
+    assert deleted == [first_id]
+    # collection_tasks.id is a plain rowid: the next insert reuses the freed
+    # number, so a stale in-memory queue item for `first_id` would run against
+    # the new row — the reason every deleted id must reach the payload, and no
+    # unnamed row may be deleted behind the caller's back.
+    late_id = await collection_tasks_repo.create_collection_task(1900000102, "Pending 2")
+    assert late_id == first_id
+    assert await collection_tasks_repo.delete_pending_channel_tasks() == [late_id]
+
+
+async def test_count_active_by_type_counts_pending_and_running_per_type(collection_tasks_repo):
+    """#2349: (pending, running) per task_type; a type without an active row is absent."""
+    await collection_tasks_repo.create_collection_task(1900000101, "Pending")
+    running_id = await collection_tasks_repo.create_collection_task(1900000102, "Running")
+    await collection_tasks_repo.update_collection_task(running_id, CollectionTaskStatus.RUNNING)
+    done_id = await collection_tasks_repo.create_collection_task(1900000103, "Done")
+    await collection_tasks_repo.update_collection_task(done_id, CollectionTaskStatus.COMPLETED)
+    await collection_tasks_repo.create_stats_task(StatsAllTaskPayload(channel_ids=[1900000101]))
+
+    assert await collection_tasks_repo.count_active_by_type() == {
+        CollectionTaskType.CHANNEL_COLLECT.value: (1, 1),
+        CollectionTaskType.STATS_ALL.value: (1, 0),
+    }
 
 
 # get_collection_tasks_paginated ordering tests (#1304)

@@ -620,8 +620,13 @@ def load_config(path: str | Path = "config.yaml", *, apply_marker: bool = True) 
         # default name once it has chdir'ed into the project root (#1959).
         source = path.resolve()
         substituted = _walk_and_substitute(raw)
-        if isinstance(substituted, dict):
-            _warn_unknown_keys(source, substituted)
+        # The unknown keys are named off the RAW mapping (#2353 review): a key
+        # whose placeholder resolved to an empty string is dropped by the
+        # substitution, and the typo warned about nothing — the operator saw a
+        # silent default exactly where a key was mistyped. The model still
+        # validates the substituted values.
+        if isinstance(raw, dict):
+            _warn_unknown_keys(source, raw)
         config = _validated_config(source, substituted)
 
     # Direct environment fallback for Telegram credentials keeps the app usable

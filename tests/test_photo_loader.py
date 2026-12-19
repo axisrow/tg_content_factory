@@ -15,6 +15,7 @@ from tg_agent.config import AppConfig
 from tg_agent.database import Database
 from tg_agent.database.bundles import PhotoLoaderBundle
 from tg_agent.models import (
+    Account,
     PhotoAutoUploadJob,
     PhotoBatchStatus,
     PhotoSendMode,
@@ -63,6 +64,68 @@ async def test_photo_task_send_now_uses_send_file(db, tmp_path, real_pool_harnes
     assert item.status == PhotoBatchStatus.COMPLETED
     client.send_file.assert_awaited_once()
     assert client.send_file.await_args.kwargs["schedule"] is None
+
+
+@pytest.mark.anyio
+async def test_photo_task_send_now_sends_a_repeated_path_once(db, tmp_path, real_pool_harness_factory):
+    """#2354: a file named twice is one photo asked for. ``--files a.png --files
+    a.png`` used to post two identical photos — the repeat is collapsed before
+    the request, so the item carries the path once and one file goes out."""
+    image = tmp_path / "one.jpg"
+    image.write_bytes(b"x")
+    harness = real_pool_harness_factory()
+    client = harness.queue_cli_client(
+        phone="+7000",
+        client=FakeCliTelethonClient(
+            input_entity_resolver=lambda peer: SimpleNamespace(
+                id=getattr(peer, "channel_id", getattr(peer, "user_id", peer))
+            ),
+            # Telegram answers an album with one message per file, a single file with one.
+            send_file_side_effect=lambda entity, files, **kwargs: (
+                [SimpleNamespace(id=101), SimpleNamespace(id=102)]
+                if isinstance(files, (list, tuple))
+                else SimpleNamespace(id=101)
+            ),
+        ),
+    )
+    await harness.connect_account("+7000", session_string="s", is_primary=True)
+    await db.repos.dialog_cache.replace_dialogs(
+        "+7000",
+        [{"channel_id": -1001, "title": "Target Channel", "channel_type": "channel"}],
+    )
+
+    service = PhotoTaskService(
+        PhotoLoaderBundle.from_database(db), PhotoPublishService(harness.pool)
+    )
+    item = await service.send_now(
+        phone="+7000",
+        target=PhotoTarget(dialog_id=-1001),
+        # The same file by two spellings of its path.
+        file_paths=[str(image), str(tmp_path / "." / "one.jpg")],
+        mode=PhotoSendMode.ALBUM,
+    )
+
+    assert item.status == PhotoBatchStatus.COMPLETED
+    assert item.file_paths == [str(image.resolve())]
+    assert item.telegram_message_ids == [101]
+    client.send_file.assert_awaited_once()
+    assert client.send_file.await_args.args[1] == str(image.resolve())
+
+
+def test_validate_files_collapses_a_repeated_path(tmp_path):
+    """#2354: the collapse is on the resolved path — the same file by another
+    relative spelling is the same file — and the order of the rest is kept."""
+    from tg_agent.services.photo_task_service import PhotoTaskService
+
+    one, two = tmp_path / "one.jpg", tmp_path / "two.jpg"
+    one.write_bytes(b"x")
+    two.write_bytes(b"x")
+    service = PhotoTaskService(MagicMock(), MagicMock())
+
+    assert service.validate_files([str(two), str(one), str(tmp_path / "." / "two.jpg")]) == [
+        str(two.resolve()),
+        str(one.resolve()),
+    ]
 
 
 @pytest.mark.anyio
@@ -408,14 +471,17 @@ def test_photo_loader_cli_send_command(tmp_path, cli_init_patch, capsys):
     image.write_bytes(b"x")
     db = Database(str(tmp_path / "cli.db"))
     asyncio.run(db.initialize())
+    # `--phone` must be an account of the project, connected in the pool (#2364).
+    asyncio.run(db.add_account(Account(phone="+7000", session_string="sess")))
 
     fake_pool = AsyncMock()
+    fake_pool.clients = {"+7000": object()}
     fake_pool.disconnect_all = AsyncMock()
     fake_pool.release_client = AsyncMock()
     send_client = SimpleNamespace(send_file=AsyncMock(return_value=SimpleNamespace(id=1)))
     fake_pool.get_client_by_phone = AsyncMock(return_value=(send_client, "+7000"))
 
-    async def fake_init_pool(config, db):
+    async def fake_init_pool(config, db, **_kwargs):
         from tg_shared.auth import TelegramAuth
 
         return TelegramAuth(0, ""), fake_pool

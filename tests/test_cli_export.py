@@ -7,6 +7,7 @@ import io
 import json
 import os
 import xml.etree.ElementTree as ET
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -17,6 +18,7 @@ from tests.helpers import cli_ns as _ns
 from tg_agent.cli.commands.export import telegram_impl
 from tg_agent.database import Database
 from tg_agent.models import Message
+from tg_agent.parsers import marked_channel_id
 
 NOW = __import__("datetime").datetime(
     2025, 1, 1, 12, 0, 0, tzinfo=__import__("datetime").timezone.utc
@@ -40,10 +42,10 @@ def _add_channel(db, channel_id=100, title="TestCh"):
     )
 
 
-def _export(action="json", channel_id=None, output=None):
+def _export(action="json", channel_id=None, output=None, limit=10):
     from tg_agent.cli.commands.export import run
 
-    run(_ns(export_action=action, limit=10, channel_id=channel_id, output=output))
+    run(_ns(export_action=action, limit=limit, channel_id=channel_id, output=output))
 
 
 def _export_telegram(channel_id, output, fmt="html"):
@@ -177,6 +179,40 @@ def test_export_with_channel_filter(cli_env, capsys):
     assert any(m["text"] == "from 100" for m in data)
 
 
+@pytest.mark.parametrize("action", ["json", "csv", "rss"])
+def test_export_channel_id_accepts_the_marked_form(cli_env, capsys, action):
+    """#2358: ``--channel-id -100<bare>`` exports the channel stored under the bare
+    id; it used to answer "channel -100… not found." with exit 1."""
+    _add_channel(cli_env, channel_id=1001900187, title="MarkedExport")
+    _add_channel(cli_env, channel_id=2000000001, title="OtherCh")
+    _add_message(cli_env, channel_id=1001900187, message_id=1, text="from marked")
+    _add_message(cli_env, channel_id=2000000001, message_id=2, text="from other")
+
+    from tg_agent.cli.commands.export import run
+
+    run(_ns(export_action=action, limit=10, channel_id=-1001001900187, output=None))
+
+    captured = capsys.readouterr()
+    assert "from marked" in captured.out
+    assert "from other" not in captured.out
+    assert "not found" not in captured.err
+
+
+def test_export_channel_id_finds_a_row_kept_under_its_own_negative_id(cli_env, capsys):
+    """#2358: a row an older import stored under a small negative id is still exported
+    by that spelling — both sides of the lookup go through ``bare_channel_id``."""
+    _add_channel(cli_env, channel_id=-100600, title="LegacyNeg")
+    _add_message(cli_env, channel_id=-100600, message_id=1, text="legacy row")
+
+    from tg_agent.cli.commands.export import run
+
+    run(_ns(export_action="json", limit=10, channel_id=-100600, output=None))
+
+    captured = capsys.readouterr()
+    assert [m["text"] for m in json.loads(captured.out)] == ["legacy row"]
+    assert captured.err == ""
+
+
 # ── the output mirrors the run that reported success (#2018) ───────────────
 
 
@@ -185,7 +221,7 @@ def _is_empty_export(action: str, text: str) -> bool:
         return json.loads(text) == []
     if action == "csv":
         return list(csv.reader(io.StringIO(text))) == [
-            ["id", "channel_id", "message_id", "date", "text", "views", "forwards"]
+            ["id", "channel_id", "message_id", "date", "text", "views", "forwards", "row_id"]
         ]
     return "<item>" not in text and ET.fromstring(text).tag == "rss"
 
@@ -252,6 +288,19 @@ def test_telegram_export_unknown_channel_exits_1_and_keeps_previous_tree(export_
     assert {p.name: p.read_bytes() for p in out_dir.iterdir()} == previous
 
 
+def test_telegram_export_channel_id_accepts_the_marked_form(export_db, tmp_path):
+    """#2358: ``export telegram --channel-id -100<bare>`` exports the channel stored
+    under the bare id instead of refusing it as unknown."""
+    _add_channel(export_db, channel_id=1001900188, title="MarkedTree")
+    _add_message(export_db, channel_id=1001900188, message_id=1, text="from marked")
+    out_dir = tmp_path / "out"
+
+    _export_telegram(-1001001900188, str(out_dir), fmt="json")
+
+    result = json.loads((out_dir / "result.json").read_text(encoding="utf-8"))
+    assert [m["text"] for m in result["messages"]] == ["from marked"]
+
+
 def test_telegram_export_with_media_unknown_channel_exits_1_without_task(export_db, capsys):
     """An unknown channel is refused before a task is queued; `--wait` is not needed for exit 1."""
     with pytest.raises(typer.Exit) as excinfo:
@@ -260,6 +309,192 @@ def test_telegram_export_with_media_unknown_channel_exits_1_without_task(export_
     assert excinfo.value.exit_code == 1
     assert "channel 999 not found" in capsys.readouterr().err
     assert asyncio.run(export_db.repos.tasks.get_collection_tasks()) == []
+
+
+# ── an export that names a channel reads that channel (#2375) ──────────────
+
+
+def _filter_channel(db, pk):
+    """Mark a stored channel filtered, as ``filter toggle <pk>`` does."""
+    asyncio.run(db.repos.channels.set_channel_filtered(pk, True, origin="auto"))
+
+
+@pytest.mark.parametrize("action", ["json", "csv", "rss"])
+def test_export_of_a_filtered_channel_reads_its_stored_posts(export_db, capsys, action):
+    """#2375: the filter flag hides a channel from the cross-channel export, not from its own."""
+    pk = _add_channel(export_db, channel_id=1900000107)
+    _add_message(export_db, channel_id=1900000107, message_id=1, text="still stored")
+    _filter_channel(export_db, pk)
+
+    _export(action, channel_id=1900000107)
+
+    assert "still stored" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("action", ["json", "csv", "rss"])
+def test_export_of_a_filtered_channel_to_file_carries_its_posts(export_db, tmp_path, action):
+    """With --output a filtered channel's export is its posts, not an empty file over the previous one."""
+    pk = _add_channel(export_db, channel_id=1900000107)
+    _add_message(export_db, channel_id=1900000107, message_id=1, text="still stored")
+    _filter_channel(export_db, pk)
+    output_path = str(tmp_path / "export.out")
+
+    _export(action, channel_id=1900000107, output=output_path)
+
+    assert "still stored" in Path(output_path).read_text(encoding="utf-8")
+
+
+def test_export_with_the_marked_channel_id_reads_the_channel(export_db, capsys):
+    """The marked `-100<bare>` id names the same stored channel as the bare one."""
+    _add_channel(export_db, channel_id=1900000107)
+    _add_message(export_db, channel_id=1900000107, message_id=1, text="named channel")
+    _add_channel(export_db, channel_id=2000000001)
+    _add_message(export_db, channel_id=2000000001, message_id=2, text="other channel")
+
+    _export("json", channel_id=marked_channel_id(1900000107))
+
+    data = json.loads(capsys.readouterr().out)
+    assert [m["text"] for m in data] == ["named channel"]
+
+
+@pytest.mark.parametrize("action", ["json", "csv", "rss"])
+def test_export_without_a_channel_leaves_a_filtered_channel_out(export_db, capsys, action):
+    """Only an export that names the channel reads it: the cross-channel one still skips it."""
+    pk = _add_channel(export_db, channel_id=1900000107)
+    _add_message(export_db, channel_id=1900000107, message_id=1, text="filtered channel")
+    _add_channel(export_db, channel_id=2000000001)
+    _add_message(export_db, channel_id=2000000001, message_id=2, text="kept channel")
+    _filter_channel(export_db, pk)
+
+    _export(action)
+
+    out = capsys.readouterr().out
+    assert "kept channel" in out
+    assert "filtered channel" not in out
+
+
+# ── a cut export says so (#2345) ───────────────────────────────────────────
+
+#: A channel of the rule's id shape (#1453).
+CUT_CHANNEL = 1900000107
+
+#: The one stderr line of a page that `--limit` cut.
+CUT_LINE = "Warning: truncated at --limit 1: 1 of 1+ messages included (raise --limit for the rest)."
+
+
+def _post(db, message_id: int, text: str, minutes: int) -> None:
+    """One stored post of CUT_CHANNEL, ``minutes`` after NOW (a page lists the newest first)."""
+    asyncio.run(
+        db.insert_message(
+            Message(
+                channel_id=CUT_CHANNEL,
+                message_id=message_id,
+                text=text,
+                date=NOW + timedelta(minutes=minutes),
+            )
+        )
+    )
+
+
+def _seed_three_posts(db, *, textless: int = 0) -> None:
+    """Three posts, the newest ``textless`` of them without a text."""
+    _add_channel(db, channel_id=CUT_CHANNEL)
+    for n in (1, 2, 3):
+        _post(db, n, "" if n > 3 - textless else f"post {n}", minutes=n)
+
+
+@pytest.mark.parametrize("action", ["json", "csv", "rss"])
+@pytest.mark.parametrize("channel_id", [CUT_CHANNEL, None], ids=["named-channel", "every-channel"])
+def test_export_cut_by_limit_says_so_on_stderr(export_db, capsys, action, channel_id):
+    """#2345: a page that `--limit` cut is one stderr line; stdout stays the bare format."""
+    _seed_three_posts(export_db)
+
+    _export(action, channel_id=channel_id, limit=1)
+
+    captured = capsys.readouterr()
+    assert "post" in captured.out
+    assert captured.err.splitlines() == [CUT_LINE]
+
+
+@pytest.mark.parametrize("action", ["json", "csv", "rss"])
+def test_export_within_the_limit_says_nothing(export_db, capsys, action):
+    """A page that holds the whole selection is not announced as a cut."""
+    _seed_three_posts(export_db)
+
+    _export(action, channel_id=CUT_CHANNEL, limit=3)
+
+    captured = capsys.readouterr()
+    assert all(f"post {n}" in captured.out for n in (1, 2, 3))
+    assert captured.err == ""
+
+
+def test_export_cut_to_a_file_says_so_after_its_summary(export_db, tmp_path, capsys):
+    """With --output the line follows the summary; the file is the cut page as before."""
+    _seed_three_posts(export_db)
+    output_path = str(tmp_path / "export.json")
+
+    _export("json", channel_id=CUT_CHANNEL, limit=1, output=output_path)
+
+    assert len(json.loads(Path(output_path).read_text(encoding="utf-8"))) == 1
+    assert capsys.readouterr().err.splitlines() == [
+        f"Exported 1 messages to {output_path}",
+        CUT_LINE,
+    ]
+
+
+def test_export_rss_summary_counts_the_items_it_wrote(export_db, tmp_path, capsys):
+    """#2345: the summary named the page length while records without text never reach the feed."""
+    _seed_three_posts(export_db, textless=1)
+    output_path = str(tmp_path / "feed.xml")
+
+    _export("rss", channel_id=CUT_CHANNEL, limit=3, output=output_path)
+
+    assert Path(output_path).read_text(encoding="utf-8").count("<item>") == 2
+    assert capsys.readouterr().err.splitlines() == [
+        f"Exported 2 messages to {output_path}",
+        "Warning: 1 of 3 messages without text were left out of the feed.",
+    ]
+
+
+def test_export_limit_above_the_maximum_announces_the_clamp(export_db, capsys):
+    """#2345: `--limit` above the export maximum was clamped to 10000 silently."""
+    _seed_three_posts(export_db)
+
+    _export("json", channel_id=CUT_CHANNEL, limit=50000)
+
+    captured = capsys.readouterr()
+    assert len(json.loads(captured.out)) == 3  # the whole channel: not a cut
+    assert captured.err.splitlines() == [
+        "Warning: --limit 50000 is above the export maximum; 10000 was used."
+    ]
+
+
+def test_export_limit_at_the_maximum_is_not_announced(export_db, capsys):
+    """The clamp is announced when a larger --limit was asked, not at the maximum itself."""
+    _seed_three_posts(export_db)
+
+    _export("json", channel_id=CUT_CHANNEL, limit=10000)
+
+    captured = capsys.readouterr()
+    assert len(json.loads(captured.out)) == 3
+    assert captured.err == ""
+
+
+def test_export_json_through_the_typer_command_says_so_on_stderr(export_db):
+    """The issue's own step on the production Typer command: the line reaches the operator."""
+    from typer.testing import CliRunner
+
+    from tg_agent.cli.typer_app import app
+
+    _seed_three_posts(export_db)
+
+    result = CliRunner().invoke(
+        app, ["export", "json", "--channel-id", str(CUT_CHANNEL), "--limit", "1"]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert len(json.loads(result.stdout)) == 1
+    assert result.stderr.splitlines() == [CUT_LINE]
 
 
 # ── a failed write keeps the previous export (#2026) ───────────────────────
@@ -321,3 +556,48 @@ def test_telegram_export_into_a_held_directory_exits_1_and_keeps_previous_tree(
     assert excinfo.value.exit_code == 1
     assert f"Error: another export is still writing into {out_dir}; gave up after 0.1 s" in capsys.readouterr().err
     assert {p.name: p.read_bytes() for p in out_dir.iterdir()} == previous
+
+
+# ── `id` is the Telegram message id in the flat exports too (#2320) ─────────
+
+
+IDS_POST_ID = 5001
+
+
+def _store_key(db, message_id: int) -> int:
+    """The primary key of the row ``message_id`` is stored under."""
+    rows = asyncio.run(db.repos.messages.get_messages_by_channel_message_ids([(100, message_id)]))
+    assert len(rows) == 1
+    return rows[0].id
+
+
+def test_export_json_id_is_the_telegram_message_id(cli_env, capsys):
+    """#2320: `export json` writes the Telegram message id in `id` — the value
+    `export telegram` and `messages read` carry — with `message_id` beside it
+    and the store key in `row_id`; it used to be the row primary key."""
+    _add_channel(cli_env, channel_id=100)
+    _add_message(cli_env, channel_id=100, message_id=IDS_POST_ID, text="exported post")
+    key = _store_key(cli_env, IDS_POST_ID)
+    assert key != IDS_POST_ID  # the fixture keeps the two id spaces apart
+
+    _export("json")
+
+    record = json.loads(capsys.readouterr().out)[0]
+    assert record["id"] == IDS_POST_ID
+    assert record["message_id"] == IDS_POST_ID
+    assert record["row_id"] == key
+
+
+def test_export_csv_id_is_the_telegram_message_id(cli_env, capsys):
+    """#2320: `export csv` writes the Telegram message id in its `id` column; the
+    store key has a `row_id` column of its own."""
+    _add_channel(cli_env, channel_id=100)
+    _add_message(cli_env, channel_id=100, message_id=IDS_POST_ID, text="exported post")
+    key = _store_key(cli_env, IDS_POST_ID)
+
+    _export("csv")
+
+    row = next(csv.DictReader(io.StringIO(capsys.readouterr().out)))
+    assert row["id"] == str(IDS_POST_ID)
+    assert row["message_id"] == str(IDS_POST_ID)
+    assert row["row_id"] == str(key)

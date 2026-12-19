@@ -93,8 +93,13 @@ async def test_cache_search_results_tags_messages_with_query():
 
 
 @pytest.mark.anyio
-async def test_cache_messages_and_channels_does_not_tag():
-    """Non-premium caching (my_chats/channel) inserts without a premium_search_query tag."""
+async def test_cache_messages_and_channels_tags_messages_with_query():
+    """The my_chats/channel searches mark their hits with the query like the Premium one (#2333).
+
+    Unmarked, the hits were indistinguishable from collected posts: `search
+    --purge-cache` could not find them, and the duplicate refresh of the
+    unmarked insert cleared the mark of rows that had one.
+    """
     bundle = MagicMock()
     bundle.channels.get_channel_by_channel_id = AsyncMock(return_value=Channel(channel_id=100, title="X"))
     bundle.add_channel = AsyncMock(return_value=1)
@@ -106,8 +111,28 @@ async def test_cache_messages_and_channels_does_not_tag():
     await persistence.cache_messages_and_channels(
         {100: Channel(channel_id=100, title="X")},
         [_msg(100, 1)],
+        query="тест",
     )
 
     bundle.insert_messages_batch.assert_awaited_once()
     _, kwargs = bundle.insert_messages_batch.await_args
-    assert "premium_search_query" not in kwargs
+    assert kwargs.get("premium_search_query") == "тест"
+
+
+@pytest.mark.anyio
+async def test_cache_messages_and_channels_requires_the_query():
+    """A live search cannot cache its hits unmarked: the query is not optional."""
+    bundle = MagicMock()
+    bundle.channels.get_channel_by_channel_id = AsyncMock(return_value=Channel(channel_id=100, title="X"))
+    bundle.add_channel = AsyncMock(return_value=1)
+    bundle.insert_messages_batch = AsyncMock(return_value=1)
+
+    persistence = SearchPersistence(bundle, AsyncMock())
+
+    with pytest.raises(TypeError):
+        await persistence.cache_messages_and_channels(
+            {100: Channel(channel_id=100, title="X")},
+            [_msg(100, 1)],
+        )
+
+    bundle.insert_messages_batch.assert_not_awaited()

@@ -6,6 +6,7 @@ from typing import Any
 
 from tg_agent.cli.commands.common import cli_error
 from tg_agent.cli.pipeline import requests
+from tg_agent.database.repositories.generation_runs import publish_send_unaccounted
 from tg_agent.services.pipeline_filters import normalize_filter_config
 from tg_agent.services.pipeline_result import result_kind_label
 
@@ -75,9 +76,12 @@ def render_pipeline_templates(templates: Any) -> None:
 
 
 def render_pipeline_runs(args: requests.PipelineRunsCommand, runs: Any) -> None:
-    """Render the retrieved result without service or database operations."""
-    if args.status:
-        runs = [r for r in runs if r.status == args.status]
+    """Render the retrieved result without service or database operations.
+
+    ``runs`` are the rows the caller asked for: the repository already applied
+    ``--status`` ahead of ``LIMIT`` (#2347), so nothing is filtered here —
+    a filter after the limit hid a failed run outside the newest N.
+    """
     if not runs:
         print("No generation runs found.")
         return
@@ -132,6 +136,34 @@ def render_pipeline_moderation_list(runs: Any) -> None:
         )
 
 
+def render_pipeline_publishing(runs: Any) -> None:
+    """Render the retrieved result without service or database operations."""
+    if not runs:
+        print("No runs are publishing.")
+        return
+    for run in runs:
+        # updated_at is the claim's last renewal (before each target), in UTC.
+        since = run.updated_at.strftime("%Y-%m-%d %H:%M:%S") if run.updated_at else "—"
+        line = f"run id={run.id} pipeline={run.pipeline_id} publishing since {since}"
+        claim = run.metadata.get("publish_claim") if isinstance(run.metadata, dict) else None
+        if not isinstance(claim, dict):
+            # A claim with no holder on record is never released by age (#2344):
+            # a send may have landed that nothing records — an operator reconciles it.
+            line += "; claim has no recorded holder — needs manual reconciliation"
+        elif not claim.get("pid") or not claim.get("start_identity"):
+            # A holder without a verifiable pair (#2344 review): the identity
+            # read failed at claim time, liveness has no answer — a live pid
+            # with no recorded identity would read as dead. The sweep keeps it;
+            # an operator reconciles it.
+            line += "; claim holder cannot be judged (no verifiable identity) — needs manual reconciliation"
+        unaccounted = publish_send_unaccounted(run.metadata)
+        if unaccounted is not None:
+            # When this claim is released, the target is recorded as unconfirmed:
+            # the post may already be out, and a retry does not send to it again.
+            line += f"; a send to {unaccounted} has no recorded outcome"
+        print(line)
+
+
 def render_pipeline_queue(args: requests.PipelineQueueCommand, runs: Any) -> None:
     """Render the retrieved result without service or database operations."""
     if not runs:
@@ -144,7 +176,28 @@ def render_pipeline_queue(args: requests.PipelineQueueCommand, runs: Any) -> Non
         print(f"{run.id or 0:<8} {run.moderation_status:<12} {created_at:<19} {_preview_text(run.generated_text)}")
 
 
-def render_pipeline_moderation_view(args: requests.PipelineModerationViewCommand, run: Any) -> None:
+def orphaned_run_reason(run: Any, *, subject: str = "Run") -> str:
+    """Why a run is no live work: its pipeline no longer exists (#2350).
+
+    ``subject`` is the run's name at the start of the sentence — the bulk
+    summary lists its reasons in lower case, one per run.
+    """
+    return f"{subject} id={run.id} is orphaned: pipeline id={run.pipeline_id} not found"
+
+
+def _report_orphaned(run: Any) -> None:
+    """A run that outlived its pipeline is shown, said to be orphaned, and fails the command.
+
+    The text stays readable on stdout — a deleted pipeline's draft may still be
+    worth salvaging — and the exit code says it is no work to continue (#2350).
+    """
+    print("orphaned: its pipeline no longer exists; it can be neither approved nor published")
+    cli_error(orphaned_run_reason(run))
+
+
+def render_pipeline_moderation_view(
+    args: requests.PipelineModerationViewCommand, run: Any, *, orphaned: bool = False
+) -> None:
     """Render the retrieved result without service or database operations."""
     if run is None:
         cli_error(f"Run id={args.run_id} not found")
@@ -155,6 +208,8 @@ def render_pipeline_moderation_view(args: requests.PipelineModerationViewCommand
     print("")
     print("Generated text:")
     print(run.generated_text or "(empty)")
+    if orphaned:
+        _report_orphaned(run)
 
 
 def render_pipeline_graph(graph: Any) -> None:
@@ -164,7 +219,7 @@ def render_pipeline_graph(graph: Any) -> None:
     print(render_ascii(graph))
 
 
-def render_pipeline_run_show(args: requests.PipelineRunShowCommand, run: Any) -> None:
+def render_pipeline_run_show(args: requests.PipelineRunShowCommand, run: Any, *, orphaned: bool = False) -> None:
     """Render the retrieved result without service or database operations."""
     if run is None:
         cli_error(f"Run id={args.run_id} not found")
@@ -206,6 +261,8 @@ def render_pipeline_run_show(args: requests.PipelineRunShowCommand, run: Any) ->
             if err.get("retry_after") is not None:
                 line += f" retry_after={err['retry_after']}"
             print(line)
+    if orphaned:
+        _report_orphaned(run)
 
 
 def emit_json_line(payload: dict[str, Any]) -> None:

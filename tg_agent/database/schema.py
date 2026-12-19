@@ -130,7 +130,17 @@ CREATE TABLE IF NOT EXISTS collection_tasks (
     result_payload TEXT,
     idempotency_key TEXT,
     claimed_by TEXT,
-    claimed_at TEXT
+    claimed_at TEXT,
+    generation INTEGER NOT NULL DEFAULT 0
+);
+
+-- The generation counter (#2349 review): one row, advanced by
+-- CollectionTasksRepository._next_generation with UPDATE … RETURNING — a
+-- monotonic, never-reused identity for every insert into collection_tasks,
+-- unlike the plain rowid SQLite hands out again after a delete.
+CREATE TABLE IF NOT EXISTS collection_task_generation (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    value INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_collection_tasks_idempotency_key
@@ -256,7 +266,8 @@ CREATE TABLE IF NOT EXISTS dm_reply_drafts (
     status TEXT NOT NULL DEFAULT 'draft',
     created_at TEXT DEFAULT (datetime('now')),
     updated_at TEXT DEFAULT (datetime('now')),
-    sent_message_id INTEGER
+    sent_message_id INTEGER,
+    attempt_version INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_dm_reply_drafts_status
@@ -534,7 +545,7 @@ CREATE INDEX IF NOT EXISTS idx_dialog_cache_phone
 
 
 CREATE TABLE IF NOT EXISTS content_pipelines (
-    id INTEGER PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,
     prompt_template TEXT NOT NULL,
     llm_model TEXT,
@@ -557,7 +568,7 @@ CREATE INDEX IF NOT EXISTS idx_content_pipelines_active
     ON content_pipelines(is_active, id);
 
 CREATE TABLE IF NOT EXISTS generation_runs (
-    id INTEGER PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     pipeline_id INTEGER,
     status TEXT NOT NULL DEFAULT 'pending',
     prompt TEXT,

@@ -21,6 +21,7 @@ import typer
 from tg_agent.cli import runtime
 from tg_agent.cli.commands.common import (
     apply_startup,
+    positive_count,
     run_async,
 )
 from tg_agent.cli.runtime import app_log_path
@@ -34,6 +35,7 @@ def _db_file_size_mb(db_path: str) -> float | None:
 
 async def logs_impl(config_path: str, *, limit: int = 50) -> None:
     """Print the last *limit* lines of the app log."""
+    limit = positive_count(limit, "--limit")
     _, db = await runtime.init_db(config_path)
     try:
         log_path = app_log_path()
