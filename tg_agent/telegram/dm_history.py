@@ -13,9 +13,14 @@ Two hard invariants for callers of this module:
   would tear down the pool's live connection.
 - Never use ``listen*()`` — it attaches event handlers to a client we don't own.
 
-Only `history()` is used. tg_messenger's `Message` model never leaves this
-module — everything is mapped into our own `DialogMessage` (`tg_agent/models.py`) so
-an upstream tg_messenger release can't change our web/CLI output shape.
+Only history reads are used: the page read `history()` is made of (taken raw
+for the album id, #2343), `history_since`, and for a forum topic the iterator
+both are built on. tg_messenger's `Message` model never leaves this module —
+everything is mapped into our own `DialogMessage` (`tg_agent/models.py`) so an
+upstream tg_messenger release can't change our web/CLI output shape. The album
+id is the one field read off the raw Telethon message: tg_messenger's model keeps
+no `grouped_id`, so the chat read takes the raw page the way the topic read and
+`history_since` already take its internals.
 
 On caching: the client is built per call, so tg_messenger's per-instance history
 TTL cache never gets a hit and every call reaches Telegram. That is deliberate —
@@ -30,9 +35,11 @@ from typing import Any
 
 from telethon_floodgate import run_with_flood_wait_retry
 from tg_messenger.core.client import StandaloneTelegramClient
+from tg_messenger.core.flood import run_with_flood_wait_retry as _messenger_flood_retry
 from tg_messenger.core.models import Message as _TgMessengerMessage
 
 from tg_agent.models import DialogMessage
+from tg_agent.telegram.utils import message_grouped_id
 
 
 def _client_factory(client: object):
@@ -60,7 +67,10 @@ def _standalone(client: object, api_id: int, api_hash: str) -> StandaloneTelegra
     )
 
 
-def _to_dialog_message(msg: _TgMessengerMessage) -> DialogMessage:
+def _to_dialog_message(msg: _TgMessengerMessage, raw: object) -> DialogMessage:
+    """Map tg_messenger's model onto ours, with the album id off ``raw`` — the
+    Telethon message the model was mapped from (#2343): tg_messenger's ``Message``
+    keeps no ``grouped_id``, only its ``IncomingEvent.album_id`` does."""
     media_type = msg.media.kind if msg.media is not None else None
     sender_name = None
     if msg.sender is not None:
@@ -78,6 +88,7 @@ def _to_dialog_message(msg: _TgMessengerMessage) -> DialogMessage:
         media_type=media_type,
         reply_to_id=msg.reply_to_id,
         is_forward=msg.is_forward,
+        grouped_id=message_grouped_id(raw),
     )
 
 
@@ -105,13 +116,21 @@ async def read_dialog_history(
     """
     standalone = _standalone(client, api_id, api_hash)
     if reply_to is None:
-        messages = await standalone.history(peer, limit=limit, offset_id=offset_id)
-        return [_to_dialog_message(msg) for msg in messages]
-    raw = await run_with_flood_wait_retry(
-        lambda: _collect_replies(standalone, peer, reply_to, limit, offset_id),
-        operation="history",
-    )
-    return [_to_dialog_message(standalone._to_message(m, dialog_id=int(peer))) for m in reversed(raw)]
+        # The page as Telethon answered it, newest first: the album id lives on
+        # the raw message alone, and the public ``history()`` hands back only
+        # tg_messenger's model (#2343). These are the two steps its own
+        # ``_fetch_history`` takes, under tg_messenger's own retry policy — a
+        # blocking flood still leaves as the error it always did — minus the
+        # TTL cache around them, which never hits a client built per call.
+        raw = await _messenger_flood_retry(
+            lambda: standalone._collect_history(peer, limit, offset_id), operation="history"
+        )
+    else:
+        raw = await run_with_flood_wait_retry(
+            lambda: _collect_replies(standalone, peer, reply_to, limit, offset_id),
+            operation="history",
+        )
+    return [_to_dialog_message(standalone._to_message(m, dialog_id=int(peer)), m) for m in reversed(raw)]
 
 
 async def _collect_replies(standalone: Any, peer: Any, reply_to: int, limit: int,
@@ -167,7 +186,7 @@ async def read_dialog_history_since(
         lambda: _collect_forward(standalone, peer, min_id, limit, offset_date),
         operation="history_since",
     )
-    return [_to_dialog_message(standalone._to_message(m, dialog_id=int(peer))) for m in raw]
+    return [_to_dialog_message(standalone._to_message(m, dialog_id=int(peer)), m) for m in raw]
 
 
 async def _collect_forward(standalone: Any, peer: Any, min_id: int, limit: int,

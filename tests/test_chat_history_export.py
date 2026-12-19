@@ -26,7 +26,9 @@ from tg_agent.services.chat_history_export import (
 from tg_agent.services.telegram_actions import TelegramActionTopicNotFoundError
 
 
-def _msg(msg_id: int, *, dialog_id: int = 1001, date: datetime | None = None) -> DialogMessage:
+def _msg(
+    msg_id: int, *, dialog_id: int = 1001, date: datetime | None = None, grouped_id: int | None = None
+) -> DialogMessage:
     return DialogMessage(
         id=msg_id,
         dialog_id=dialog_id,
@@ -38,6 +40,7 @@ def _msg(msg_id: int, *, dialog_id: int = 1001, date: datetime | None = None) ->
         media_type=None,
         reply_to_id=None,
         is_forward=False,
+        grouped_id=grouped_id,
     )
 
 
@@ -158,6 +161,27 @@ async def test_export_walks_full_history_in_pages(tmp_path, chronological):
     assert chat["chat_id"] == 1001
     assert chat["messages_exported"] == 250
     assert [record["id"] for record in chat["messages"]] == list(range(250, 0, -1))
+
+
+async def test_export_records_name_the_album(tmp_path):
+    """#2343: a record carries the album its message belongs to — `grouped_id`,
+    the same on every photo of the album, `null` for a single post — as its
+    last field; the file no longer lists an album as unrelated single photos."""
+    album = 5900000001
+    actions = _fake_actions({
+        1001: [_msg(4, grouped_id=album), _msg(3, grouped_id=album), _msg(2), _msg(1)],
+    })
+    out = tmp_path / "album.json"
+
+    await export_chat_history(
+        actions, phone="+7000", chat_identifiers=["chat-1001"], output_path=out
+    )
+
+    records = json.loads(out.read_text(encoding="utf-8"))["chats"]["1001"]["messages"]
+    assert [list(record)[-1] for record in records] == ["grouped_id"] * 4
+    assert [(record["id"], record["grouped_id"]) for record in records] == [
+        (4, album), (3, album), (2, None), (1, None),
+    ]
 
 
 async def test_export_limit_bounds_messages_per_chat(tmp_path):
