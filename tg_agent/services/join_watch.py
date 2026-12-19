@@ -480,6 +480,8 @@ def _refreshed_events(status: str, membership: Standing) -> tuple[str, ...]:
     A member found again — never checked, or muted the last time — is ``clean``: a
     lifted restriction reaches the journal (criterion 5 of #2154), and the pair stops
     asking for a human check it no longer needs. A pair in ``challenge`` keeps it.
+    A pair whose challenge button was pressed automatically (#2297) is re-checked
+    the same way: the press claims the check was passed, and the standing vouches.
     """
     if status == "requested":
         # A request the queue never looked at (another account of the chat is a member):
@@ -491,7 +493,7 @@ def _refreshed_events(status: str, membership: Standing) -> tuple[str, ...]:
         return ("kicked",)
     if membership == RESTRICTED:
         return () if status == "restricted" else ("restricted",)
-    return ("clean",) if status in ("joined", "restricted") else ()
+    return ("clean",) if status in ("joined", "restricted", "pressed") else ()
 
 
 async def _listen(

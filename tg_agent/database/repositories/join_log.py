@@ -23,8 +23,9 @@ JOIN_EVENTS = ("joined", "requested")
 
 #: The events of a pair whose account is in the chat, or was last seen in it — what
 #: ``dialogs join-status --refresh`` re-checks (#2154). A request that still waits and
-#: an account that is out are not members.
-MEMBER_EVENTS = ("joined", "clean", "challenge", "restricted")
+#: an account that is out are not members. ``pressed`` counts as one (#2297): the
+#: challenge's button went out from the account, so it was in the chat to press it.
+MEMBER_EVENTS = ("joined", "clean", "challenge", "restricted", "pressed")
 
 
 class JoinLogRepository:

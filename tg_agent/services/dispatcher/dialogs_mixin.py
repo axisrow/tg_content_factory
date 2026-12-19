@@ -30,7 +30,7 @@ from tg_agent.services.dispatcher._constants import (
 )
 from tg_agent.services.dispatcher._errors import TelegramCommandRetryLaterError
 from tg_agent.services.step_journal import StepJournal, leaving
-from tg_agent.services.telegram_actions import TelegramActionService
+from tg_agent.services.telegram_actions import AUTO_PRESS_TEXT, TelegramActionService
 from tg_agent.settings_utils import parse_float_setting
 from tg_agent.telegram.reactions import normalize_outgoing_reaction_emoji
 from tg_agent.telegram.utils import normalize_utc
@@ -372,6 +372,19 @@ class DialogsCommandsMixin(_Base):
         # acquired phone the pool handed out, then prune stale entries (#1030).
         await self._record_reaction(phone, result.phone)
         return {"phone": result.phone}
+
+    async def _handle_dialogs_press(self, payload: dict[str, Any]) -> dict[str, Any]:
+        result = await TelegramActionService(self._pool).press_callback_button(
+            phone=str(payload["phone"]),
+            chat_id=payload["chat_id"],
+            message_id=int(payload["message_id"]),
+            text=str(payload.get("text") or AUTO_PRESS_TEXT),
+        )
+        if result.error is not None:
+            # A miss is a refusal, not a success the queue would mark done: the
+            # error already names the offered buttons.
+            raise RuntimeError(result.error)
+        return {"phone": result.phone, "pressed_text": result.pressed_text or ""}
 
     async def _handle_dialogs_unpin_message(self, payload: dict[str, Any]) -> dict[str, Any]:
         message_id = payload.get("message_id")
