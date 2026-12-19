@@ -70,6 +70,7 @@ def _make_photo_services():
     # What a run with every item sent leaves behind (#1969).
     photo_task_svc.last_run_failed = 0
     photo_task_svc.last_run_deferred = 0
+    photo_task_svc.last_run_settled = 0
 
     auto_upload_svc = MagicMock()
     auto_upload_svc.list_jobs = AsyncMock(return_value=[])
@@ -937,6 +938,23 @@ class TestRunPhotoDue:
         assert "не отправлено" not in text
         assert "отложено=1" in text
         assert "item #9: deferred until 2026-12-04T12:10:00+00:00" in text
+
+    @pytest.mark.anyio
+    async def test_names_the_scheduled_posts_confirmed_in_the_chat(self, mock_db):
+        """#2330: a scheduled photo item past its time is no due work (#2076); the
+        run reads the chat for it and completes it — the receipt says so apart
+        from what it sent."""
+        photo_task_svc, auto_upload_svc = _make_photo_services()
+        photo_task_svc.last_run_settled = 1
+        mock_pool, _ = _make_mock_pool()
+
+        with _photo_ctx(photo_task_svc, auto_upload_svc):
+            handlers = _get_tool_handlers(mock_db, client_pool=mock_pool)
+            result = await handlers["run_photo_due"]({"confirm": True})
+        text = _text(result)
+        assert "Обработано: items=3, auto_jobs=2" in text
+        assert "подтверждено в чате=1" in text
+        assert "не отправлено" not in text
 
     @pytest.mark.anyio
     async def test_dry_run_previews_without_send_or_confirm(self, mock_db):

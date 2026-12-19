@@ -40,7 +40,10 @@ async def record_send(
     discussion group but is recorded as what it is (#1946). ``sent_at`` is
     when the message went out, where the caller knows it — a send the
     history read answered for later carries its own date, not the read's
-    (#2377); a send that just returned is stamped now.
+    (#2377); a send that just returned is stamped now. A write whose failure
+    the caller must see — the confirmation of a scheduled photo, whose item
+    is not completed without its row (#2330) — is the repository's own
+    ``claim_for_ref``, not this wrapper.
     """
     if db is None or not message_ids:
         return
