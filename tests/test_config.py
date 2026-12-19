@@ -133,6 +133,19 @@ def test_parse_proxy_url_rejects_bad_scheme_and_missing_host():
         parse_proxy_url("socks5://")
 
 
+def test_parse_proxy_url_missing_host_does_not_echo_the_url():
+    """#2351 review: the refusal carried the whole URL, the user and the password
+    included — and the loader hands that text on as the command's `Error:` line
+    and as the warning the control commands log."""
+    with pytest.raises(ValueError) as excinfo:
+        parse_proxy_url("http://operator:PLACEHOLDER-SECRET@")
+
+    message = str(excinfo.value)
+    assert "PLACEHOLDER-SECRET" not in message
+    assert "operator" not in message
+    assert "TG_PROXY" in message and "missing host" in message
+
+
 def test_load_config_tg_proxy_env_override(tmp_path, monkeypatch):
     monkeypatch.setenv("TG_PROXY", "socks5://u:p@h:1080")
     config = load_config(tmp_path / "missing.yaml")
@@ -650,3 +663,42 @@ def test_load_config_refuses_a_file_that_is_not_text(tmp_path):
 
     assert str(excinfo.value).startswith(f"Cannot read config file {path.resolve()}: ")
     assert "The file was not loaded." in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "body",
+    ["null\n", "~\n", "Null\n", "NULL\n", "---\n# a marker, a comment, then the word\nnull\n"],
+    ids=["null", "tilde", "capitalised", "upper", "after-a-marker"],
+)
+def test_load_config_refuses_a_file_that_says_null(tmp_path, body):
+    """#2351 review: `yaml.safe_load` answers None for an explicit `null` / `~`
+    document as well as for an empty one, and the loader took both for the
+    default configuration — the silent default database the refusal of the
+    other non-mappings exists to prevent. A text that still says something
+    without its comments and document markers names null on purpose: the same
+    refusal, with `NoneType`."""
+    path = tmp_path / "null.yaml"
+    path.write_text(body, encoding="utf-8")
+
+    with pytest.raises(ConfigError) as excinfo:
+        load_config(path)
+
+    message = str(excinfo.value)
+    assert message.startswith(
+        f"{path.resolve()}: invalid configuration — the file holds one NoneType value, "
+        "expected a mapping of sections"
+    )
+    assert "The file was not loaded." in message
+
+
+@pytest.mark.parametrize(
+    "body",
+    ["", "\n", "# a comment and nothing else\n", "# one comment\n# another\n", "---\n", "---\n# a marker, a comment\n"],
+    ids=["empty", "blank-line", "comment", "comments", "marker", "marker-and-comment"],
+)
+def test_load_config_keeps_the_defaults_for_an_absent_document(tmp_path, body):
+    """An empty file and a comments-only one hold no document: the default configuration."""
+    path = tmp_path / "absent.yaml"
+    path.write_text(body, encoding="utf-8")
+
+    assert load_config(path).database.path == AppConfig().database.path

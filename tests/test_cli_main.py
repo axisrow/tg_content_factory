@@ -258,6 +258,7 @@ class TestRefusedConfigLeavesAsOneErrorLine:
             pytest.param("broken.yaml", "scheduler: [\n", "Invalid YAML in config file", id="not-yaml"),
             pytest.param("list.yaml", "- a\n", "the file holds one list value", id="list"),
             pytest.param("scalar.yaml", "42\n", "the file holds one int value", id="scalar"),
+            pytest.param("null.yaml", "null\n", "the file holds one NoneType value", id="says-null"),
         ],
     )
     def test_a_config_file_that_cannot_be_loaded(self, tmp_path, capsys, name, body, phrase):
@@ -330,6 +331,24 @@ class TestRefusedConfigLeavesAsOneErrorLine:
         assert code == 1
         assert out.out == ""
         assert out.err == "Error: TG_PROXY: unsupported scheme 'ftp' (expected socks5:// or http://)\n"
+
+    def test_a_proxy_password_the_env_of_the_root_names_stays_out_of_the_error_line(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        """#2351 review: `TG_PROXY=http://user:password@` names no host, and the
+        refusal used to carry the whole URL on stderr — the password included."""
+        monkeypatch.delenv("TG_PROXY", raising=False)
+        (tmp_path / ".env").write_text("TG_PROXY=http://operator:PLACEHOLDER-SECRET@\n", encoding="utf-8")
+        try:
+            code, escaped = run_cli_main(["--root", str(tmp_path), "channel", "list"])
+        finally:
+            os.environ.pop("TG_PROXY", None)
+
+        out = capsys.readouterr()
+        assert escaped is None, f"the entry point let {escaped!r} escape"
+        assert code == 1
+        assert out.out == ""
+        assert out.err == "Error: TG_PROXY: missing host in the http proxy URL\n"
 
 
 def test_main_is_module_entrypoint():

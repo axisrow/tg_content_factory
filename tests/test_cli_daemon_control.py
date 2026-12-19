@@ -402,6 +402,7 @@ _UNUSABLE_CONFIG_SHAPES = [
         id="not-yaml",
     ),
     pytest.param("- a\n", None, "data/tg_search.pid", "the file holds one list value", id="not-a-mapping"),
+    pytest.param("null\n", None, "data/tg_search.pid", "the file holds one NoneType value", id="says-null"),
     pytest.param(
         "database:\n  path: data/prod.db\n", "unreadable", "data/tg_search.pid", "Cannot read config file",
         id="unreadable",
@@ -539,6 +540,29 @@ def test_daemon_start_still_refuses_an_unusable_config(
         assert isinstance(result.exception, ConfigError)
         assert started == []
         assert not (project / pid_file).exists()
+
+
+def test_a_refused_proxy_password_stays_out_of_the_control_commands_log(tmp_path, monkeypatch, caplog):
+    """#2351 review: `parse_proxy_url` put the whole `TG_PROXY` into its missing-host
+    message, and `stop`, `restart` and `daemon status` log that refusal as their
+    warning — the proxy's password travelled into app.log. (The `Error:` line
+    of the commands that load strictly is pinned over the real entry point, in
+    `tests/test_cli_main.py`.)"""
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("TG_AGENT_ROOT", str(project))
+    (project / "config.yaml").write_text("database:\n  path: data/prod.db\n", encoding="utf-8")
+    (project / ".env").write_text("TG_PROXY=http://operator:PLACEHOLDER-SECRET@\n", encoding="utf-8")
+
+    result = runner.invoke(app, ["daemon", "status"])
+
+    assert result.exit_code == 0
+    warnings = _refusal_warnings(caplog)
+    assert any("TG_PROXY: missing host" in warning for warning in warnings), warnings
+    for text in (result.stderr, result.stdout, "\n".join(warnings)):
+        assert "PLACEHOLDER-SECRET" not in text
+        assert "operator" not in text
 
 
 # --------------------------------------------------------------------------- #
