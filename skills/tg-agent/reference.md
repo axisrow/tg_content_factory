@@ -1105,7 +1105,18 @@ preflight does not stop on it (#2337 review). Both `dialogs leave` and
 `dialogs delete` accept either a bare positive id or Telegram's marked `-100…`
 channel/supergroup form (as `dialogs join-status` prints) (#2336) — both
 spellings are normalized to the bare key before every check, so the own-channel
-preflight judges them identically.
+preflight judges them identically. An unmarked negative id (`-123456789`) is a
+basic group's own id: when the account's dialog cache holds a channel/supergroup
+under the same number, the id is ambiguous — `dialogs leave` and `dialogs delete`
+refuse the whole list before the prompt and before any request (exit 1, nothing
+on stdout, one stderr line: `-123456789 (bare 123456789, marked -100123456789):
+a basic group's id that shares its number with a channel/supergroup of this
+account — ambiguous, nothing was done. Name the channel by its bare id or the
+marked form.`), and the `leave_dialogs` / `delete_dialogs` tools answer with the
+same reason and send nothing. A basic group the cache keeps under that number is
+left by that id. A queued `dialogs.leave` / `dialogs.delete` item takes a marked
+`-100…` id for a channel whatever `channel_type` the payload carries — a stale
+`group` type never routes it to a basic group.
 `dialogs add-member CHAT USER [--yes]` adds one user or bot to a basic group, a supergroup
 or a channel (the account needs the right to add members there); a chat that is none of them,
 or a member that is not a user, exits 1 with nothing sent. A member is named by a positive id

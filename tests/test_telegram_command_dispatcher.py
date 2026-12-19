@@ -760,9 +760,12 @@ async def test_dialogs_delete():
     )
 
 
-async def test_dialogs_leave_and_delete_marked_channel_id():
+@pytest.mark.parametrize("payload_type", ["supergroup", "group"])
+async def test_dialogs_leave_and_delete_marked_channel_id(payload_type):
     """#2336: queued ``dialogs.leave`` and ``dialogs.delete`` carrying a marked
-    ``-100<bare>`` channel id resolve ``PeerChannel(bare)`` in the pool."""
+    ``-100<bare>`` channel id resolve ``PeerChannel(bare)`` in the pool — with a
+    stale ``group`` type too (#2382 review): a marked id is a channel whatever
+    type came with it, and ``PeerChat(bare)`` is a real basic group."""
     from telethon.tl.functions.channels import DeleteChannelRequest
     from telethon.tl.types import PeerChannel
 
@@ -797,18 +800,19 @@ async def test_dialogs_leave_and_delete_marked_channel_id():
     with patch("tg_agent.telegram.pool_dialogs.asyncio.sleep", AsyncMock()):
         left = await d._handle_dialogs_leave({
             "phone": "+79000000001",
-            "dialogs": [{"dialog_id": marked_id, "title": "Marked Channel"}],
+            "dialogs": [{"dialog_id": marked_id, "title": "Marked Channel", "channel_type": payload_type}],
         })
         deleted = await d._handle_dialogs_delete({
             "phone": "+79000000001",
-            "dialogs": [{"dialog_id": marked_id, "channel_type": "supergroup"}],
+            "dialogs": [{"dialog_id": marked_id, "channel_type": payload_type}],
         })
 
     assert left == {"left": 1, "failed": 0, "outcomes": {str(marked_id): "done"}}
     assert deleted == {"deleted": 1, "failed": 0, "outcomes": {str(marked_id): "done"}}
     assert resolved_peers == [PeerChannel(bare_id), PeerChannel(bare_id)]
     client.delete_dialog.assert_awaited_once_with(entity)
-    assert len([r for r in invoked if isinstance(r, DeleteChannelRequest)]) == 1
+    # The delete is the channel's request alone: no ``DeleteChatRequest`` to a basic group.
+    assert [type(request) for request in invoked] == [DeleteChannelRequest]
 
 
 @pytest.mark.parametrize(

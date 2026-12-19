@@ -276,14 +276,32 @@ def _resolve_dialog_targets(
     marked ``-100…`` form. Lookups normalise via ``bare_channel_id``, keeping
     the id as typed for the preview and per-dialog outcomes. Unknown ids fall
     back to ``"channel"`` → ``PeerChannel``, never a guessed ``"dm"``.
+
+    An unmarked ``-<n>`` is a basic group's id. A channel/supergroup the cache
+    keeps under the same bare number is another peer, and that fallback would
+    hand the pool this very channel — such a list is refused whole, before the
+    prompt and before any request (2382 review).
     """
     by_bare = {bare_channel_id(dialog["channel_id"]): dialog for dialog in dialogs_info}
     dialogs: list[tuple[int, str]] = []
     titles: dict[int, str] = {}
+    conflicts: list[str] = []
     for channel_id in dialog_ids:
         bare = bare_channel_id(channel_id)
         cached = by_bare.get(bare)
         ctype = cached["channel_type"] if cached else None
+        over_a_channel = (
+            cached is not None
+            and channel_id < 0
+            and bare == abs(channel_id)
+            and ctype not in ("dm", "bot", "saved", "group")
+            and cached["channel_id"] != channel_id
+        )
+        if over_a_channel:
+            # An unmarked ``-<n>`` over a channel-like row the bare key alone
+            # reached — a row kept under the very id typed is the peer the
+            # caller names: the fallback below would address that channel.
+            conflicts.append(f"{channel_id} (bare {bare}, marked {marked_channel_id(bare)})")
         # A negative id whose bare number carries a different peer family is a
         # miss (#2336, #2391 review): the marked ``-100…`` form is a channel —
         # never a cached DM/bot/Saved Messages or a legacy group under the same
@@ -301,6 +319,12 @@ def _resolve_dialog_targets(
         dialogs.append((channel_id, ctype))
         if cached is not None:
             titles[channel_id] = cached["title"]
+    if conflicts:
+        cli_error(
+            f"{', '.join(conflicts)}: a basic group's id that shares its number with a "
+            "channel/supergroup of this account — ambiguous, nothing was done. "
+            "Name the channel by its bare id or the marked form."
+        )
     return dialogs, titles
 
 
