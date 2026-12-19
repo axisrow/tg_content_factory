@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 import typer
 
 from tg_agent.cli import runtime
-from tg_agent.cli.commands.common import cli_error
+from tg_agent.cli.commands.common import GenerationRunStatus, channel_id_keys, cli_error
 
 if TYPE_CHECKING:
     from tg_agent.telegram.client_pool import ClientPool
@@ -182,8 +182,9 @@ async def _pipeline_generate_stream(
     if pipeline_needs_llm(pipeline) and not provider_service.has_providers():
         cli_error(_NO_LLM_PROVIDER)
     if not pipeline_needs_llm(pipeline):
-        print("Pipeline has no LLM nodes; nothing to stream.")
-        return
+        # Nothing to stream is not an empty stream: a prose sentence on a JSON-Lines
+        # stream, with exit 0, read as a run that ended (#2370).
+        cli_error("Pipeline has no LLM nodes; nothing to stream.")
 
     # The stream persists what the provider answers as a run (#2292): the stub's
     # echo is not an answer — an unregistered model is refused like a missing one.
@@ -256,16 +257,42 @@ async def _pipeline_generate_stream(
 
 
 async def _pipeline_runs(args: requests.PipelineRunsCommand, db, config, svc: PipelineService) -> None:
+    # Before the pipeline is looked up and before any row is read (#2347): a
+    # typo in ``--status`` is a usage error on every entry point, never «No
+    # generation runs found.» over runs that exist.
+    status = _run_status_filter(args.status)
     pipeline = await svc.get(args.id)
     if pipeline is None:
         cli_error(f"Pipeline id={args.id} not found")
-    runs = await db.repos.generation_runs.list_by_pipeline(args.id, limit=args.limit)
+    # The filter belongs in the SQL, ahead of ``LIMIT`` (#2347): a failed run
+    # outside the newest N is one of the runs the caller asked ``--limit`` to count.
+    runs = await db.repos.generation_runs.list_by_pipeline(args.id, limit=args.limit, status=status)
     return responses.render_pipeline_runs(args, runs)
+
+
+def _run_status_filter(status: str | None) -> str | None:
+    """``--status`` as the repository compares it, or a usage error for an unknown value.
+
+    The Typer command already refuses a value outside ``GenerationRunStatus``;
+    the argparse ``run(args)`` wrapper hands the typed request the raw string,
+    so the rule is applied here, where both entry points meet (#2347).
+    """
+    if status is None:
+        return None
+    try:
+        return GenerationRunStatus(status).value
+    except ValueError:
+        allowed = "|".join(member.value for member in GenerationRunStatus)
+        raise typer.BadParameter(
+            f"must be one of {allowed}, got {status!r}", param_hint="--status"
+        ) from None
 
 
 async def _pipeline_run_show(args: requests.PipelineRunShowCommand, db, config, svc: PipelineService) -> None:
     run = await db.repos.generation_runs.get(args.run_id)
-    return responses.render_pipeline_run_show(args, run)
+    # A run that outlived its pipeline is shown as orphaned, never as live work (#2350).
+    orphaned = run is not None and await db.repos.generation_runs.orphaned(run)
+    return responses.render_pipeline_run_show(args, run, orphaned=orphaned)
 
 
 async def _pipeline_variants(args: requests.PipelineVariantsCommand, db, config, svc: PipelineService) -> None:
@@ -295,22 +322,29 @@ async def _pipeline_auto_select(args: requests.PipelineAutoSelectCommand, db, co
     from tg_agent.services.quality_scoring_service import QualityScoringService
 
     if await db.repos.generation_runs.get(args.run_id) is None:
-        # The service answers variant 0 for a run it cannot find — never a success (#1951).
+        # Refused before the registry is built; the service refuses it too (#1951, #2366).
         cli_error(f"Run id={args.run_id} not found")
     provider_svc = await build_provider_service(db, config)
-    quality_service = QualityScoringService(db, provider_service=provider_svc)
+    # The winner's score is written on the run (#1068), so the scorer is strict
+    # (#2366): without a provider behind it the stub's echo scored every variant
+    # 0.5, variant 0 won the tie and 0.5 was recorded as its quality.
+    quality_service = QualityScoringService(db, provider_service=provider_svc, strict=True)
     ab_service = ABTestingService(db, provider_service=provider_svc, config=config)
     try:
         best_index = await ab_service.auto_select_best(args.run_id, scoring_service=quality_service)
     except ValueError as exc:
-        # The run is publishing/published: its variant stays what was sent (#2023).
+        # No provider behind the scorer or fewer than two variants (#2366), or
+        # the run is publishing/published: its variant stays what was sent (#2023).
         cli_error(error_text(exc))
     print(f"Auto-selected variant {best_index} for run id={args.run_id}")
 
 
 async def _pipeline_dry_run_count(args: requests.PipelineDryRunCountCommand, db, config, svc: PipelineService) -> None:
     since_h = to_since_hours(args.since_value, args.since_unit)
-    msgs = await db.repos.messages.get_recent_for_channels(args.source, since_h)
+    # ``--source`` names a channel in either spelling, and a row may sit under
+    # another: the query lists every id the two spellings cover (#2358).
+    keys = [key for source in args.source for key in channel_id_keys(source)]
+    msgs = await db.repos.messages.get_recent_for_channels(keys, since_h)
     print(f"Messages found: {len(msgs)} (sources={args.source}, since={args.since_value}{args.since_unit})")
 
 

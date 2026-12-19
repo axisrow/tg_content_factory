@@ -168,6 +168,8 @@ class PipelineModerationListCommand(PipelineCommand):
     pipeline_action: Literal["moderation-list"] = "moderation-list"
     pipeline_id: int | None = None
     limit: int = 20
+    # List the runs claimed for publishing instead of the moderation queue (#2344).
+    publishing: bool = False
 
 
 @dataclass(frozen=True, kw_only=True)

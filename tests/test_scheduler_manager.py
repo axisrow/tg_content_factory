@@ -1,3 +1,4 @@
+import asyncio
 from datetime import timedelta
 from typing import cast
 from unittest.mock import AsyncMock, MagicMock
@@ -279,3 +280,68 @@ async def test_update_interval_never_goes_below_one_minute(mock_bundle):
         assert _registered_interval(mgr, "collect_all") == timedelta(minutes=1)
     finally:
         await mgr.stop()
+
+
+# ---------------------------------------------------------------------------
+# One manager, two coroutines (#2373)
+# ---------------------------------------------------------------------------
+
+
+class _YieldingSettings:
+    """Scheduler settings answered the way the database answers: every read hands
+    control to the event loop first, so two coroutines driving one manager
+    interleave across each other's awaits."""
+
+    def __init__(self) -> None:
+        self.settings: dict[str, str] = {}
+
+    async def get_setting(self, key: str) -> str | None:
+        await asyncio.sleep(0)
+        return self.settings.get(key)
+
+
+def _jobs_of(mgr: SchedulerManager) -> list[str]:
+    assert mgr._scheduler is not None
+    return sorted(job.id for job in mgr._scheduler.get_jobs())
+
+
+@pytest.mark.anyio
+async def test_start_and_restart_at_once_land_one_running_scheduler(scheduler_config):
+    """Issue 2373: the bootstrap's start() and a queued reconcile's restart() drove
+    the manager at once — both saw "not running", replaced the scheduler across
+    each other's awaits, and the later AsyncIOScheduler.start() raised
+    SchedulerAlreadyRunningError. The lifecycle is serialised: both land, each
+    job is registered once."""
+    mgr = SchedulerManager(scheduler_config, scheduler_bundle=_YieldingSettings())
+    outcomes = await asyncio.gather(mgr.start(), mgr.restart(), return_exceptions=True)
+    try:
+        assert [o for o in outcomes if isinstance(o, BaseException)] == []
+        assert mgr.is_running
+        assert _jobs_of(mgr) == ["collect_all"]
+    finally:
+        await mgr.stop()
+
+
+@pytest.mark.anyio
+async def test_restart_and_start_at_once_land_one_running_scheduler(scheduler_config):
+    """Issue 2373, the other order: the reconcile's restart() is in flight when the
+    bootstrap's start() comes — the start finds a running scheduler and leaves it."""
+    mgr = SchedulerManager(scheduler_config, scheduler_bundle=_YieldingSettings())
+    outcomes = await asyncio.gather(mgr.restart(), mgr.start(), return_exceptions=True)
+    try:
+        assert [o for o in outcomes if isinstance(o, BaseException)] == []
+        assert mgr.is_running
+        assert _jobs_of(mgr) == ["collect_all"]
+    finally:
+        await mgr.stop()
+
+
+@pytest.mark.anyio
+async def test_stop_waits_for_a_start_in_flight(scheduler_config):
+    """Issue 2373: a stop that lands while a start is still reading its settings
+    waits for it and then stops — it used to return over the half-built scheduler,
+    which then started and stayed running."""
+    mgr = SchedulerManager(scheduler_config, scheduler_bundle=_YieldingSettings())
+    await asyncio.gather(mgr.start(), mgr.stop())
+    assert not mgr.is_running
+    assert mgr._scheduler is None

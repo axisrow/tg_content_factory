@@ -9,8 +9,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import typer
 
+from tests.helpers import cli_add_channel as _add_channel
 from tests.helpers import cli_ns, fake_asyncio_run, make_cli_config, make_cli_db
-from tg_agent.cli.commands.analytics import run, trending_emojis_impl
+from tg_agent.cli.commands.analytics import channel_impl, run, trending_emojis_impl
 from tg_agent.models import Channel, Message
 
 
@@ -412,6 +413,31 @@ def test_channel_found(capsys):
     out = capsys.readouterr().out
     assert "TestCh" in out
     assert "1000" in out
+
+
+def test_channel_accepts_the_marked_id(cli_env, capsys):
+    """#2358: ``analytics channel -100<bare>`` is the row stored under the bare id —
+    the help asks for the marked form, and it used to answer "not found"."""
+    import asyncio
+    from datetime import datetime, timezone
+
+    _add_channel(cli_env, channel_id=1001900186, title="MarkedStats")
+    asyncio.run(
+        cli_env.insert_message(
+            Message(
+                channel_id=1001900186,
+                message_id=1,
+                text="post",
+                date=datetime.now(timezone.utc),
+            )
+        )
+    )
+
+    asyncio.run(channel_impl("config.yaml", channel_id=-1001001900186, days=30))
+
+    out = capsys.readouterr().out
+    assert "Channel: MarkedStats" in out
+    assert "Posts total: 1" in out
 
 
 # ---------------------------------------------------------------------------

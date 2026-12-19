@@ -129,6 +129,63 @@ async def test_run_due_single_item_that_was_not_sent():
     assert svc.last_run_errors == ["item #7: TimeoutError"]
 
 
+_NOT_DUE_AT = datetime(2026, 12, 14, 10, tzinfo=timezone.utc)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("row", "reason"),
+    [
+        pytest.param(None, "Photo item #77 was not run: there is no such item.", id="no such item"),
+        pytest.param(
+            SimpleNamespace(status=PhotoBatchStatus.COMPLETED, error=None, schedule_at=None),
+            "Photo item #77 was not run: it is completed already.",
+            id="already done",
+        ),
+        pytest.param(
+            SimpleNamespace(status=PhotoBatchStatus.FAILED, error="send failed\nmore", schedule_at=None),
+            "Photo item #77 was not run: it is failed already (row: send failed).",
+            id="failed earlier",
+        ),
+        pytest.param(
+            SimpleNamespace(status=PhotoBatchStatus.PENDING, error=None, schedule_at=_NOT_DUE_AT),
+            "Photo item #77 was not run: it is pending and not due before "
+            "2026-12-14T10:00:00+00:00.",
+            id="not due yet",
+        ),
+    ],
+)
+async def test_run_due_names_why_the_item_it_was_asked_for_was_not_run(row, reason):
+    """#2370: `--item-id` on a row the claim does not take answered 0 exactly like a
+    sent item; the run says which of "no such item", "already done", "not due" it was."""
+    bundle = _mock_bundle()
+    bundle.count_due_items = AsyncMock(return_value=0)
+    bundle.claim_next_due_item = AsyncMock(return_value=None)
+    bundle.get_item = AsyncMock(return_value=row)
+    bundle.update_item = AsyncMock()
+    svc = PhotoTaskService(bundle, MagicMock())
+
+    assert await svc.run_due(item_id=77) == 0
+
+    assert svc.last_run_unclaimed == reason
+    bundle.update_item.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_run_due_leaves_no_unclaimed_reason_for_an_item_it_ran():
+    bundle = _mock_bundle()
+    bundle.count_due_items = AsyncMock(return_value=1)
+    bundle.claim_next_due_item = AsyncMock(return_value=_due_item(7))
+    bundle.update_item = AsyncMock()
+    publish = MagicMock()
+    publish.send_now = AsyncMock(return_value=[101])
+    svc = PhotoTaskService(bundle, publish)
+
+    assert await svc.run_due(item_id=7) == 1
+
+    assert svc.last_run_unclaimed is None
+
+
 # ── 837#11: _sync_batch_status terminal handling ──────────────────────────────
 
 
@@ -1260,7 +1317,7 @@ async def test_batch_create_pins_a_relative_manifest_path_to_the_cli_directory(
         ),
     )
 
-    async def _cli(_config_path, body):
+    async def _cli(_config_path, body, **kwargs):
         await body(SimpleNamespace(tasks=service, pool=None))
 
     with contextlib.chdir(cli_dir), patch.object(photo_loader, "_run_with_services", _cli):

@@ -38,6 +38,34 @@ class TelegramMessageTransformer:
         return get_media_type(msg)
 
     @staticmethod
+    def chat_channel_type(chat) -> str | None:
+        """The ``channels.channel_type`` of a hit's chat, or ``None`` when it is no channel.
+
+        The vocabulary is the pool's (``ClientPool._classify_entity``): a private
+        chat's ``chat`` is a ``User``, which carries no ``title`` — the same test
+        ``resolve_channel`` makes — and is not a channel row at all (#2362).
+        """
+        if not hasattr(chat, "title"):
+            return None
+        if getattr(chat, "scam", False):
+            return "scam"
+        if getattr(chat, "fake", False):
+            return "fake"
+        if getattr(chat, "restricted", False):
+            return "restricted"
+        if getattr(chat, "monoforum", False):
+            return "monoforum"
+        if getattr(chat, "forum", False):
+            return "forum"
+        if getattr(chat, "gigagroup", False):
+            return "gigagroup"
+        if getattr(chat, "megagroup", False):
+            return "supergroup"
+        if getattr(chat, "broadcast", False):
+            return "channel"
+        return "group"
+
+    @staticmethod
     def convert_telethon_message(msg) -> Message | None:
         chat = getattr(msg, "chat", None)
         if chat is None:

@@ -849,7 +849,13 @@ class PipelineService:
             from tg_agent.services.provider_service import build_provider_service
 
             provider_service = await build_provider_service(db, config)
-            provider_callable = provider_service.get_provider_callable(pipeline.llm_model)
+            # Strict resolution (#2331, #2292): edit_via_llm persists the LLM's
+            # answer, so an empty registry or unregistered model refuses cleanly
+            # instead of invoking the default stub.
+            try:
+                provider_callable = provider_service.resolve_provider_callable(pipeline.llm_model)
+            except ValueError as exc:
+                return {"ok": False, "error": error_text(exc)}
             result = await provider_callable(
                 prompt,
                 model=pipeline.llm_model or "",

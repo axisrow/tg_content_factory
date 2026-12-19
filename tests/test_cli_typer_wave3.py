@@ -24,36 +24,13 @@ import os
 import re
 from unittest.mock import MagicMock, patch
 
+import pytest
 from typer.testing import CliRunner
 
+from tests.helpers import plain_terminal_text
 from tg_agent.cli.typer_app import app
 
 runner = CliRunner()
-
-# A copy of ``tests.helpers.plain_terminal_text`` (PR #2387), which this branch's
-# base lacks: the one usage-error test of this module reads a Rich-rendered
-# refusal through it. Drop the copy once the helper is on main.
-#: The CSI escape sequences Rich draws with: every styled span opens and closes
-#: with one.
-_CSI_ESCAPES = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
-#: Box drawing and block elements — the frame of a Rich panel (│ ─ ╭ ╰ and the like).
-_BOX_CHARACTERS = re.compile(r"[─-▟]")
-
-
-def plain_terminal_text(text: str) -> str:
-    """*text* as one line with its terminal rendering taken out (#2347).
-
-    Typer shows a usage error through Rich, and on CI the console is forced to
-    a terminal (``GITHUB_ACTIONS``, like ``FORCE_COLOR``): the flag is drawn
-    with every dash styled apart and the message is wrapped inside a box at
-    the console width, so no phrase of it is a substring of the raw output.
-    Escape sequences are dropped, the box characters removed and the whitespace
-    collapsed. The exit code stays the assertion that does not depend on the
-    rendering at all.
-    """
-    unframed = _BOX_CHARACTERS.sub("", _CSI_ESCAPES.sub("", text))
-    return " ".join(unframed.split())
-
 
 # --------------------------------------------------------------------------- #
 # search-query → list / get / add / edit / delete / toggle / run / stats
@@ -1192,6 +1169,65 @@ def test_photo_loader_auto_update_empty_caption_clears():
     ):
         runner.invoke(app, ["photo-loader", "auto-update", "5", "--folder", "/x"])
     assert mock_impl.call_args.kwargs["caption"] is None
+
+
+def _usage_line(result) -> str:
+    """A usage error as a person reads it: no colour, the box drawn as spaces,
+    one line (Rich draws it under CliRunner too, wrapped at its width)."""
+    text = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
+    return " ".join(re.sub(r"[╭╮╰╯│─╱]", " ", text).split())
+
+
+@pytest.mark.parametrize(
+    ("argv", "impl_name"),
+    [
+        (
+            ["auto-create", "--phone", "+1", "--target", "me", "--folder", "", "--interval", "60"],
+            "auto_create_impl",
+        ),
+        (["auto-update", "5", "--folder", ""], "auto_update_impl"),
+        (["auto-update", "5", "--folder", "  "], "auto_update_impl"),
+    ],
+    ids=["auto-create", "auto-update", "auto-update-blank"],
+)
+def test_photo_loader_refuses_an_empty_folder(argv, impl_name):
+    """#2376: `--folder ""` is a usage error (exit 2) raised before
+    ``apply_startup`` — ``caller_path`` resolves the empty value to the working
+    directory of the command, and the job uploaded whatever lay there. Neither
+    the startup nor the body runs."""
+    mock_impl = MagicMock()
+    with (
+        patch(f"tg_agent.cli.typer_commands.photo_loader_cmd.{impl_name}", mock_impl),
+        patch("tg_agent.cli.typer_commands.apply_startup") as mock_startup,
+        patch("tg_agent.cli.typer_commands.run_async") as mock_run,
+    ):
+        result = runner.invoke(app, ["photo-loader", *argv])
+
+    assert result.exit_code == 2
+    assert "Invalid value for --folder:" in _usage_line(result)
+    mock_startup.assert_not_called()
+    mock_run.assert_not_called()
+    mock_impl.assert_not_called()
+
+
+@pytest.mark.parametrize("interval", ["0", "-5"], ids=["zero", "negative"])
+def test_photo_loader_auto_update_refuses_an_interval_below_one(interval):
+    """#2355: `auto-update <id> --interval 0` was stored as it came and left a
+    row no command could read. A positive integer option refuses the rest at the
+    surface: a usage error (exit 2) before ``apply_startup``, the body unrun."""
+    mock_impl = MagicMock()
+    with (
+        patch("tg_agent.cli.typer_commands.photo_loader_cmd.auto_update_impl", mock_impl),
+        patch("tg_agent.cli.typer_commands.apply_startup") as mock_startup,
+        patch("tg_agent.cli.typer_commands.run_async") as mock_run,
+    ):
+        result = runner.invoke(app, ["photo-loader", "auto-update", "5", "--interval", interval])
+
+    assert result.exit_code == 2
+    assert "Invalid value for --interval:" in _usage_line(result)
+    mock_startup.assert_not_called()
+    mock_run.assert_not_called()
+    mock_impl.assert_not_called()
 
 
 def test_settings_bare_runs_get_on_direct_typer_surface():

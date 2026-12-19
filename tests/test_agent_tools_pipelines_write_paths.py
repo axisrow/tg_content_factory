@@ -9,6 +9,8 @@ import pytest
 
 from tests.agent_tools_helpers import _get_tool_handlers, _text
 from tg_agent.database import Database
+from tg_agent.database.bundles import PipelineBundle
+from tg_agent.services.pipeline_service import PipelineTargetRef
 
 
 @pytest.fixture
@@ -1175,6 +1177,53 @@ class TestAiEditPipeline:
         text = _text(result)
         assert "Ошибка AI-редактирования" in text
         assert "API timeout" in text
+
+    @pytest.mark.anyio
+    async def test_no_registered_provider_refuses_in_words(self, db):
+        """#2331: the tool shares edit_via_llm, so with nothing registered it answers
+        the registry's reason — not the stub's TypeError — and writes nothing."""
+        from tg_agent.models import Account, Channel
+        from tg_agent.services.pipeline_service import PipelineService
+        from tg_agent.services.provider_service import _NO_LLM_PROVIDER, RuntimeProviderRegistry
+
+        await db.add_account(Account(phone="+79000000001", session_string="sess"))
+        await db.add_channel(Channel(channel_id=1900000107, title="Synthetic Source"))
+        await db.repos.dialog_cache.replace_dialogs(
+            "+79000000001",
+            [
+                {
+                    "channel_id": 2000000001,
+                    "title": "Synthetic Target",
+                    "username": "synthetic_target",
+                    "channel_type": "channel",
+                }
+            ],
+        )
+        svc = PipelineService(PipelineBundle.from_database(db))
+        pipeline_id = await svc.add(
+            name="AiEditToolNoProvider",
+            prompt_template="Summarize {source_messages}",
+            source_channel_ids=[1900000107],
+            target_refs=[PipelineTargetRef(phone="+79000000001", dialog_id=2000000001)],
+        )
+        registry = RuntimeProviderRegistry(env={})
+
+        with patch(
+            "tg_agent.services.provider_service.build_provider_service",
+            AsyncMock(return_value=registry),
+        ):
+            handlers = _get_tool_handlers(db)
+            result = await handlers["ai_edit_pipeline"]({
+                "pipeline_id": pipeline_id,
+                "instruction": "make it shorter",
+                "confirm": True,
+            })
+
+        assert "Ошибка AI-редактирования" in _text(result)
+        assert _NO_LLM_PROVIDER in _text(result)
+        assert "_default_provider" not in _text(result)
+        pipeline = await svc.get(pipeline_id)
+        assert pipeline is not None and pipeline.pipeline_json is None
 
 
 # ---------------------------------------------------------------------------

@@ -8,6 +8,7 @@ from typing import cast
 
 from tg_agent.cli.commands.common import cli_error, enqueue_scheduler_reconcile
 from tg_agent.cli.pipeline import requests, responses
+from tg_agent.database.repositories.content_pipelines import PipelineDeleteRefusedError
 from tg_agent.services.pipeline_refs import parse_pipeline_target_refs
 from tg_agent.services.pipeline_service import (
     PipelineService,
@@ -296,7 +297,12 @@ async def _pipeline_toggle(args: requests.PipelineToggleCommand, db, config, svc
 
 
 async def _pipeline_delete(args: requests.PipelineDeleteCommand, db, config, svc: PipelineService) -> None:
-    if not await svc.delete(args.id):
+    try:
+        deleted = await svc.delete(args.id)
+    except PipelineDeleteRefusedError as exc:
+        # A run is still being published: its delivery record must outlast the send (#2350).
+        cli_error(error_text(exc))
+    if not deleted:
         cli_error(f"Pipeline id={args.id} not found")
     await enqueue_scheduler_reconcile(db, "cli:pipeline.delete")
     print(f"Deleted pipeline id={args.id}")

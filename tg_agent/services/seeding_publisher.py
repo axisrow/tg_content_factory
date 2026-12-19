@@ -56,14 +56,39 @@ PER_ACCOUNT_DAILY_LIMIT = 12
 #: поэтому запоздавший schedule требует пере-create с будущим --start-at.
 PAST_SCHEDULE_TOLERANCE_SECONDS = 300
 
-#: Потолок claims за один SEED_DUE-ран (repлика отправляется синхронно,
-#: цикл не должен крутиться вечно при потоке due-строк).
+#: Потолок зазора догона (#2357). Воркер, вернувшийся после planned_at, шлёт
+#: по одной реплике за прогон и вооружает следующий на плановый зазор — не
+#: меньше CROSS_PERSONA_MIN_GAP_SECONDS и не больше этого потолка: трёхчасовая
+#: пауза сценария не держит хвост три часа, а залпа не бывает. Публичное имя:
+#: тесты пинят значение.
+CATCH_UP_MAX_GAP_SECONDS = 600
+
+#: Потолок claims за один SEED_DUE-ран. С #2357 один прогон — одна реплика: долг
+#: разбирают прогоны, вооружённые на зазор, а не цикл; предел остаётся верхней
+#: границей параметра.
 _RUN_CLAIM_LIMIT = 50
+
+#: Персистентный пол отправки догона (#2357): setting держит самый ранний момент,
+#: когда хвост можно отправлять. Зазор пейсировки жил только в ``run_after``
+#: цепочечной задачи — рестарт воркера в зазоре ставил дубль «due now» мимо
+#: правильно отложенной задачи, и второй pending SEED_DUE обходил зазор. Пол
+#: переживает процесс: пишется вместе с отложенной задачей, читается в claim
+#: рана, reconcile вооружает на него же.
+SEND_FLOOR_SETTING = "seeding_send_not_before"
 
 _RESTART_ERROR_TEXT = (
     "воркер перезапущен во время отправки; исход RPC неизвестен — "
     "сверь чат вручную и перепланируй осознанно"
 )
+
+#: Исходы реплики, после которых она уже не отправится сама. Тред, все реплики
+#: которого здесь, закрывается (#2356): ``done`` при одной отправленной, иначе
+#: ``failed``.
+_TERMINAL_MESSAGE_STATUSES = frozenset({
+    SeedingMessageStatus.SENT,
+    SeedingMessageStatus.FAILED,
+    SeedingMessageStatus.CANCELLED,
+})
 
 
 async def validate_schedule_rails(
@@ -211,25 +236,38 @@ class SeedingPublisherService:
     async def run_due(
         self, *, now: datetime | None = None, limit: int = _RUN_CLAIM_LIMIT
     ) -> int:
-        """Отправить все due-реплики; вернуть число успешно отправленных.
+        """Отправить due-реплики; вернуть число успешно отправленных.
 
-        ``now`` фиксирован на старте рана: последующие реплики со сдвинутым
-        ``planned_at`` забирает цепочечный SEED_DUE (``_enqueue_next_run``),
-        а не тот же цикл — диалог идёт по расписанию, а не залпом.
+        Один прогон — одна реплика (#2357). ``now`` фиксирован на старте рана:
+        следующие реплики забирает цепочечный SEED_DUE (``_enqueue_next_run``),
+        а не тот же цикл — диалог идёт по расписанию, и воркер, вернувшийся
+        после planned_at, не отправляет просроченный долг залпом.
         """
         now = now or datetime.now(timezone.utc)
+        # The persisted floor guards the claim (#2357): the pacing delay lives
+        # in a durable setting, not only in the chain task's run_after — a
+        # duplicate SEED_DUE a startup reconcile queued mid-gap, or any task
+        # firing early, claims and sends nothing. The task armed at the floor
+        # owns the overdue tail; if nothing covers it any more, re-arm it.
+        floor = await self._read_send_floor()
+        if floor is not None and now < floor:
+            await self._enqueue_next_run(dedup_active=True)
+            return 0
         sent = 0
         touched: set[int] = set()
+        paced_by: SeedingMessage | None = None
         for _ in range(limit):
             msg = await self._db.repos.seeding.claim_next_due_message(now)
             if msg is None:
                 break
             touched.add(msg.thread_id)
+            paced_by = msg
             if await self._send_claimed(msg):
                 sent += 1
+            break  # the rest is the next run's, armed on the planned gap
         for thread_id in sorted(touched):
             await self._sync_thread_status(thread_id)
-        await self._enqueue_next_run(dedup_active=False)
+        await self._enqueue_next_run(dedup_active=False, paced_by=paced_by, now=now)
         return sent
 
     async def _send_claimed(self, msg: SeedingMessage) -> bool:
@@ -283,23 +321,31 @@ class SeedingPublisherService:
 
     async def _sync_thread_status(self, thread_id: int) -> None:
         """Переходы треда по факту рана: scheduled→active (есть отправленные),
-        →done (все реплики терминальны). Guarded-запись молча пропускает
-        нелегальные переходы (например, all-failed из scheduled остаётся)."""
+        →done (все реплики терминальны и хоть одна отправлена), →failed (все
+        терминальны, ни одна не отправлена). Тред, которому нечего больше
+        отправлять, закрывается сам (#2356): all-failed из scheduled в done
+        перейти не мог и оставался scheduled навсегда. Guarded-запись молча
+        пропускает лишь гонку — тред уже отменён или переведён другой рукой."""
         messages = await self._db.repos.seeding.list_messages_for_thread(thread_id)
         if not messages:
             return
-        if any(m.status is SeedingMessageStatus.SENT for m in messages):
+        sent = any(m.status is SeedingMessageStatus.SENT for m in messages)
+        if sent:
             await self._db.repos.seeding.set_thread_status(
                 thread_id, SeedingThreadStatus.ACTIVE
             )
-        if all(
-            m.status
-            in (SeedingMessageStatus.SENT, SeedingMessageStatus.FAILED, SeedingMessageStatus.CANCELLED)
-            for m in messages
-        ):
-            await self._db.repos.seeding.set_thread_status(thread_id, SeedingThreadStatus.DONE)
+        if all(m.status in _TERMINAL_MESSAGE_STATUSES for m in messages):
+            await self._db.repos.seeding.set_thread_status(
+                thread_id, SeedingThreadStatus.DONE if sent else SeedingThreadStatus.FAILED
+            )
 
-    async def _enqueue_next_run(self, *, dedup_active: bool) -> int | None:
+    async def _enqueue_next_run(
+        self,
+        *,
+        dedup_active: bool,
+        paced_by: SeedingMessage | None = None,
+        now: datetime | None = None,
+    ) -> int | None:
         """Цепочка уже апрувнутого расписания: следующий SEED_DUE на ближайший
         planned_at (без крона и без участия планировщика).
 
@@ -308,8 +354,18 @@ class SeedingPublisherService:
         ``planned_at``, расписание обслужит (due-реплики заберёт, дозревший
         хвост перевзведёт цепочкой) — а активная задача более позднего срока
         ничего не скрывает: прерванный ``schedule`` без своей задачи получает
-        её обратно. ``False`` (хвост рана — задача этого рана ещё RUNNING,
-        дедуп по активности подавил бы вставку) — через idempotency_key.
+        её обратно. Активна здесь — pending alone (#2357): ``running`` на старте
+        воркера оставил мёртвый воркер, диспетчер тут же её уронит. ``False``
+        (хвост рана — задача этого рана ещё RUNNING, дедуп по активности
+        подавил бы вставку) — через idempotency_key.
+
+        ``paced_by`` — реплика только что отправленного прогона, ``now`` — часы
+        этого прогона. Пока ближайший ``planned_at`` не наступил, хвост
+        вооружается на него, как прежде. Если долг ещё остался, следующий прогон
+        ставится на плановый зазор между отправленной и следующей репликой — не
+        меньше рельса 20 s и не больше ``CATCH_UP_MAX_GAP_SECONDS`` (#2357):
+        воркер, вернувшийся после planned_at, не отправляет просроченный хвост
+        залпом — зазором в одну латентность RPC.
 
         ponytail: ключ ``seed_due_chain:<ts>`` переживает завершённую задачу —
         перепланировка ровно на тот же момент не перезакинет задачу; дыру
@@ -317,27 +373,85 @@ class SeedingPublisherService:
         """
         next_at = await self._db.repos.seeding.earliest_scheduled_planned_at()
         if next_at is None:
+            await self._clear_send_floor()
             return None
+        title = "Отправка посевных реплик (SEED_DUE)"
+        now = now or datetime.now(timezone.utc)
+        run_after = next_at
+        if paced_by is not None and next_at <= now:
+            assert paced_by.planned_at is not None, "a claimed replica carries its planned_at"
+            gap = (next_at - paced_by.planned_at).total_seconds()
+            run_after = now + timedelta(
+                seconds=max(min(gap, CATCH_UP_MAX_GAP_SECONDS), CROSS_PERSONA_MIN_GAP_SECONDS)
+            )
+        # Пол переживает процесс (#2357): рестарт в зазоре не ставит дубль
+        # «due now» поверх правильно отложенной задачи — reconcile вооружает
+        # на тот же пол, и дедуп по покрытию видит отложенную задачу. Пока
+        # долг остаётся (armed позже плана), пол обновляется; когда хвоста
+        # больше нет, следующий момент — план, и пол снимается.
+        floor = await self._read_send_floor()
+        if floor is not None and floor > run_after:
+            run_after = floor
+        if run_after > next_at:
+            await self._write_send_floor(run_after)
+        else:
+            await self._clear_send_floor()
         if dedup_active:
             return await self._db.repos.tasks.create_generic_task_if_inactive(
                 CollectionTaskType.SEED_DUE,
-                title="Отправка посевных реплик (SEED_DUE)",
-                run_after=next_at,
-                covered_by=next_at,
+                title=title,
+                run_after=run_after,
+                covered_by=run_after,
+                pending_only=True,
             )
         return await self._db.repos.tasks.create_generic_task(
             CollectionTaskType.SEED_DUE,
-            title="Отправка посевных реплик (SEED_DUE)",
-            run_after=next_at,
-            idempotency_key=f"seed_due_chain:{next_at.astimezone(timezone.utc).isoformat()}",
+            title=title,
+            run_after=run_after,
+            idempotency_key=f"seed_due_chain:{run_after.astimezone(timezone.utc).isoformat()}",
         )
+
+    async def _write_send_floor(self, when: datetime) -> None:
+        """Зафиксировать самый ранний момент отправки хвоста (persists, #2357)."""
+        await self._db.set_setting(SEND_FLOOR_SETTING, when.astimezone(timezone.utc).isoformat())
+
+    async def _clear_send_floor(self) -> None:
+        """Снять пол: долг разобран, следующий момент — плановый (persists, #2357)."""
+        await self._db.set_setting(SEND_FLOOR_SETTING, "")
+
+    async def _read_send_floor(self) -> datetime | None:
+        """Прочитать пол отправки; пусто/нет setting — пола нет."""
+        raw = await self._db.get_setting(SEND_FLOOR_SETTING)
+        if not raw:
+            return None
+        return datetime.fromisoformat(raw)
 
     async def reconcile_on_startup(self) -> int:
         """reconcile старта воркера (#1757): зависшие ``sending`` → ``failed``
         (повтор мог бы задублировать — исход RPC неизвестен) + перевзвод
-        цепочечного SEED_DUE на оставшееся расписание. Вернуть число упавших."""
-        stuck = await self._db.repos.seeding.fail_stuck_sending(_RESTART_ERROR_TEXT)
+        цепочечного SEED_DUE на оставшееся расписание — и на долг, который воркер
+        проспал: догон идёт с плановыми зазорами (#2357). Вернуть число упавших.
+
+        Провалив зависшие реплики, старт закрывает и их треды (#2356): такая
+        реплика могла быть последней живой — как реплика упавшего прогона, —
+        и ни один прогон этот тред больше не тронет.
+
+        Recovery и закрытие недозакрытых тредов — один коммит (#2357 review):
+        разрыв между «реплики failed» и «треды обновлены» (сбой записи или
+        смерть процесса) раньше оставлял тред ``scheduled`` без SENDING-реплик
+        и без задачи, и settlement не ретраился никогда. Внутри транзакции
+        ``settle_finished_threads`` доводит до конца и этот разрыв, и такой же
+        после финальной отправки рана — реплики не трогаются, повторной
+        отправки не существует."""
+        async with self._db.transaction() as conn:
+            stuck = await self._db.repos.seeding.fail_stuck_sending(_RESTART_ERROR_TEXT, conn=conn)
+            settled = await self._db.repos.seeding.settle_finished_threads(conn=conn)
         if stuck:
             logger.warning("Seeding reconcile: %d stuck 'sending' replicas failed on startup", stuck)
+        if settled:
+            logger.warning(
+                "Seeding reconcile: %d thread(s) whose replicas are all terminal closed by the startup sweep",
+                settled,
+            )
         await self._enqueue_next_run(dedup_active=True)
         return stuck

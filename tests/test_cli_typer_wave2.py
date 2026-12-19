@@ -585,8 +585,11 @@ def test_notification_set_account_phone():
 # --------------------------------------------------------------------------- #
 
 
-def test_global_config_threads_into_group():
+def test_global_config_threads_into_group(tmp_path, monkeypatch):
     mock_impl = MagicMock()
+    # The named file must exist (#2316): it is written next to the caller.
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "prod.yaml").touch()
     with (
         patch("tg_agent.cli.typer_commands.debug_cmd.timing_impl", mock_impl),
         patch("tg_agent.cli.typer_commands.run_async"),

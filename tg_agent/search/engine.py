@@ -21,6 +21,9 @@ DB_SEARCH_MODES = frozenset({"local", "semantic", "hybrid"})
 TELEGRAM_SEARCH_MODES = frozenset({"telegram", "my_chats", "channel"})
 #: Modes that accept ``--date-from``/``--date-to`` (DB windows + live telegram filter).
 DATE_BOUNDED_SEARCH_MODES = DB_SEARCH_MODES | {"telegram"}
+#: Modes that embed the query through an embeddings provider before they read
+#: the store — refused while no provider can be built (#2322).
+SEMANTIC_SEARCH_MODES = frozenset({"semantic", "hybrid"})
 
 
 def _live_date_bounds(
