@@ -698,6 +698,30 @@ class TestCLIChannelRefusals:
         # Nothing was written: the persist path (its metadata fetch) never ran.
         pool_with_client.fetch_channel_meta.assert_not_awaited()
 
+    def test_add_bulk_does_not_import_a_channel_under_a_basic_group_id(
+        self, cli_env, pool_with_client, capsys
+    ):
+        """#2382 review, the other direction: an unmarked ``-<n>`` is a basic
+        group's id — a CHANNEL cached under the same number is another peer. It is
+        not imported and no stats are queued for it."""
+        from tg_agent.cli.commands.channel import add_bulk_impl
+
+        pool_with_client.fetch_channel_meta = AsyncMock(return_value=None)
+        asyncio.run(
+            cli_env.repos.dialog_cache.replace_dialogs(
+                "+70001112233",
+                [{"channel_id": 107, "title": "A Channel", "username": None, "channel_type": "channel"}],
+            )
+        )
+        with pytest.raises(typer.Exit) as excinfo:
+            asyncio.run(add_bulk_impl("config.yaml", phone="+70001112233", dialog_ids="-107"))
+        assert excinfo.value.exit_code == 1
+        captured = capsys.readouterr()
+        assert "SKIP: -107 — not found in dialogs" in captured.out
+        assert "Added: 0, Skipped: 0, Failed: 1" in captured.out
+        # Nothing was written: the persist path (its metadata fetch) never ran.
+        pool_with_client.fetch_channel_meta.assert_not_awaited()
+
     def test_add_bulk_takes_a_basic_group_by_its_own_negative_id(
         self, cli_env, pool_with_client, capsys
     ):

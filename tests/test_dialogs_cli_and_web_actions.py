@@ -1849,6 +1849,32 @@ class TestCliLeave:
             "Name the channel by its bare id or the marked form."
         )
 
+    def test_leave_unmarked_negative_id_is_never_read_as_the_own_channel(self, cli_db, capsys):
+        """#2382 review: an unmarked ``-<n>`` is a basic group's id — the own-channel
+        preflight does not take it for the channel cached under that number, so the
+        refusal never advises deleting "the channel the account created" over it.
+        The list is still refused before the prompt and before any request: over
+        the cached own channel the id is ambiguous."""
+        unmarked = -_OWN_ID
+        pool, _ = _mock_pool()
+        with (
+            patch(_SVC_DIALOGS, new_callable=AsyncMock, return_value=[_OWN_DIALOG]),
+            pytest.raises(typer.Exit) as excinfo,
+        ):
+            _run_cli("leave", pool, cli_db, {
+                "phone": _PHONE, "dialog_ids": [str(unmarked)], "yes": True,
+            })
+
+        assert excinfo.value.exit_code == 1
+        pool.leave_channels.assert_not_awaited()
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert "created it" not in captured.err
+        assert (
+            f"{unmarked} (bare {_OWN_ID}, marked -1001900000107): a basic group's id that shares "
+            "its number with a channel/supergroup of this account — ambiguous, nothing was done."
+        ) in captured.err
+
     def test_leave_marked_own_channel_refused_before_the_prompt(self, cli_db, capsys):
         """#2336 + #2341 review: a marked id of an own channel is normalized to the
         bare key the preflight judges — the whole list is refused before the prompt
