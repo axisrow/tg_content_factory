@@ -2137,7 +2137,9 @@ class DialogsMixin:
 
         Marked ``-100<bare>`` channel/supergroup ids are normalised with
         ``bare_channel_id`` when building peers, while ``outcomes`` stays keyed
-        by the id as passed (#2336).
+        by the id as passed (#2336) — and take the channel route whatever type
+        came with them (2382 review): a queued payload may carry a stale type,
+        and ``PeerChat(bare)`` is a real basic group.
 
         Returns the booleans — ``True`` for a dialog that was left — carrying
         each dialog's typed outcome (``RemovalOutcomes``, #2337): a request a
@@ -2156,6 +2158,10 @@ class DialogsMixin:
         outcomes = RemovalOutcomes()
         try:
             for cid, ctype in dialogs:
+                if cid < 0 and bare_channel_id(cid) != abs(cid):
+                    # A marked ``-100<bare>`` id is a channel whatever type came
+                    # with it: ``PeerChat(bare)`` names a real basic group.
+                    ctype = "channel"
                 try:
                     if ctype in ("dm", "bot", "saved"):
                         peer = PeerUser(cid)
@@ -2238,7 +2244,10 @@ class DialogsMixin:
         dialogs: list of (channel_id, channel_type) as produced by
         ``get_dialogs_for_phone``. Marked ``-100<bare>`` channel/supergroup ids
         are normalised with ``bare_channel_id`` when building peers, while
-        ``outcomes`` stays keyed by the id as passed (#2336).
+        ``outcomes`` stays keyed by the id as passed (#2336) — and take the
+        channel route whatever type came with them (2382 review): a queued
+        payload may carry a stale type, and ``delete_chat(bare)`` is the
+        request that deletes a basic group.
 
         Returns the booleans — ``True`` for a dialog that was deleted — with
         each dialog's typed outcome, classified as ``leave_channels`` does
@@ -2256,6 +2265,10 @@ class DialogsMixin:
         outcomes = RemovalOutcomes()
         try:
             for cid, ctype in dialogs:
+                if cid < 0 and bare_channel_id(cid) != abs(cid):
+                    # A marked ``-100<bare>`` id is a channel whatever type came
+                    # with it: ``PeerChat(bare)`` names a real basic group.
+                    ctype = "channel"
                 try:
                     if ctype in ("dm", "bot", "saved"):
                         peer: object = PeerUser(cid)
