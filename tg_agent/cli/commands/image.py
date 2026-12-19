@@ -15,6 +15,7 @@ import typer
 
 from tg_agent.cli import runtime
 from tg_agent.cli.commands.common import (
+    MAX_CLI_LIMIT,
     apply_startup,
     cli_error,
     positive_count,
@@ -223,7 +224,7 @@ def image_providers(ctx: typer.Context) -> None:
 @image_app.command("generated")
 def image_generated(
     ctx: typer.Context,
-    limit: int = typer.Option(20, "--limit", min=1, help="Max images to show"),
+    limit: int = typer.Option(20, "--limit", min=1, max=MAX_CLI_LIMIT, help="Max images to show"),
 ) -> None:
     """List generated images."""
     apply_startup(ctx)

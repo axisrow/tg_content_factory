@@ -55,6 +55,7 @@ from tg_agent.cli.commands.analytics import analytics_app
 from tg_agent.cli.commands.channel import channel_app
 from tg_agent.cli.commands.collect import collect_app
 from tg_agent.cli.commands.common import (
+    MAX_CLI_LIMIT,
     _NEG_ID_POSITIONAL,
     AnalyticsGenre,
     AnalyticsUseful,
@@ -254,7 +255,7 @@ def search(
     query: list[str] = typer.Argument(
         None, help="Search query (repeat positionally for batch mode: search \"q1\" \"q2\")"
     ),
-    limit: int = typer.Option(20, "--limit", min=1, help="Max results"),
+    limit: int = typer.Option(20, "--limit", min=1, max=MAX_CLI_LIMIT, help="Max results"),
     mode: SearchMode = typer.Option(
         SearchMode.local,
         "--mode",

@@ -563,6 +563,9 @@ def requested_ids(values, *, cast, what: str) -> list[int]:
 
 _Count = TypeVar("_Count", int, None)
 
+MAX_CLI_LIMIT = 10_000
+MAX_CLI_DAYS = 3_650
+
 
 def positive_count(value: _Count, option: str) -> _Count:
     """A count below 1 is a usage error on every entry point (#2369): exit 2, as ``min=1`` on the option.

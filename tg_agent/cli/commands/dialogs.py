@@ -16,6 +16,7 @@ from telethon_floodgate import HandledFloodWaitError, TelegramRateLimitedError, 
 
 from tg_agent.cli import runtime
 from tg_agent.cli.commands.common import (
+    MAX_CLI_LIMIT,
     _NEG_ID_POSITIONAL,
     OutputFormat,
     SentMessageSource,
@@ -2111,7 +2112,7 @@ def dialogs_sent_list(
     ),
     date_from: str | None = typer.Option(None, "--date-from", help="Start date YYYY-MM-DD"),
     date_to: str | None = typer.Option(None, "--date-to", help="End date YYYY-MM-DD"),
-    limit: int = typer.Option(200, "--limit", min=1, help="Max rows (newest first)"),
+    limit: int = typer.Option(200, "--limit", min=1, max=MAX_CLI_LIMIT, help="Max rows (newest first)"),
     output_format: SentListFormat = typer.Option(
         SentListFormat.table, "--format", help="Output format (default: table)"
     ),
@@ -2135,7 +2136,7 @@ def dialogs_sent_list(
 def dialogs_join_status(
     ctx: typer.Context,
     phone: str | None = typer.Option(None, "--phone", help="Filter by joining account"),
-    limit: int = typer.Option(200, "--limit", min=1, help="Max account x chat pairs (newest first)"),
+    limit: int = typer.Option(200, "--limit", min=1, max=MAX_CLI_LIMIT, help="Max account x chat pairs (newest first)"),
     output_format: JoinStatusFormat = typer.Option(
         JoinStatusFormat.table, "--format", help="Output format (default: table)"
     ),

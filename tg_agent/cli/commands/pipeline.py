@@ -9,6 +9,7 @@ import typer
 
 from tg_agent.cli import runtime
 from tg_agent.cli.commands.common import (
+    MAX_CLI_LIMIT,
     GenerationBackend,
     GenerationRunStatus,
     PublishMode,
@@ -394,7 +395,7 @@ def pipeline_queue(
 def pipeline_moderation_list(
     ctx: typer.Context,
     pipeline_id: int | None = typer.Option(None, "--pipeline-id"),
-    limit: int = typer.Option(20, "--limit", min=1),
+    limit: int = typer.Option(20, "--limit", min=1, max=MAX_CLI_LIMIT),
     publishing: bool = typer.Option(
         False, "--publishing", help="List the runs claimed for publishing instead of the moderation queue"
     ),
