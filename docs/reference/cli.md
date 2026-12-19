@@ -244,7 +244,7 @@ python -m tg_agent.main dialogs refresh [--phone PHONE]
 python -m tg_agent.main dialogs resolve IDENTIFIER [--phone PHONE]
 python -m tg_agent.main dialogs leave DIALOG_ID [DIALOG_ID ...] [--phone PHONE] [--yes]   # a channel/supergroup this account created is refused — a cache match stops the whole list before any request; a live match the cache missed is refused by that item alone; a legacy group never blocks (#2341); each dialog is reported by its outcome — a deferral by the local gate names its deadline, a chat the account is not in exits 0 (#2337)
 python -m tg_agent.main dialogs topics --channel-id ID [--phone PHONE]
-python -m tg_agent.main dialogs export-history CHAT_IDS --output FILE [--limit N] [--offset-date ISO] [--topic-id ID] [--no-resume] [--phone PHONE]   # live chat history to a JSON file that doubles as resume state; --topic-id takes one forum topic of each chat (#2284)
+python -m tg_agent.main dialogs export-history CHAT_IDS --output FILE [--limit N] [--offset-date ISO] [--topic-id ID] [--no-resume] [--phone PHONE]   # live chat history to a JSON file that doubles as resume state — a chat is skipped only when the file holds it read with a --limit/--offset-date covering the run (#2346), --no-resume keeps the other chats; --topic-id takes one forum topic of each chat (#2284)
 python -m tg_agent.main dialogs cache-status
 python -m tg_agent.main dialogs cache-clear [--phone PHONE]
 python -m tg_agent.main dialogs send RECIPIENT TEXT [--phone PHONE] [--yes]
