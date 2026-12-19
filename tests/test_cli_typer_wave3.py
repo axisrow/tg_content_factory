@@ -27,10 +27,10 @@ from unittest.mock import MagicMock, patch
 import pytest
 from typer.testing import CliRunner
 
+from tests.helpers import plain_terminal_text
 from tg_agent.cli.typer_app import app
 
 runner = CliRunner()
-
 
 # --------------------------------------------------------------------------- #
 # search-query → list / get / add / edit / delete / toggle / run / stats
@@ -477,6 +477,25 @@ def test_scheduler_queue_status_passes_format():
         result = runner.invoke(app, ["scheduler", "queue-status", "--format", "json"])
     assert result.exit_code == 0
     mock_impl.assert_called_once_with("config.yaml", output_format="json")
+
+
+def test_scheduler_queue_status_unknown_format_is_a_usage_error():
+    """#2348: ``--format`` holds — anything but text/json is a usage error (exit 2),
+    never the text report with exit 0 reading as the format that was asked for."""
+    for bad_format in ("csv", "yaml", "jso", "JSON"):
+        mock_impl = MagicMock()
+        with (
+            patch("tg_agent.cli.typer_commands.scheduler_cmd.queue_status_impl", mock_impl),
+            patch("tg_agent.cli.typer_commands.run_async"),
+        ):
+            result = runner.invoke(app, ["scheduler", "queue-status", "--format", bad_format])
+        assert result.exit_code == 2, bad_format
+        mock_impl.assert_not_called()
+        assert result.stdout == ""
+        # Rich draws the usage error — on CI with every dash of the flag styled apart
+        # and wrapped in a box: the refusal is read without the rendering (#2347).
+        shown = plain_terminal_text(result.output)
+        assert "--format" in shown and bad_format in shown
 
 
 def test_scheduler_no_arg_subcommands_delegate():

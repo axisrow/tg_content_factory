@@ -96,7 +96,7 @@ Task → group (details in [reference.md](reference.md)):
 | Channel discovery by keywords (premium search) | [discovery.md](discovery.md) — keyword sweep → candidates short-list → toggle on explicit approval |
 | Read message history | `messages read <id> [--query TEXT --date-from D --date-to D --topic-id ID --limit N --format json]`; incremental: `messages read <id> --live --after-id N --format json` → `{"messages": […], "newest_id": N, "has_more": bool}` — loop with `--after-id <newest_id>`; the envelope names the chat it read (`dialog_id` is the marked id, #2360); `id` is the Telegram message id in every mode (#2320) — the store JSON/CSV add `row_id` (the store key), as do `search --format json|csv` and `export json|csv`; a DB page that `--limit` cut is one `Warning: truncated at --limit N` line on stderr in json/csv (stdout unchanged, exit 0 — `export json|csv|rss` and `search --format csv` print the same line; a full `dialogs read` page in json/csv gets a `Warning: --limit N reached` line) |
 | Check whether a sent message was deleted (bot cleaners) | `messages wait --message-id N [--phone P] [--chat ID] [--timeout S]` — local store, no Telegram calls; exit 0 = deleted, 1 = alive |
-| Wait for a peer's reply (event-driven, no polling loop) | `messages wait --chat ID|@USER|PHONE|any [--settle-ms 6000] [--timeout 60] [--json]` — one blocking call; rapid messages arrive as ONE settled burst (`message_count`, `texts`); exit 0 = burst JSON, 1 = `{"event": false, "reason": "timeout"}` |
+| Wait for a peer's reply (event-driven, no polling loop) | `messages wait --chat ID|@USER|PHONE|any [--settle-ms 6000] [--timeout 60] [--json]` — one blocking call; rapid messages arrive as ONE settled burst (`message_count`, `texts`); exit 0 = burst JSON, 1 = `{"event": false, "reason": …}` (timeout, or a refusal: a chat the account cannot resolve) |
 | Client reports: everything we sent (what/when/account/feature + deletion status) | `messages sent [--phone P] [--chat ID] [--source SRC] [--date-from D --date-to D] [--format csv]` — local store, no Telegram calls |
 | Client reports with links: every send with its t.me link (channel post, forum topic, comment) | `dialogs sent-list [--chat ID|@user] [--phone P] [--source SRC] [--date-from D --date-to D] [--limit N] [--format table|json]` — local store, no Telegram calls; a forum reply gets its topic once the chat is collected; JSON items carry `text_truncated` beside the 100-character `text` |
 | Join a chat — at most 2 joins per account in 24 h, then a 50 s anti-bot watch | `dialogs join <target> [--phone P] [--force] [--watch S]` — a third join is refused before any Telegram request (exit 1; stderr names the two joins), `--force` is the only bypass and only on the user's explicit word; `Join request sent …` (exit 0) means the chat admits by request and it is not a join yet. The **last line is the verdict**: `clean …; member`, `challenge from @bot after N s — needs a human check` or `restricted …` — tell the user, the button is theirs to press — or `kicked …` (exit 1); `--watch 0` skips the check. The join's own line **with exit 1** means Telegram answered but a part of its record was not kept — stderr names which: a journal row that was not written ends the command there (it is not counted by the limit and is not in `join-status`, so never send a second join to recover the record); a dialog cache that was not cleared follows the verdict and needs `dialogs refresh` |
@@ -134,13 +134,20 @@ Sending a wrong message or kicking a wrong member is not reversible by you.
 - **Destructive / hard to undo** (`delete`, `kick`, `leave`, `edit-admin`, `edit-permissions`,
   `add-member`, `create-channel`, `create-group`, `channel delete`, `filter purge*`/`hard-delete`): always ask
   an explicit yes/no confirmation naming the exact target before running, even if the user
-  described the intent. `dialogs delete` is permanent (DeleteChannel/DeleteChat): on an owned
-  channel it deletes the channel itself for all members, not just a local entry. `dialogs leave`
-  never leaves a channel/supergroup this account created (#2341): refused whole before the prompt
+  described the intent. `dialogs delete` is permanent (DeleteChannel/DeleteChat/DeleteHistory): on
+  an owned channel it deletes the channel itself for all members, not just a local entry; on a
+  private dialog (`dm`, `bot`) it clears the conversation history for this account, not just the
+  list entry; on Saved Messages (`saved`) it clears the whole Saved Messages history. `dialogs
+  leave` never leaves a channel/supergroup this account created (#2341): refused whole before the prompt
   when the dialog cache knows it (exit 1, nothing sent), otherwise that channel's line is
   `not left: the account created this channel — …` with no leave request — transfer ownership
-  first, or `dialogs delete` when the channel should go. Read the table per dialog and by the
-  exit code, not by the word `failed` (#2337): `deferred by gate: channel_lifecycle, retry in 91 s`
+  first, or `dialogs delete` when the channel should go. On a private dialog or Saved Messages
+  `dialogs leave` sends that same DeleteHistory (#2372): the chat is not merely "left" — its
+  history goes for this account, all of Saved Messages for `saved`. The type decides, not the
+  verb: read it in the preview before answering, or in `dialogs list` before `--yes` (it skips
+  the preview). A chat the user only wants out of the way takes `dialogs archive`, which touches
+  no history. Read the table per dialog and by the exit code, not by the word `failed` (#2337):
+  `deferred by gate: channel_lifecycle, retry in 91 s`
   is a request the local rate guard held back — nothing was sent, wait out the deadline and run
   the command again; `already not a member` and `not found` are misses and exit 0 (the account is
   not in the chat); `refused: …` / `failed: …` exit 1 with the reason. Every outcome but the verb
