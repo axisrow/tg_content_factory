@@ -40,6 +40,7 @@ from telethon.errors import (
     UsernameInvalidError,
     UsernameNotOccupiedError,
 )
+from telethon.tl.types import Channel as TLChannel
 from telethon.tl.types import ChannelForbidden, PeerChannel, PeerChat, PeerUser, TypeInputPeer
 from telethon_floodgate import (
     TRANSIENT_FLOOD_WAIT_RETRY_BUDGET_SEC,
@@ -52,19 +53,31 @@ from telethon_floodgate import (
 )
 
 from tg_agent.database.live_accounts import load_live_usable_accounts
-from tg_agent.parsers import bare_channel_id
+from tg_agent.parsers import bare_channel_id, marked_channel_id
 from tg_agent.telegram.backends import (
     TelegramTransportSession,
     adapt_transport_session,
 )
+from tg_agent.telegram.collector_resolve import _dead_username_code, _transient_miss
 from tg_agent.telegram.collector_types import AllCollectionClientsFloodedError
+from tg_agent.telegram.dialog_removal import (
+    DONE,
+    FAILED,
+    OWN_CHANNEL,
+    OWN_CHANNEL_REASON,
+    REFUSED,
+    DialogRemoval,
+    RemovalOutcomes,
+    classify_removal_failure,
+)
 from tg_agent.telegram.dialog_snapshots import DialogSnapshotWriter
 from tg_agent.telegram.flood_scope import LOOKUP_FAMILIES
-from tg_agent.telegram.utils import normalize_utc
+from tg_agent.telegram.utils import marked_peer_id, normalize_utc
 from tg_agent.utils.errors import error_text
 
 if TYPE_CHECKING:
     from tg_agent.database import Database
+    from tg_agent.models import Channel
     from tg_agent.telegram.client_pool import ClientPool, StatsClientAvailability
 
 logger = logging.getLogger(__name__)
@@ -80,6 +93,26 @@ _POST_LINK_RE = re.compile(r"(t\.me/[^/\s]+)/\d+$")
 def normalize_post_link(identifier: str) -> str:
     """Strip a trailing post id: ``https://t.me/channel/123`` → ``https://t.me/channel``."""
     return _POST_LINK_RE.sub(r"\1", identifier)
+
+
+async def resolve_live_read_peer(pool: ClientPool, client: object, phone: str, target: object, local: Channel | None):
+    """Resolve a read on the selected account, verifying a cold channel by its stored username."""
+    async def resolve(peer):
+        return await pool.resolve_entity_with_warm(client, phone, peer, operation="cli_messages_read_resolve")
+
+    try:
+        return await resolve(target)
+    except (ChannelInvalidError, ValueError) as miss:
+        # Telethon translates CHANNEL_INVALID for a cold input peer into this ValueError.
+        if isinstance(miss, ValueError) and not error_text(miss).startswith("Could not find the input entity for "):
+            raise
+        if (local is None or not isinstance(target, PeerChannel)
+                or local.username_state != "known" or not local.username):
+            raise
+    entity = await resolve("@" + local.username.lstrip("@"))
+    if not isinstance(entity, TLChannel) or marked_peer_id(entity) != marked_channel_id(local.channel_id):
+        raise ValueError("Stored username no longer identifies the requested channel")
+    return entity
 
 
 WARM_ALL_PHONES_TOTAL_SEC = 150.0
@@ -243,6 +276,38 @@ async def cached_input_peer(session: object, peer: object) -> object | None:
         return None
     # 0xc91c90b6 == crc32(b'InputPeer') — Telethon's InputPeer family tag.
     return cached if getattr(cached, "SUBCLASS_OF_ID", None) == 0xC91C90B6 else None
+
+
+class _OwnChannelLeaveError(Exception):
+    """A leave step found that this account created the channel (#2341).
+
+    Raised inside ``leave_channels`` before ``remove_dialog``: nothing was sent.
+    The loop's own arm turns it into the ``own_channel`` outcome (#2337).
+    """
+
+
+#: No client could be taken for the account — it is disconnecting, in use or
+#: flood-waited — so nothing was tried for any dialog of the list.
+_NO_CLIENT_REASON = "no available client for the account"
+
+
+def _log_removal(method: str, cid: int, removal: DialogRemoval) -> None:
+    """One line per dialog a removal did not finish, in the outcome's own word.
+
+    Called from the ``except`` arm that classified it. An outcome the vocabulary
+    names carries its whole reason in ``reason``: the line is that reason, and
+    never a traceback — a deferral with its deadline is an answer, not an
+    exception to read a stack for (#2337). Only ``failed``, an error nothing
+    classifies, keeps the stack: it is the one outcome a trace explains.
+    """
+    if removal.status == DONE:
+        return
+    if removal.status == FAILED:
+        logger.warning("%s: failed for %d: %s", method, cid, removal.reason, exc_info=True)
+    elif removal.status == REFUSED:
+        logger.warning("%s: refused for %d: %s", method, cid, removal.reason)
+    else:  # a deferral or a miss: the reason is the whole line
+        logger.warning("%s: %d %s", method, cid, removal.reason)
 
 
 class DialogsMixin:
@@ -1046,7 +1111,11 @@ class DialogsMixin:
         occupied/invalid) returns the sentinel ``{"gone": True}`` instead of None,
         so callers like ``channel refresh-types`` can deactivate the channel — while
         a *transient* failure (timeout / flood / no client) still returns None and
-        the channel is left active (audit #835/8).
+        the channel is left active (audit #835/8). The sentinel carries ``code``
+        — the name of Telegram's username error — when the lookup was a username
+        Telethon reported vacant or invalid; the code rides along a gone or
+        review sentinel answered by the ``numeric_fallback`` retry too, so a
+        caller that keeps the row active can stamp it terminal (#2363).
 
         ``numeric_fallback`` guards against deactivating a *live* channel whose stored
         @username merely went stale: a ``UsernameNotOccupiedError`` only proves the
@@ -1102,7 +1171,7 @@ class DialogsMixin:
             # quarantined for human review instead of silently deactivated or skipped
             # (#875 redesign).
             retry_owner = await self._owner_phone_for(numeric_fallback)
-            return await self._resolve_channel_once(
+            retry = await self._resolve_channel_once(
                 numeric_fallback,
                 signal_gone=signal_gone,
                 gone_phone=retry_owner,
@@ -1110,6 +1179,13 @@ class DialogsMixin:
                 channel_type=channel_type,
                 propagate_throttle=propagate_throttle,
             )
+            code = result.get("code")
+            if code and isinstance(retry, dict) and not retry.get("channel_id"):
+                # Gone or uncertain by the id as well: the name's own verdict
+                # rides along, so a caller that keeps the row active stamps it
+                # with the code (#2363).
+                return {**retry, "code": code}
+            return retry
         return result
 
     async def _owner_phone_for(self, identifier: str) -> str | None:
@@ -1150,6 +1226,7 @@ class DialogsMixin:
             if signal_gone and review_on_uncertain
             else None
         )
+
         # Normalize post links: https://t.me/channel/123 → https://t.me/channel
         identifier = normalize_post_link(identifier)
 
@@ -1306,6 +1383,13 @@ class DialogsMixin:
                     )
                 return None
             except (ChannelInvalidError, ValueError, TypeError) as e:
+                # A vacant name leaves Telethon's get_entity as a ValueError chained
+                # from UsernameNotOccupiedError: the typed arm above, in the shape it
+                # has live (#2317). The same definitive not-found, read off the cause.
+                username_code = _dead_username_code(e)
+                if username_code is not None:
+                    logger.warning("resolve_channel: username not found '%s': %s", identifier, e)
+                    return {**gone, "code": username_code} if gone else None
                 # A numeric peer that Telethon cannot resolve raises a plain
                 # ValueError("Could not find the input entity ...") / ChannelInvalidError.
                 # This confirms "gone" ONLY when the lookup ran on the OWNING account
@@ -1314,9 +1398,14 @@ class DialogsMixin:
                 # cache-miss (no cached access_hash) and must NOT deactivate a live
                 # channel collected elsewhere (#875 review) — surface it for human review
                 # instead of a silent skip. A username peer always keeps the old None
-                # (transient/parse error).
+                # (transient/parse error). A gone-by-name verdict riding into this
+                # numeric fallback does not lower the bar (#2344/#2317 review): a
+                # ValueError("Request was unsuccessful …") on the owner is an
+                # exhausted transient request, not a peer miss — the collector's
+                # _transient_miss rule — and deactivating on it would kill a live
+                # channel; the uncertain verdict surfaces instead.
                 logger.warning("resolve_channel: could not resolve '%s': %s", identifier, e)
-                if gone_trusted:
+                if gone_trusted and not _transient_miss(e):
                     return gone
                 return review if numeric_peer else None
             except TelegramRateLimitedError as exc:
@@ -1406,8 +1495,16 @@ class DialogsMixin:
             except HandledFloodWaitError as exc:
                 last_refusal = exc
                 continue
-            except (UsernameNotOccupiedError, UsernameInvalidError) as e:
-                logger.warning("resolve_any_entity: username not found '%s': %s", identifier, e)
+            except (UsernameNotOccupiedError, UsernameInvalidError, ValueError) as e:
+                # An entity Telethon cannot find — a definitive miss (#2150). Its
+                # get_entity answers with a plain ValueError, never the typed error: a
+                # name nobody holds leaves the client as `No user has "…" as username`,
+                # chained from UsernameNotOccupiedError (the typed errors stay in the
+                # arm for a transport that raises them itself), a name it cannot parse
+                # as `Cannot find any entity corresponding to …`, a numeric peer still
+                # unknown after the warm as `Could not find the input entity for …`.
+                # An ordinary miss is one line, never a traceback (#2317).
+                logger.warning("resolve_any_entity: could not resolve '%s': %s", identifier, error_text(e))
                 return None
             except TelegramRateLimitedError as exc:
                 logger.info(
@@ -2017,7 +2114,7 @@ class DialogsMixin:
             await snapshot.flush_remaining()
             await self.release_client(acquired_phone)
 
-    async def leave_channels(self, phone: str, dialogs: list[tuple[int, str]]) -> dict[int, bool]:
+    async def leave_channels(self, phone: str, dialogs: list[tuple[int, str]]) -> RemovalOutcomes:
         """Leave/unsubscribe from a list of dialogs for the given account.
 
         dialogs: list of (channel_id, channel_type) where channel_type comes from
@@ -2027,36 +2124,65 @@ class DialogsMixin:
         cold StringSession entity cache on a cache miss — #1176) and the whole
         leave step runs under ``run_with_flood_wait_retry``: a transient flood
         (≤60s) is awaited and retried in place. A *blocking* flood is no longer a
-        ``break`` — the current dialog is marked failed/deferred and the loop keeps
+        ``break`` — the current dialog is marked deferred and the loop keeps
         going so the remaining dialogs still get a chance (#1176).
+
+        The creator of a channel/supergroup does not leave it (#2341): Telegram
+        would take the account out for good. A ``PeerChannel`` is resolved to its
+        full entity — one ``channels.getChannels`` where the session store knows
+        the peer — and ``creator`` is read off it before ``remove_dialog``: the
+        outcome is ``own_channel`` and no leave request is sent. DMs, bots, Saved
+        Messages and legacy groups keep the cached InputPeer of #1842, which
+        costs no request (a user has no ``creator``).
+
+        Marked ``-100<bare>`` channel/supergroup ids are normalised with
+        ``bare_channel_id`` when building peers, while ``outcomes`` stays keyed
+        by the id as passed (#2336).
+
+        Returns the booleans — ``True`` for a dialog that was left — carrying
+        each dialog's typed outcome (``RemovalOutcomes``, #2337): a request a
+        local guard held back is ``deferred_by_gate`` with its deadline, never
+        ``failed``; a chat the account is not in is ``not_a_member`` and an id
+        that names nothing ``not_found``.
         """
         result = await self.get_client_by_phone(phone)
         if not result:
-            return {cid: False for cid, _ in dialogs}
+            outcomes = RemovalOutcomes()
+            for cid, _ in dialogs:
+                outcomes.record(cid, DialogRemoval(False, FAILED, _NO_CLIENT_REASON))
+            return outcomes
         session, phone = result
         session = adapt_transport_session(session, disconnect_on_close=False, phone=phone, pool=self)
-        outcomes: dict[int, bool] = {}
+        outcomes = RemovalOutcomes()
         try:
             for cid, ctype in dialogs:
                 try:
                     if ctype in ("dm", "bot", "saved"):
                         peer = PeerUser(cid)
+                        full_entity = False
                     elif ctype == "group":
                         # Legacy small groups are PeerChat, not PeerChannel.
-                        peer = PeerChat(abs(cid))
+                        peer = PeerChat(bare_channel_id(cid))
+                        full_entity = False
                     else:
-                        peer = PeerChannel(abs(cid))
+                        # Marked ``-100<bare>`` channel/supergroup ids must build
+                        # ``PeerChannel(bare)``, not ``PeerChannel(100<bare>)`` (#2336).
+                        peer = PeerChannel(bare_channel_id(cid))
+                        full_entity = True
 
                     async def _remove_dialog(
-                        peer: object = peer, cid: int = cid
+                        peer: object = peer, cid: int = cid, full_entity: bool = full_entity
                     ) -> None:
                         entity = await self.resolve_entity_with_warm(
                             session,
                             phone,
                             peer,
                             operation=f"leave_channels:{cid}",
-                            use_input_entity=True,
+                            # Only a channel entity carries ``creator`` (#2341).
+                            use_input_entity=not full_entity,
                         )
+                        if getattr(entity, "creator", False):
+                            raise _OwnChannelLeaveError
                         await session.remove_dialog(entity)
 
                     await run_with_flood_wait_retry(
@@ -2066,29 +2192,43 @@ class DialogsMixin:
                         pool=self,
                         logger_=logger,
                     )
-                    outcomes[cid] = True
+                    outcomes.record(cid, DialogRemoval(True, DONE))
                     await asyncio.sleep(0.3)
-                except HandledFloodWaitError:
-                    # Blocking flood (>60s) — defer THIS dialog, keep going (#1176).
+                except _OwnChannelLeaveError:
+                    # This account created the channel (#2341): nothing was sent,
+                    # and the loop goes on with the remaining dialogs.
+                    removal = DialogRemoval(False, OWN_CHANNEL, OWN_CHANNEL_REASON)
                     logger.warning(
-                        "leave_channels: blocking flood on %d, deferring", cid
+                        "leave_channels: %d is a channel this account created — not left; "
+                        "transfer ownership or delete it",
+                        cid,
                     )
-                    outcomes[cid] = False
-                except Exception as e:
-                    logger.warning("leave_channels: failed for %d: %s", cid, error_text(e), exc_info=True)
-                    outcomes[cid] = False
+                    outcomes.record(cid, removal)
+                except HandledFloodWaitError as exc:
+                    # Blocking flood (>60s) — defer THIS dialog, keep going (#1176).
+                    removal = classify_removal_failure(exc)
+                    _log_removal("leave_channels", cid, removal)
+                    outcomes.record(cid, removal)
+                except Exception as exc:
+                    # A request a local guard held back is a deferral with its
+                    # deadline, a chat the account is not in a miss — neither is
+                    # a failure (#2337); the vocabulary names what this is.
+                    removal = classify_removal_failure(exc)
+                    _log_removal("leave_channels", cid, removal)
+                    outcomes.record(cid, removal)
         finally:
             await self.release_client(phone)
         self.invalidate_dialogs_cache(phone)
         await self._db.repos.dialog_cache.clear_dialogs(phone)
         return outcomes
 
-    async def delete_dialogs(self, phone: str, dialogs: list[tuple[int, str]]) -> dict[int, bool]:
+    async def delete_dialogs(self, phone: str, dialogs: list[tuple[int, str]]) -> RemovalOutcomes:
         """Fully delete a list of dialogs for the given account.
 
         Unlike ``leave_channels`` (which only drops the dialog from the account's
-        list — a no-op for the *owner* of a channel/supergroup, the entity keeps
-        existing), this deletes whatever Telethon allows for each type:
+        list — and sends nothing for the *creator* of a channel/supergroup, who is
+        refused before the leave request, #2341), this deletes whatever Telethon
+        allows for each type:
 
         * channel/supergroup/gigagroup/forum → ``channels.DeleteChannelRequest``
           (full destruction; only the creator may do this)
@@ -2096,14 +2236,24 @@ class DialogsMixin:
         * dm/bot/saved → ``delete_dialog`` (clears the conversation history)
 
         dialogs: list of (channel_id, channel_type) as produced by
-        ``get_dialogs_for_phone``.
+        ``get_dialogs_for_phone``. Marked ``-100<bare>`` channel/supergroup ids
+        are normalised with ``bare_channel_id`` when building peers, while
+        ``outcomes`` stays keyed by the id as passed (#2336).
+
+        Returns the booleans — ``True`` for a dialog that was deleted — with
+        each dialog's typed outcome, classified as ``leave_channels`` does
+        (#2337): a request a local guard held back is ``deferred_by_gate`` with
+        its deadline, never ``failed``.
         """
         result = await self.get_client_by_phone(phone)
         if not result:
-            return {cid: False for cid, _ in dialogs}
+            outcomes = RemovalOutcomes()
+            for cid, _ in dialogs:
+                outcomes.record(cid, DialogRemoval(False, FAILED, _NO_CLIENT_REASON))
+            return outcomes
         session, phone = result
         session = adapt_transport_session(session, disconnect_on_close=False, phone=phone, pool=self)
-        outcomes: dict[int, bool] = {}
+        outcomes = RemovalOutcomes()
         try:
             for cid, ctype in dialogs:
                 try:
@@ -2111,9 +2261,11 @@ class DialogsMixin:
                         peer: object = PeerUser(cid)
                     elif ctype == "group":
                         # Legacy small groups are PeerChat, not PeerChannel.
-                        peer = PeerChat(abs(cid))
+                        peer = PeerChat(bare_channel_id(cid))
                     else:
-                        peer = PeerChannel(abs(cid))
+                        # Marked ``-100<bare>`` channel/supergroup ids must build
+                        # ``PeerChannel(bare)``, not ``PeerChannel(100<bare>)`` (#2336).
+                        peer = PeerChannel(bare_channel_id(cid))
 
                     async def _delete(peer: object = peer, ctype: str = ctype, cid: int = cid) -> None:
                         # Resolve the entity only where it is actually needed. A legacy
@@ -2122,7 +2274,7 @@ class DialogsMixin:
                         # whose entity can't be resolved (migrated to supergroup, stale
                         # entity cache).
                         if ctype == "group":
-                            await session.delete_chat(abs(cid))
+                            await session.delete_chat(bare_channel_id(cid))
                             return
                         entity = await self.resolve_entity_with_warm(
                             session,
@@ -2143,17 +2295,20 @@ class DialogsMixin:
                         pool=self,
                         logger_=logger,
                     )
-                    outcomes[cid] = True
+                    outcomes.record(cid, DialogRemoval(True, DONE))
                     await asyncio.sleep(0.3)
-                except HandledFloodWaitError:
+                except HandledFloodWaitError as exc:
                     # Blocking flood (>60s) — defer THIS dialog, keep going (#1176).
-                    logger.warning(
-                        "delete_dialogs: blocking flood on %d, deferring", cid
-                    )
-                    outcomes[cid] = False
-                except Exception as e:
-                    logger.warning("delete_dialogs: failed for %d: %s", cid, error_text(e), exc_info=True)
-                    outcomes[cid] = False
+                    removal = classify_removal_failure(exc)
+                    _log_removal("delete_dialogs", cid, removal)
+                    outcomes.record(cid, removal)
+                except Exception as exc:
+                    # A request a local guard held back is a deferral with its
+                    # deadline, a chat the account is not in a miss — neither is
+                    # a failure (#2337); the vocabulary names what this is.
+                    removal = classify_removal_failure(exc)
+                    _log_removal("delete_dialogs", cid, removal)
+                    outcomes.record(cid, removal)
         finally:
             await self.release_client(phone)
         self.invalidate_dialogs_cache(phone)

@@ -238,9 +238,15 @@ class GatewayEventConsumer:
             if self._recovery is None:
                 floor = await self.client.event_floor()
                 seen_until = await self.db.repos.dm_messages.latest_message_dates()
-                self._recovery = _Recovery(floor=floor, seen_until=seen_until,
-                                           newest=max(seen_until.values(), default=None))
-                await self.db.set_setting(_RECOVERY_STATE_KEY, _dump_recovery(self._recovery))
+                fresh = _Recovery(floor=floor, seen_until=seen_until,
+                                   newest=max(seen_until.values(), default=None))
+                # Stored before it is this consumer's recovery. A write refused here
+                # archived nothing, and the retry takes its inputs again: an object kept
+                # over the refusal let that retry archive with no stored boundary behind
+                # it, and a worker killed in that pass left the restart to take what it
+                # archived for "seen" (#2217).
+                await self.db.set_setting(_RECOVERY_STATE_KEY, _dump_recovery(fresh))
+                self._recovery = fresh
         recovery = self._recovery
         settings = await load_dm_catchup_settings(self.db)
         accounts = await self.client.accounts()

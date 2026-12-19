@@ -91,15 +91,24 @@ class FakeProviderService:
 
         return _call
 
+    # Generation resolves strictly (#2292): a real provider answers both names.
+    resolve_provider_callable = get_provider_callable
+
     def has_providers(self) -> bool:
         return True
 
 
 class FakeQualityService:
-    """Scores texts by a lookup so the best variant is deterministic."""
+    """Scores texts by a lookup so the best variant is deterministic.
 
-    def __init__(self, scores: dict[str, float]):
+    ``strict=True`` (the default): the auto-select path uses it as handed over —
+    a scorer built by a caller is its caller's contract. A ``strict=False`` fake
+    makes the service build its own strict scorer, which the build test pins.
+    """
+
+    def __init__(self, scores: dict[str, float], *, strict: bool = True):
         self._scores = scores
+        self.strict = strict
         self.scored: list[str] = []
 
     async def score_and_check(self, text: str):
@@ -184,6 +193,46 @@ async def test_generate_auto_selects_best_variant_by_quality(db):
     assert run.variants == ["BASE TEXT", "VARIANT TWO", "VARIANT THREE"]
     assert run.selected_variant == 1
     assert run.generated_text == "VARIANT TWO"
+
+
+@pytest.mark.anyio
+async def test_ab_auto_select_builds_its_own_strict_scorer_for_a_lenient_service(db):
+    """#2366 review: a lenient scorer handed to the service is replaced on the
+    auto-select path — the choice is persisted, and the stub's 0.5 across the
+    axes must not be recorded as variant 0's quality. The built scorer is strict
+    and resolves through the service's provider."""
+    from tg_agent.services import quality_scoring_service as qss
+
+    built = {}
+
+    class _SpyScorer:
+        def __init__(self, *args, **kwargs):
+            built["strict"] = kwargs.get("strict")
+            built["provider_service"] = kwargs.get("provider_service")
+
+        async def score_and_check(self, text):
+            from tg_agent.services.quality_scoring_service import QualityScore
+
+            value = 0.9 if text == "VARIANT TWO" else 0.3
+            return QualityScore(value, value, value, value, value, []), True
+
+    engine = DummySearchEngine([_msg()])
+    provider = FakeProviderService(["VARIANT TWO", "VARIANT THREE"])
+    quality = FakeQualityService(
+        {"BASE TEXT": 0.3, "VARIANT TWO": 0.95, "VARIANT THREE": 0.5}, strict=False
+    )
+    service = ContentGenerationService(
+        db, engine, provider_service=provider, quality_service=quality
+    )
+    built_call = qss.QualityScoringService
+    qss.QualityScoringService = _SpyScorer
+    try:
+        run = await service.generate(_pipeline(ab_num_variants=3, ab_auto_select=True))
+    finally:
+        qss.QualityScoringService = built_call
+
+    assert built == {"strict": True, "provider_service": provider}
+    assert run.selected_variant == 1  # the spy's 0.9 beats the base's 0.3
 
 
 @pytest.mark.anyio

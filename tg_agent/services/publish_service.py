@@ -10,6 +10,7 @@ from telethon_floodgate import HandledFloodWaitError, TelegramRateLimitedError
 
 from tg_agent.database import Database
 from tg_agent.models import ContentPipeline, GenerationRun, PipelinePublishMode, PipelineTarget
+from tg_agent.services.provider_service import DEFAULT_STUB_PREFIX
 from tg_agent.services.sent_registry import record_send
 from tg_agent.telegram.backends import adapt_transport_session
 from tg_agent.telegram.relay import RelayDeliveryUnconfirmedError
@@ -160,9 +161,24 @@ class PublishService:
         if run.id is None or pipeline.id is None:
             return [PublishResult(success=False, error="Missing run or pipeline id")]
 
-        if not (run.generated_text or "").strip():
+        text = (run.generated_text or "").strip()
+        if not text:
             logger.warning("Run %s has no generated_text, skipping publish", run.id)
             return [PublishResult(success=False, error="No generated text")]
+
+        # The registry's stub is not a generation (#2292): a run whose text is its
+        # echo — written before generation refused the stub — never reaches a
+        # channel, whoever approved it. The raw text is what is compared: the
+        # stub answers from position 0 and its prefix ends with a space, so the
+        # echo of an empty prompt is the bare prefix — which strip() would cut.
+        if (run.generated_text or "").startswith(DEFAULT_STUB_PREFIX):
+            logger.warning("Run %s carries the default-provider placeholder, refusing to publish", run.id)
+            return [
+                PublishResult(
+                    success=False,
+                    error="Run text is the default-provider placeholder, not generated content",
+                )
+            ]
 
         # Single, service-level guard against publishing a run whose generation
         # did not complete (issue #1036 review, Codex). publish_run is the one
@@ -260,10 +276,11 @@ class PublishService:
                     unconfirmed.add(key)
                     # Pass only this target: set_metadata unions target-progress
                     # lists with the current DB value, avoiding resurrection of
-                    # targets resolved concurrently by an operator.
+                    # targets resolved concurrently by an operator. The same write
+                    # takes back the mark of the send in flight (#2344).
                     try:
                         await self._db.repos.generation_runs.set_metadata(
-                            run.id, {"unconfirmed_targets": [key]}
+                            run.id, {"unconfirmed_targets": [key], "publish_in_flight": None}
                         )
                     except (asyncio.CancelledError, Exception) as exc:
                         raise _PublishUncertaintyPersistenceError(
@@ -275,17 +292,22 @@ class PublishService:
                 # Persist progress immediately after EACH delivery — never batched to a
                 # single end-of-loop write (issue #1116). A send to Telegram is
                 # irreversible and there is no transaction spanning send + DB write, so
-                # if this write fails the run goes FAILED and is retried. Recording the
-                # delivered target right now bounds the worst case to re-sending the one
-                # in-flight target on retry; a batched write would instead lose every
-                # target delivered in this attempt and duplicate them all. The write is
-                # deliberately NOT wrapped in try/except: a failed write means we can no
-                # longer remember what we delivered, so the raised exception must stop
-                # the loop rather than keep sending to targets we cannot track.
+                # if this write fails the run cannot remember what was delivered. The
+                # write also takes back the mark of the send in flight (#2344), and a
+                # write that fails must not cost the mark: Telegram answered for this
+                # target, so the post is out — the exception stops the loop with the
+                # claim held and the send marked, and the release of such a claim
+                # quarantines the target as unconfirmed instead of leaving it to be
+                # re-sent on a retry.
                 delivered.add(key)
-                await self._db.repos.generation_runs.set_metadata(
-                    run.id, {"published_targets": sorted(delivered)}
-                )
+                try:
+                    await self._db.repos.generation_runs.set_metadata(
+                        run.id, {"published_targets": sorted(delivered), "publish_in_flight": None}
+                    )
+                except (asyncio.CancelledError, Exception) as exc:
+                    raise _PublishUncertaintyPersistenceError(
+                        f"Could not persist delivered target for {key}"
+                    ) from exc
 
             if all(r.success for r in results):
                 await self._db.repos.generation_runs.set_published_at(run.id)
@@ -298,6 +320,9 @@ class PublishService:
             # Releasing the claim after losing the uncertainty marker would make
             # the next publish retry a possibly delivered message. Leave the
             # claim held so the run fails closed until an operator repairs it.
+            # The mark of the send in flight stays on the row: once this process
+            # is gone and the lease has passed, the claim is released with that
+            # target recorded as unconfirmed (#2344) — the write that failed here.
             claim_active = False
             raise
         finally:
@@ -305,6 +330,37 @@ class PublishService:
                 await self._db.repos.generation_runs.release_publish_claim(
                     run.id, previous_moderation_status
                 )
+
+    async def _persist_cancelled_uncertainty(
+        self,
+        run: GenerationRun,
+        target: PipelineTarget,
+        send_task: asyncio.Task[Any],
+        session: Any,
+    ) -> None:
+        """Drain an in-flight send and persist the target as unconfirmed.
+
+        A cancellation while the request is still in flight leaves no delivery
+        guarantee; this persistence must land before the outer finally releases
+        the publish claim, or a retry sends the post again. The write itself
+        fails closed — a cancellation or failure inside it raises
+        :class:`_PublishUncertaintyPersistenceError`, which keeps the claim
+        held for an operator (#1239, #2344 review).
+        """
+        await _stop_send_task(send_task, session)
+        try:
+            await self._db.repos.generation_runs.set_metadata(
+                run.id, {"unconfirmed_targets": [_target_key(target)]}
+            )
+        except asyncio.CancelledError as exc:
+            raise _PublishUncertaintyPersistenceError(
+                f"Cancellation interrupted persistence of cancelled send for "
+                f"{_target_key(target)}"
+            ) from exc
+        except Exception as exc:
+            raise _PublishUncertaintyPersistenceError(
+                f"Could not persist cancelled send for {_target_key(target)}"
+            ) from exc
 
     async def _record_publish(
         self,
@@ -417,6 +473,11 @@ class PublishService:
             # a slow but successful request be recorded as delivered. If it still
             # does not finish, the target is unconfirmed and cannot be retried
             # blindly.
+            # The send is leaving: the claim says so until the write that records
+            # its outcome (#2344). A publisher that dies in between leaves the
+            # mark on the row, and the release of its claim then records the
+            # target as unconfirmed — the post may already be out (#1383).
+            await self._db.repos.generation_runs.mark_publish_in_flight(run.id, _target_key(target))
             send_task = asyncio.create_task(_send())
             try:
                 msg = await asyncio.wait_for(
@@ -427,6 +488,15 @@ class PublishService:
                     msg = await asyncio.wait_for(
                         asyncio.shield(send_task), timeout=SEND_CONFIRMATION_GRACE_SEC
                     )
+                except asyncio.CancelledError:
+                    # The grace wait sits inside the timeout handler, so the
+                    # sibling CancelledError arm cannot catch it (#2344 review):
+                    # a cancellation here is the same in-flight uncertainty as
+                    # the first wait's — drain the send, persist it, and fail
+                    # closed if that persistence is interrupted, so the claim
+                    # is not released under a send that may land.
+                    await self._persist_cancelled_uncertainty(run, target, send_task, session)
+                    raise
                 except asyncio.TimeoutError:
                     # A transport timeout gives no delivery guarantee: the
                     # request may already be on its way to Telegram. Stop and
@@ -466,44 +536,30 @@ class PublishService:
                 # Dispatcher shutdown can cancel either shielded wait while the
                 # request is still in flight. Persist uncertainty before the
                 # publish claim is released, then propagate cancellation.
-                await _stop_send_task(send_task, session)
-                try:
-                    await self._db.repos.generation_runs.set_metadata(
-                        run.id, {"unconfirmed_targets": [_target_key(target)]}
-                    )
-                except asyncio.CancelledError as exc:
-                    logger.exception(
-                        "Cancellation interrupted persistence of cancelled send for %s:%s",
-                        target.phone,
-                        target.dialog_id,
-                    )
-                    raise _PublishUncertaintyPersistenceError(
-                        f"Cancellation interrupted persistence of cancelled send for "
-                        f"{target.phone}:{target.dialog_id}"
-                    ) from exc
-                except Exception as exc:
-                    logger.exception(
-                        "Could not persist cancelled send for %s:%s",
-                        target.phone,
-                        target.dialog_id,
-                    )
-                    raise _PublishUncertaintyPersistenceError(
-                        f"Could not persist cancelled send for {target.phone}:{target.dialog_id}"
-                    ) from exc
+                await self._persist_cancelled_uncertainty(run, target, send_task, session)
                 raise
 
             delivery_confirmed = True
             # Sent-messages registry (#1893): one row per delivered id.
             # The uncertain/timeout paths above record nothing — no
             # confirmed id to dedupe or join the deletion store by.
-            await self._record_publish(
-                acquired_phone=acquired_phone,
-                entity=entity,
-                recipient=target.dialog_id,
-                msg=msg,
-                text=run.generated_text,
-                ref=run.id,
-            )
+            try:
+                await self._record_publish(
+                    acquired_phone=acquired_phone,
+                    entity=entity,
+                    recipient=target.dialog_id,
+                    msg=msg,
+                    text=run.generated_text,
+                    ref=run.id,
+                )
+            except asyncio.CancelledError as exc:
+                # Telegram has already returned the post; only the accounting
+                # write is interrupted (#2344 review). The outer finally must
+                # not release the claim — a retry would send the same post
+                # again. Fail closed: the claim stays held for an operator.
+                raise _PublishUncertaintyPersistenceError(
+                    f"Cancellation interrupted the send registry write for {_target_key(target)}"
+                ) from exc
             return PublishResult(
                 success=True,
                 message_id=msg.id if hasattr(msg, "id") else None,

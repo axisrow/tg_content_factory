@@ -128,13 +128,21 @@ class PhotoTaskService:
         # Claimed items nothing was sent for — their account is flooded — that
         # are pending again, due after the window (#2054).
         self.last_run_deferred = 0
+        # The item ``run_due(item_id=…)`` named and could not claim, and why
+        # (#2370): "no such item", "already done" and "not due yet" are one
+        # answer of 0 otherwise.
+        self.last_run_unclaimed: str | None = None
 
     def validate_files(self, file_paths: list[str]) -> list[str]:
         # Absolute: a relative path reads from the cwd of the process that
         # stores it, and a due item is sent from the worker's (#2090).
-        cleaned = [str(Path(path).resolve()) for path in file_paths if str(path).strip()]
-        if not cleaned:
+        resolved = [str(Path(path).resolve()) for path in file_paths if str(path).strip()]
+        if not resolved:
             raise ValueError("No files provided")
+        # A file named twice is one file (#2354) — spelled again, or by another
+        # relative spelling of the same path: the item carries it once and
+        # sends it once.
+        cleaned = list(dict.fromkeys(resolved))
         for path_str in cleaned:
             path = Path(path_str)
             if not path.exists() or not path.is_file():
@@ -523,16 +531,20 @@ class PhotoTaskService:
         too; ``last_run_failed`` and ``last_run_errors`` say which ones, so no
         caller reports a send that did not happen as work done (#1969). A claimed
         item nothing was sent for — its account is flooded — is pending again,
-        due after the window; ``last_run_deferred`` counts those (#2054).
+        due after the window; ``last_run_deferred`` counts those (#2054). The item
+        ``item_id`` names, when the claim does not take it, is said by
+        ``last_run_unclaimed`` (#2370).
         """
         self.last_run_failed = 0
         self.last_run_errors = []
         self.last_run_deferred = 0
+        self.last_run_unclaimed = None
         now = datetime.now(timezone.utc)
         due_total = await self._bundle.count_due_items(now, item_id=item_id)
         if item_id is not None:
             item = await self._bundle.claim_next_due_item(now, item_id=item_id)
             if item is None:
+                self.last_run_unclaimed = await self._unclaimed_reason(item_id)
                 return 0
             await self._run_claimed_item(item)
             if on_progress is not None:
@@ -554,6 +566,22 @@ class PhotoTaskService:
                 # the pre-loop snapshot — never show progress over the total.
                 on_progress(processed, max(total, processed))
         return processed
+
+    async def _unclaimed_reason(self, item_id: int) -> str:
+        """Why the item ``run_due(item_id=…)`` named was not run (#2370).
+
+        The claim takes a row that is pending and due; it answers ``None`` for a
+        row that is not there, one that is no longer pending and one that is not
+        due yet alike. The row is read to tell them apart.
+        """
+        item = await self._bundle.get_item(item_id)
+        if item is None:
+            return f"Photo item #{item_id} was not run: there is no such item."
+        if item.status != PhotoBatchStatus.PENDING:
+            stored = f" (row: {str(item.error).splitlines()[0]})" if item.error else ""
+            return f"Photo item #{item_id} was not run: it is {item.status.value} already{stored}."
+        due = item.schedule_at.isoformat() if item.schedule_at else "its schedule time"
+        return f"Photo item #{item_id} was not run: it is pending and not due before {due}."
 
     async def _item_journal(self, item_id: int) -> StepJournal:
         """The item's step journal: a confirmed group reaches the row together
@@ -597,7 +625,6 @@ class PhotoTaskService:
         return journal.ids
 
     async def _run_claimed_item(self, item: PhotoBatchItem) -> None:
-        now = datetime.now(timezone.utc)
         # What goes out is on the row before the next group is tried (#2080), so
         # a refusal after part of the item leaves with the ids of that part. A
         # FAILED due item is terminal — claim_next_due_item only claims
@@ -619,6 +646,9 @@ class PhotoTaskService:
                 send_mode=item.send_mode,
                 caption=item.caption,
             )
+            # Read where the row is written (#2291): the upload and Telegram's
+            # answer take their time — the claim's moment is not the end.
+            now = datetime.now(timezone.utc)
             await self._bundle.update_item(
                 item_id,
                 status=PhotoBatchStatus.COMPLETED,
@@ -630,6 +660,7 @@ class PhotoTaskService:
         except TaskNotActiveError:
             return  # cancelled meanwhile: the row is the cancel's
         except Exception as exc:
+            now = datetime.now(timezone.utc)
             if await journal.failed(exc) is Delivery.UNKNOWN:
                 # The last request got no answer: the files it named may be out.
                 # Not sent again, and not called "not sent" (#2141).

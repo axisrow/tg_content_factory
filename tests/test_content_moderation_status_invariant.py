@@ -108,7 +108,10 @@ def _provider(text: str = "generated content"):
 def _build_real_service(ctx) -> ContentGenerationService:
     """Real ContentGenerationService over the real db, provider stubbed."""
     provider_service = MagicMock()
-    provider_service.get_provider_callable = MagicMock(return_value=_provider())
+    provider_callable = _provider()
+    # Generation resolves strictly (#2292): a real provider answers both names.
+    provider_service.get_provider_callable = MagicMock(return_value=provider_callable)
+    provider_service.resolve_provider_callable = MagicMock(return_value=provider_callable)
     return ContentGenerationService(
         ctx.db,
         ctx.search_engine,
@@ -204,6 +207,9 @@ async def test_moderated_run_stays_pending_in_queue(db):
     """MODERATED: the run stays 'pending' with no published_at and is visible in
     the moderation queue until approved."""
     pipeline = _pipeline(PipelinePublishMode.MODERATED)
+    # The queue holds a run only while its pipeline exists (#2350): the stand-in's
+    # id is a real row here.
+    assert await db.repos.content_pipelines.add(pipeline, [], []) == pipeline.id
     await _seed_targets(db, pipeline.id)
     handler = ContentTaskHandler(_make_context(db))
 

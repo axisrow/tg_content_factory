@@ -1283,9 +1283,6 @@ async def test_agent_loop_with_tools_in_graph_execution():
 
     pipeline = ContentPipeline(
         id=1, name="test", prompt_template=".", pipeline_json=graph,
-        # The model's own defaults, spelled out for the type checker: it reads
-        # `Field(default, ge=…)` parameters as required.
-        generate_interval_minutes=60, ab_num_variants=1,
     )
 
     search_tool = AsyncMock(return_value="3 results found")

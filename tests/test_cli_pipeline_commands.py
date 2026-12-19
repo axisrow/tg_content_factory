@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import re
 import sqlite3
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -347,6 +349,21 @@ class TestPipelineRunShow:
         assert excinfo.value.exit_code == 1
         assert "not found" in capsys.readouterr().err
 
+    def test_an_orphaned_run_is_shown_but_not_as_live_work(self, cli_env, capsys):
+        """#2350: a run whose pipeline is gone keeps its text readable on stdout, is
+        reported as orphaned, and fails the command — it is no work to continue."""
+        run_id = _create_orphan_run(cli_env)
+
+        with pytest.raises(typer.Exit) as excinfo:
+            run(_ns(pipeline_action="run-show", run_id=run_id))
+        captured = capsys.readouterr()
+
+        assert excinfo.value.exit_code == 1
+        assert f"id={run_id}" in captured.out
+        assert "Leftover text" in captured.out
+        assert "orphaned" in captured.out
+        assert f"Run id={run_id} is orphaned: pipeline id={_ORPHAN_PIPELINE_ID} not found" in captured.err
+
 
 # ---------------------------------------------------------------------------
 # Pipeline approve / reject
@@ -361,6 +378,19 @@ class TestPipelineApprove:
         assert excinfo.value.exit_code == 1
         assert "not found" in capsys.readouterr().err
 
+    def test_an_orphaned_run_is_refused_by_name(self, cli_env, capsys):
+        """#2350: a run whose pipeline is gone is never approved — refused, not reported done."""
+        run_id = _create_orphan_run(cli_env)
+
+        with pytest.raises(typer.Exit) as excinfo:
+            run(_ns(pipeline_action="approve", run_id=run_id))
+        captured = capsys.readouterr()
+
+        assert excinfo.value.exit_code == 1
+        assert f"Run id={run_id} is orphaned: pipeline id={_ORPHAN_PIPELINE_ID} not found" in captured.err
+        assert "Approved" not in captured.out
+        assert _read_run_moderation(cli_env._db_path, run_id) == "pending"
+
 
 class TestPipelineReject:
     def test_not_found(self, cli_env, capsys):
@@ -370,6 +400,61 @@ class TestPipelineReject:
         assert excinfo.value.exit_code == 1
         assert "not found" in capsys.readouterr().err
 
+    def test_an_orphaned_run_can_still_be_rejected(self, cli_env, capsys):
+        """Closing a leftover is the operator's verb, and a rejection sends nothing (#2350)."""
+        run_id = _create_orphan_run(cli_env)
+
+        run(_ns(pipeline_action="reject", run_id=run_id))
+
+        assert f"Rejected run id={run_id}" in capsys.readouterr().out
+        assert _read_run_moderation(cli_env._db_path, run_id) == "rejected"
+
+
+class TestPipelineModerationView:
+    def test_an_orphaned_run_is_shown_but_not_as_live_work(self, cli_env, capsys):
+        """#2350: the moderation view answers like run-show for a run whose pipeline is gone."""
+        run_id = _create_orphan_run(cli_env, status="approved")
+
+        with pytest.raises(typer.Exit) as excinfo:
+            run(_ns(pipeline_action="moderation-view", run_id=run_id))
+        captured = capsys.readouterr()
+
+        assert excinfo.value.exit_code == 1
+        assert f"Run id={run_id} (pipeline_id={_ORPHAN_PIPELINE_ID})" in captured.out
+        assert "Leftover text" in captured.out
+        assert "orphaned" in captured.out
+        assert f"Run id={run_id} is orphaned: pipeline id={_ORPHAN_PIPELINE_ID} not found" in captured.err
+
+
+class TestPipelinePublish:
+    def test_an_orphaned_run_is_refused_before_a_pool_is_opened(self, cli_env, capsys):
+        """#2350: the refusal names the orphan; no Telegram pool is built for it."""
+        run_id = _create_orphan_run(cli_env, status="approved")
+
+        with patch("tg_agent.cli.runtime.init_pool", new=AsyncMock(side_effect=AssertionError("pool"))) as init_pool:
+            with pytest.raises(typer.Exit) as excinfo:
+                run(_ns(pipeline_action="publish", run_id=run_id))
+        captured = capsys.readouterr()
+
+        assert excinfo.value.exit_code == 1
+        assert f"Run id={run_id} is orphaned: pipeline id={_ORPHAN_PIPELINE_ID} not found" in captured.err
+        assert "Published" not in captured.out
+        init_pool.assert_not_called()
+
+
+class TestPipelineModerationList:
+    def test_an_orphaned_draft_is_in_no_queue(self, cli_env, capsys):
+        """#2350: a run that can be neither approved nor published is not a draft awaiting a decision."""
+        live = _create_pending_run(cli_env)
+        _create_orphan_run(cli_env)
+        _create_orphan_run(cli_env, status="approved")
+
+        run(_ns(pipeline_action="moderation-list", pipeline_id=None, limit=20, publishing=False))
+
+        out = capsys.readouterr().out
+        assert re.search(rf"(?m)^{live}\s", out)
+        assert len(re.findall(r"(?m)^\d+\s", out)) == 1
+
 
 # ---------------------------------------------------------------------------
 # Pipeline bulk-approve / bulk-reject
@@ -377,12 +462,42 @@ class TestPipelineReject:
 
 
 def _create_pending_run(cli_env) -> int:
-    """Create a generation run in the CLI DB and return its id."""
+    """Create a pending generation run of pipeline 1 in the CLI DB and return its id.
+
+    The pipeline row is made sure of first: a run under a pipeline that does not
+    exist is an orphan, and an orphan is neither approved nor listed (#2350).
+    """
     loop = asyncio.new_event_loop()
     try:
-        return loop.run_until_complete(cli_env.repos.generation_runs.create_run(1, "tmpl"))
+
+        async def _create() -> int:
+            if await cli_env.repos.content_pipelines.get_by_id(1) is None:
+                await cli_env.execute_write(
+                    "INSERT INTO content_pipelines (id, name, prompt_template) VALUES (1, 'P1', 'tmpl')"
+                )
+            return await cli_env.repos.generation_runs.create_run(1, "tmpl")
+
+        return loop.run_until_complete(_create())
     finally:
         loop.close()
+
+
+#: A pipeline id no row was ever seeded under: a run naming it is an orphan (#2350).
+_ORPHAN_PIPELINE_ID = 1900000107
+
+
+def _create_orphan_run(cli_env, *, status: str = "pending") -> int:
+    """A run left behind by a pipeline deleted before #2350; return its id."""
+    loop = asyncio.new_event_loop()
+    try:
+        run_id = loop.run_until_complete(
+            cli_env.repos.generation_runs.create_run(_ORPHAN_PIPELINE_ID, "leftover text")
+        )
+        loop.run_until_complete(cli_env.repos.generation_runs.save_result(run_id, "Leftover text", {}))
+    finally:
+        loop.close()
+    _set_run_moderation(cli_env._db_path, run_id, status)
+    return run_id
 
 
 def _set_run_moderation(db_path: str, run_id: int, status: str) -> None:
@@ -433,6 +548,21 @@ class TestPipelineBulkApprove:
         assert "run id=999 not found" in captured.err
         assert _read_run_moderation(cli_env._db_path, rid1) == "approved"
         assert _read_run_moderation(cli_env._db_path, rid2) == "published"
+
+    def test_an_orphaned_run_is_left_out_and_named(self, cli_env, capsys):
+        """#2350: a run whose pipeline is gone is not approved; the batch names it and fails."""
+        rid1 = _create_pending_run(cli_env)
+        orphan = _create_orphan_run(cli_env)
+
+        with pytest.raises(typer.Exit) as excinfo:
+            run(_ns(pipeline_action="bulk-approve", run_ids=[rid1, orphan]))
+        captured = capsys.readouterr()
+
+        assert excinfo.value.exit_code == 1
+        assert "Bulk approved: 1/2" in captured.out
+        assert f"run id={orphan} is orphaned: pipeline id={_ORPHAN_PIPELINE_ID} not found" in captured.err
+        assert _read_run_moderation(cli_env._db_path, rid1) == "approved"
+        assert _read_run_moderation(cli_env._db_path, orphan) == "pending"
 
     def test_atomic_on_midbatch_failure(self, cli_env, capsys):
         """RED→GREEN (#1041): a mid-batch failure leaves NO run approved.
@@ -624,6 +754,35 @@ class TestPipelineDryRunCount:
         out = capsys.readouterr().out
         assert "Messages found:" in out
 
+    def test_dry_run_count_source_accepts_the_marked_id(self, cli_env, capsys):
+        """#2358: ``--source -100<bare>`` counts the channel stored under the bare
+        id; it used to answer "Messages found: 0" with exit 0."""
+        from datetime import datetime, timezone
+
+        from tg_agent.models import Channel, Message
+
+        asyncio.run(cli_env.add_channel(Channel(channel_id=1001900190, title="MarkedSource")))
+        asyncio.run(
+            cli_env.insert_message(
+                Message(
+                    channel_id=1001900190,
+                    message_id=1,
+                    text="source post",
+                    date=datetime.now(timezone.utc).replace(tzinfo=None),
+                )
+            )
+        )
+
+        run(_ns(
+            pipeline_action="dry-run-count",
+            source=[-1001001900190],
+            since_value=720,
+            since_unit="h",
+        ))
+        out = capsys.readouterr().out
+        assert "Messages found: 1" in out
+        assert "sources=[-1001001900190]" in out
+
 
 # ---------------------------------------------------------------------------
 # Pipeline graph
@@ -814,6 +973,189 @@ class TestPipelineToggleRW:
         assert "Toggled pipeline" in capsys.readouterr().out
 
 
+def _seed_action_log(db_path: str, pipeline_id: int) -> None:
+    """One ledger row of a node action the pipeline took (#471)."""
+    db = _open_db(db_path)
+    try:
+        asyncio.run(db.repos.pipeline_action_log.log_action(pipeline_id, "react_0", "react", 1001, 7))
+    finally:
+        _close_db(db)
+
+
+def _seed_pipeline_task(db_path: str, payload) -> int:
+    """A queued task whose payload names a pipeline; return its id."""
+    from tg_agent.models import CollectionTaskType
+
+    db = _open_db(db_path)
+    try:
+        task_type = {
+            "pipeline_run": CollectionTaskType.PIPELINE_RUN,
+            "content_generate": CollectionTaskType.CONTENT_GENERATE,
+            "content_publish": CollectionTaskType.CONTENT_PUBLISH,
+        }[payload.task_kind]
+        return asyncio.run(db.repos.tasks.create_generic_task(task_type, payload=payload))
+    finally:
+        _close_db(db)
+
+
+def _read_task(db_path: str, task_id: int) -> tuple[str, str | None]:
+    conn = sqlite3.connect(db_path)
+    try:
+        cur = conn.execute("SELECT status, note FROM collection_tasks WHERE id = ?", (task_id,))
+        row = cur.fetchone()
+        assert row is not None
+        return row[0], row[1]
+    finally:
+        conn.close()
+
+
+def _count_action_log(db_path: str, pipeline_id: int) -> int:
+    conn = sqlite3.connect(db_path)
+    try:
+        cur = conn.execute("SELECT COUNT(*) FROM pipeline_action_log WHERE pipeline_id = ?", (pipeline_id,))
+        return cur.fetchone()[0]
+    finally:
+        conn.close()
+
+
+class TestPipelineDeleteRW:
+    def test_delete_takes_the_runs_the_action_log_and_the_tasks_with_it(self, tmp_path, cli_init_patch, capsys):
+        """#2350: the pipeline's runs, action log and queued tasks go with it — a worker
+        start finds nothing of it left to fail with "Pipeline id=… not found"."""
+        from datetime import datetime, timezone
+
+        from tg_agent.models import (
+            ContentGenerateTaskPayload,
+            ContentPublishTaskPayload,
+            PipelineRunTaskPayload,
+        )
+
+        db_path = _empty_db_path(tmp_path, "pipeline_delete_rw.db")
+        pid = _seed_minimal_pipeline(db_path)
+        run_id = _seed_generation_run(db_path, pid)
+        _seed_action_log(db_path, pid)
+        queued = [
+            _seed_pipeline_task(db_path, PipelineRunTaskPayload(pipeline_id=pid)),
+            _seed_pipeline_task(db_path, ContentGenerateTaskPayload(pipeline_id=pid)),
+            _seed_pipeline_task(db_path, ContentPublishTaskPayload(pipeline_id=pid)),
+        ]
+
+        _pipeline_cli_run(db_path, cli_init_patch, _pipeline_ns("delete", id=pid))
+
+        assert f"Deleted pipeline id={pid}" in capsys.readouterr().out
+        assert _count_pipelines(db_path) == 0
+        assert _read_run_moderation(db_path, run_id) is None
+        assert _count_action_log(db_path, pid) == 0
+        for task_id in queued:
+            status, note = _read_task(db_path, task_id)
+            assert status == "cancelled"
+            assert note is not None and f"Pipeline id={pid} deleted" in note
+        # The worker's queue hands out nothing of the pipeline any more.
+        db = _open_db(db_path)
+        try:
+            tasks = db.repos.tasks
+            claimed = asyncio.run(
+                tasks.claim_next_due_generic_task(
+                    datetime.now(timezone.utc), ["pipeline_run", "content_generate", "content_publish"]
+                )
+            )
+        finally:
+            _close_db(db)
+        assert claimed is None
+
+    def test_deleted_pipeline_and_run_ids_are_never_handed_out_again(self, tmp_path, cli_init_patch, capsys):
+        """#2350 review: both ids are a plain INTEGER PRIMARY KEY — deleting the
+        highest row handed its id to the next insert. A legacy orphan run kept
+        pointing at a deleted pipeline reappeared as the new pipeline's
+        moderation queue, and a generation coroutine saving by run id after its
+        pipeline was deleted overwrote a stranger's run. AUTOINCREMENT retires
+        the highest id ever used: create-after-delete lands above it, and an
+        orphan of the old id stays invisible to the new pipeline."""
+        db_path = _empty_db_path(tmp_path, "pipeline_id_reuse.db")
+        pid = _seed_minimal_pipeline(db_path)
+        run_id = _seed_generation_run(db_path, pid)
+
+        _pipeline_cli_run(db_path, cli_init_patch, _pipeline_ns("delete", id=pid))
+        assert _count_pipelines(db_path) == 0
+
+        # A legacy orphan run of the dead pipeline (an older build deleted the
+        # pipeline without its runs), and a fresh pipeline created after it.
+        db = _open_db(db_path)
+        try:
+            asyncio.run(
+                db.execute_write(
+                    "INSERT INTO generation_runs (pipeline_id, status) VALUES (?, 'approved')",
+                    (pid,),
+                )
+            )
+        finally:
+            _close_db(db)
+        new_pid = _seed_minimal_pipeline(db_path)
+        new_run_id = _seed_generation_run(db_path, new_pid)
+
+        assert new_pid > pid  # the deleted id is retired, not handed out again
+        assert new_run_id > run_id
+        # The orphan does not reappear in the new pipeline's queues.
+        db = _open_db(db_path)
+        try:
+            runs = db.repos.generation_runs
+            pending = asyncio.run(runs.list_pending_moderation(pipeline_id=new_pid))
+            assert [r.id for r in pending] == [new_run_id]
+        finally:
+            _close_db(db)
+
+    def test_delete_is_refused_while_a_run_is_publishing(self, tmp_path, cli_init_patch, capsys):
+        """#2350: a claimed run's send may already be out — nothing is deleted until its record is in."""
+        db_path = _empty_db_path(tmp_path, "pipeline_delete_publishing.db")
+        pid = _seed_minimal_pipeline(db_path)
+        run_id = _seed_generation_run(db_path, pid)
+        _claim_run_for_publish(db_path, run_id)
+
+        with pytest.raises(typer.Exit) as excinfo:
+            _pipeline_cli_run(db_path, cli_init_patch, _pipeline_ns("delete", id=pid))
+        captured = capsys.readouterr()
+
+        assert excinfo.value.exit_code == 1
+        assert f"Pipeline id={pid}" in captured.err
+        assert f"run id={run_id}" in captured.err
+        assert "Deleted" not in captured.out
+        assert _count_pipelines(db_path) == 1
+        assert _read_run_moderation(db_path, run_id) == "publishing"
+
+    def test_delete_is_refused_while_a_run_is_generating(self, tmp_path, cli_init_patch, capsys):
+        """#2350 review: a run whose LLM call is in flight hands its rowid to the next
+        run on reuse, and the stale save of the interrupted call would overwrite a
+        foreign run. Nothing is deleted; the delete works once the run is terminal."""
+        db_path = _empty_db_path(tmp_path, "pipeline_delete_generating.db")
+        pid = _seed_minimal_pipeline(db_path)
+        run_id = _seed_generation_run(db_path, pid)
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.execute("UPDATE generation_runs SET status = 'running' WHERE id = ?", (run_id,))
+            conn.commit()
+        finally:
+            conn.close()
+
+        with pytest.raises(typer.Exit) as excinfo:
+            _pipeline_cli_run(db_path, cli_init_patch, _pipeline_ns("delete", id=pid))
+        captured = capsys.readouterr()
+
+        assert excinfo.value.exit_code == 1
+        assert f"Pipeline id={pid} has run id={run_id} still generating" in captured.err
+        assert "Deleted" not in captured.out
+        assert _count_pipelines(db_path) == 1
+
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.execute("UPDATE generation_runs SET status = 'completed' WHERE id = ?", (run_id,))
+            conn.commit()
+        finally:
+            conn.close()
+        _pipeline_cli_run(db_path, cli_init_patch, _pipeline_ns("delete", id=pid))
+        assert f"Deleted pipeline id={pid}" in capsys.readouterr().out
+        assert _count_pipelines(db_path) == 0
+
+
 class TestPipelineApproveRW:
     def test_approve_marks_run_approved(self, tmp_path, cli_init_patch, capsys):
         db_path = _empty_db_path(tmp_path, "pipeline_approve.db")
@@ -874,6 +1216,180 @@ class TestPipelineModerationOfAPublishedRun:
         assert f"Rejected run id={run_id}" in out
         assert f"Approved run id={run_id}" in out
         assert _read_run_moderation(db_path, run_id) == "approved"
+
+
+def _claim_run_for_publish(db_path: str, run_id: int, *, in_flight: str | None = None) -> None:
+    """Put a run into the state ``claim_for_publish`` writes (``publishing``).
+
+    ``in_flight`` adds the mark of a send that left and was never recorded.
+    """
+    db = _open_db(db_path)
+    try:
+        repo = db.repos.generation_runs
+        assert asyncio.run(repo.set_moderation_status(run_id, "approved")) == 1
+        assert asyncio.run(repo.claim_for_publish(run_id, "approved")) is True
+        if in_flight is not None:
+            asyncio.run(repo.mark_publish_in_flight(run_id, in_flight))
+    finally:
+        _close_db(db)
+
+
+class TestPipelineModerationListPublishing:
+    """#2344: a claimed run is in no moderation queue; `--publishing` is where it is listed."""
+
+    def test_names_the_claimed_run_and_only_it(self, tmp_path, cli_init_patch, capsys):
+        db_path = _empty_db_path(tmp_path, "pipeline_publishing_list.db")
+        pid = _seed_minimal_pipeline(db_path)
+        run_id = _seed_generation_run(db_path, pid)
+        queued_id = _seed_generation_run(db_path, pid)
+        _claim_run_for_publish(db_path, run_id)
+
+        _pipeline_cli_run(
+            db_path,
+            cli_init_patch,
+            _pipeline_ns("moderation-list", pipeline_id=None, limit=20, publishing=True),
+        )
+
+        out = capsys.readouterr().out
+        assert f"run id={run_id} pipeline={pid} publishing since" in out
+        assert f"run id={queued_id}" not in out
+        assert "has no recorded outcome" not in out
+
+    def test_names_a_send_with_no_recorded_outcome(self, tmp_path, cli_init_patch, capsys):
+        """#1383 through #2344: a claim whose send may be out names the target, for the operator to check."""
+        target = "+79000000001:-1001900182"
+        db_path = _empty_db_path(tmp_path, "pipeline_publishing_unaccounted.db")
+        pid = _seed_minimal_pipeline(db_path)
+        run_id = _seed_generation_run(db_path, pid)
+        _claim_run_for_publish(db_path, run_id, in_flight=target)
+
+        _pipeline_cli_run(
+            db_path, cli_init_patch, _pipeline_ns("moderation-list", pipeline_id=None, limit=20, publishing=True)
+        )
+
+        out = capsys.readouterr().out
+        assert f"run id={run_id} pipeline={pid} publishing since" in out
+        assert f"a send to {target} has no recorded outcome" in out
+        assert "is kept" not in out
+
+    def test_names_a_claim_with_no_holder_on_record(self, tmp_path, cli_init_patch, capsys):
+        """A legacy guarded claim (no holder on the row) is kept and named for
+        reconciliation — it is never released by age (#2344)."""
+        db_path = _empty_db_path(tmp_path, "pipeline_publishing_legacy.db")
+        pid = _seed_minimal_pipeline(db_path)
+        run_id = _seed_generation_run(db_path, pid)
+        _claim_run_for_publish(db_path, run_id)
+        db = _open_db(db_path)
+        try:
+            asyncio.run(db.execute_write(
+                "UPDATE generation_runs SET metadata = json_remove(metadata, '$.publish_claim') WHERE id = ?",
+                (run_id,),
+            ))
+        finally:
+            _close_db(db)
+
+        _pipeline_cli_run(
+            db_path, cli_init_patch, _pipeline_ns("moderation-list", pipeline_id=None, limit=20, publishing=True)
+        )
+
+        out = capsys.readouterr().out
+        assert f"run id={run_id} pipeline={pid} publishing since" in out
+        assert "claim has no recorded holder" in out
+
+    def test_after_the_release_the_run_reads_in_the_moderation_queue_again(self, tmp_path, cli_init_patch, capsys):
+        """The post-sweep output, pinned: the released claim is in no `--publishing`
+        list and back in the moderation queue, its send quarantined as unconfirmed."""
+        target = "+79000000001:-1001900182"
+        db_path = _empty_db_path(tmp_path, "pipeline_publishing_released.db")
+        pid = _seed_minimal_pipeline(db_path)
+        run_id = _seed_generation_run(db_path, pid)
+        _claim_run_for_publish(db_path, run_id, in_flight=target)
+        db = _open_db(db_path)
+        try:
+            asyncio.run(db.repos.generation_runs.set_metadata(
+                run_id,
+                {"publish_claim": {"pid": os.getpid(), "start_identity": "0", "previous_status": "approved"}},
+            ))
+            asyncio.run(db.execute_write(
+                "UPDATE generation_runs SET updated_at = datetime('now', '-11 minutes') WHERE id = ?",
+                (run_id,),
+            ))
+            assert asyncio.run(db.repos.generation_runs.release_expired_publish_claims()) == 1
+        finally:
+            _close_db(db)
+
+        _pipeline_cli_run(
+            db_path, cli_init_patch, _pipeline_ns("moderation-list", pipeline_id=None, limit=20, publishing=True)
+        )
+        assert "No runs are publishing." in capsys.readouterr().out
+
+        _pipeline_cli_run(db_path, cli_init_patch, _pipeline_ns("moderation-list", pipeline_id=None, limit=20))
+        out = capsys.readouterr().out
+        assert "approved" in out  # the run reads in the moderation queue again
+        assert _read_run_moderation(db_path, run_id) == "approved"
+        db = _open_db(db_path)
+        try:
+            row = asyncio.run(db.repos.generation_runs.get(run_id))
+            assert row is not None and (row.metadata or {}).get("unconfirmed_targets") == [target]
+        finally:
+            _close_db(db)
+
+    def test_names_only_the_pipeline_asked_for(self, tmp_path, cli_init_patch, capsys):
+        db_path = _empty_db_path(tmp_path, "pipeline_publishing_pipeline.db")
+        pid = _seed_minimal_pipeline(db_path)
+        other_pid = _seed_minimal_pipeline(db_path, name="P2")
+        run_id = _seed_generation_run(db_path, pid)
+        other_run_id = _seed_generation_run(db_path, other_pid)
+        _claim_run_for_publish(db_path, run_id)
+        _claim_run_for_publish(db_path, other_run_id)
+
+        _pipeline_cli_run(
+            db_path, cli_init_patch, _pipeline_ns("moderation-list", pipeline_id=pid, limit=20, publishing=True)
+        )
+
+        out = capsys.readouterr().out
+        assert f"run id={run_id} pipeline={pid} publishing since" in out
+        assert f"run id={other_run_id}" not in out
+
+    def test_no_run_is_publishing(self, tmp_path, cli_init_patch, capsys):
+        db_path = _empty_db_path(tmp_path, "pipeline_publishing_none.db")
+        _seed_minimal_pipeline(db_path)
+
+        _pipeline_cli_run(
+            db_path, cli_init_patch, _pipeline_ns("moderation-list", pipeline_id=None, limit=20, publishing=True)
+        )
+
+        assert "No runs are publishing." in capsys.readouterr().out
+
+    def test_without_the_flag_the_moderation_queue_is_unchanged(self, tmp_path, cli_init_patch, capsys):
+        """The default selection stays the moderation queue: a claimed run is not in it."""
+        db_path = _empty_db_path(tmp_path, "pipeline_publishing_default.db")
+        pid = _seed_minimal_pipeline(db_path)
+        run_id = _seed_generation_run(db_path, pid)
+        _claim_run_for_publish(db_path, run_id)
+
+        _pipeline_cli_run(db_path, cli_init_patch, _pipeline_ns("moderation-list", pipeline_id=None, limit=20))
+
+        assert "No pending moderation runs." in capsys.readouterr().out
+
+    def test_the_flag_reaches_the_request(self):
+        """Typer carries `--publishing` into the typed request."""
+        from typer.testing import CliRunner
+
+        from tg_agent.cli.typer_app import app
+
+        dispatch = MagicMock()
+        with (
+            patch("tg_agent.cli.typer_commands.pipeline_cmd._dispatch", dispatch),
+            patch("tg_agent.cli.typer_commands.run_async", side_effect=lambda coro: coro.close()),
+        ):
+            result = CliRunner().invoke(app, ["pipeline", "moderation-list", "--publishing", "--limit", "5"])
+
+        assert result.exit_code == 0, result.output
+        request = dispatch.call_args.args[0]
+        assert request.pipeline_action == "moderation-list"
+        assert request.publishing is True
+        assert request.limit == 5
 
 
 class TestPipelineRefinementStepsRW:
@@ -1508,7 +2024,7 @@ class TestPipelineGenerateStream:
         provider = MagicMock()
         provider.load_db_providers = AsyncMock()
         provider.has_providers = MagicMock(return_value=True)
-        provider.get_provider_callable = MagicMock(return_value=AsyncMock())
+        provider.resolve_provider_callable = MagicMock(return_value=AsyncMock())
 
         db = _open_db(db_path)
         try:
@@ -1534,6 +2050,39 @@ class TestPipelineGenerateStream:
         status, generated = _read_run_status(db_path, run_id)
         assert status == "completed"
         assert generated == "Hello world"
+
+    def test_an_unregistered_model_is_refused_before_a_run_is_created(self, tmp_path, cli_init_patch, capsys):
+        """#2292: the stream persists the provider's answer as a run. For a model
+        nothing answers for the registry hands out its stub, whose echo of the
+        prompt is not an answer — the command reports the model, writes no run
+        and exits 1, as it does for a missing provider."""
+        db_path = _empty_db_path(tmp_path, "pipeline_gen_stream_unregistered.db")
+        pid = _seed_pipeline_with_graph(db_path, name="UnregisteredDAG")
+        _exec_sql(db_path, ["UPDATE content_pipelines SET llm_model = 'not-a-registered-model'"])
+
+        refused = "Model/provider 'not-a-registered-model' is not registered. Available providers: offline."
+        provider = MagicMock()
+        provider.load_db_providers = AsyncMock()
+        provider.has_providers = MagicMock(return_value=True)
+        provider.resolve_provider_callable = MagicMock(side_effect=ValueError(refused))
+
+        db = _open_db(db_path)
+        try:
+            with cli_init_patch(db, _PIPELINE_INIT_DB_TARGET, fresh_database=True), patch(
+                "tg_agent.services.provider_service.RuntimeProviderRegistry",
+                return_value=provider,
+            ):
+                with pytest.raises(typer.Exit) as excinfo:
+                    run(_gen_stream_ns(id=pid))
+            assert excinfo.value.exit_code == 1
+        finally:
+            _close_db(db)
+
+        out = capsys.readouterr().out
+        lines = [json.loads(ln) for ln in out.strip().splitlines() if ln.strip()]
+        assert lines == [{"event": "error", "error": refused}]
+        assert _max_run_id(db_path) is None
+        provider.resolve_provider_callable.assert_called_once_with("not-a-registered-model")
 
     def test_midstream_break_marks_run_failed_not_completed(self, tmp_path, cli_init_patch, capsys):
         """A graceful mid-stream break (partial/stream_error final update) must
@@ -1565,7 +2114,7 @@ class TestPipelineGenerateStream:
         provider = MagicMock()
         provider.load_db_providers = AsyncMock()
         provider.has_providers = MagicMock(return_value=True)
-        provider.get_provider_callable = MagicMock(return_value=AsyncMock())
+        provider.resolve_provider_callable = MagicMock(return_value=AsyncMock())
 
         db = _open_db(db_path)
         try:
@@ -1610,7 +2159,7 @@ class TestPipelineGenerateStream:
         provider = MagicMock()
         provider.load_db_providers = AsyncMock()
         provider.has_providers = MagicMock(return_value=True)
-        provider.get_provider_callable = MagicMock(return_value=AsyncMock())
+        provider.resolve_provider_callable = MagicMock(return_value=AsyncMock())
 
         db = _open_db(db_path)
         try:
@@ -1654,7 +2203,7 @@ class TestPipelineGenerateStream:
         provider = MagicMock()
         provider.load_db_providers = AsyncMock()
         provider.has_providers = MagicMock(return_value=True)
-        provider.get_provider_callable = MagicMock(return_value=AsyncMock())
+        provider.resolve_provider_callable = MagicMock(return_value=AsyncMock())
 
         db = _open_db(db_path)
         try:
@@ -1694,7 +2243,7 @@ class TestPipelineGenerateStream:
         provider = MagicMock()
         provider.load_db_providers = AsyncMock()
         provider.has_providers = MagicMock(return_value=True)
-        provider.get_provider_callable = MagicMock(return_value=AsyncMock())
+        provider.resolve_provider_callable = MagicMock(return_value=AsyncMock())
 
         db = _open_db(db_path)
         try:
@@ -1757,6 +2306,46 @@ def _read_run_variants(db_path: str, run_id: int) -> tuple[str | None, int | Non
         return (row[0], row[1]) if row else (None, None)
     finally:
         conn.close()
+
+
+def _read_run_selection(db_path: str, run_id: int) -> tuple[str | None, int | None, float | None]:
+    """What an auto-select may write: the text, the chosen variant, the recorded score."""
+    conn = sqlite3.connect(db_path)
+    try:
+        cur = conn.execute(
+            "SELECT generated_text, selected_variant, quality_score FROM generation_runs WHERE id = ?",
+            (run_id,),
+        )
+        row = cur.fetchone()
+        return tuple(row) if row else (None, None, None)
+    finally:
+        conn.close()
+
+
+def _judge_registry(scores: dict[str, float] | None = None):
+    """A registry holding only the stub, or one provider answering the quality rubric (#2366)."""
+    import json
+
+    from tg_agent.services.provider_service import RuntimeProviderRegistry
+
+    registry = RuntimeProviderRegistry(env={})
+    if scores is not None:
+
+        async def _judge(prompt: str = "", **kwargs):
+            overall = scores[prompt.split("Контент для оценки:\n", 1)[-1]]
+            return json.dumps(
+                {
+                    "relevance": overall,
+                    "language_quality": overall,
+                    "informativeness": overall,
+                    "structure": overall,
+                    "overall": overall,
+                    "issues": [],
+                }
+            )
+
+        registry.register_provider("offline", _judge)
+    return registry
 
 
 def _seed_run_with_variants(db_path: str, pipeline_id: int, variants: list[str]) -> int:
@@ -1977,7 +2566,7 @@ class TestPipelineVariantsCommands:
 
         # No provider is contacted: the registry is a double that scores nothing.
         provider = MagicMock()
-        provider.get_provider_callable = MagicMock(return_value=AsyncMock())
+        provider.resolve_provider_callable = MagicMock(return_value=AsyncMock())
         with (
             patch(
                 "tg_agent.services.provider_service.build_provider_service",
@@ -1994,3 +2583,66 @@ class TestPipelineVariantsCommands:
         assert _read_run_status(db_path, run_id) == ("completed", "SENT TEXT ALPHA")
         _, selected = _read_run_variants(db_path, run_id)
         assert selected is None
+
+    def test_auto_select_without_a_provider_is_refused(self, tmp_path, cli_init_patch, capsys):
+        """#2366: no provider behind the scorer — one line on stderr, exit 1, nothing on
+        stdout, nothing selected and no score recorded (the stub's 0.5 won the tie before)."""
+        db_path = _empty_db_path(tmp_path, "pipeline_auto_select_noprov.db")
+        pid = _seed_minimal_pipeline(db_path)
+        run_id = _seed_run_with_variants(db_path, pid, ["SENT TEXT ALPHA", "OTHER TEXT BETA"])
+
+        # Only the registry's stub: no provider is registered, none is contacted.
+        with (
+            patch(
+                "tg_agent.services.provider_service.build_provider_service",
+                AsyncMock(return_value=_judge_registry()),
+            ),
+            pytest.raises(typer.Exit) as excinfo,
+        ):
+            _pipeline_cli_run(db_path, cli_init_patch, _ns(pipeline_action="auto-select", run_id=run_id))
+        captured = capsys.readouterr()
+
+        assert excinfo.value.exit_code == 1
+        assert "No LLM provider is registered" in captured.err
+        assert captured.out == ""
+        assert _read_run_selection(db_path, run_id) == ("SENT TEXT ALPHA", None, None)
+
+    def test_auto_select_refuses_a_run_with_fewer_than_two_variants(self, tmp_path, cli_init_patch, capsys):
+        """#2366: a run with a single variant is refused — it used to answer `Auto-selected
+        variant 0`, exit 0, a selection where there was nothing to select."""
+        db_path = _empty_db_path(tmp_path, "pipeline_auto_select_one_variant.db")
+        pid = _seed_minimal_pipeline(db_path)
+        run_id = _seed_run_with_variants(db_path, pid, ["ONLY TEXT ALPHA"])
+
+        with (
+            patch(
+                "tg_agent.services.provider_service.build_provider_service",
+                AsyncMock(return_value=_judge_registry()),
+            ),
+            pytest.raises(typer.Exit) as excinfo,
+        ):
+            _pipeline_cli_run(db_path, cli_init_patch, _ns(pipeline_action="auto-select", run_id=run_id))
+        captured = capsys.readouterr()
+
+        assert excinfo.value.exit_code == 1
+        assert f"Run id={run_id} has fewer than two variants" in captured.err
+        assert captured.out == ""
+        assert _read_run_selection(db_path, run_id) == ("ONLY TEXT ALPHA", None, None)
+
+    def test_auto_select_with_a_registered_provider_selects_by_score(self, tmp_path, cli_init_patch, capsys):
+        """The success path is unchanged (#1068): the provider's scores pick the winner,
+        its score is recorded, and the command answers on stdout with exit 0."""
+        db_path = _empty_db_path(tmp_path, "pipeline_auto_select_scored.db")
+        pid = _seed_minimal_pipeline(db_path)
+        run_id = _seed_run_with_variants(db_path, pid, ["SENT TEXT ALPHA", "OTHER TEXT BETA"])
+
+        registry = _judge_registry({"SENT TEXT ALPHA": 0.2, "OTHER TEXT BETA": 0.91})
+        with patch(
+            "tg_agent.services.provider_service.build_provider_service",
+            AsyncMock(return_value=registry),
+        ):
+            _pipeline_cli_run(db_path, cli_init_patch, _ns(pipeline_action="auto-select", run_id=run_id))
+
+        captured = capsys.readouterr()
+        assert captured.out == f"Auto-selected variant 1 for run id={run_id}\n"
+        assert _read_run_selection(db_path, run_id) == ("OTHER TEXT BETA", 1, 0.91)

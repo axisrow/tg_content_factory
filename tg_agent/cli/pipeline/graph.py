@@ -148,8 +148,8 @@ async def _pipeline_filter(
         cli_error(f"Pipeline id={args.id} not found")
     graph = await svc.get_graph(args.id)
     if graph is None:
-        print(f"Pipeline id={args.id} has no graph (legacy pipeline)")
-        return
+        # No graph: there is no filter to set, show or clear — a not-done (#2370).
+        cli_error(f"Pipeline id={args.id} has no graph (legacy pipeline)")
 
     if args.filter_action == "set":
         config = _build_message_filter_config(args)

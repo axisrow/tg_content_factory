@@ -60,10 +60,16 @@ SESSION_ENCRYPTION_KEY=your_random_secret    # обязателен для до�
 ### 3. Авторизуйте аккаунт (интерактивно, один раз)
 
 ```bash
-tg-agent account add
+read -r -p "Номер телефона с кодом страны: " phone
+tg-agent account send-code --phone "$phone"
+read -rs -p "Код входа из Telegram: " login_code
+printf '\n' >&2
+tg-agent account verify-code --phone "$phone" --code "$login_code"
+unset login_code
+tg-agent account list
 ```
 
-Код входа придёт в Telegram — вводите его сами. Проверка: `tg-agent account list`.
+Если при проверке кода Telegram запросит пароль двухэтапной аутентификации, повторите команду verify-code с параметром `--password`. Убедитесь, что ваш номер появился в списке аккаунтов.
 
 ### 4. Просто попросите агента
 
@@ -166,8 +172,8 @@ tg-agent daemon status                           # read-only: поднят ли 
 tg-agent channel collect ID                      # один канал (при работающем демоне — в его очередь)
 tg-agent search "запрос" --limit 20              # поиск по собранной истории
 tg-agent messages read @channel --format json    # чтение истории сообщений
-tg-agent dialogs send                            # реальные действия в реальных чатах
-tg-agent pipeline generate                       # контент-фабрика на LLM
+tg-agent dialogs send @username "текст" --yes    # реальные действия в реальных чатах
+tg-agent pipeline generate 1                     # контент-фабрика на LLM (id пайплайна)
 ```
 
 Полный каталог для агентов — [`skills/tg-agent/reference.md`](skills/tg-agent/reference.md); у каждой

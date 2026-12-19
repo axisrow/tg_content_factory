@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import hashlib
 import json
+import re
 import subprocess
 import sys
 import tomllib
@@ -19,6 +20,7 @@ from types import ModuleType, SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from telethon.errors import UsernameNotOccupiedError
 from telethon.tl.functions.updates import GetStateRequest
 from telethon_floodgate import ResolveRateLimiter
 
@@ -82,6 +84,30 @@ def fake_asyncio_run(coro):
     """Run a coroutine in a fresh loop for CLI tests that patch asyncio.run."""
     with asyncio.Runner() as runner:
         return runner.run(coro)
+
+
+#: The CSI escape sequences Rich draws with: every styled span opens and closes
+#: with one.
+_CSI_ESCAPES = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+#: Box drawing and block elements — the frame of a Rich panel (│ ─ ╭ ╰ and the like).
+_BOX_CHARACTERS = re.compile(r"[\u2500-\u259f]")
+
+
+def plain_terminal_text(text: str) -> str:
+    """*text* as one line with its terminal rendering taken out (#2347).
+
+    Typer shows a usage error through Rich, and on CI the console is forced to
+    a terminal (``GITHUB_ACTIONS``, like ``FORCE_COLOR``): the flag is drawn
+    with every dash styled apart — a reset lands between the two of
+    ``--status`` — and the message is wrapped inside a box at the console
+    width, so no phrase of it is a substring of the raw output. Escape
+    sequences are dropped, the box characters removed and the whitespace
+    collapsed; what is left reads as the plain message, whatever the width or
+    the colour it was drawn with. The exit code stays the assertion that does
+    not depend on the rendering at all.
+    """
+    unframed = _BOX_CHARACTERS.sub("", _CSI_ESCAPES.sub("", text))
+    return " ".join(unframed.split())
 
 
 @lru_cache(maxsize=1)
@@ -898,6 +924,29 @@ def make_channel_entity(
     )
     defaults.update(overrides)
     return SimpleNamespace(**defaults)
+
+
+def telethon_miss(message: str, *, cause: BaseException | None = None) -> ValueError:
+    """An entity Telethon's ``get_entity`` could not find, in the shape it leaves the
+    client (#2317): a plain ``ValueError``, never the typed RPC error.
+
+    A name nobody holds arrives as ``No user has "<name>" as username``, chained from
+    ``UsernameNotOccupiedError`` (``vacant_username_miss`` builds that one); a name
+    Telethon cannot parse (``Cannot find any entity corresponding to "<name>"``) and a
+    numeric peer still unknown after the warm (``Could not find the input entity for
+    …``) carry no cause.
+    """
+    error = ValueError(message)
+    error.__cause__ = cause
+    return error
+
+
+def vacant_username_miss(name: str) -> ValueError:
+    """A username nobody holds, as Telethon's ``get_entity`` reports it (#2317)."""
+    return telethon_miss(
+        f'No user has "{name}" as username',
+        cause=UsernameNotOccupiedError(request=None),
+    )
 
 
 async def _maybe_await(value):

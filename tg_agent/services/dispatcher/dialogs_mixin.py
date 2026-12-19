@@ -2,7 +2,8 @@
 
 Domain: ``dialogs.*`` — message send/edit/delete/forward, pin/unpin, reactions
 (with the per-phone rate-limit gate), participants, broadcast stats, admin and
-permission edits, kick, archive/unarchive, mark-read, channel creation, cache
+permission edits, kick, the membership writes (add a member, export an invite
+link), archive/unarchive, mark-read, channel creation, cache
 refresh/clear, leave, and resolve.
 
 Two ``dialogs.*`` handlers deliberately stay on the facade class, not here:
@@ -59,6 +60,19 @@ def _payload_channel_type(item: dict[str, Any]) -> str:
     return "channel"
 
 
+def _payload_outcomes(result: Any) -> dict[str, str]:
+    """Each dialog's outcome of a queued leave/delete as ``"<status>: <reason>"`` (#2337).
+
+    A deferral by the local gate is not a failure of the command: the row is
+    ``succeeded`` and the result says, per dialog, what became of it — the
+    deadline included. Keyed by the id as text, the form the stored JSON keeps.
+    """
+    outcomes = getattr(result, "outcomes", None)
+    if not isinstance(outcomes, dict):
+        return {}
+    return {str(channel_id): removal.as_queue_word() for channel_id, removal in outcomes.items()}
+
+
 class DialogsCommandsMixin(_Base):
     """``dialogs.*`` command handlers and the reaction rate-limit machinery."""
 
@@ -102,7 +116,7 @@ class DialogsCommandsMixin(_Base):
             for item in payload.get("dialogs", [])
         ]
         result = await TelegramActionService(self._pool).leave_dialogs(phone=phone, dialogs=dialogs)
-        return {"left": result.success_count, "failed": result.failed_count}
+        return {"left": result.success_count, "failed": result.failed_count, "outcomes": _payload_outcomes(result)}
 
     async def _handle_dialogs_delete(self, payload: dict[str, Any]) -> dict[str, Any]:
         phone = str(payload["phone"])
@@ -111,7 +125,11 @@ class DialogsCommandsMixin(_Base):
             for item in payload.get("dialogs", [])
         ]
         result = await TelegramActionService(self._pool).delete_dialogs(phone=phone, dialogs=dialogs)
-        return {"deleted": result.success_count, "failed": result.failed_count}
+        return {
+            "deleted": result.success_count,
+            "failed": result.failed_count,
+            "outcomes": _payload_outcomes(result),
+        }
 
     async def _handle_dialogs_send(
         self, payload: dict[str, Any], steps: StepJournal | None = None
@@ -543,6 +561,31 @@ class DialogsCommandsMixin(_Base):
             user_id=payload["user_id"],
         )
         return {"phone": result.phone}
+
+    async def _handle_dialogs_add_member(self, payload: dict[str, Any]) -> dict[str, Any]:
+        result = await TelegramActionService(self._pool).add_member(
+            phone=str(payload["phone"]),
+            chat_id=payload["chat_id"],
+            user_id=payload["user_id"],
+        )
+        return {"phone": result.phone}
+
+    async def _handle_dialogs_export_invite(
+        self, payload: dict[str, Any], steps: StepJournal | None = None
+    ) -> dict[str, Any]:
+        """A queued export is once-only (#2067, #2141): its step is marked where the request
+        leaves, so a run stopped after that is not run again — a second run is a second link.
+        The limits reach the service as the payload carries them: it refuses a bad one before a
+        client is taken."""
+        result = await TelegramActionService(self._pool).export_invite(
+            phone=str(payload["phone"]),
+            chat_id=payload["chat_id"],
+            title=payload.get("title") or None,
+            expire_date=payload.get("expire_date"),
+            usage_limit=payload.get("usage_limit"),
+            before_send=leaving(steps, "export_invite"),
+        )
+        return {"phone": result.phone, "link": result.link}
 
     async def _handle_dialogs_create_channel(
         self, payload: dict[str, Any], steps: StepJournal | None = None

@@ -46,13 +46,15 @@ from tests.test_interrupted_pass import (
     _CutByLimit,
     _ensure_db_open,
     _gate_refusal,
+    _hold_at_deferral,
     _no_daemon_patches,
     _seed_channel,
     _SilentAfterStream,
     _stored_message_ids,
+    _wait_held_task,
     _wait_task,
 )
-from tests.test_unwritten_pass import _busy_database, _hold_at_deferral
+from tests.test_unwritten_pass import _busy_database
 from tg_agent.collection_queue import CollectionQueue
 from tg_agent.config import SchedulerConfig
 from tg_agent.database import Database
@@ -321,10 +323,13 @@ async def test_a_cut_first_run_leaves_what_was_posted_since_its_start_to_the_reg
 
         collector, _pool, bot, requests = _notifying_collector(db, _answer)
         queue = CollectionQueue(collector, db)
+        _hold_at_deferral(monkeypatch, queue, db)
         task_id = await queue.enqueue(stored, force=True)
         assert task_id is not None
-        await _wait_task(db, task_id, settled=True)  # the first pass is over; the task waits
+        waiting = await _wait_held_task(db, task_id)
+        assert waiting.status == CollectionTaskStatus.PENDING  # the first pass is over; the task waits
         fresh.extend(_fresh(131))  # published now, while it waits
+        queue.resume()
 
         task = await _wait_task(db, task_id, settled=False)
 
@@ -578,9 +583,11 @@ async def test_the_mark_survives_a_restart_between_passes(tmp_path, monkeypatch)
         collector, _pool, first_bot, _requests = _notifying_collector(db, _answer)
         first_queue = CollectionQueue(collector, db)
         queues.append(first_queue)
+        _hold_at_deferral(monkeypatch, first_queue, db)
         task_id = await first_queue.enqueue(stored, force=True)
         assert task_id is not None
-        waiting = await _wait_task(db, task_id, settled=True)
+        waiting = await _wait_held_task(db, task_id)
+        assert waiting.status == CollectionTaskStatus.PENDING  # held: the continuation is the next worker's
         assert waiting.messages_collected == 100
         await first_queue.shutdown()
         queues.remove(first_queue)

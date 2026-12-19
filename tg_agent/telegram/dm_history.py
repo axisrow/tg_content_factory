@@ -89,16 +89,48 @@ async def read_dialog_history(
     peer: int,
     limit: int = 50,
     offset_id: int = 0,
+    reply_to: int | None = None,
 ) -> list[DialogMessage]:
     """Read a dialog's message history using an already-connected pool client.
 
     ``client`` must be a live, connected Telethon client leased from our
     `ClientPool` (e.g. via `TelegramActionService._client`). This function does
     not connect, disconnect, or attach event handlers to it.
+
+    ``reply_to`` reads one forum topic instead (#2284): the same page of the
+    topic's thread — ``messages.getReplies`` under the topic's root id, the read
+    `messages read --live --topic-id` makes — never the chat's history. The root
+    itself is a service message and is not among the replies. Oldest first, like
+    the chat read.
     """
     standalone = _standalone(client, api_id, api_hash)
-    messages = await standalone.history(peer, limit=limit, offset_id=offset_id)
-    return [_to_dialog_message(msg) for msg in messages]
+    if reply_to is None:
+        messages = await standalone.history(peer, limit=limit, offset_id=offset_id)
+        return [_to_dialog_message(msg) for msg in messages]
+    raw = await run_with_flood_wait_retry(
+        lambda: _collect_replies(standalone, peer, reply_to, limit, offset_id),
+        operation="history",
+    )
+    return [_to_dialog_message(standalone._to_message(m, dialog_id=int(peer))) for m in reversed(raw)]
+
+
+async def _collect_replies(standalone: Any, peer: Any, reply_to: int, limit: int,
+                           offset_id: int) -> list:
+    """One page of a topic, newest first — the shape ``_collect_history`` hands
+    the chat read, on the thread alone.
+
+    tg_messenger has no public topic read: ``_iter_messages`` and ``_to_message``
+    are its internals, taken the way ``read_dialog_history_since`` takes them —
+    both calls are local and fail loudly on an incompatible upgrade
+    (AttributeError), never silently.
+    """
+    await standalone._warm_entity(peer)
+    return [
+        m
+        async for m in standalone._iter_messages(
+            peer, limit=limit, offset_id=offset_id, reply_to=reply_to
+        )
+    ]
 
 
 async def read_dialog_history_since(

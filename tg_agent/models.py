@@ -428,6 +428,9 @@ class DmReplyDraft(BaseModel):
     created_at: datetime | None = None
     updated_at: datetime | None = None
     sent_message_id: int | None = None
+    # Версия попытки (#2377 review): клейм неподтверждённого черновика продвигает
+    # её; сверка чата привязывает клейм и подтверждение к прочитанной версии.
+    attempt_version: int = 0
 
 
 # Входящее старше порога не получает автоматического черновика — защита от
@@ -703,6 +706,11 @@ class CollectionTask(BaseModel):
     # task and since when; a RUNNING task is reclaimable once the lease expires.
     claimed_by: str | None = None
     claimed_at: datetime | None = None
+    # Non-reusable identity of the row's current pending life (#2349 review):
+    # every insert takes MAX(generation)+1, so a task created on a reused id
+    # never shares the generation the queued item carried — the claim is bound
+    # to it atomically.
+    generation: int = 0
 
 
 class ChannelStats(BaseModel):
@@ -861,7 +869,7 @@ class ContentPipeline(BaseModel):
     generation_backend: PipelineGenerationBackend = PipelineGenerationBackend.CHAIN
     is_active: bool = True
     last_generated_id: int = 0
-    generate_interval_minutes: int = Field(60, ge=1)
+    generate_interval_minutes: int = Field(default=60, ge=1)
     account_phone: str | None = None
     publish_times: str | None = None  # JSON array of "HH:MM" times, e.g. '["09:00", "18:00"]'
     refinement_steps: list[dict] = []  # list of {name, prompt} dicts; {text} in prompt is replaced
@@ -869,7 +877,7 @@ class ContentPipeline(BaseModel):
     # A/B testing (issue #1068): generate N stylistic variants of the base text
     # and optionally auto-select the best. ab_num_variants <= 1 disables it
     # (default off — variant generation multiplies token cost ×N).
-    ab_num_variants: int = Field(1, ge=1)
+    ab_num_variants: int = Field(default=1, ge=1)
     ab_auto_select: bool = False
     created_at: datetime | None = None
 
@@ -963,7 +971,7 @@ class SearchQuery(BaseModel):
     is_active: bool = True
     notify_on_collect: bool = False
     track_stats: bool = True
-    interval_minutes: int = Field(60, ge=1)
+    interval_minutes: int = Field(default=60, ge=1)
     exclude_patterns: str = ""
     max_length: int | None = None
     chat_filter: str = ""
@@ -1241,7 +1249,7 @@ class PhotoAutoUploadJob(BaseModel):
     folder_path: str
     send_mode: PhotoSendMode = PhotoSendMode.ALBUM
     caption: str | None = None
-    interval_minutes: int = Field(60, ge=1)
+    interval_minutes: int = Field(default=60, ge=1)
     is_active: bool = True
     error: str | None = None
     last_run_at: datetime | None = None
@@ -1269,7 +1277,7 @@ class PingMonitor(BaseModel):
     dialog_id: int
     dialog_title: str | None = None
     is_active: bool = True
-    silence_threshold_days: int = Field(30, ge=1)
+    silence_threshold_days: int = Field(default=30, ge=1)
     nudge_text: str
     cycle_count: int = 0
     last_checked_at: datetime | None = None
@@ -1286,13 +1294,16 @@ class SeedingThreadStatus(StrEnum):
 
     `draft` — сценарий сочинён композером, но не подтверждён; `scheduled` —
     подтверждён и ждёт запуска; `active` — публикатор рассылает реплики;
-    `done`/`cancelled` — терминальные.
+    `done` — все реплики терминальны и хоть одна отправлена; `failed` — все
+    терминальны, ни одна не отправлена (#2356); `cancelled` — отменён
+    владельцем. `done`/`failed`/`cancelled` — терминальные.
     """
 
     DRAFT = "draft"
     SCHEDULED = "scheduled"
     ACTIVE = "active"
     DONE = "done"
+    FAILED = "failed"
     CANCELLED = "cancelled"
 
 

@@ -28,11 +28,13 @@ from tests.test_interrupted_pass import (
     _TERMINAL,
     _ensure_db_open,
     _five_then_silence,
+    _hold_at_deferral,
     _no_daemon_patches,
     _posts,
     _seed_channel,
     _stalling_collector,
     _stored_message_ids,
+    _wait_held_task,
     _wait_task,
 )
 from tg_agent.collection_queue import CollectionQueue
@@ -225,6 +227,56 @@ async def test_a_pass_that_idled_and_could_not_write_reports_the_write(db, monke
     assert refreshed.last_collected_id == 0
 
 
+@pytest.mark.anyio
+async def test_a_failed_tag_clear_keeps_the_cursor_off_cached_rows(db, monkeypatch):
+    """#2415 review: a cached-only batch's only write effect is the tag clear.
+    When that clear fails, the rows exist — a live search cached them — so the
+    collector's ID verification would pass while the clear rolled back, and
+    the cursor would advance over rows `--purge-cache` then deletes. The
+    failed write is the #2149 unwritten batch: the pass reports it, and the
+    cursor stays."""
+    stored = await _seed_channel(db, -100407)
+    # The five posts the feed will read are already in the store — as a live
+    # search's cache hits, tagged for the purge.
+    from datetime import datetime, timezone
+
+    from tg_agent.models import Message
+
+    await db.repos.messages.insert_messages_batch(
+        [
+            Message(
+                channel_id=-100407,
+                message_id=n,
+                text=f"cached post {n}",
+                date=datetime(2025, 1, 1, tzinfo=timezone.utc),
+            )
+            for n in range(1, 6)
+        ],
+        premium_search_query="тест",
+    )
+    collector, _pool, _requests = _stalling_collector(db, _five_then_silence)
+
+    async def _failing_clear(_conn, _messages):
+        raise OSError("synthetic clear failure")
+
+    monkeypatch.setattr(db.repos.messages, "_clear_batch_search_tags", _failing_clear)
+
+    with pytest.raises(CollectionPersistenceError) as unwritten:
+        await collector.collect_single_channel(stored, force=True)
+
+    assert "5 message(s) read by this pass were not stored" in str(unwritten.value)
+    refreshed = await db.get_channel_by_channel_id(-100407)
+    assert refreshed is not None
+    assert refreshed.last_collected_id == 0
+    # The rollback put the tag back: a purge is still the operator's verb, and
+    # the retry reads the same posts from the unmoved cursor.
+    cur = await db.execute(
+        "SELECT COUNT(*) FROM messages WHERE channel_id = ? AND premium_search_query = 'тест'",
+        (-100407,),
+    )
+    assert (await cur.fetchone())[0] == 5
+
+
 # === a busy database is waited for, not failed ===
 
 
@@ -264,22 +316,6 @@ def _busy_cursor(monkeypatch, db: Database, *, moving_to: int) -> None:
     monkeypatch.setattr(db, "update_channel_last_id", _locked_cursor)
 
 
-def _hold_at_deferral(monkeypatch, queue: CollectionQueue, db: Database) -> None:
-    """Pause the queue the moment a deferral is written.
-
-    The row then stays `pending` for as long as the test reads it. Polled
-    alone, a reader that stalls for the whole retry window sees the retry
-    that followed instead (PR 2174's first CI run). `queue.resume()` lets
-    the retry start."""
-    reschedule = db.repos.tasks.reschedule_collection_task
-
-    async def _pausing(task_id: int, **kwargs) -> None:
-        await reschedule(task_id, **kwargs)
-        queue.pause()
-
-    monkeypatch.setattr(db.repos.tasks, "reschedule_collection_task", _pausing)
-
-
 def _busy_progress(monkeypatch, db: Database, *, left: int) -> None:
     """Make the task's progress write answer ``DatabaseBusyError`` ``left`` times."""
     real = db.repos.tasks.update_collection_task_progress
@@ -309,10 +345,11 @@ async def test_a_busy_database_is_waited_for_not_failed(tmp_path, monkeypatch):
         )
         _busy_database(monkeypatch, db, left=1)
         queue = CollectionQueue(collector, db)
+        _hold_at_deferral(monkeypatch, queue, db)
         task_id = await queue.enqueue(stored, force=True)
         assert task_id is not None
 
-        waiting = await _wait_task(db, task_id, settled=True)
+        waiting = await _wait_held_task(db, task_id)
 
         assert waiting.status == CollectionTaskStatus.PENDING
         assert waiting.error is None
@@ -328,6 +365,7 @@ async def test_a_busy_database_is_waited_for_not_failed(tmp_path, monkeypatch):
         assert channel is not None and channel.archive_until is not None
         assert "archive_until" not in cast("dict[str, Any]", waiting.payload or {})
 
+        queue.resume()
         task = await _wait_task(db, task_id, settled=False)
 
         assert task.status == CollectionTaskStatus.COMPLETED
@@ -758,10 +796,11 @@ async def test_a_flush_refused_twice_mid_stream_is_reported_and_waited_out(tmp_p
         collector, _pool, requests = _stalling_collector(db, _answer)
         _busy_database(monkeypatch, db, left=2)
         queue = CollectionQueue(collector, db)
+        _hold_at_deferral(monkeypatch, queue, db)
         task_id = await queue.enqueue(stored, force=True)
         assert task_id is not None
 
-        waiting = await _wait_task(db, task_id, settled=True)
+        waiting = await _wait_held_task(db, task_id)
 
         assert waiting.status == CollectionTaskStatus.PENDING
         assert waiting.messages_collected == 0
@@ -769,6 +808,7 @@ async def test_a_flush_refused_twice_mid_stream_is_reported_and_waited_out(tmp_p
         assert "2 message(s) read by this pass were not stored" in (waiting.note or "")
         assert await _stored_message_ids(db, -100466) == []
 
+        queue.resume()
         task = await _wait_task(db, task_id, settled=False)
 
         assert task.status == CollectionTaskStatus.COMPLETED

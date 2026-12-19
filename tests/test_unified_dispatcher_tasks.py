@@ -662,10 +662,6 @@ def _make_pipeline_for_dispatcher(pipeline_id: int):
         llm_model="gpt-4",
         publish_mode=PipelinePublishMode.MODERATED,
         is_active=True,
-        # The model's own defaults, spelled out for the type checker: it reads
-        # `Field(default, ge=…)` parameters as required.
-        generate_interval_minutes=60,
-        ab_num_variants=1,
     )
 
 

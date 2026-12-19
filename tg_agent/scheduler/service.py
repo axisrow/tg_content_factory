@@ -79,6 +79,9 @@ class SchedulerManager:
         self._stop_event = asyncio.Event()
         self._jobs_cache: dict[str, object] = {}
         self._jobs_cache_ts: float = 0.0
+        # start / stop / restart take it in turn (#2373): the bootstrap's start and
+        # a queued reconcile's restart drove one manager at once.
+        self._lifecycle_lock = asyncio.Lock()
 
     @property
     def is_running(self) -> bool:
@@ -161,6 +164,19 @@ class SchedulerManager:
         )
 
     async def start(self) -> None:
+        """Start the scheduler from the stored settings; a running one is left alone.
+
+        ``start``, ``stop`` and ``restart`` take one lock (#2373): two coroutines
+        drove the manager at once — the bootstrap's start and a queued
+        reconcile's restart — both saw "not running", replaced ``_scheduler``
+        across each other's awaits, and the later ``AsyncIOScheduler.start()``
+        raised ``SchedulerAlreadyRunningError``. Serialised, the second caller
+        finds the state the first left and acts on that.
+        """
+        async with self._lifecycle_lock:
+            await self._start_locked()
+
+    async def _start_locked(self) -> None:
         if self._scheduler is not None and self._scheduler.running:
             logger.warning("Scheduler already running")
             return
@@ -274,6 +290,12 @@ class SchedulerManager:
         logger.info("Scheduler started with %d jobs, collecting every %d min", total_jobs, collect_interval)
 
     async def stop(self) -> None:
+        """Stop the scheduler; one asked for during a start in flight waits for it
+        and then stops what it built (#2373)."""
+        async with self._lifecycle_lock:
+            await self._stop_locked()
+
+    async def _stop_locked(self) -> None:
         self._stop_event.set()
         if self._bg_task and not self._bg_task.done():
             self._bg_task.cancel()
@@ -290,7 +312,7 @@ class SchedulerManager:
         self._scheduler = None
         logger.info("Scheduler stopped, %d jobs removed", job_count)
 
-    async def restart(self) -> None:
+    async def restart(self) -> bool:
         """Stop + reload + start while keeping unchanged jobs' deadlines (#2230).
 
         A fresh ``AsyncIOScheduler`` computes every deadline as now + interval:
@@ -299,13 +321,22 @@ class SchedulerManager:
         before the stop are restored on the new scheduler — but only for jobs
         whose trigger interval did not change: a changed interval, like a newly
         registered job, computes its own fresh deadline.
+
+        Answers whether a running scheduler was restarted — ``False`` when the
+        scheduler was only started. Like ``start`` and ``stop`` it runs under
+        the lifecycle lock (#2373): a reconcile that lands while the bootstrap
+        is still starting the scheduler waits for it and then restarts it, so
+        the settings are applied whatever order the two come in.
         """
-        deadlines = self._capture_deadlines()
-        if self.is_running:
-            await self.stop()
-        await self.load_settings()
-        await self.start()
-        self._restore_deadlines(deadlines)
+        async with self._lifecycle_lock:
+            deadlines = self._capture_deadlines()
+            was_running = self.is_running
+            if was_running:
+                await self._stop_locked()
+            await self.load_settings()
+            await self._start_locked()
+            self._restore_deadlines(deadlines)
+        return was_running
 
     def _capture_deadlines(self) -> dict[str, tuple[object, object]]:
         """job_id -> (trigger interval, next_run_time) of the live scheduler."""

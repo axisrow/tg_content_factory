@@ -4,23 +4,43 @@
 секция — отдельная `*Config`-модель с дефолтами, так что приложение запускается
 и без `config.yaml`. `load_config` читает YAML, подставляет `${ENV_VAR}` и
 добирает критичные значения (Telegram-креды, agent-модель) прямо из окружения.
+
+Ключ или секция, которых ни одна модель не читает, не исчезают молча: одна
+запись WARNING называет ключ и файл (#2353), файл продолжает загружаться.
+Значение, которое модель отвергает, — ошибка конфигурации
+([`ConfigError`][tg_agent.config.ConfigError]): файл не загружается.
 """
 
 from __future__ import annotations
 
+import difflib
 import json
 import logging
 import os
 import re
 from pathlib import Path
+from typing import get_origin
 from urllib.parse import unquote, urlparse
 
+import click
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
+from tg_agent.security.masking import CREDENTIALS_MASK
 from tg_agent.security.secret_store import backend_name, read_stored_key
+from tg_agent.utils.errors import error_text
 
 logger = logging.getLogger(__name__)
+
+
+class ConfigError(click.ClickException):
+    """`config.yaml` носит значение, которое конфигурация отвергает (#2353).
+
+    `ClickException`: каждая точка входа, читающая конфиг — команда, `worker`,
+    `serve`, — уходит через `main()` одной строкой `Error: …` на stderr с exit 1,
+    а не traceback. Не читают его так только `stop`, `restart` и
+    `daemon status` — им нужны пути проекта, см. `load_control_config`.
+    """
 
 
 class TelegramConfig(BaseModel):
@@ -55,6 +75,9 @@ class SchedulerConfig(BaseModel):
     см. комментарии у полей.
     """
 
+    # Minutes between collection passes. `config.yaml` may not carry less than
+    # 1 (#2353): the loader refuses it; `_at_least_one_minute` keeps the floor for
+    # every other source (the settings DB, a config built in code).
     collect_interval_minutes: int = 60
     delay_between_channels_sec: int = 2
     delay_between_requests_sec: int = 1
@@ -106,12 +129,12 @@ class DatabaseConfig(BaseModel):
     # cache_size_kb * (read_pool_size + 1); raise for large (multi-GB) databases.
     # gt=0: a 0/negative value would make PRAGMA cache_size=-0 silently revert to
     # the tiny ~8 MB default (review #940).
-    cache_size_kb: int = Field(64000, gt=0)
+    cache_size_kb: int = Field(default=64000, gt=0)
     # Memory-mapped I/O window in MB (#760). Virtual address space backed by the OS
     # page cache, not per-connection committed RAM — safe to keep large on big DBs.
     # ge=0: 0 disables mmap (valid); a negative value would mean "map the whole
     # file" to SQLite and could exhaust the address space (review #940).
-    mmap_size_mb: int = Field(256, ge=0)
+    mmap_size_mb: int = Field(default=256, ge=0)
 
 
 class LLMConfig(BaseModel):
@@ -416,8 +439,134 @@ def _walk_and_substitute(obj: object) -> object:
     return obj
 
 
+def _section_model(annotation: object) -> type[BaseModel] | None:
+    """The `*Config` model a field's annotation names; `None` for anything else."""
+    if get_origin(annotation) is not None:
+        return None
+    if isinstance(annotation, type) and issubclass(annotation, BaseModel):
+        return annotation
+    return None
+
+
+def _unknown_keys(
+    data: dict, model: type[BaseModel], prefix: str = ""
+) -> list[tuple[str, list[str]]]:
+    """`(dotted key, dotted keys known beside it)` for every key of `data` the model has no field for.
+
+    A section nobody reads is one unknown key: its own keys are not listed one
+    by one — the operator fixes the section's name.
+    """
+    unknown: list[tuple[str, list[str]]] = []
+    known = [prefix + name for name in model.model_fields]
+    for key, value in data.items():
+        name = prefix + str(key)
+        field = model.model_fields.get(key)
+        if field is None:
+            unknown.append((name, known))
+            continue
+        section = _section_model(field.annotation) if isinstance(value, dict) else None
+        if section is not None:
+            unknown.extend(_unknown_keys(value, section, f"{name}."))
+    return unknown
+
+
+def _warn_unknown_keys(path: Path, data: dict) -> None:
+    """Name every key of `data` that no `*Config` model reads, in one WARNING (#2353).
+
+    Pydantic's default `extra='ignore'` drops such a key without a word:
+    `colect_interval_minutes: 5` left the interval at its default while
+    `scheduler status` reported nothing amiss. The file keeps loading — a key
+    another build does not know is no reason to refuse it — but the drop is
+    said here, naming the key, the file and the known key it is closest to.
+    """
+    unknown = _unknown_keys(data, AppConfig)
+    if not unknown:
+        return
+    described = []
+    for key, known in unknown:
+        closest = difflib.get_close_matches(key, known, n=1, cutoff=0.6)
+        described.append(f"{key} (did you mean {closest[0]}?)" if closest else key)
+    single = len(unknown) == 1
+    logger.warning(
+        "%s ignores %s — nothing reads %s, so the value set there is not applied: %s",
+        path,
+        "an unknown key" if single else f"{len(unknown)} unknown keys",
+        "it" if single else "them",
+        "; ".join(described),
+    )
+
+
+# A config field whose name mentions any of these never shows its value in a
+# refusal. Deliberately wider than `is_secret_setting_key` (a suffix policy for
+# DB settings keys): `web.password` and `session_encryption_key` are not its
+# shape, and a refusal line reaches stderr and app.log.
+_SECRET_NAME_PARTS = ("key", "hash", "secret", "token", "password")
+
+# Stands in for a value the refusal does not show: a string or a container,
+# which could be a secret of any length.
+_UNSHOWN = object()
+
+
+def _shown_value(name: str, value: object) -> object:
+    """The value a refusal names, or `_UNSHOWN` for a string, a container or a secret-looking key."""
+    if value is None or isinstance(value, bool | int | float):
+        return CREDENTIALS_MASK if any(part in name.lower() for part in _SECRET_NAME_PARTS) else value
+    return _UNSHOWN
+
+
+def _refusal(path: Path, refusals: list[tuple[str, object, str]]) -> str:
+    """One line naming the file and every refused `key = value: reason`."""
+    parts = [
+        f"{name}: {reason}" if value is _UNSHOWN else f"{name} = {value!r}: {reason}"
+        for name, value, reason in refusals
+    ]
+    return f"{path}: invalid configuration — {'; '.join(parts)}. The file was not loaded."
+
+
+def _model_refusals(exc: ValidationError) -> list[tuple[str, object, str]]:
+    """`(dotted key, shown value, reason)` for every value a model refused."""
+    refusals: list[tuple[str, object, str]] = []
+    for error in exc.errors():
+        name = ".".join(str(part) for part in error["loc"]) or "the file"
+        refusals.append((name, _shown_value(name, error.get("input")), error["msg"]))
+    return refusals
+
+
+def _validated_config(path: Path, data: object) -> AppConfig:
+    """The `AppConfig` for `data`, or `ConfigError` naming what was refused.
+
+    A value a `*Config` model refuses used to leave the command in a pydantic
+    traceback; the collection interval below one minute was no error at all —
+    `scheduler status` printed `Interval: -5 min` and the worker clamped it to
+    a pass every minute (#2353). Both are the same clean refusal here; the
+    interval is refused below the floor `settings set` keeps (#2051) and left
+    alone above 1440 — it loads today and is not part of the report.
+    """
+    try:
+        config = AppConfig.model_validate(data)
+    except ValidationError as exc:
+        raise ConfigError(_refusal(path, _model_refusals(exc))) from exc
+    interval = config.scheduler.collect_interval_minutes
+    if interval < 1:
+        raise ConfigError(
+            _refusal(
+                path,
+                [(
+                    "scheduler.collect_interval_minutes",
+                    interval,
+                    "expected a whole number of minutes, 1 or more",
+                )],
+            )
+        )
+    return config
+
+
 def load_config(path: str | Path = "config.yaml", *, apply_marker: bool = True) -> AppConfig:
-    """Load application config from YAML, substituting env variables."""
+    """Load application config from YAML, substituting env variables.
+
+    An unknown key or section is named in one WARNING and the file keeps
+    loading; a value the configuration refuses raises `ConfigError` (#2353).
+    """
     path = Path(path)
     if not path.exists():
         config = AppConfig()
@@ -425,8 +574,18 @@ def load_config(path: str | Path = "config.yaml", *, apply_marker: bool = True) 
         with open(path) as f:
             raw = yaml.safe_load(f) or {}
 
+        # Named absolute in what is said about the file: the CLI passes the bare
+        # default name once it has chdir'ed into the project root (#1959).
+        source = path.resolve()
         substituted = _walk_and_substitute(raw)
-        config = AppConfig.model_validate(substituted)
+        # The unknown keys are named off the RAW mapping (#2353 review): a key
+        # whose placeholder resolved to an empty string is dropped by the
+        # substitution, and the typo warned about nothing — the operator saw a
+        # silent default exactly where a key was mistyped. The model still
+        # validates the substituted values.
+        if isinstance(raw, dict):
+            _warn_unknown_keys(source, raw)
+        config = _validated_config(source, substituted)
 
     # Direct environment fallback for Telegram credentials keeps the app usable
     # even when config.yaml omits placeholders or the file is absent.
@@ -467,6 +626,46 @@ def load_config(path: str | Path = "config.yaml", *, apply_marker: bool = True) 
             "will stay disabled until it is corrected.",
             config.agent.fallback_model,
         )
+    if apply_marker:
+        apply_global_store(config)
+    return config
+
+
+def load_control_config(
+    path: str | Path = "config.yaml", *, apply_marker: bool = True
+) -> AppConfig:
+    """Конфиг, по которому `stop`, `restart` и `daemon status` находят демона (#2353).
+
+    Им нужны только пути проекта: PID-файл лежит рядом с `database.path`.
+    Файл, который `load_config` отвергает, не даёт воркеру на нём запуститься —
+    но не должен отбирать у оператора способ остановить или осмотреть демона,
+    уже работающего на прежнем файле: отказ произносится одним предупреждением,
+    а ответом служат дефолты с секцией `database` из файла — её путь остаётся
+    и тогда, когда секция целиком отвергнута, — и с маркером хранилища как
+    обычно.
+    """
+    path = Path(path)
+    try:
+        return load_config(path, apply_marker=apply_marker)
+    except ConfigError as exc:
+        logger.warning(
+            "%s Stop, restart and daemon status go on with the paths the file still names.",
+            error_text(exc),
+        )
+    config = AppConfig()
+    if path.exists():
+        with open(path) as f:
+            raw = yaml.safe_load(f) or {}
+        sections = _walk_and_substitute(raw)
+        database = sections.get("database") if isinstance(sections, dict) else None
+        if isinstance(database, dict):
+            try:
+                config.database = DatabaseConfig.model_validate(database)
+            except ValidationError:
+                # The section is refused as a whole; its path still says where
+                # the PID file sits.
+                if isinstance(database.get("path"), str) and database["path"]:
+                    config.database.path = database["path"]
     if apply_marker:
         apply_global_store(config)
     return config

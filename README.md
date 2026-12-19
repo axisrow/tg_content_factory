@@ -73,10 +73,16 @@ still wins over the stored secret.
 ### 3. Authorize an account (interactive, once)
 
 ```bash
-tg-agent account add
+read -r -p "Phone number (include country code): " phone
+tg-agent account send-code --phone "$phone"
+read -rs -p "Login code from Telegram: " login_code
+printf '\n' >&2
+tg-agent account verify-code --phone "$phone" --code "$login_code"
+unset login_code
+tg-agent account list
 ```
 
-You will receive a Telegram login code — enter it yourself. Verify with `tg-agent account list`.
+If verification reports that two-step verification is enabled, repeat the verify-code step with the additional `--password` option. Check that your phone appears in the account list.
 
 ### 4. Just ask your agent
 
@@ -182,8 +188,8 @@ tg-agent daemon status                           # read-only: is a daemon up, PI
 tg-agent channel collect ID                      # one channel (handed to the daemon's queue while it runs)
 tg-agent search "query" --limit 20               # search collected history
 tg-agent messages read @channel --format json    # read message history
-tg-agent dialogs send                            # real actions in real chats
-tg-agent pipeline generate                       # LLM content factory
+tg-agent dialogs send @username "text" --yes     # real actions in real chats
+tg-agent pipeline generate 1                     # LLM content factory (pipeline id)
 ```
 
 Full catalog for agents — [`skills/tg-agent/reference.md`](skills/tg-agent/reference.md); every

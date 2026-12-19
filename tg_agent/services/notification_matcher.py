@@ -240,34 +240,43 @@ class NotificationMatcher:
         """Write the ledger rows before the send (#2199).
 
         Returns the (channel_id, message_ids) groups written. A write that
-        fails releases the groups already written — nothing was sent, and a
-        half-written reservation would silence those alerts — and re-raises.
+        fails releases every registered group — nothing was sent, and a
+        reservation left behind would silence those alerts — and re-raises.
+
+        A group is registered for that release before its write is awaited
+        (#2218): a cancellation that lands after the ledger committed but
+        before the write answered used to release zero groups, and the
+        committed row silenced an alert that never went out; a write that
+        fails may have committed part of its group for the same reason (the
+        connection is autocommit). A registered group that committed nothing
+        is released too — its removal matches no row.
         """
         if self._notified_store is None:
             return []
         by_channel: dict[int, list[int]] = {}
         for m in messages:
             by_channel.setdefault(m.channel_id, []).append(m.message_id)
-        written: list[tuple[int, list[int]]] = []
+        reserved: list[tuple[int, list[int]]] = []
         try:
             for channel_id, ids in by_channel.items():
+                # Registered first: the write may commit without ever answering.
+                reserved.append((channel_id, ids))
                 await self._notified_store.record(sq_id, channel_id, ids)
-                written.append((channel_id, ids))
         except asyncio.CancelledError:
-            await self._release(sq_id, written)
+            await self._release(sq_id, reserved)
             logger.error(
                 "Notification ledger reservation cancelled for query id=%s: %d group(s) released, "
                 "nothing was sent",
                 sq_id,
-                len(written),
+                len(reserved),
             )
             raise
         except Exception:
-            await self._release(sq_id, written)
+            await self._release(sq_id, reserved)
             raise
-        return written
+        return reserved
 
-    async def _release(self: "NotificationMatcher", sq_id: int, written: list[tuple[int, list[int]]]) -> None:
+    async def _release(self: "NotificationMatcher", sq_id: int, reserved: list[tuple[int, list[int]]]) -> None:
         """Remove reservation rows whose send did not happen or was refused —
         the matches stay eligible for the retry (#2025, #2199).
 
@@ -276,7 +285,7 @@ class NotificationMatcher:
         """
         if self._notified_store is None:
             return
-        for channel_id, ids in written:
+        for channel_id, ids in reserved:
             try:
                 await self._notified_store.unrecord(sq_id, channel_id, ids)
             except Exception:

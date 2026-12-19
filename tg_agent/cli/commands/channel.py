@@ -22,6 +22,8 @@ from tg_agent.cli.commands.common import (
     caller_path,
     cli_error,
     interrupted_collect_advice,
+    marked_id_misses_cached_peer,
+    positive_count,
     raise_connect_deferral,
     requested_ids,
     resolve_channel,
@@ -30,10 +32,9 @@ from tg_agent.cli.commands.common import (
     stopped_collect_error,
 )
 from tg_agent.collection_queue import TERMINAL_CODE_MISMATCH, TERMINAL_USERNAME_CODES
-from tg_agent.database.bundles import ChannelBundle
 from tg_agent.filters.probe import ProbeMessage, probe_channel_snapshots
 from tg_agent.models import Channel, CollectionTaskStatus, StatsAllTaskPayload
-from tg_agent.parsers import deduplicate_identifiers, parse_file, parse_identifiers
+from tg_agent.parsers import bare_channel_id, deduplicate_identifiers, parse_file, parse_identifiers
 from tg_agent.services.account_service import resolve_default_phone
 from tg_agent.services.channel_onboarding import (
     channel_from_resolved_info,
@@ -43,7 +44,6 @@ from tg_agent.services.channel_onboarding import (
 )
 from tg_agent.services.channel_service import ChannelService
 from tg_agent.services.collection_service import (
-    CollectionService,
     _terminal_defer_active,
     terminal_defer_days,
 )
@@ -656,6 +656,10 @@ async def stats_impl(config_path: str, *, all_channels: bool, identifier: str | 
             channels = await db.repos.channels.get_channels(
                 active_only=True, include_filtered=False
             )
+            # A terminal-stamped row is left out of the task like every bulk
+            # pass leaves it out (#2363): its stats cannot be collected from a
+            # dead name, and the retry would burn a resolve on every run.
+            channels = await _defer_terminal_rows(db, channels)
             latest_stats = await db.get_latest_stats_for_all()
             skip_fresh_hours = int(
                 getattr(config.scheduler, "stats_all_skip_fresh_hours", 24) or 0
@@ -704,6 +708,23 @@ async def stats_impl(config_path: str, *, all_channels: bool, identifier: str | 
         await db.close()
 
 
+async def _defer_terminal_rows(db, channels: list[Channel]) -> list[Channel]:
+    """Drop the rows whose terminal stamp still holds (#1787, #2363).
+
+    Every bulk pass over the active channels — refresh-card, refresh-types,
+    refresh-meta, the STATS_ALL enqueue — shares the bulk enqueue's window:
+    re-attempting a stamped row burns a resolve on a dead name and head-of-line
+    blocks the pass on the shared budget. A single-channel request never comes
+    here: an operator asking for one channel gets the refresh regardless.
+    """
+    defer_window = await terminal_defer_days(db)
+    now = datetime.now(timezone.utc)
+    kept = [ch for ch in channels if not _terminal_defer_active(ch, defer_window, now)]
+    if len(kept) != len(channels):
+        print(f"Deferred (terminal stamps): {len(channels) - len(kept)}", flush=True)
+    return kept
+
+
 async def refresh_types_impl(config_path: str) -> None:
     """``channel refresh-types`` — re-resolve channel types for all active channels."""
     config, db = await runtime.init_db(config_path)
@@ -712,7 +733,7 @@ async def refresh_types_impl(config_path: str) -> None:
         _, pool = await runtime.init_pool(config, db)
         if not pool.clients:
             cli_error(runtime.NO_ACCOUNTS_HINT)
-        channels = await db.get_channels(active_only=True)
+        channels = await _defer_terminal_rows(db, await db.get_channels(active_only=True))
         null_type = [ch for ch in channels if ch.channel_type is None]
         print(f"Active channels to check: {len(channels)} (missing type: {len(null_type)})")
         # No dialog list up front (#2000): each resolve is answered from the
@@ -731,13 +752,24 @@ async def refresh_types_impl(config_path: str) -> None:
             except Exception as e:
                 logging.warning("Failed to resolve %s: %s", identifier, e)
                 info = None
+            # The pool names a stored username that is vacant or can never
+            # resolve again (``code`` on its gone/review answer, #2363). A row
+            # that stays active after this pass carries the stamp, so the bulk
+            # passes defer it instead of resolving the dead name on every run;
+            # a deactivated one is out of them already.
+            dead_name = (info or {}).get("code")
+            if dead_name not in TERMINAL_USERNAME_CODES:
+                dead_name = None
             # Uncertain (cache-miss vs deleted, owner unknown/unavailable) →
             # quarantine for human review, never silent deactivation (#875 redesign).
             if info and info.get("review"):
                 await db.repos.channels.set_channel_review(ch.id, info.get("reason", "uncertain"))
+                if dead_name:
+                    await _stamp_terminal(db, ch, dead_name)
                 print(
                     f"QUARANTINE: {ch.title} (@{ch.username or ch.channel_id}) "
                     f"— {info.get('reason', 'uncertain')}"
+                    + (f"; stamped terminal ({dead_name})" if dead_name else "")
                 )
                 quarantined += 1
                 continue
@@ -748,6 +780,8 @@ async def refresh_types_impl(config_path: str) -> None:
                     # An operator's explicit active decision suppresses the
                     # automatic deactivation. Do not report it as applied or
                     # overwrite the channel type with ``unavailable``.
+                    if dead_name:
+                        await _stamp_terminal(db, ch, dead_name)
                     failed += 1
                     continue
                 await db.set_channel_type(ch.channel_id, "unavailable")
@@ -795,8 +829,9 @@ async def refresh_meta_impl(config_path: str, *, all_channels: bool, identifier:
         if not pool.clients:
             cli_error(runtime.NO_ACCOUNTS_HINT)
         if all_channels:
-            # Refresh all active channels
-            channels = await db.get_channels(active_only=True)
+            # Refresh all active channels; a terminal-stamped row is deferred
+            # like every bulk pass defers one (#2363).
+            channels = await _defer_terminal_rows(db, await db.get_channels(active_only=True))
             print(f"Active channels to refresh: {len(channels)}")
             ok = failed = 0
             for ch in channels:
@@ -817,6 +852,9 @@ async def refresh_meta_impl(config_path: str, *, all_channels: bool, identifier:
                     print(f"SKIP: {ch.title}")
                     failed += 1
             print(f"\nRefreshed: {ok}, Failed: {failed}")
+            if failed:
+                # The lines stay on stdout; the rows that were not refreshed fail the command (#2370).
+                cli_error(f"{failed} of {len(channels)} channel(s) were not refreshed.")
         elif identifier:
             # Refresh single channel
             channels = await db.get_channels()
@@ -836,13 +874,22 @@ async def refresh_meta_impl(config_path: str, *, all_channels: bool, identifier:
                 print(f"  linked_chat_id={meta['linked_chat_id']}")
                 print(f"  has_comments={meta['has_comments']}")
             else:
-                print(f"Failed to fetch metadata for {ch.title}")
+                # The metadata was not refreshed: a not-done is a refusal (#2370).
+                cli_error(f"Failed to fetch metadata for {ch.title} ({ch.channel_id})")
         else:
             cli_error("Please provide --all or a channel identifier")
     finally:
         if pool:
             await pool.disconnect_all()
         await db.close()
+
+
+def _skip_tail(stamped: str | None, untouched: str) -> str:
+    """A SKIP line's tail: a row the card fallback stamped names the stamp
+    (#2363) — its card is untouched, its terminal stamp is not."""
+    if stamped:
+        return f"stamped terminal ({stamped}); the bulk passes defer the row"
+    return untouched
 
 
 async def _stamp_terminal(db, ch: Channel, code: str) -> None:
@@ -872,26 +919,33 @@ async def _resolve_card_miss_fallback(db, pool, ch, *, numeric_review_reason, re
     The #1768 fallback (stored @username, no membership needed), the #1787
     terminal stamps and the #1791 review-sentinel marking in one place —
     extracted from ``_refresh_channel_card`` to keep both under the
-    complexity gate. Returns ``(status, info)``: ``info`` is the id-verified
-    card to continue with (status ``None``), or the terminal status string
-    (``owner_unavailable``/``unavailable``) with ``info=None`` when the row
-    is left untouched.
+    complexity gate. Returns ``(status, info, terminal_code)``: ``info`` is
+    the id-verified card to continue with (status ``None``), or the terminal
+    status string (``owner_unavailable``/``unavailable``) with ``info=None``
+    when the row's card is left untouched. ``terminal_code`` names the stamp
+    the fallback wrote on the row, or ``None``: a stored username nobody owns
+    or that can never resolve again is terminal (#1787, #2363) whoever
+    answers the numeric id.
     """
     if not ch.username:
         if numeric_review_reason:
             if ch.id:
                 await db.repos.channels.set_channel_review(ch.id, numeric_review_reason)
-            return "owner_unavailable", None
-        return "unavailable", None
+            return "owner_unavailable", None, None
+        return "unavailable", None, None
     # Numeric-miss fallback on the stored @username: ResolveUsername needs no
     # account membership, unlike a bare PeerChannel lookup (#1768). Write only
     # after the resolved id matches the stored one — a username reoccupied by
     # another channel must never leak a foreign card onto this row.
     info = await pool.resolve_channel(ch.username, signal_gone=True, **resolve_kwargs)
-    if info and info.get("code") == "UsernameInvalidError":
-        # The stored name can never resolve again: terminal (#1787), so the bulk
-        # passes defer the row instead of re-burning the resolve budget.
-        await _stamp_terminal(db, ch, "UsernameInvalidError")
+    stamped = (info or {}).get("code")
+    if stamped not in TERMINAL_USERNAME_CODES:
+        stamped = None
+    if stamped:
+        # The stored name is vacant or can never resolve again: terminal (#1787,
+        # #2363), so the bulk passes defer the row instead of re-burning the
+        # resolve budget.
+        await _stamp_terminal(db, ch, stamped)
     resolved = (
         abs(int(info.get("channel_id") or 0))
         if info and not info.get("gone") and not info.get("review") else 0
@@ -900,8 +954,8 @@ async def _resolve_card_miss_fallback(db, pool, ch, *, numeric_review_reason, re
         if numeric_review_reason:
             if ch.id:
                 await db.repos.channels.set_channel_review(ch.id, numeric_review_reason)
-            return "owner_unavailable", None
-        return "unavailable", None
+            return "owner_unavailable", None, stamped
+        return "unavailable", None, stamped
     if info.get("channel_type") in ("user", "bot"):
         # Telegram id ranges overlap: a username reoccupied by a USER can
         # collide with the stored channel id. Never write a person's card
@@ -912,18 +966,18 @@ async def _resolve_card_miss_fallback(db, pool, ch, *, numeric_review_reason, re
             ch.username, info.get("channel_type"),
         )
         await _stamp_terminal(db, ch, "UsernameChannelIdMismatch")
-        return "unavailable", None
+        return "unavailable", None, "UsernameChannelIdMismatch"
     if resolved != abs(ch.channel_id):
         logging.warning(
             "refresh-card: @%s now resolves to channel %d, not stored %d; row untouched",
             ch.username, resolved, ch.channel_id,
         )
         await _stamp_terminal(db, ch, "UsernameChannelIdMismatch")
-        return "unavailable", None
-    return None, info
+        return "unavailable", None, "UsernameChannelIdMismatch"
+    return None, info, None
 
 
-async def _refresh_channel_card(db, pool, ch) -> tuple[str, list[str]]:
+async def _refresh_channel_card(db, pool, ch) -> tuple[str, list[str], str | None]:
     """Refresh one channel row's open metadata from Telegram (#1764, #1765 review).
 
     Resolves by the STABLE numeric ID (a stale @username must never be the
@@ -931,19 +985,20 @@ async def _refresh_channel_card(db, pool, ch) -> tuple[str, list[str]]:
     stored channel type so legacy groups resolve as PeerChat.
     Both sources are fetched BEFORE any write; confirmed fields then go to the
     DB in ONE atomic ``update_channel_card`` statement — a write failure can
-    never leave a half-updated row. Returns ``(status, changed_fields)`` where
-    status is:
+    never leave a half-updated row. Returns ``(status, changed_fields,
+    terminal_code)`` — the last is the stamp a skipped row carries (#1787,
+    #2363), ``None`` otherwise — where status is:
 
     - ``"updated"`` — full confirmed card applied;
     - ``"partial"`` — entity fields (title/username/type) confirmed and
       applied, but the about/linked/comments part was unavailable: stored
       values are kept, not erased;
     - ``"unavailable"`` — nothing fresh could be obtained (gone sentinel,
-      uncertain resolution, transient failure): the row is left untouched.
-      A numeric-miss falls back to the stored @username (resolving by name
-      needs no account membership), written only when the resolved id matches
-      the stored channel; a username reoccupied by another channel leaves the
-      row untouched.
+      uncertain resolution, transient failure): the row's card is left
+      untouched. A numeric-miss falls back to the stored @username (resolving
+      by name needs no account membership), written only when the resolved id
+      matches the stored channel; a username reoccupied by another channel, or
+      one nobody owns, leaves the card untouched and stamps the row.
 
     Confirmed absence IS written (e.g. a dropped @username → NULL). Operator
     settings (active/filtered/approval) are never modified. Unexpected
@@ -960,12 +1015,12 @@ async def _refresh_channel_card(db, pool, ch) -> tuple[str, list[str]]:
     numeric_review_reason = info.get("reason") if info and info.get("review") else None
     miss = not info or info.get("gone") or info.get("review")
     if miss:
-        status, info = await _resolve_card_miss_fallback(
+        status, info, terminal_code = await _resolve_card_miss_fallback(
             db, pool, ch, numeric_review_reason=numeric_review_reason,
             resolve_kwargs=resolve_kwargs,
         )
         if status is not None:
-            return status, []
+            return status, [], terminal_code
     assert info is not None  # every miss path returned above
 
     changes: list[str] = []
@@ -1021,7 +1076,7 @@ async def _refresh_channel_card(db, pool, ch) -> tuple[str, list[str]]:
         # Transient markers heal on a verified card (#1791) — same auto-clear as
         # the collector's success path; operator quarantines survive untouched.
         await db.repos.channels.clear_channel_review(ch.id)
-    return ("partial" if partial else "updated"), changes
+    return ("partial" if partial else "updated"), changes, None
 
 
 async def refresh_card_impl(config_path: str, *, all_channels: bool, identifier: str | None) -> None:
@@ -1040,18 +1095,12 @@ async def refresh_card_impl(config_path: str, *, all_channels: bool, identifier:
         if not pool.clients:
             cli_error(runtime.NO_ACCOUNTS_HINT)
         if all_channels:
-            channels = await db.get_channels(active_only=True)
             # Terminal-stamped rows are deferred for the same window as the bulk
             # enqueue (#1787): re-attempting burns a resolve on a dead name and
             # head-of-line blocks the pass on the shared budget. A single-
             # channel request (below) ignores stamps — an operator asking for
             # one channel gets the refresh regardless.
-            defer_window = await terminal_defer_days(db)
-            now = datetime.now(timezone.utc)
-            deferred = {ch.id for ch in channels if _terminal_defer_active(ch, defer_window, now)}
-            if deferred:
-                channels = [ch for ch in channels if ch.id not in deferred]
-                print(f"Deferred (terminal stamps): {len(deferred)}", flush=True)
+            channels = await _defer_terminal_rows(db, await db.get_channels(active_only=True))
         elif identifier:
             found = resolve_channel(await db.get_channels(), identifier)
             if not found:
@@ -1075,7 +1124,7 @@ async def refresh_card_impl(config_path: str, *, all_channels: bool, identifier:
             try:
                 while True:
                     try:
-                        status, changes = await _refresh_channel_card(db, pool, ch)
+                        status, changes, stamped = await _refresh_channel_card(db, pool, ch)
                         break
                     except (UsernameResolveRateLimitedError, UsernameResolveFloodWaitDeferredError) as exc:
                         # #1774: account-local username budget. Short waits retry
@@ -1118,7 +1167,7 @@ async def refresh_card_impl(config_path: str, *, all_channels: bool, identifier:
             if status == "owner_unavailable":
                 print(
                     f"SKIP (owner unavailable): {ch.title} ({ch.channel_id}) — "
-                    "marked for review; row untouched",
+                    + _skip_tail(stamped, "marked for review; row untouched"),
                     flush=True,
                 )
                 owner_unavailable += 1
@@ -1126,7 +1175,7 @@ async def refresh_card_impl(config_path: str, *, all_channels: bool, identifier:
             elif status == "unavailable":
                 print(
                     f"SKIP: {ch.title} ({ch.channel_id}) — "
-                    "no fresh data (gone/uncertain/transient); row untouched",
+                    + _skip_tail(stamped, "no fresh data (gone/uncertain/transient); row untouched"),
                     flush=True,
                 )
                 skipped += 1
@@ -1148,10 +1197,25 @@ async def refresh_card_impl(config_path: str, *, all_channels: bool, identifier:
             f"Skipped: {skipped}, Failed: {failed}\n"
             f"Owner unavailable: {owner_unavailable}"
         )
+        if skipped or failed:
+            # The report stays on stdout; a row the pass left untouched is a
+            # not-done and fails the command (#2370). A partial card is one of
+            # the updated: its confirmed fields were written.
+            cli_error(
+                f"{skipped + failed} of {len(channels)} channel(s) were not refreshed: "
+                f"skipped {skipped}, failed {failed}; their rows are untouched."
+            )
     finally:
         if pool:
             await pool.disconnect_all()
         await db.close()
+
+
+# A dialog the cache types as a private chat, a bot or Saved Messages is a user,
+# not a channel or a group (#2318): `channel add` refuses it (`resolve_channel` —
+# a user has no title) and no pass can read its history as a channel's, so
+# `channel add-bulk` tracks none of them.
+_NON_CHANNEL_DIALOG_TYPES = frozenset({"dm", "bot", "saved"})
 
 
 async def add_bulk_impl(config_path: str, *, phone: str, dialog_ids: str) -> None:
@@ -1179,17 +1243,32 @@ async def add_bulk_impl(config_path: str, *, phone: str, dialog_ids: str) -> Non
                 title=i["title"],
                 username=i.get("username"),
                 channel_type=i.get("channel_type"),
-                is_active=True,
+                is_active=not i.get("deactivate", False),
                 filtered_origin="human" if not i.get("username") else "auto",
                 created_at=i.get("created_at"),
             )
             return channel_with_meta(channel, meta)
 
         for did in parsed_ids:
-            info = info_map.get(did)
+            # The dialog cache keeps bare-positive ids: a marked ``-100<bare>`` id
+            # (the form `dialogs join-status` prints) finds its row too (#2336).
+            # The same type check as `_resolve_dialog_targets` (#2336): a marked
+            # id whose only bare-number match is a DM, a bot, Saved Messages or
+            # a legacy group names a channel the cache does not hold — that row
+            # is a different peer and is never imported.
+            info = info_map.get(bare_channel_id(did))
+            if info is not None and marked_id_misses_cached_peer(did, info.get("channel_type")):
+                info = None
             if not info:
                 print(f"SKIP: {did} — not found in dialogs")
                 failed += 1
+                continue
+            channel_type = info.get("channel_type")
+            if channel_type in _NON_CHANNEL_DIALOG_TYPES:
+                # In the dialogs, but not a channel or a group: nothing is
+                # written and no stats task is queued for it (#2318).
+                print(f"SKIP: {did} — not a channel or group ({channel_type})")
+                skipped += 1
                 continue
             channel = await _persist_new_channel(
                 db, pool, info, existing_ids, stats_channel_ids, _build_dialog_channel
@@ -1198,7 +1277,8 @@ async def add_bulk_impl(config_path: str, *, phone: str, dialog_ids: str) -> Non
                 print(f"SKIP: {did} — already exists ({info.get('title', '')})")
                 skipped += 1
                 continue
-            print(f"OK: {info.get('title', did)} ({info['channel_id']})")
+            status = f"WARN ({channel_type})" if info.get("deactivate") else "OK"
+            print(f"{status}: {info.get('title', did)} ({info['channel_id']})")
             added += 1
         await enqueue_stats_for_new_channels(
             db.create_stats_task,
@@ -1277,6 +1357,7 @@ async def candidates_impl(
     limit is applied (#1753): without it, fresh one-post candidates get pushed
     out of ``--limit`` by old high-volume channels.
     """
+    limit = positive_count(limit, "--limit")
     _, db = await runtime.init_db(config_path)
     try:
         rows = await db.execute_fetchall(
@@ -1365,6 +1446,7 @@ async def probe_impl(
     (``tg_agent/filters/probe.py``). Metrics that need collected history
     (cross-channel spam, subscriber/message ratio) are reported as not checked.
     """
+    limit = positive_count(limit, "--limit")
     config, db = await runtime.init_db(config_path)
     pool = None
     try:
@@ -1479,20 +1561,19 @@ _TERMINAL_TASK_STATUSES = (
 )
 
 
-async def report_pending_approval(db, identifier: str) -> bool:
-    """If *identifier* matches a pending-approval channel, explain why it can't
-    be collected and how to approve/reject it (#1701). Returns True when the
-    channel is pending and the caller should stop; call sites report their own
-    "not found" (#1933) only when this returns False."""
+async def report_pending_approval(db, identifier: str) -> None:
+    """If *identifier* matches a pending-approval channel, refuse: explain why it can't
+    be collected and how to approve/reject it (#1701) — on stderr, with exit 1, because
+    the collection did not start (#2370). Returns only when the identifier names no
+    pending channel; the call sites report their own "not found" (#1933) then."""
     pending = await db.repos.channels.list_pending_approval()
     ch = resolve_channel(pending, identifier)
     if not ch:
-        return False
-    print(
+        return
+    cli_error(
         f"Channel '{identifier}' is pending approval ('{ch.title}'): approve it with "
         f"`channel toggle {identifier}`, or remove it with `channel reject {identifier}`."
     )
-    return True
 
 
 async def _handoff_collect_to_worker(
@@ -1504,49 +1585,26 @@ async def _handoff_collect_to_worker(
 ) -> None:
     """Enqueue a channel for the running worker instead of collecting here.
 
-    Uses ``CollectionService`` with no in-process queue, which is the same
-    DB-only path the web container takes: a PENDING row the worker's pull loop
-    ingests within seconds. The collector is never touched on that path, so no
-    Telegram connection — and therefore no session file — is opened at all.
+    The worker picks up the pending row using its own Telegram connection.
     """
     channels = await db.get_channels()
     ch = resolve_channel(channels, identifier)
     if not ch:
-        if await report_pending_approval(db, identifier):
-            return
+        # A pending-approval row is the refusal itself (#1701): it exits 1 there.
+        await report_pending_approval(db, identifier)
         cli_error(f"Channel '{identifier}' not found")
 
-    # force=True: an explicit collect is the operator's decision, so a filtered
-    # channel is queued here too. Only `collect --channel-id` refuses it, before
-    # the hand-off — the service's "filtered" answer never reaches this code.
-    service = CollectionService(ChannelBundle.from_database(db), None, collection_queue=None)
-    result = await service.enqueue_channel_by_pk(ch.id, force=True, full=full)
-
-    if result == "already_active":
+    task_id, created = await db.repos.tasks.get_or_create_collection_task(
+        ch.channel_id, ch.title, channel_username=ch.username, payload={"full": full, "force": True}
+    )
+    if created:
+        print(f"Сервер запущен: задача #{task_id} поставлена в очередь воркера ('{ch.title}').")
+    else:
         print(f"Канал '{ch.title}' уже стоит в очереди или собирается — новая задача не создана.")
-        return
-    if result == "not_found":
-        cli_error(f"Channel '{identifier}' not found")
-
-    task = await _latest_task_for_channel(db, ch.channel_id)
-    task_label = f" #{task.id}" if task else ""
-    print(f"Сервер запущен: задача{task_label} поставлена в очередь воркера ('{ch.title}').")
-
-    if wait and task is not None:
-        await _wait_for_task(db, task.id)
-
-
-async def _latest_task_for_channel(db, channel_id: int):
-    """Return the newest collection task for *channel_id*, if any.
-
-    ``CollectionService`` reports only whether a row was created, so the id is
-    read back here to show the user something they can follow.
-    """
-    tasks = await db.get_collection_tasks(limit=50)
-    for task in tasks:
-        if task.channel_id == channel_id:
-            return task
-    return None
+        if wait:
+            print(f"Ожидание уже идущей задачи #{task_id}.")
+    if wait:
+        await _wait_for_task(db, task_id)
 
 
 async def _wait_for_task(db, task_id: int) -> None:
@@ -1622,8 +1680,8 @@ async def collect_impl(
         channels = await db.get_channels()
         ch = resolve_channel(channels, identifier)
         if not ch:
-            if await report_pending_approval(db, identifier):
-                return
+            # A pending-approval row is the refusal itself (#1701): it exits 1 there.
+            await report_pending_approval(db, identifier)
             cli_error(f"Channel '{identifier}' not found")
         # The live queue gates a chat whose join request still waits for an admin before
         # every pass (#2154); a one-shot collect without a daemon runs the same gate
@@ -2077,7 +2135,9 @@ def channel_import(
 def channel_add_bulk(
     ctx: typer.Context,
     phone: str = typer.Option(..., "--phone", help="Account phone"),
-    dialog_ids: str = typer.Option(..., "--dialog-ids", help="Comma-separated dialog IDs to add as channels"),
+    dialog_ids: str = typer.Option(
+        ..., "--dialog-ids", help="Comma-separated dialog ids to add as channels (bare or marked -100…)"
+    ),
 ) -> None:
     """Add channels from an account's dialogs by id list."""
     apply_startup(ctx)
@@ -2098,7 +2158,7 @@ def channel_list_for_import(
 def channel_candidates(
     ctx: typer.Context,
     as_json: bool = typer.Option(False, "--json", help="Output as JSON instead of a table"),
-    limit: int = typer.Option(50, "--limit", help="Max candidates to show"),
+    limit: int = typer.Option(50, "--limit", min=1, help="Max candidates to show"),
     query: str = typer.Option(
         "", "--query", help="Case-insensitive substring filter on title/username (applied before --limit)"
     ),
@@ -2113,7 +2173,7 @@ def channel_probe(
     ctx: typer.Context,
     identifier: str = typer.Argument(..., help="Channel @username, t.me link, or numeric ID"),
     limit: int = typer.Option(
-        300, "--limit", help="How many recent posts to sample (default: 300)"
+        300, "--limit", min=1, help="How many recent posts to sample (default: 300)"
     ),
     as_json: bool = typer.Option(False, "--json", help="Output as JSON"),
 ) -> None:

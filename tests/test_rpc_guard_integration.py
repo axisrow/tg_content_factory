@@ -26,10 +26,47 @@ from telethon_floodgate import (
 
 from tg_agent.telegram.backends import TelegramTransportSession
 from tg_agent.telegram.outgoing_ceiling import OutgoingRateCeiling
-from tg_agent.telegram.rpc_guard import describe_rpc_failure, diagnostic_fields, rpc_operation
+from tg_agent.telegram.rpc_guard import (
+    GAP_RPC_POLICY,
+    describe_rpc_failure,
+    diagnostic_fields,
+    rpc_operation,
+)
 
 PHONE = "11111111-1111-1111-1111-111111111111"
 PEER = types.InputPeerUser(42, 42)
+CHANNEL = types.InputPeerChannel(channel_id=5, access_hash=5)
+
+
+def _full_channel(session):
+    return session.fetch_full_channel(CHANNEL)
+
+
+def _full_chat(session):
+    return session.fetch_full_chat(7)
+
+
+def _broadcast_stats(session):
+    return session.get_broadcast_stats(CHANNEL)
+
+
+#: The six request classes of #2342 as the transport sends them — the class and
+#: the transport call — and what the dispatch boundary must make of the request:
+#: the tag it is registered under, the gate category that prices it (for a read,
+#: its flood family too), and whether a FloodWait on it pauses the account (a
+#: write) or that family alone (a read, #1832). This harness answers each with a
+#: bare stand-in, or floods it for as long as ``make_session(floods=...)`` names;
+#: no test reads an answer.
+_2342 = [
+    ("GetFullChannelRequest", _full_channel, "rpc_default", "default", False),
+    ("GetFullChatRequest", _full_chat, "rpc_default", "default", False),
+    ("GetAllDraftsRequest", lambda session: session.get_all_drafts(), "rpc_default", "default", False),
+    ("GetBroadcastStatsRequest", _broadcast_stats, "rpc_default", "default", False),
+    ("SaveDraftRequest", lambda session: session.save_draft(PEER, "draft text"), "rpc_send", "send", True),
+    ("UnpinAllMessagesRequest", lambda session: session.unpin_message(PEER), "rpc_send", "send", True),
+]
+_2342_IDS = [row[0] for row in _2342]
+_2342_CLASSES = frozenset(_2342_IDS)
 
 
 def make_pool(*, send_cap=100, resolve_cap=2):
@@ -50,7 +87,7 @@ def make_pool(*, send_cap=100, resolve_cap=2):
 
 
 def make_session(pool, *, flood=None, phone=PHONE, send_flood=0, pending_send=False, premium_flood=0,
-                 participant_flood=0):
+                 participant_flood=0, floods=None):
     client = TelegramClient(MemorySession(), 1, "offline", flood_sleep_threshold=0)
     cast(Any, client.session).process_entities([types.User(id=42, access_hash=42, first_name="Known")])
     dispatched = []
@@ -84,6 +121,11 @@ def make_session(pool, *, flood=None, phone=PHONE, send_flood=0, pending_send=Fa
                                                              date=datetime.now(timezone.utc)),
                     chats=[], users=[],
                 )
+            elif isinstance(rpc, functions.messages.GetForumTopicsByIDRequest):
+                # A forum topic looked up by its id (#2284); this harness answers none.
+                result = types.messages.ForumTopics(
+                    topics=[], messages=[], chats=[], users=[], pts=0, count=0
+                )
             elif isinstance(rpc, (functions.channels.CheckSearchPostsFloodRequest,
                                   functions.channels.SearchPostsRequest)):
                 # The premium search RPCs: this harness only ever floods them.
@@ -91,6 +133,14 @@ def make_session(pool, *, flood=None, phone=PHONE, send_flood=0, pending_send=Fa
                 future.set_exception(errors.FloodWaitError(request=rpc, capture=premium_flood))
                 futures.append(future)
                 continue
+            elif type(rpc).__name__ in _2342_CLASSES:
+                # A #2342 class: flooded for as long as ``floods`` names, else answered.
+                seconds = floods.get(type(rpc).__name__, 0) if floods else 0
+                if seconds:
+                    future.set_exception(errors.FloodWaitError(request=rpc, capture=seconds))
+                    futures.append(future)
+                    continue
+                result = SimpleNamespace()
             elif isinstance(rpc, functions.users.GetUsersRequest):
                 result = [types.User(id=999, access_hash=999, first_name="Self", is_self=True)]
             elif isinstance(rpc, (functions.messages.SendMessageRequest, functions.messages.SendMediaRequest)):
@@ -281,6 +331,38 @@ def test_get_participant_is_a_registered_read_at_the_dispatch_boundary():
     assert TelegramRateLimitGate(strict_categories=True).category_for("rpc_default") == "default"
 
 
+def test_get_forum_topics_by_id_is_a_registered_read_at_the_dispatch_boundary():
+    """#2284: the export's lookup of the topic it was asked for. Without a row the
+    boundary derives ``rpc:GetForumTopicsByIDRequest`` — the #1903 warn-once line,
+    and a refusal under ``strict_categories``. A one-shot meta read, it takes the
+    budget of its kind."""
+    from telethon_floodgate import TelegramRateLimitGate
+
+    from tg_agent.telegram.rpc_guard import GAP_RPC_POLICY
+
+    request = functions.messages.GetForumTopicsByIDRequest(
+        peer=types.InputPeerChannel(channel_id=5, access_hash=5), topics=[11]
+    )
+
+    assert GAP_RPC_POLICY.operation_for(request) == "rpc_default"
+    assert TelegramRateLimitGate(strict_categories=True).category_for("rpc_default") == "default"
+
+
+@pytest.mark.asyncio
+async def test_fetch_forum_topic_is_one_lookup_of_that_id(caplog):
+    """#2284: the transport's topic lookup is one ``messages.getForumTopicsByID``
+    for that id alone, and the boundary says nothing of an unregistered RPC."""
+    pool = make_pool()
+    session, dispatched = make_session(pool)
+
+    with caplog.at_level(logging.WARNING):
+        await session.fetch_forum_topic(types.InputPeerChannel(channel_id=5, access_hash=5), 11)
+
+    assert [type(r).__name__ for r in dispatched] == ["GetForumTopicsByIDRequest"]
+    assert dispatched[0].topics == [11]
+    assert not [r for r in caplog.records if "not registered" in r.getMessage()]
+
+
 @pytest.mark.asyncio
 async def test_get_participant_is_answered_with_the_account_s_own_record():
     pool = make_pool()
@@ -313,6 +395,62 @@ async def test_a_flood_on_get_participant_pauses_its_family_and_leaves_the_accou
     pool.report_flood.assert_not_awaited()
     assert not getattr(pool, "_rpc_account_deadlines", {})
     assert not [r for r in caplog.records if "not registered" in r.getMessage()]
+
+    await session.send_message(PEER, "plain text")
+    assert [type(r).__name__ for r in dispatched[1:]] == ["SendMessageRequest"]
+    pool.report_flood.assert_not_awaited()
+
+
+# --- the #2342 request classes: registered reads and writes -------------------------------
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("name", "call", "tag", "category"), [row[:4] for row in _2342], ids=_2342_IDS)
+async def test_2342_request_leaves_under_its_registered_category(caplog, name, call, tag, category):
+    """#2342: ``channel add``/``refresh-meta``/``probe``/a live search, ``dialogs draft-list``,
+    ``broadcast-stats``, ``draft-save`` and ``unpin-message`` without a message id each
+    logged "not registered in _OPERATION_CATEGORIES" and ran under the permissive default.
+    The boundary now tags what left by its row — a read where floodgate prices its meta
+    reads, a draft save or an unpin-all where their registered siblings and the access
+    layer price them — and says nothing."""
+    pool = make_pool()
+    session, dispatched = make_session(pool)
+
+    with caplog.at_level(logging.WARNING):
+        await call(session)
+
+    assert [type(r).__name__ for r in dispatched] == [name]
+    operation = GAP_RPC_POLICY.operation_for(dispatched[0])
+    assert operation == tag
+    assert TelegramRateLimitGate(strict_categories=True).category_for(operation) == category
+    assert pool._rate_limit_gate.snapshot(PHONE)["categories"][category]["used"] == 1
+    assert not [r for r in caplog.records if "not registered" in r.getMessage()]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("name", "call", "category", "account_wide"),
+                         [(row[0], row[1], row[3], row[4]) for row in _2342], ids=_2342_IDS)
+async def test_a_flood_on_a_2342_request_pauses_what_its_kind_says(name, call, category, account_wide):
+    """A read's FloodWait is recorded per family and leaves the account writable (#1832);
+    a write's is the account-wide report. The four reads share the ``default`` family —
+    GetBroadcastStatsRequest is not listed as read-only by the installed floodgate, so the
+    guard scopes it itself, as it does GetParticipantRequest — and a draft save or an
+    unpin-all is booked against the account like any other mutating RPC."""
+    pool = make_pool()
+    session, dispatched = make_session(pool, floods={name: 3600})
+
+    with pytest.raises(HandledFloodWaitError) as caught:
+        await call(session)
+
+    assert [type(r).__name__ for r in dispatched] == [name]
+    assert caught.value.info.rpc == name
+    if account_wide:
+        pool.report_flood.assert_awaited_once()
+        pool.report_family_flood.assert_not_awaited()
+        return
+    pool.report_family_flood.assert_awaited_once()
+    assert pool.report_family_flood.await_args.args[:3] == (PHONE, 3600, category)
+    pool.report_flood.assert_not_awaited()
+    assert not getattr(pool, "_rpc_account_deadlines", {})
 
     await session.send_message(PEER, "plain text")
     assert [type(r).__name__ for r in dispatched[1:]] == ["SendMessageRequest"]

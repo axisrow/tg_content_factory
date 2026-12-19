@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import sqlite3
+from contextlib import closing
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pydantic.root_model  # noqa: F401
@@ -224,6 +226,128 @@ def test_handoff_reports_already_active_task(channel_cli, capsys):
     assert len(tasks) == 1
 
 
+def _collect_duplicate_while_running(db, pk, *, finish):
+    """Run a second `collect --wait` on an active task, then finish that task (#2305).
+
+    The first pass creates a PENDING row. *finish* is applied by a second coroutine
+    once the waiting pass has polled at least once, so the duplicate sees
+    ``already_active`` and then the task's real terminal state.
+    """
+    from tg_agent.cli.commands.channel import collect_impl
+
+    async def scenario():
+        task = (await db.get_collection_tasks(limit=1))[0]
+
+        async def finish_soon():
+            await asyncio.sleep(0.05)
+            await finish(task.id)
+
+        helper = asyncio.create_task(finish_soon())
+        try:
+            await collect_impl("config.yaml", identifier=str(pk), full=False, wait=True)
+        finally:
+            await helper
+
+    with patch("tg_agent.cli.commands.channel._HANDOFF_POLL_INTERVAL_SEC", 0.02):
+        asyncio.run(scenario())
+
+
+def test_handoff_wait_reports_cancellation_of_the_running_task(channel_cli, capsys):
+    """A duplicate `--wait` must report the task it did not create (#2305).
+
+    Before the fix it printed "already queued" and exited 0 while the task it
+    never observed could still be cancelled by the operator.
+    """
+    db = channel_cli
+    pk = _add_channel(db, 5010, "DuplicateWaitCancel")
+
+    with (
+        patch("tg_agent.cli.commands.channel.worker_handoff.serve_is_running", return_value=True),
+        patch("tg_agent.cli.commands.channel.runtime.init_pool", AsyncMock()),
+    ):
+        from tg_agent.cli.commands.channel import run
+
+        run(_ns(channel_action="collect", identifier=str(pk), full=False, wait=False))
+        capsys.readouterr()
+        _ensure_db_open(db)
+
+        async def cancel(task_id: int) -> None:
+            await db.update_collection_task(task_id, CollectionTaskStatus.CANCELLED)
+
+        with pytest.raises(typer.Exit) as excinfo:
+            _collect_duplicate_while_running(db, pk, finish=cancel)
+
+    assert excinfo.value.exit_code == 1
+    stderr = capsys.readouterr().err
+    assert "отменена" in stderr
+
+    _ensure_db_open(db)
+    tasks = asyncio.run(db.get_collection_tasks(limit=5))
+    assert len(tasks) == 1, "a duplicate must not create a second task"
+
+
+def test_handoff_wait_reports_completion_of_the_running_task(channel_cli, capsys):
+    """The same duplicate reports success once the original task completes (#2305)."""
+    db = channel_cli
+    pk = _add_channel(db, 5011, "DuplicateWaitDone")
+
+    with (
+        patch("tg_agent.cli.commands.channel.worker_handoff.serve_is_running", return_value=True),
+        patch("tg_agent.cli.commands.channel.runtime.init_pool", AsyncMock()),
+    ):
+        from tg_agent.cli.commands.channel import run
+
+        run(_ns(channel_action="collect", identifier=str(pk), full=False, wait=False))
+        capsys.readouterr()
+        _ensure_db_open(db)
+
+        async def complete(task_id: int) -> None:
+            await db.update_collection_task(task_id, CollectionTaskStatus.COMPLETED, messages_collected=12)
+
+        _collect_duplicate_while_running(db, pk, finish=complete)
+
+    out = capsys.readouterr().out
+    assert "Собрано 12 сообщений" in out
+
+    _ensure_db_open(db)
+    tasks = asyncio.run(db.get_collection_tasks(limit=5))
+    assert len(tasks) == 1
+
+
+@pytest.mark.parametrize("status", ["completed", "cancelled"])
+def test_duplicate_wait_keeps_id_across_completion(channel_cli, capsys, status):
+    from tg_agent.cli.commands.channel import _handoff_collect_to_worker
+
+    db = channel_cli
+    pk = _add_channel(db, 5012, "Turnover")
+    original = asyncio.run(db.repos.tasks.create_collection_task_if_not_active(5012, "Turnover"))
+
+    def finish_after_dedup(message):
+        print(message)
+        if "новая задача не создана" in message:
+            # The duplicate is known. Commit worker changes before the CLI continues.
+            with closing(sqlite3.connect(db._db_path)) as worker, worker:
+                worker.execute(
+                    "UPDATE collection_tasks SET status=?, messages_collected=17 WHERE id=?", (status, original)
+                )
+                if status == "cancelled":
+                    worker.execute("INSERT INTO collection_tasks(channel_id) VALUES (5012)")
+
+    with (
+        patch("tg_agent.cli.commands.channel.print", finish_after_dedup),
+        patch("tg_agent.cli.commands.channel._HANDOFF_WAIT_TIMEOUT_SEC", 0),
+    ):
+        handoff = _handoff_collect_to_worker(db, identifier=str(pk), full=False, wait=True)
+        if status == "completed":
+            asyncio.run(handoff)
+            assert "Собрано 17 сообщений" in capsys.readouterr().out
+        else:
+            with pytest.raises(typer.Exit) as exc:
+                asyncio.run(handoff)
+            assert exc.value.exit_code == 1
+            assert f"Задача #{original} отменена" in capsys.readouterr().err
+
+
 def test_worker_picks_up_a_cli_enqueued_task(channel_cli):
     """Close the loop: the row the CLI writes is one the worker actually ingests.
 
@@ -313,6 +437,31 @@ def test_collect_channel_id_unknown_channel(collect_cli, capsys):
         assert excinfo.value.exit_code == 1
 
     assert "not found in DB" in capsys.readouterr().err
+
+
+def test_collect_channel_id_accepts_the_marked_id(collect_cli, capsys):
+    """#2358: ``collect --channel-id -100<bare>`` names the row stored bare; it
+    used to answer "not found in DB". The task is queued for the stored id."""
+    db = collect_cli
+    _add_channel(db, 1001900189, "MarkedCollect")
+
+    init_pool = AsyncMock()
+    with (
+        patch("tg_agent.cli.commands.collect.worker_handoff.serve_is_running", return_value=True),
+        patch("tg_agent.cli.commands.collect.runtime.init_pool", init_pool),
+    ):
+        from tg_agent.cli.commands.collect import collect_impl
+
+        asyncio.run(collect_impl("config.yaml", channel_id=-1001001900189, full=False))
+
+    init_pool.assert_not_awaited()
+    captured = capsys.readouterr()
+    assert "очередь" in captured.out.lower()
+    assert captured.err == ""
+
+    _ensure_db_open(db)
+    tasks = asyncio.run(db.get_collection_tasks(limit=5))
+    assert [t.channel_id for t in tasks] == [1001900189]
 
 
 def test_collect_enqueue_all_hands_off_when_serve_is_running(collect_cli, capsys):

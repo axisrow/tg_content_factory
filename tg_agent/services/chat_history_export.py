@@ -5,9 +5,8 @@ One export run turns one or more chats into a single JSON file shaped as
 messages}}}``. The walk goes newest→oldest in pages of up to
 :data:`EXPORT_PAGE_SIZE` messages through the existing ``read_history``
 action — the same action the CLI's ``dialogs read`` uses, so the native pool
-and the gateway's ``RemoteActionService`` serve it alike and this module adds
-no new Telegram RPC surface. A ``limit`` sizes each request to what it still
-lacks (#2275).
+and the gateway's ``RemoteActionService`` serve it alike. A ``limit`` sizes
+each request to what it still lacks (#2275).
 
 The output file doubles as resume state: a re-run with ``resume=True``
 skips every chat already present under its marked id, so a partial export
@@ -17,10 +16,26 @@ asked for by numeric id is matched against the file before any request
 does not stop the chats after it. Each checkpoint lands whole or not at all,
 so a write the disk refuses leaves the chats exported before it (#2073).
 
+With ``topic_id`` the run exports one forum topic of each chat instead
+(#2284). The pages are the topic's thread alone — ``read_history(topic_id=…)``,
+the same ``messages.getReplies`` walk ``messages read --live --topic-id``
+makes — never the chat's history filtered afterwards; ``limit``, the date
+cutoff and the request sizes apply to the thread as they do to a chat. The
+page of a missing topic is as empty as that of a topic nobody posted in, so
+before anything is written :meth:`TelegramActionService.get_forum_topic`
+confirms the id, and what it refuses ends the run with nothing exported for
+it. A topic has its own place in the file, ``{"topics": {"<marked dialog id>":
+{"<topic id>": {chat_id, topic_id, chat_title, messages_exported,
+messages}}}}``, and that pair is its resume key: a finished topic stands for
+neither its chat's other topics nor the chat itself, and a finished chat for
+none of its topics. Neither scope writes the other's map: a file holds
+``topics`` once a topic was exported into it, and ``chats`` once a chat was.
+
 The walker composes only :meth:`TelegramActionService.read_history`, which
 both the native pool and the gateway's ``RemoteActionService`` already serve
-as an established read operation — this module introduces no new Telegram RPC
-surface. Paging by ``offset_id`` mirrors Telegram Desktop's export: each page
+as an established read operation; a topic run adds the one lookup of
+:meth:`~TelegramActionService.get_forum_topic` and nothing else. Paging by
+``offset_id`` mirrors Telegram Desktop's export: each page
 asks for the messages older than the previous page's smallest id. That id is
 read off the page by value, never by position — the last message of a page
 is its newest, because ``read_history`` answers oldest first (#2064).
@@ -110,7 +125,8 @@ def _page_size(limit: int | None, kept: int, cutoff: datetime | None) -> int:
 
 
 async def _walk_chat_history(actions, *, phone: str, chat_id, cutoff: datetime | None,
-                             limit: int | None, first_page, page_size: int) -> list[dict]:
+                             limit: int | None, first_page, page_size: int,
+                             topic_id: int | None = None) -> list[dict]:
     """Continue a page walk newest→oldest; return exported message records.
 
     ``first_page`` is the already-fetched newest page (its ``dialog_id`` keys
@@ -118,7 +134,8 @@ async def _walk_chat_history(actions, *, phone: str, chat_id, cutoff: datetime |
     ``page_size`` messages; each page after it is sized by :func:`_page_size`.
     ``cutoff`` drops the newer-than-cutoff prefix (the walk always starts at
     the newest message, so filtered-out messages can only precede kept ones).
-    ``limit`` bounds the number of records kept, not pages fetched.
+    ``limit`` bounds the number of records kept, not pages fetched. ``topic_id``
+    keeps every page on the topic's thread (#2284).
 
     The page order is not leaned on: ``read_history`` answers oldest first,
     and its last id read as the oldest made every page re-request all but one
@@ -147,6 +164,7 @@ async def _walk_chat_history(actions, *, phone: str, chat_id, cutoff: datetime |
             chat_id=chat_id,
             limit=requested,
             offset_id=ordered[-1].id,
+            topic_id=topic_id,
         )
 
 
@@ -182,6 +200,19 @@ def _exported_keys(identifier: str) -> set[str]:
     return {str(marked_channel_id(bare)), str(bare), str(-bare)}
 
 
+def _is_exported(entries: dict, dialog_key: str, topic_key: str | None) -> bool:
+    """Is the export at this location already in the file?
+
+    ``entries`` is the map of the run's scope: a chat is the entry its marked
+    id keys in ``chats``; a topic is the entry its own id keys among its chat's
+    topics, so its location is the pair (chat, topic) — one finished topic
+    stands for no other, nor for another chat's topic of the same id (#2284).
+    """
+    if topic_key is None:
+        return dialog_key in entries
+    return topic_key in entries.get(dialog_key, {})
+
+
 async def _persist_export(path: Path, result: dict) -> None:
     """Write the export file whole or not at all.
 
@@ -205,52 +236,71 @@ async def export_chat_history(
     resume: bool = True,
     limit: int | None = None,
     offset_date: str | None = None,
+    topic_id: int | None = None,
 ) -> ChatHistoryExportReport:
-    """Export the history of each chat to one structured JSON file.
+    """Export the history of each chat — or of one forum topic of each chat,
+    with ``topic_id`` (#2284) — to one structured JSON file.
 
     ``actions`` is a :class:`TelegramActionService` (or the gateway's
-    duck-typed ``RemoteActionService``) — anything serving ``read_history``.
+    duck-typed ``RemoteActionService``) — anything serving ``read_history``
+    and, for a topic, ``get_forum_topic``.
     Chats are keyed in the file by their marked dialog id; ``chat_title``
     carries the caller's identifier string (no extra entity fetch).
     """
     if limit is not None and limit <= 0:
         raise ValueError("limit must be a positive integer")
+    if topic_id is not None and topic_id <= 0:
+        raise ValueError("--topic-id must be a positive integer (1 is the General topic)")
     cutoff = parse_export_offset_date(offset_date)
     out = Path(output_path)
 
     result = _load_prior_export(out) if resume else {}
-    result.setdefault("chats", {})
-    chats = result["chats"]
+    # Where the exports of this run live: a chat under its marked id in
+    # ``chats``, a topic under its own id among its chat's topics (#2284). The
+    # other map is left as the file has it — absent, if nothing wrote it.
+    scope = result.setdefault("chats" if topic_id is None else "topics", {})
+    topic_key = None if topic_id is None else str(topic_id)
 
     stats = {"processed": 0, "skipped": 0, "messages": 0}
     for identifier in chat_identifiers:
         identifier = identifier.strip()
         if not identifier:
             continue
-        # A numeric id is checked against the file before any request (#2081).
-        if resume and _exported_keys(identifier) & chats.keys():
+        # A numeric id is checked against the file before any request (#2081),
+        # where its export lives.
+        if resume and any(
+            _is_exported(scope, key, topic_key) for key in _exported_keys(identifier)
+        ):
             stats["skipped"] += 1
             continue
         # The newest page doubles as chat resolution: its dialog_id is the
         # resume key, so a skipped chat costs one page, not an extra RPC.
         page_size = _page_size(limit, 0, cutoff)
         newest = await actions.read_history(
-            phone=phone, chat_id=identifier, limit=page_size, offset_id=0
+            phone=phone, chat_id=identifier, limit=page_size, offset_id=0, topic_id=topic_id
         )
         numeric_id = str(newest.dialog_id)
-        if resume and numeric_id in chats:
+        if resume and _is_exported(scope, numeric_id, topic_key):
             stats["skipped"] += 1
             continue
+        if topic_id is not None:
+            # The page of an id that is no topic is as empty as that of a topic
+            # nobody posted in: the topic is confirmed before anything is written.
+            await actions.get_forum_topic(phone=phone, chat_id=identifier, topic_id=topic_id)
         records = await _walk_chat_history(
             actions, phone=phone, chat_id=identifier, cutoff=cutoff, limit=limit,
-            first_page=newest, page_size=page_size,
+            first_page=newest, page_size=page_size, topic_id=topic_id,
         )
-        chats[numeric_id] = {
+        entry = {
             "chat_id": newest.dialog_id,
             "chat_title": identifier,
             "messages_exported": len(records),
             "messages": records,
         }
+        if topic_id is None:
+            scope[numeric_id] = entry
+        else:
+            scope.setdefault(numeric_id, {})[topic_key] = {**entry, "topic_id": topic_id}
         stats["processed"] += 1
         stats["messages"] += len(records)
         # Persist after every chat: an interrupted run keeps its finished chats.

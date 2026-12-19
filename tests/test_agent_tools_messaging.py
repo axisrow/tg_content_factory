@@ -576,6 +576,8 @@ class TestDeleteMessage:
         self_peer = types.InputPeerSelf()
         mock_client.get_entity = AsyncMock(return_value=self_peer)
         mock_client.get_input_entity = AsyncMock(return_value=self_peer)
+        # Saved Messages are judged by the account's own profile (#2214): it answers.
+        mock_client.get_me = AsyncMock(return_value=SimpleNamespace(id=101))
         mock_db.get_accounts = AsyncMock(return_value=[_make_account()])
         record_many = AsyncMock()
         mock_db.repos = MagicMock(observed_deletions=SimpleNamespace(record_many=record_many))

@@ -15,6 +15,7 @@ from typing import Any, Literal
 from urllib.parse import parse_qs, urlparse
 
 from telethon.errors import (
+    BadRequestError,
     ChannelPrivateError,
     InviteRequestSentError,
     MessageNotModifiedError,
@@ -23,10 +24,16 @@ from telethon.errors import (
 from telethon.tl.types import (
     ChannelParticipantBanned,
     ChannelParticipantLeft,
+    ForumTopic,
     InlineButtonTypeCallback,
+    InputPeerChannel,
+    InputPeerChat,
     InputPeerSelf,
+    InputPeerUser,
+    PeerChat,
     ReplyInlineMarkup,
 )
+from telethon.utils import get_input_peer
 from telethon_floodgate import (
     HandledFloodWaitError,
     TelegramRpcDeferredError,
@@ -37,8 +44,14 @@ from tg_agent.database import Database
 from tg_agent.models import MessagesResult
 from tg_agent.parsers import bare_channel_id
 from tg_agent.services.sent_registry import record_deletion, record_send
-from tg_agent.telegram.backends import explicit_admin_rights, require_explicit_admin_grant_support
+from tg_agent.telegram.backends import (
+    MembershipTargetError,
+    explicit_admin_rights,
+    require_explicit_admin_grant_support,
+    require_membership_write_support,
+)
 from tg_agent.telegram.client_pool import ClientPool
+from tg_agent.telegram.dialog_removal import DialogRemoval, outcomes_of
 from tg_agent.telegram.dm_history import read_dialog_history
 from tg_agent.telegram.outgoing_text import parse_outgoing_text, unparse_outgoing_html
 from tg_agent.telegram.transcription import (
@@ -48,7 +61,8 @@ from tg_agent.telegram.transcription import (
     marked_chat_id,
     transcribe_cached,
 )
-from tg_agent.telegram.utils import is_channel_peer_id, marked_peer_id
+from tg_agent.telegram.utils import is_channel_peer_id, marked_peer_id, normalize_utc
+from tg_agent.utils.datetime import parse_required_datetime
 from tg_agent.utils.errors import error_text
 from tg_agent.utils.introspection import explicit_pool_method
 from tg_agent.utils.sanitize import sanitize_user_content
@@ -108,6 +122,17 @@ class TelegramActionMessageNotFoundError(TelegramActionError):
 
 class TelegramActionNoMediaError(TelegramActionError):
     """Raised when a requested Telegram message has no downloadable media."""
+
+
+class TelegramActionTopicNotFoundError(TelegramActionError):
+    """(#2284) The id is no live forum topic of the chat: absent, deleted, or a chat
+    that is no forum. Nothing was exported for it."""
+
+    def __init__(self, chat_id: Any, topic_id: int, reason: str | None = None) -> None:
+        why = f"Telegram refused the lookup: {reason}" if reason else "absent, deleted, or the chat is no forum"
+        super().__init__(f"Topic {topic_id} of {chat_id} is not a forum topic ({why}); it was not exported")
+        self.chat_id = chat_id
+        self.topic_id = topic_id
 
 
 class TelegramActionPathEscapeError(TelegramActionError):
@@ -186,6 +211,147 @@ class TelegramActionForeignMessageError(TelegramActionError):
         super().__init__(f"Message id(s) {ids} are not in chat {chat_id}; nothing was deleted.")
         self.chat_id = chat_id
         self.foreign_ids = sorted(foreign)
+
+
+class MemberNotAddedError(TelegramActionError):
+    """(#2301) Telegram answered the add and listed the member among the invitees it could not add:
+    its privacy settings may forbid adding it, and an invite link reaches it instead."""
+
+    def __init__(self, chat_id: Any, user_id: Any) -> None:
+        super().__init__(
+            f"{user_id} was not added to {chat_id}: Telegram lists it among the invitees it could "
+            f"not add (its privacy settings may forbid adding it — an invite link reaches it)."
+        )
+        self.chat_id, self.user_id = chat_id, user_id
+
+
+class InviteLimitError(TelegramActionError):
+    """(#2301) A limit of an invite link that cannot go out as given: a usage limit that is no
+    integer in 1…2**31 - 1, or an end that is no datetime, lies in the past or past 2038. An
+    omitted limit is no limit and is never refused. ``field`` names the limit."""
+
+    def __init__(self, field: str, reason: str) -> None:
+        super().__init__(f"{field} {reason}; nothing was sent")
+        self.field, self.reason = field, reason
+
+
+#: The largest count and the latest Unix time Telethon writes for a link: a signed 32-bit integer.
+INVITE_LIMIT_MAX = 2**31 - 1
+_INVITE_LAST_MOMENT = datetime.fromtimestamp(INVITE_LIMIT_MAX, timezone.utc)
+
+
+def checked_invite_limits(expire_date: Any, usage_limit: Any) -> tuple[datetime | None, int | None]:
+    """The limits of an invite link as the request takes them (#2301), or :class:`InviteLimitError`.
+
+    ``None`` is an omitted limit — no end, no cap. A supplied one has to be what Telegram can take:
+    a limit outside the 32-bit range fails while the request is being encoded, which counts as a
+    request sent, and a moment in the past is Telegram's refusal. One check for every way a link
+    is asked for: the CLI refuses a bad limit as a usage error before the command opens anything,
+    and the service runs it again, so a queued command cannot go around it.
+    """
+    if usage_limit is not None and (type(usage_limit) is not int or not 1 <= usage_limit <= INVITE_LIMIT_MAX):
+        raise InviteLimitError(
+            "usage_limit", f"must be an integer in 1…{INVITE_LIMIT_MAX}, not {usage_limit!r}"
+        )
+    moment = expire_date
+    if moment is not None:
+        if isinstance(moment, str):
+            try:
+                moment = parse_required_datetime(moment)
+            except ValueError:
+                raise InviteLimitError(
+                    "expire_date", f"must be an ISO datetime, not {expire_date!r}"
+                ) from None
+        if not isinstance(moment, datetime):
+            raise InviteLimitError("expire_date", f"must be an ISO datetime, not {expire_date!r}")
+        moment = normalize_utc(moment)
+        if not datetime.now(timezone.utc) < moment <= _INVITE_LAST_MOMENT:
+            raise InviteLimitError("expire_date", "must be in the future and before 2038")
+    return moment, usage_limit
+
+
+def _written_number(value: Any) -> str:
+    """``value`` as it was written, when it is a number or a string; ``""`` for anything else."""
+    return str(value).strip() if isinstance(value, (int, str)) else ""
+
+
+def _numeric_id(value: Any) -> int | None:
+    """``value`` as the integer it was written as, or ``None`` for anything that is no number — a
+    username, a link, ``me``, a phone number."""
+    text = _written_number(value)
+    if text.isdigit() or (text.startswith("-") and text[1:].isdigit()):
+        return int(text)
+    return None
+
+
+def _negative_number(value: Any) -> bool:
+    """True when ``value`` is a number below zero. A user's id is positive in Telegram; a negative
+    id names a chat."""
+    number = _numeric_id(value)
+    return number is not None and number < 0
+
+
+def basic_group_id(identifier: Any) -> int | None:
+    """The bare id of a basic group when ``identifier`` is written like one: a number below zero
+    without the channel marker (#2301). The marked ``-100…`` form and a bare positive id name a
+    channel — they answer ``None`` and keep the lookup they have."""
+    if not _negative_number(identifier):
+        return None
+    value = int(_written_number(identifier))
+    return None if is_channel_peer_id(value) else -value
+
+
+def _chat_mismatch(identifier: Any, resolved: Any) -> str | None:
+    """Why what a chat id resolved to is not the chat the id names, or ``None`` when it is (#2301).
+
+    Telegram's id ranges overlap, and the pool's numeric lookup reads the peer's kind off the
+    dialog cache by the bare id — and, on a miss, falls back to a username cached for it. So the
+    marked ``-100…`` of a channel answered a basic group cached under the same bare id, a group's
+    id a channel, and a name that moved answered whoever holds it now. A membership write has to
+    reach the conversation that was asked for: an id with a marker is held to its kind and its
+    id, a bare positive one to its id.
+    """
+    value = _numeric_id(identifier)
+    if value is None:
+        return None
+    try:
+        peer = get_input_peer(resolved)
+    except TypeError:
+        return None  # nothing that stands for a peer: the transport refuses it on its own
+    bare = bare_channel_id(value)
+    if value < 0:
+        if is_channel_peer_id(value):
+            if isinstance(peer, InputPeerChannel) and peer.channel_id == bare:
+                return None
+            return "its -100… marker names a channel"
+        if isinstance(peer, InputPeerChat) and peer.chat_id == bare:
+            return None
+        return "a negative id without the marker names a basic group"
+    if (isinstance(peer, InputPeerChat) and peer.chat_id == bare) or (
+        isinstance(peer, InputPeerChannel) and peer.channel_id == bare
+    ):
+        return None
+    return "its id names a chat, not a user"
+
+
+def _user_mismatch(identifier: Any, resolved: Any) -> str | None:
+    """Why a numeric member id did not resolve to the user it names, or ``None`` when it did (#2301).
+
+    On a miss the pool's numeric lookup falls back to a username cached for the id, and a name
+    that moved adds whoever holds it now.
+    """
+    value = _numeric_id(identifier)
+    if value is None or value < 0:
+        return None
+    try:
+        peer = get_input_peer(resolved)
+    except TypeError:
+        return None
+    if isinstance(peer, InputPeerUser) and peer.user_id == value:
+        return None
+    if isinstance(peer, InputPeerUser):
+        return f"it answered user {peer.user_id}"
+    return "it answered something that is no user"
 
 
 # An account's standing in a chat, as one ``channels.getParticipant`` answers it (#2154).
@@ -321,6 +487,13 @@ class ParticipantsResult:
 class BroadcastStatsResult:
     phone: str
     stats: Any
+
+
+@dataclass(frozen=True)
+class ExportInviteResult:
+    phone: str
+    # The link Telegram exported — a new one on every call (#2301).
+    link: str
 
 
 @dataclass(frozen=True)
@@ -515,31 +688,44 @@ def _serialize_drafts(updates: Any) -> list[dict[str, Any]]:
 
 
 @dataclass(frozen=True)
-class LeaveDialogsResult:
+class _DialogsRemoved:
+    """What a leave/delete list came to, per dialog (#2337).
+
+    ``results`` keeps the booleans every caller that only counts has read:
+    ``True`` for a dialog that was left / deleted. ``outcomes`` is the typed
+    outcome of each dialog — a deferral with its deadline, a chat the account is
+    not in, a refusal — and is derived from the booleans when a pool answers
+    without them (a plain ``True`` went out, a plain ``False`` failed).
+    """
+
     phone: str
     results: dict[Any, bool]
+    outcomes: dict[Any, DialogRemoval]
 
     @property
     def success_count(self) -> int:
+        """The dialogs that were left / deleted."""
         return sum(1 for value in self.results.values() if value)
 
     @property
     def failed_count(self) -> int:
-        return len(self.results) - self.success_count
+        """The dialogs that failed — a refusal Telegram gave, an error. A
+        deferral and an own channel are not failures: nothing was sent for them
+        (they are read off ``outcomes``)."""
+        return sum(1 for removal in self.outcomes.values() if removal.failed)
 
 
-@dataclass(frozen=True)
-class DeleteDialogsResult:
-    phone: str
-    results: dict[Any, bool]
+class LeaveDialogsResult(_DialogsRemoved):
+    """What ``dialogs leave`` came to: ``True`` in ``results`` is a dialog left."""
 
-    @property
-    def success_count(self) -> int:
-        return sum(1 for value in self.results.values() if value)
 
-    @property
-    def failed_count(self) -> int:
-        return len(self.results) - self.success_count
+class DeleteDialogsResult(_DialogsRemoved):
+    """What ``dialogs delete`` came to: ``True`` in ``results`` is a dialog deleted."""
+
+
+def _dialogs_removed(result_type: type[_DialogsRemoved], phone: str, results: Mapping[Any, bool]) -> _DialogsRemoved:
+    """Build a leave/delete result from the pool's answer, typed outcomes included."""
+    return result_type(phone=phone, results=dict(results), outcomes=outcomes_of(results))
 
 
 class TelegramActionService:
@@ -788,6 +974,37 @@ class TelegramActionService:
             raise TelegramActionEntityResolutionError(
                 f"Ошибка: не удалось найти чат/пользователя '{identifier}': {exc}"
             ) from exc
+
+    async def _resolve_membership_chat(self, client: Any, *, phone: str, identifier: Any) -> Any:
+        """The chat a membership write addresses (#2301): what ``_resolve_entity`` answers, held to
+        the chat the id names, with the id of a basic group reachable without a ``dialog_cache``
+        row.
+
+        The pool's numeric lookup takes a basic group only off such a row; without one it tries
+        the id as a channel and as a user, and a group Telethon knows as a chat cannot be found.
+        When its candidates miss, the chat is asked for by its id: one ``messages.getChats`` that
+        answers only if Telegram returns that very chat — a lookup that costs no request would
+        not do, since Telethon casts any ``PeerChat`` to its input peer unchecked.
+
+        What it answers is not taken on trust (``_chat_mismatch``): the lookup reads the peer's
+        kind off the dialog cache by the bare id and falls back to a username cached for it, so
+        the answer can be another conversation than the one the id names.
+        """
+        group_id = basic_group_id(identifier)
+        try:
+            resolved = await self._resolve_entity(client, phone=phone, identifier=identifier)
+        except TelegramActionEntityResolutionError:
+            if group_id is None or not callable(inspect.getattr_static(client, "fetch_peer_by_id", None)):
+                raise
+            resolved = await client.fetch_peer_by_id(PeerChat(group_id))
+            if resolved is None:
+                raise
+        why = _chat_mismatch(identifier, resolved)
+        if why is not None:
+            raise TelegramActionEntityResolutionError(
+                f"{identifier} resolved to another chat than its id names ({why}); nothing was sent"
+            )
+        return resolved
 
     async def send_reaction(
         self,
@@ -1121,7 +1338,9 @@ class TelegramActionService:
         delete cannot miss (``channels.deleteMessages`` carries the channel)
         and is not verified; a conversation that cannot be judged deletes as
         before — best effort like ``_marked_id``, an unjudgeable target never
-        breaks the delete."""
+        breaks the delete. Saved Messages are not such a conversation: their
+        id is one request, and a request that failed ends the command here
+        (#2214)."""
         if not ids:
             return
         target = await self._conversation_id(client, entity)
@@ -1149,11 +1368,22 @@ class TelegramActionService:
     @staticmethod
     async def _conversation_id(client, entity: Any) -> int | None:
         """The marked id of the conversation ``entity`` names, or ``None`` when
-        it cannot be judged (#2195)."""
+        it cannot be judged (#2195).
+
+        Saved Messages alone are judged by a request — the account's own
+        profile — and a request that failed did not find the conversation
+        unjudgeable (#2214): let through, the peer-less delete would have taken
+        each id where it lived. Its failure leaves as itself, before any
+        message is touched."""
+        if isinstance(entity, InputPeerSelf):
+            me = await client.get_me()
+            if me is None:
+                raise TelegramActionEntityResolutionError(
+                    "Saved Messages could not be verified: the account's own profile is unavailable; "
+                    "nothing was deleted."
+                )
+            return int(me.id)
         try:
-            if isinstance(entity, InputPeerSelf):
-                me = await client.get_me()
-                return int(me.id)
             return marked_peer_id(entity)
         except Exception:
             return None
@@ -1297,6 +1527,7 @@ class TelegramActionService:
         chat_id: Any,
         limit: int = 50,
         offset_id: int = 0,
+        topic_id: int | None = None,
     ) -> MessagesResult:
         """Read live dialog history via tg_messenger, reusing the pool's own client.
 
@@ -1304,6 +1535,11 @@ class TelegramActionService:
         and ``offset_id`` is exclusive — only messages with a smaller id. A
         caller walking pages starts the next one at the page's smallest id,
         not at its last element (#2064).
+
+        ``topic_id`` reads one forum topic of the chat instead of its history
+        (#2284): the page is the topic's thread alone, asked for under the
+        topic's id on every request. The page says nothing about whether the
+        topic is there — :meth:`get_forum_topic` does.
 
         See `tg_agent/telegram/dm_history.py` for why this never opens a second
         Telethon connection on the same session.
@@ -1324,8 +1560,34 @@ class TelegramActionService:
                 peer=peer,
                 limit=limit,
                 offset_id=offset_id,
+                reply_to=topic_id,
             )
             return MessagesResult(phone=acquired_phone, dialog_id=peer, messages=messages)
+
+    async def get_forum_topic(self, *, phone: str, chat_id: Any, topic_id: int) -> TelegramActionResult:
+        """One forum topic by its id (#2284): the export's check that the topic it
+        was asked for is a live topic of the chat.
+
+        The page of an id that is no topic comes back as empty as the page of a
+        topic nobody posted in, so no page can tell them apart. One
+        ``messages.getForumTopicsByID`` can: its answer carries a live
+        ``ForumTopic`` for the id, or a ``ForumTopicDeleted``, or Telegram refuses
+        the lookup. Only the first is returned; the rest raise
+        :class:`TelegramActionTopicNotFoundError`, so nothing is ever exported
+        for them. A flood wait is no verdict of Telegram's and passes as itself.
+        """
+        async with self._client(phone=phone, native=True) as (client, acquired_phone):
+            entity = await self._resolve_entity(client, phone=acquired_phone, identifier=chat_id)
+            try:
+                answer = await client.fetch_forum_topic(entity, topic_id)
+            except BadRequestError as exc:
+                # MSG_ID_INVALID for an id that is no topic, CHANNEL_PRIVATE for a
+                # chat this account cannot read: the lookup's own refusal. Floods
+                # are FloodError, not bad requests — they never come this way.
+                raise TelegramActionTopicNotFoundError(chat_id, topic_id, error_text(exc)) from exc
+            if any(isinstance(topic, ForumTopic) and topic.id == topic_id for topic in answer.topics):
+                return TelegramActionResult(phone=acquired_phone)
+            raise TelegramActionTopicNotFoundError(chat_id, topic_id)
 
     async def get_broadcast_stats(
         self,
@@ -1443,6 +1705,68 @@ class TelegramActionService:
             user = await self._resolve_entity(client, phone=acquired_phone, identifier=user_id, is_user=True)
             await client.kick_participant(entity, user)
             return TelegramActionResult(phone=acquired_phone)
+
+    async def add_member(self, *, phone: str, chat_id: Any, user_id: Any) -> TelegramActionResult:
+        """Add one user to a basic group, a supergroup or a channel (#2301). The account needs the
+        right to add members there: Telegram's refusal is the failure. A chat that is none of
+        them, or a member that is no user, is refused with nothing sent.
+
+        A member is named by a positive id or a username. A negative numeric id names a chat, and
+        the numeric lookup would strip its marker and take the bare id for a user's — so it is
+        refused before anything is resolved. What the lookups answer is then held to what was
+        asked (``_user_mismatch``, ``_chat_mismatch``): a numeric member id has to resolve to
+        that user, the chat to the conversation its id names. An answer that lists the member
+        among the invitees Telegram could not add is :class:`MemberNotAddedError`, not a success.
+        """
+        if _negative_number(user_id):
+            raise MembershipTargetError(
+                f"{user_id} is not a user: a negative id names a chat; nothing was sent"
+            )
+        require_membership_write_support("add_member")
+        async with self._client(phone=phone, native=True) as (client, acquired_phone):
+            chat = await self._resolve_membership_chat(client, phone=acquired_phone, identifier=chat_id)
+            user = await self._resolve_entity(client, phone=acquired_phone, identifier=user_id, is_user=True)
+            why = _user_mismatch(user_id, user)
+            if why is not None:
+                raise MembershipTargetError(f"{user_id} is not the user the lookup answered: {why}; nothing was sent")
+            added = await client.add_member(chat, user)
+            # `messages.invitedUsers` names who could not be added (a privacy setting that forbids
+            # it): one member was asked for, and one it did not take is the whole result.
+            if getattr(added, "missing_invitees", None):
+                raise MemberNotAddedError(chat_id, user_id)
+            return TelegramActionResult(phone=acquired_phone)
+
+    async def export_invite(
+        self,
+        *,
+        phone: str,
+        chat_id: Any,
+        title: str | None = None,
+        expire_date: Any = None,
+        usage_limit: Any = None,
+        before_send: Callable[[], Awaitable[None]] | None = None,
+    ) -> ExportInviteResult:
+        """Export a new invite link of a basic group, a supergroup or a channel (#2301): named by
+        ``title``, ending at ``expire_date`` (an ISO string or a datetime; a naive one is UTC),
+        admitting ``usage_limit`` accounts — without the limits the link never expires and admits
+        anyone. A limit Telegram cannot take is :class:`InviteLimitError` before a client is taken.
+
+        ``before_send`` is awaited where the request leaves (#2141): a queued export keeps a step
+        journal, and a run that stopped after its request left is not run again — a second run is
+        a second link.
+        """
+        expire_date, usage_limit = checked_invite_limits(expire_date, usage_limit)
+        require_membership_write_support("export_invite")
+        async with self._client(phone=phone, native=True) as (client, acquired_phone):
+            chat = await self._resolve_membership_chat(client, phone=acquired_phone, identifier=chat_id)
+            exported = await client.export_invite(
+                chat,
+                title=title,
+                expire_date=expire_date,
+                usage_limit=usage_limit,
+                before_send=before_send,
+            )
+            return ExportInviteResult(acquired_phone, exported.link)
 
     async def _fetch_message_with_flood_wait(
         self,
@@ -1666,7 +1990,7 @@ class TelegramActionService:
         results = leave_channels(phone, dialogs)
         if inspect.isawaitable(results):
             results = await results
-        return LeaveDialogsResult(phone=phone, results=dict(results))
+        return _dialogs_removed(LeaveDialogsResult, phone, results)
 
     async def delete_dialogs(
         self,
@@ -1682,7 +2006,7 @@ class TelegramActionService:
         results = delete_dialogs(phone, dialogs)
         if inspect.isawaitable(results):
             results = await results
-        return DeleteDialogsResult(phone=phone, results=dict(results))
+        return _dialogs_removed(DeleteDialogsResult, phone, results)
 
     async def create_channel(
         self,
@@ -1791,10 +2115,13 @@ class TelegramActionService:
                 watch: Any | None = None
                 watch_error: str | None = None
                 watch_window = None
+                # The journal the watch writes to, bound where the handle is known present.
+                join_log: Any = None
                 if watch_sec is not None and watch_sec > 0 and self._db is not None:
                     # Lazy: the watch module imports this one for the standing constants.
                     from tg_agent.services import join_watch
 
+                    join_log = self._db.repos.join_log
                     watch_window = join_watch.pre_join_watch(self._pool, phone=acquired_phone, watch_sec=watch_sec)
                 journal_error = cache_error = None
                 async with AsyncExitStack() as stack:
@@ -1838,7 +2165,7 @@ class TelegramActionService:
                         try:
                             arrivals, watched = await window.collect(joined=joined_at, chat_id=chat_id)
                             watch = await join_watch.evaluate_join_watch(
-                                self._pool, self._db.repos.join_log, phone=acquired_phone,
+                                self._pool, join_log, phone=acquired_phone,
                                 chat_id=chat_id, joined=joined_at, arrivals=arrivals, watched=watched,
                             )
                         except Exception as exc:
