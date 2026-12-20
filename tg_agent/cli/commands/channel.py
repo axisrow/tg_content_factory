@@ -5,6 +5,7 @@ import asyncio
 import logging
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import NoReturn
 
 import typer
 from telethon_floodgate import (
@@ -63,6 +64,7 @@ from tg_agent.telegram.collector import (
 )
 from tg_agent.telegram.collector_resolve import TRANSIENT_REVIEW_REASONS
 from tg_agent.telegram.collector_types import ChannelCollectionTerminalError
+from tg_agent.telegram.pool_dialogs import probe_card_refusal, probe_peer_id, probe_peer_refusal
 from tg_agent.utils.errors import error_text
 from tg_agent.utils.json import safe_json_dumps
 
@@ -1436,6 +1438,84 @@ async def candidates_impl(
         await db.close()
 
 
+def _probe_refusal(as_json: bool, identifier: str, channel_id: int | None, message: str) -> NoReturn:
+    """A failed ``channel probe``: one JSON object on stdout under ``--json``, else one
+    stderr line — exit 1 either way (#2326).
+
+    The object names the identifier as given, the ``channel_id`` when one is known
+    (a stored row the number named, or the channel the resolve answered — a
+    private one included) and the ``error`` reason, and carries nothing else — a
+    caller parses it where a raw traceback over an empty stdout used to land.
+    The text form is the way ``channel add`` refuses: ``cli_error``.
+    """
+    if as_json:
+        payload: dict = {"identifier": identifier}
+        if channel_id is not None:
+            payload["channel_id"] = channel_id
+        payload["error"] = message
+        print(safe_json_dumps(payload, indent=2))
+        raise typer.Exit(1)
+    cli_error(message)
+
+
+async def _probe_card(session, client, pool, phone, entity, *, limit: int) -> tuple[int | None, list]:
+    """The live part of ``channel probe``: the subscriber count and the last ``limit`` posts."""
+    full = await run_with_flood_wait(
+        session.fetch_full_channel(entity),
+        operation="channel_probe_full",
+        phone=phone,
+        pool=pool,
+        timeout=30.0,
+    )
+    participants = full.full_chat.participants_count if full and full.full_chat else None
+
+    collected: list = []
+
+    async def _read() -> None:
+        async for msg in client.iter_messages(entity, limit=limit):
+            collected.append(msg)
+
+    await run_with_flood_wait(
+        _read(), operation="channel_probe_read", phone=phone, pool=pool
+    )
+    return participants, collected
+
+
+async def _probe_entity(pool, client, phone, peer, identifier: str, channel_id, as_json: bool):
+    """Resolve ``identifier``'s peer and answer the entity a card can be read from,
+    with the channel it names: the stored row's id, else the resolved one's.
+
+    The id is taken here, right after the resolve, so the card and every refusal
+    after it name the channel — a private channel the resolve forbids included.
+
+    A failed resolve, a flood refusal, or an entity that is not a channel — a
+    user, a bot, a private channel this account cannot read — is the command's
+    refusal (#2326), raised from here; nothing is read from the entity then.
+    """
+    try:
+        entity = await pool.resolve_entity_with_warm(
+            client, phone, peer, operation="channel_probe_resolve"
+        )
+    except (HandledFloodWaitError, TelegramRateLimitedError) as exc:
+        # A refusal is not a miss (#2150): a local gate or Telegram's own
+        # wait stopped the lookup — a reason with a deadline.
+        _probe_refusal(as_json, identifier, channel_id, probe_card_refusal(exc))
+    except Exception as exc:
+        _probe_refusal(
+            as_json, identifier, channel_id,
+            f"Could not resolve channel {identifier}: {error_text(exc)}",
+        )
+    if channel_id is None:
+        # Known from the resolve on, whatever the card read answers; a user or
+        # a bot names no channel.
+        channel_id = probe_peer_id(entity)
+    not_channel = probe_peer_refusal(entity)
+    if not_channel is not None:
+        # The way `channel add` refuses one — before any request leaves.
+        _probe_refusal(as_json, identifier, channel_id, f"{identifier}: {not_channel}")
+    return entity, channel_id
+
+
 async def probe_impl(
     config_path: str, *, identifier: str, limit: int = 300, as_json: bool = False
 ) -> None:
@@ -1452,7 +1532,22 @@ async def probe_impl(
     limit = positive_count(limit, "--limit")
     config, db = await runtime.init_db(config_path)
     pool = None
+    # None until a stored row or the resolve names a channel.
+    channel_id: int | None = None
     try:
+        # A number naming a stored channel row — its pk, or its channel id in
+        # either spelling — is that channel (#2359): the card is read from the
+        # row's peer, never from a bare user id built from the number, and the
+        # report names that channel (#2326). A number naming no row stays a
+        # dialog id; a name resolves live. Read before any request leaves, so
+        # a refusal — the account lease's included — can name the channel the
+        # number meant.
+        channels = await db.get_channels()
+        peer = stored_channel_peer(channels, identifier)
+        local = resolve_channel(channels, identifier) if peer is not None else None
+        channel_id = local.channel_id if local is not None else None
+        if peer is None:
+            peer = int(identifier) if identifier.lstrip("-").isdigit() else identifier
         _, pool = await runtime.init_pool(config, db)
         if not pool.clients:
             cli_error(runtime.NO_ACCOUNTS_HINT)
@@ -1463,37 +1558,16 @@ async def probe_impl(
         if result is None:
             cli_error(f"Client for {phone} unavailable (flood-wait or not connected).")
         client, _ = result
-        # A number naming a stored channel row — its pk, or its channel id in
-        # either spelling — is that channel (#2359): the card is read from the
-        # row's peer, never from a bare user id built from the number. A number
-        # naming no row stays a dialog id; a name resolves live.
-        peer = stored_channel_peer(await db.get_channels(), identifier)
-        if peer is None:
-            peer = int(identifier) if identifier.lstrip("-").isdigit() else identifier
-        entity = await pool.resolve_entity_with_warm(
-            client, phone, peer, operation="channel_probe_resolve"
-        )
+        entity, channel_id = await _probe_entity(pool, client, phone, peer, identifier, channel_id, as_json)
         session = adapt_transport_session(
             client, disconnect_on_close=False, phone=phone, pool=pool
         )
-        full = await run_with_flood_wait(
-            session.fetch_full_channel(entity),
-            operation="channel_probe_full",
-            phone=phone,
-            pool=pool,
-            timeout=30.0,
-        )
-        participants = full.full_chat.participants_count if full and full.full_chat else None
-
-        collected: list = []
-
-        async def _read() -> None:
-            async for msg in client.iter_messages(entity, limit=limit):
-                collected.append(msg)
-
-        await run_with_flood_wait(
-            _read(), operation="channel_probe_read", phone=phone, pool=pool
-        )
+        try:
+            participants, collected = await _probe_card(session, client, pool, phone, entity, limit=limit)
+        except Exception as exc:
+            # main() renders only a few classes cleanly: anything else that
+            # escapes here is a raw traceback over an empty --json stdout.
+            _probe_refusal(as_json, identifier, channel_id, probe_card_refusal(exc))
         snapshots = [
             ProbeMessage(
                 text=msg.text,
@@ -1529,10 +1603,10 @@ async def probe_impl(
                 safe_json_dumps(
                     {
                         "identifier": identifier,
-                        # The id of what was probed (#2360): the resolved entity's id,
-                        # the stored channel id form `channel list` prints — a probe
-                        # by username names an id the next command takes.
-                        "channel_id": getattr(entity, "id", None),
+                        # The id of what was probed (#2326, #2360): the stored row's
+                        # channel id for a number that names one, else the resolved
+                        # entity's id — the form `channel list` prints.
+                        "channel_id": channel_id,
                         "title": title,
                         "username": username,
                         "participants_count": participants,
@@ -1557,8 +1631,13 @@ async def probe_impl(
         hits = [n for n, f in card["flags"].items() if f["hit"]]
         if hits:
             print(f"  flags: {', '.join(hits)}")
-    except HandledFloodWaitError as exc:
-        print(f"Flood wait: {exc.info.detail}")
+    except typer.Exit:
+        raise
+    except (HandledFloodWaitError, TelegramRateLimitedError) as exc:
+        # A refusal of the account setup — the connect, the lease — is a reason
+        # with a deadline too, not a success (it printed `Flood wait:` and
+        # exited 0), and under --json not an empty stdout (#2326).
+        _probe_refusal(as_json, identifier, channel_id, probe_card_refusal(exc))
     finally:
         if pool:
             await pool.disconnect_all()
@@ -2184,11 +2263,15 @@ def channel_candidates(
 @channel_app.command("probe", context_settings=_NEG_ID_POSITIONAL)
 def channel_probe(
     ctx: typer.Context,
-    identifier: str = typer.Argument(..., help="Channel @username, t.me link, or numeric ID"),
+    identifier: str = typer.Argument(
+        ..., help="Channel @username, t.me link, or numeric ID (a tracked channel's pk included)"
+    ),
     limit: int = typer.Option(
         300, "--limit", min=1, help="How many recent posts to sample (default: 300)"
     ),
-    as_json: bool = typer.Option(False, "--json", help="Output as JSON"),
+    as_json: bool = typer.Option(
+        False, "--json", help="Output as JSON (a refusal is a JSON object with an error key, exit 1)"
+    ),
 ) -> None:
     """Quality card from a LIVE sample — without adding the channel to the DB."""
     apply_startup(ctx)
