@@ -1108,6 +1108,11 @@ search-query list | get | add | edit | delete | toggle | run | stats
   the answer never carries other channels' posts — and it is the channel of
   `--mode channel`. The id may be bare (`1234567890`) or marked (`-1001234567890`):
   both name the same channel. (`--mode telegram` and `my_chats` take no channel.)
+- **`--max-length` is 1 or more (#2446):** `--max-length 0` and a negative value used to
+  build a `LENGTH(text) <= 0` filter — every message excluded, an empty answer with
+  exit 0 that read as "nothing found". Both are usage errors now, exit 2 on stderr
+  before the store is opened, as `--limit` below 1 (#2351); a positive bound and the
+  default (no bound) are unchanged.
 - **Batch mode (#1668):** 2+ positional queries — `search "нейросети" "LLM" "OpenAI" …`
   — run every keyword against the same shared filters in ONE call and print a
   single JSON object `{"queries": [<envelope>, ...]}`; each envelope carries the

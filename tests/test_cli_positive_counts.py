@@ -66,6 +66,7 @@ COUNT_OPTIONS = [
     (["messages", "read", str(NEWS)], "--limit", ("0", "-1")),
     (["messages", "sent"], "--limit", ("0", "-1")),
     (["search", "needle"], "--limit", ("0", "-1")),
+    (["search", "needle"], "--max-length", ("0", "-1")),
     (["search", "needle", "--mode", "channel", "--channel-id", str(NEWS)], "--limit", ("0", "-1")),
     (["pipeline", "runs", "1"], "--limit", ("0", "-1")),
     (["pipeline", "queue", "1"], "--limit", ("0", "-1")),
@@ -361,6 +362,7 @@ def test_queue_status_does_not_read_a_zero_limit_as_the_default(cli_env):
 ADAPTERS = [
     ("messages", {"messages_action": "read", "identifier": str(NEWS), "limit": 0}),
     ("search", {"query": "needle", "limit": 0}),
+    ("search", {"query": "needle", "max_length": 0}),
     ("analytics", {"analytics_action": "top", "limit": 0}),
     ("analytics", {"analytics_action": "daily", "days": 0}),
     ("export", {"export_action": "json", "limit": 0}),

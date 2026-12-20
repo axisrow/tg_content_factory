@@ -14,7 +14,7 @@ from tg_agent.cli.commands.search import run
 
 def _args(**overrides):
     defaults = {"config": "config.yaml", "mode": "local", "query": "test", "limit": 20,
-                "channel_id": None, "min_length": 0, "max_length": 0, "fts": False,
+                "channel_id": None, "min_length": 0, "max_length": None, "fts": False,
                 "index_now": False, "reset_index": False}
     defaults.update(overrides)
     return cli_ns(**defaults)
@@ -303,7 +303,7 @@ def test_hybrid_search(capsys):
          patch("tg_agent.cli.commands.search.EmbeddingService", return_value=_make_embedding_service()), \
          patch("tg_agent.cli.commands.search.SearchEngine", return_value=mock_engine), \
          patch("asyncio.run", fake_asyncio_run):
-        run(_args(mode="hybrid", fts=True, min_length=0, max_length=0))
+        run(_args(mode="hybrid", fts=True, min_length=0, max_length=None))
     assert "Found 0" in capsys.readouterr().out
 
 
