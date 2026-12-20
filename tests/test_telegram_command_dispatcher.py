@@ -971,6 +971,14 @@ async def test_dialogs_press():
     assert r == {"phone": "+1", "pressed_text": "Я не бот!"}
     assert svc_cls.return_value.press_callback_button.await_args.kwargs["text"] == "не бот"
 
+    # No text in the payload: the press auto-recognizes (the needles' own default).
+    with patch.object(dialogs_mixin, "TelegramActionService") as svc_cls:
+        svc_cls.return_value.press_callback_button = AsyncMock(
+            return_value=PressCallbackResult(phone="+1", pressed_text="Я не бот!")
+        )
+        await d._handle_dialogs_press({"phone": "+1", "chat_id": -100, "message_id": 501})
+    assert svc_cls.return_value.press_callback_button.await_args.kwargs["text"] is None
+
 
 async def test_dialogs_press_without_a_match_is_a_failed_command():
     """A miss is a refusal, not a done command: the offered buttons travel on the reason."""

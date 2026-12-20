@@ -20,7 +20,7 @@ from telethon.tl.types import (
 )
 
 from tg_agent.services.telegram_actions import (
-    AUTO_PRESS_TEXT,
+    AUTO_PRESS_NEEDLES,
     PressCallbackResult,
     TelegramActionMessageNotFoundError,
     TelegramActionService,
@@ -54,23 +54,31 @@ def _inline_markup(*buttons: tuple[str, bytes | None]) -> ReplyInlineMarkup:
 def test_the_matching_callback_button_is_found_case_insensitive():
     message = SimpleNamespace(reply_markup=_inline_markup(("Правила", None), ("Я не бот!", b"yes")))
 
-    data, label, texts = _match_callback_button(message, AUTO_PRESS_TEXT)
+    data, label, texts = _match_callback_button(message, AUTO_PRESS_NEEDLES)
 
     assert (data, label) == (b"yes", "Я не бот!")
     assert texts == ("Правила", "Я не бот!")
 
 
+def test_the_configured_label_of_another_bot_is_a_match_too():
+    message = SimpleNamespace(reply_markup=_inline_markup(("Пройти проверку", b"check")))
+
+    data, label, _ = _match_callback_button(message, AUTO_PRESS_NEEDLES)
+
+    assert (data, label) == (b"check", "Пройти проверку")
+
+
 def test_a_url_button_whose_text_matches_is_never_a_match():
     message = SimpleNamespace(reply_markup=_inline_markup(("Не боти сами себя", None)))
 
-    data, label, texts = _match_callback_button(message, AUTO_PRESS_TEXT)
+    data, label, texts = _match_callback_button(message, AUTO_PRESS_NEEDLES)
 
     assert (data, label) == (None, None)
     assert texts == ("Не боти сами себя",)
 
 
 def test_a_message_without_inline_markup_offers_nothing():
-    assert _match_callback_button(SimpleNamespace(reply_markup=None), AUTO_PRESS_TEXT) == (None, None, ())
+    assert _match_callback_button(SimpleNamespace(reply_markup=None), AUTO_PRESS_NEEDLES) == (None, None, ())
 
 
 # --------------------------------------------------------------------------- #
@@ -125,9 +133,41 @@ async def test_a_miss_names_the_offered_buttons_and_presses_nothing():
     )
 
     assert result.pressed_text is None
-    assert "no callback button matching 'не бот'" in (result.error or "")
+    assert "no callback button that looks like an anti-bot check" in (result.error or "")
     assert "Подтвердить" in (result.error or "")
     assert client.presses == []
+
+
+@pytest.mark.anyio
+async def test_a_label_pressed_in_the_chat_before_is_a_needle(db):
+    """The journal's pressed rows teach the chat's label: a button the built-ins miss
+    is recognized after one press named it (#2297)."""
+    await db.repos.join_log.record(
+        phone=PHONE, chat_id=-1002000000001, event="pressed", bot_username="@keeper_bot",
+        message_id=11, text="Открой дверь",
+    )
+    client = _PressableClient(SimpleNamespace(reply_markup=_inline_markup(("Открой дверь", b"door"))))
+    pool = _pool_with_client(client)
+    pool.resolve_dialog_entity = AsyncMock(return_value="entity")
+
+    result = await TelegramActionService(pool, db=db).press_callback_button(
+        phone=PHONE, chat_id=-1002000000001, message_id=11,
+    )
+
+    assert (result.pressed_text, result.error) == ("Открой дверь", None)
+    assert client.presses == [("entity", 11, b"door")]
+
+
+@pytest.mark.anyio
+async def test_an_explicit_text_matches_by_itself_alone():
+    client = _PressableClient(SimpleNamespace(reply_markup=_inline_markup(("Подтвердить", b"ok"))))
+
+    result = await TelegramActionService(_pool_with_client(client)).press_callback_button(
+        phone=PHONE, chat_id="@chat", message_id=501, text="Подтвердить",
+    )
+
+    assert (result.pressed_text, result.error) == ("Подтвердить", None)
+    assert client.presses == [(PeerChannel(CLUB), 501, b"ok")]
 
 
 @pytest.mark.anyio
@@ -215,11 +255,13 @@ async def test_a_join_presses_the_challenge_button_automatically(db, monkeypatch
     assert (result.pressed_text, result.press_error) == ("Я не бот!", None)
     assert transport.presses and transport.presses[0][1:] == (501, b"yes")
     cur = await db.repos.join_log._db.execute(
-        "SELECT event, bot_username, message_id FROM join_log WHERE phone = ? ORDER BY id", (PHONE,)
+        "SELECT event, bot_username, message_id, text FROM join_log WHERE phone = ? ORDER BY id", (PHONE,)
     )
     rows = [dict(row) for row in await cur.fetchall()]
     assert [row["event"] for row in rows] == ["joined", "challenge", "pressed"]
-    assert rows[-1]["bot_username"] == "@keeper_bot" and rows[-1]["message_id"] == 501
+    assert (rows[-1]["bot_username"], rows[-1]["message_id"], rows[-1]["text"]) == (
+        "@keeper_bot", 501, "Я не бот!",
+    )
 
 
 @pytest.mark.anyio
@@ -249,7 +291,7 @@ async def test_a_challenge_without_a_matching_button_is_reported_not_pressed(db,
     )
 
     assert result.pressed_text is None
-    assert "no callback button matching" in (result.press_error or "")
+    assert "no callback button that looks like an anti-bot check" in (result.press_error or "")
     assert "Подтвердить" in (result.press_error or "")
     assert "buttons" in " ".join(result.notes())
     assert transport.presses == []

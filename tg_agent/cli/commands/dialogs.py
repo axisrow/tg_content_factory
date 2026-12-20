@@ -39,7 +39,6 @@ from tg_agent.services.channel_service import ChannelService
 from tg_agent.services.chat_history_export import export_chat_history
 from tg_agent.services.join_watch import DEFAULT_WATCH_SEC, refresh_join_status
 from tg_agent.services.telegram_actions import (
-    AUTO_PRESS_TEXT,
     BROADCAST_STAT_FIELDS,
     AdminRightsError,
     InviteLimitError,
@@ -808,7 +807,10 @@ async def _dialogs_press(args, db, pool) -> None:
         cli_error(f"Account {phone} is flood-waited until {acc.flood_wait_until.isoformat()}.")
     if not _confirm_or_abort(
         args,
-        f"Press the callback button matching {args.text!r} on message #{args.message_id} in {args.chat_id}",
+        f"Press the callback button matching {args.text!r} on message #{args.message_id} in {args.chat_id}"
+        if args.text
+        else f"Press the anti-bot check's button on message #{args.message_id} in {args.chat_id} "
+             "(auto-recognized)",
     ):
         return
     try:
@@ -2064,8 +2066,9 @@ def dialogs_join(
     ),
     auto_press: bool = typer.Option(
         True, "--auto-press/--no-auto-press",
-        help="After a challenge verdict, press the inline callback button whose text contains "
-             "the auto-press needle ('%s'); --no-auto-press leaves the check to a human" % AUTO_PRESS_TEXT,
+        help="After a challenge verdict, press the inline callback button that looks like an "
+             "anti-bot check (auto-recognized, plus the label this chat was pressed with "
+             "before); --no-auto-press leaves the check to a human",
     ),
 ) -> None:
     """Join/subscribe to a channel or group; the last line is the verdict of the post-join check."""
@@ -2326,9 +2329,11 @@ def dialogs_press(
     chat_id: str = typer.Argument(..., help="Chat ID or @username"),
     message_id: int = typer.Argument(..., help="Message ID carrying the inline button"),
     text: str = typer.Option(
-        AUTO_PRESS_TEXT, "--text",
-        help="Substring (case-insensitive) of the callback button's text; only inline "
-             "callback buttons are pressed, and a message without a match is an error",
+        "", "--text",
+        help="Substring (case-insensitive) of the callback button's text; only inline callback "
+             "buttons are pressed. By default the press auto-recognizes an anti-bot check's "
+             "button (built-in needles plus the label this chat was pressed with before); "
+             "an explicit text matches by itself alone",
     ),
     phone: str | None = typer.Option(None, "--phone", help="Account phone (default: primary account)"),
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt"),

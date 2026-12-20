@@ -1004,6 +1004,7 @@ def test_the_challenge_button_is_pressed_automatically(cli_env, monkeypatch):
     rows = _journaled(cli_env)
     assert [row["event"] for row in rows] == ["joined", "challenge", "pressed"]
     assert (rows[-1]["bot_username"], rows[-1]["message_id"]) == ("@keeper_bot", 501)
+    assert rows[-1]["text"] == "Я не бот!"  # the label a later join of this chat matches by
 
 
 def test_no_auto_press_leaves_the_challenge_to_a_human(cli_env, monkeypatch):
@@ -1031,7 +1032,7 @@ def test_a_challenge_button_that_does_not_match_is_reported_not_pressed(cli_env,
     )
 
     assert result.exit_code == 1
-    assert "no callback button matching" in result.stderr and "Подтвердить" in result.stderr
+    assert "no callback button that looks like an anti-bot check" in result.stderr and "Подтвердить" in result.stderr
     assert transport.presses == []
     assert [row["event"] for row in _journaled(cli_env)] == ["joined", "challenge"]
 

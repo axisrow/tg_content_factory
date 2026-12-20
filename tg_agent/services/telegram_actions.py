@@ -403,10 +403,20 @@ class TelegramActionResult:
     note: str | None = None
 
 
-#: What the automatic press matches a challenge's button by (#2297): the substring
-#: of its text, case-insensitive. A challenge's button answers the check; anything
-#: else on the message is never pressed.
-AUTO_PRESS_TEXT = "не бот"
+#: What the automatic press matches a challenge's button by (#2297): the first
+#: inline callback button whose text contains any of these, case-insensitive.
+#: A challenge's button answers the check; anything else on the message is never
+#: pressed. Bots label the check differently per group — the journal's `pressed`
+#: rows extend this list with what the account pressed there before, so one press
+#: (even a manual one with an explicit text) teaches the chat's label.
+AUTO_PRESS_NEEDLES = (
+    "не бот",
+    "не робот",
+    "проверк",
+    "not a bot",
+    "я человек",
+    "i'm human",
+)
 
 #: The automatic press waits this long first — an answer inside the same second the
 #: challenge arrived reads as automation, one after a couple of seconds as a hand.
@@ -417,8 +427,33 @@ async def _pause_before_press() -> None:
     await asyncio.sleep(random.uniform(*_AUTO_PRESS_DELAY_SEC))
 
 
-def _match_callback_button(message: Any, text: str) -> tuple[bytes | None, str | None, tuple[str, ...]]:
-    """The first callback button of *message* whose text contains *text*
+async def _press_needles(
+    text: str | None, repo: Any | None, phone: str, chat_id: Any,
+) -> tuple[str, ...]:
+    """The needles one press matches by: an explicit text stands alone; otherwise the
+    built-in needles plus what this account pressed in this chat before — the journal's
+    `pressed` rows keep the pressed label, so a button the built-ins miss is recognized
+    by the next join after one press named it. A read the store refuses costs the
+    learned needle only, never the press."""
+    if text:
+        return (text,)
+    needles = list(AUTO_PRESS_NEEDLES)
+    if repo is not None and chat_id is not None:
+        try:
+            rows = await repo.latest_per_chat(phone=phone, limit=50, events=("pressed",))
+        except Exception as exc:
+            logger.warning("pressed-needle read failed for %s: %s", phone, error_text(exc))
+            rows = ()
+        needles.extend(
+            str(row["text"]) for row in rows if row.get("chat_id") == chat_id and row.get("text")
+        )
+    return tuple(needles)
+
+
+def _match_callback_button(
+    message: Any, needles: tuple[str, ...]
+) -> tuple[bytes | None, str | None, tuple[str, ...]]:
+    """The first callback button of *message* whose text contains any of *needles*
     (case-insensitive), as ``(callback_data, button_text, all_button_texts)``.
 
     Only inline markup is read, and only callback buttons match: a reply
@@ -434,7 +469,9 @@ def _match_callback_button(message: Any, text: str) -> tuple[bytes | None, str |
                 label = str(getattr(button, "text", "") or "")
                 texts.append(label)
                 kind = getattr(button, "type", None)
-                if isinstance(kind, InlineButtonTypeCallback) and text.lower() in label.lower():
+                if isinstance(kind, InlineButtonTypeCallback) and any(
+                    needle.lower() in label.lower() for needle in needles
+                ):
                     return kind.data, label, tuple(texts)
     return None, None, tuple(texts)
 
@@ -1032,17 +1069,20 @@ class TelegramActionService:
         phone: str | None,
         chat_id: Any,
         message_id: int,
-        text: str = AUTO_PRESS_TEXT,
+        text: str | None = None,
         native: bool = True,
     ) -> PressCallbackResult:
-        """Press the callback button of *message_id* whose text contains *text*
-        (case-insensitive), as the account (#2297). Nothing is pressed when no
-        inline callback button matches — the offered button texts come back on
-        the result, and ``error`` says why not."""
+        """Press the callback button of *message_id* as the account (#2297). With no
+        *text*, the press matches the built-in anti-bot needles plus what this account
+        pressed in this chat before (:func:`_press_needles`); with one, it matches by
+        that substring alone. Nothing is pressed when no inline callback button
+        matches — the offered button texts come back on the result, and ``error``
+        says why not."""
         async with self._client(phone=phone, native=native) as (client, acquired_phone):
             entity = await self._resolve_entity(client, phone=acquired_phone, identifier=chat_id)
             return await self._press_callback_with_client(
-                client, acquired_phone, entity=entity, message_id=message_id, text=text,
+                client, acquired_phone, entity=entity, message_id=message_id,
+                text=text, chat_id=chat_id,
             )
 
     async def _press_callback_with_client(
@@ -1052,23 +1092,30 @@ class TelegramActionService:
         *,
         entity,
         message_id: int,
-        text: str,
+        text: str | None = None,
+        chat_id: Any = None,
     ) -> PressCallbackResult:
         """The press itself over an already-acquired client. Shared by
         :meth:`press_callback_button` and :meth:`join_dialog`'s automatic press,
         which must not lease the account's client a second time — the pool hands
         out an ephemeral connection for one."""
+        repo = self._db.repos.join_log if self._db is not None else None
+        needles = await _press_needles(text, repo, acquired_phone, chat_id)
         message = await self._fetch_message_with_flood_wait(
             client, acquired_phone, entity, message_id,
             operation_prefix="telegram_action_press_callback",
         )
-        data, pressed_text, button_texts = _match_callback_button(message, text)
+        data, pressed_text, button_texts = _match_callback_button(message, needles)
         if data is None:
             offered = ", ".join(button_texts) if button_texts else "none"
+            detail = (
+                f"no callback button matching {text!r}" if text
+                else "no callback button that looks like an anti-bot check"
+            )
             return PressCallbackResult(
                 phone=acquired_phone,
                 button_texts=button_texts,
-                error=f"no callback button matching {text!r}; the message's buttons: {offered}",
+                error=f"{detail}; the message's buttons: {offered}",
             )
         await client.press_callback_button(entity, int(message_id), data)
         return PressCallbackResult(phone=acquired_phone, pressed_text=pressed_text)
@@ -2185,13 +2232,13 @@ class TelegramActionService:
                         )
                         outcome = await self._press_callback_with_client(
                             client, acquired_phone, entity=entity,
-                            message_id=int(challenge_message_id), text=AUTO_PRESS_TEXT,
+                            message_id=int(challenge_message_id), chat_id=chat_id,
                         )
                         pressed_text = outcome.pressed_text
                         press_error = outcome.error
                         if pressed_text is not None and press_error is None:
                             press_error = await self._journal_pressed(
-                                acquired_phone, chat_id, watch, int(challenge_message_id),
+                                acquired_phone, chat_id, watch, int(challenge_message_id), pressed_text,
                             )
                     except Exception as exc:
                         press_error = error_text(exc)
@@ -2270,18 +2317,19 @@ class TelegramActionService:
         return None
 
     async def _journal_pressed(
-        self, phone: str, chat_id: int | None, watch: Any, message_id: int,
+        self, phone: str, chat_id: int | None, watch: Any, message_id: int, pressed_text: str,
     ) -> str | None:
         """One journal row per successful automatic press (#2297): the pair's chain
-        reads ``challenge`` → ``pressed`` → (a re-check's) ``clean``. A refused row
-        comes back as the press's error — the press happened, and the record must
-        say so (#2173)."""
+        reads ``challenge`` → ``pressed`` → (a re-check's) ``clean``, and the row
+        keeps the pressed label — the needle a later join of this chat matches by.
+        A refused row comes back as the press's error — the press happened, and the
+        record must say so (#2173)."""
         if self._db is None:
             return None
         try:
             await self._db.repos.join_log.record(
                 phone=phone, chat_id=chat_id, event="pressed",
-                bot_username=watch.bot_username, message_id=message_id,
+                bot_username=watch.bot_username, message_id=message_id, text=pressed_text,
             )
         except Exception as exc:
             reason = error_text(exc)
