@@ -22,12 +22,13 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 from unittest.mock import MagicMock, patch
 
 import pytest
 from typer.testing import CliRunner
 
-from tests.helpers import plain_terminal_text
+from tests.helpers import fake_tg_tui_modules, plain_terminal_text
 from tg_agent.cli.typer_app import app
 
 runner = CliRunner()
@@ -901,9 +902,12 @@ def test_agent_chat_prompt_short_alias():
 
 def test_agent_chat_interactive_no_prompt():
     mock_impl = MagicMock()
+    # The optional TUI is asked for ahead of `apply_startup` (#1959, #2420):
+    # the wiring test stands the package in, as the agent command tests do.
     with (
         patch("tg_agent.cli.typer_commands.agent_cmd.chat_impl", mock_impl),
         patch("tg_agent.cli.typer_commands.run_async"),
+        patch.dict(sys.modules, fake_tg_tui_modules(MagicMock())),
     ):
         result = runner.invoke(app, ["agent", "chat"])
     assert result.exit_code == 0

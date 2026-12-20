@@ -147,9 +147,12 @@ class TestAgentChatParser:
         from tg_agent.cli.typer_app import app
 
         mock_impl = MagicMock()
+        # The optional TUI is asked for ahead of `apply_startup` (#1959, #2420):
+        # the wiring test stands the package in, as the agent command tests do.
         with (
             patch("tg_agent.cli.typer_commands.agent_cmd.chat_impl", mock_impl),
             patch("tg_agent.cli.typer_commands.run_async", side_effect=lambda coro: coro.close()),
+            patch.dict(sys.modules, fake_tg_tui_modules(MagicMock())),
         ):
             result = CliRunner().invoke(app, argv)
         assert result.exit_code == 0, result.output

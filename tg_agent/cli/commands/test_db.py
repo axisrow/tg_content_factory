@@ -12,17 +12,16 @@ from __future__ import annotations
 import typer
 
 from tg_agent.cli.commands.common import apply_startup, cli_error, refuse_unusable_database_path, run_async
-from tg_agent.config import load_config
+from tg_agent.cli.runtime import validated_config
 from tg_agent.test_db import build_test_db, seed_dir, test_db_path
 from tg_agent.utils.errors import error_text
 
 
 async def build_impl(config_path: str) -> None:
     """Assemble the fixture DB from the committed seeds; print path + count."""
-    config = load_config(config_path)
-    # #2352: the fixture is not built beside a database.path no database can be
-    # opened at — the runtime refuses that config; the rule runs before the
-    # fixture path is derived, so no test/ directory appears for it.
+    # Where the database goes comes from the validated configuration (#2420):
+    # a permissive reload of an emptied file would build beside the default one.
+    config = validated_config(config_path)
     refuse_unusable_database_path(config.database.path)
     out = test_db_path(config.database.path)
     if out is None:

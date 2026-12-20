@@ -43,8 +43,15 @@ import typer
 
 from tg_agent import __version__
 from tg_agent.cli.dotenv import load_cli_dotenv
-from tg_agent.cli.runtime import ensure_data_dirs, setup_logging
-from tg_agent.paths import DEFAULT_CONFIG_NAME, ROOT_ENV, CliRootNotFoundError, resolve_cli_root
+from tg_agent.cli.runtime import ensure_data_dirs, remember_validated, setup_logging
+from tg_agent.config import AppConfig, ConfigError, load_cli_config
+from tg_agent.paths import (
+    DEFAULT_CONFIG_NAME,
+    ROOT_ENV,
+    CliConfigNotFoundError,
+    CliRootNotFoundError,
+    resolve_cli_root,
+)
 from tg_agent.utils.errors import error_text
 
 _T = TypeVar("_T")
@@ -70,12 +77,16 @@ class CliState:
     root resolution instead of the invocation directory (#1959). ``started``
     makes ``apply_startup`` idempotent — a second call within the same process
     is a no-op, so chained internal command calls don't re-run logging setup.
+    ``validated`` is the configuration ``apply_startup`` validated (#2420): the
+    command consumes that object, and never a second permissive load of the
+    same file; ``None`` for the control commands, which load tolerantly.
     """
 
     config: str = DEFAULT_CONFIG
     config_explicit: bool = False
     root: str | None = None
     started: bool = False
+    validated: AppConfig | None = None
 
 
 def run_async(coro: Coroutine[Any, Any, _T]) -> _T:
@@ -97,7 +108,7 @@ def run_async(coro: Coroutine[Any, Any, _T]) -> _T:
     return asyncio.run(coro)
 
 
-def apply_startup(ctx: typer.Context, *, rotate_log: bool = False) -> None:
+def apply_startup(ctx: typer.Context, *, rotate_log: bool = False, control: bool = False) -> None:
     """Run the global startup side effects, ported 1:1 from ``main()``.
 
     Establishes the deterministic project root first (#1959): explicit
@@ -110,6 +121,18 @@ def apply_startup(ctx: typer.Context, *, rotate_log: bool = False) -> None:
     files, the global-store marker) lands in the root no matter where the CLI
     was launched from. Without a root the CLI fails with a one-line cause
     before anything is written.
+
+    The configuration of the selected root is then validated once, strictly
+    (#2420) — before logging, the data directories and the command body, so a
+    refused project gets no database, no log and no ``data/``: no file
+    (``CONFIG_NOT_FOUND``), a file without a document (``CONFIG_EMPTY``) and
+    a document the schema refuses (``CONFIG_INVALID``) each leave as one
+    ``Error: [CONFIG_…]: <path>`` line, exit 1. The validated object is kept on
+    the state for the command to consume; an explicit ``{}`` opts into the
+    defaults. ``control`` is for ``stop``, ``restart`` and ``daemon status``
+    alone: the way to stop or inspect a daemon that already runs must not
+    depend on a readable file (PRs #2397/#2417), so they skip the preflight and
+    load tolerantly where they need the project's paths.
 
     Then, as before: export the resolved config path as ``TG_CONFIG_PATH``
     (abspath, so spawned subprocesses such as plugins inherit the right
@@ -139,6 +162,16 @@ def apply_startup(ctx: typer.Context, *, rotate_log: bool = False) -> None:
             config=state.config if state.config_explicit else None,
             root=state.root,
         )
+    except CliConfigNotFoundError as exc:
+        # A `--config` somebody typed names no file (#2316): the stable
+        # identifier of a missing configuration, naming the path expected.
+        named = Path(state.config).expanduser()
+        if not named.is_absolute():
+            named = Path.cwd() / named
+        raise ConfigError(
+            f"{named.resolve()}: no config file there — {error_text(exc)}",
+            identifier=ConfigError.NOT_FOUND,
+        ) from None
     except CliRootNotFoundError as exc:
         raise click.ClickException(error_text(exc)) from None
 
@@ -165,7 +198,21 @@ def apply_startup(ctx: typer.Context, *, rotate_log: bool = False) -> None:
     os.environ[ROOT_ENV] = str(root)
     os.environ["TG_CONFIG_PATH"] = str(config_path)
 
+    # The .env of the selected root is read before the validation that depends
+    # on the environment (`${VAR}` placeholders, TG_PROXY): it makes no write.
     load_cli_dotenv(str(config_path))
+    state.validated = None
+    if control:
+        # A control command loads tolerantly where it needs the project's
+        # paths; nothing of a previous validation in this process may stand
+        # in for a file the operator is not admitted on.
+        remember_validated(None, config_path)
+    else:
+        # The one strict load: `ConfigError` is a ClickException, so `main()`
+        # renders one `Error: [CONFIG_…]: <path>` line and exits 1 — here,
+        # before the log file, the data directories and the command body.
+        state.validated = load_cli_config(config_path)
+        remember_validated(state.validated, config_path)
     try:
         setup_logging(rotate=rotate_log)
         ensure_data_dirs()

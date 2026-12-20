@@ -61,7 +61,9 @@ daemon_app = typer.Typer(no_args_is_help=True, help="Managed daemon status (read
 @daemon_app.command("status")
 def daemon_status(ctx: typer.Context) -> None:
     """Report whether this project's daemon is running, with provenance (read-only)."""
-    apply_startup(ctx)
+    # A control command (#2420): inspecting a daemon that already runs must
+    # not depend on a readable config file.
+    apply_startup(ctx, control=True)
     try:
         status_impl(ctx.obj.config)
     except ProcessControlError as exc:

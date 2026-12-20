@@ -4,32 +4,44 @@ Global form: `tg-agent [--config CONFIG] [--root DIR] <group> <command> [args]`.
 Every group and command has `--help`. Where a `--format text|json|csv` flag exists, prefer
 `json` when you need to parse output. The project root is resolved deterministically (#1959),
 never from the current directory: a deliberate `--config` makes its directory the root — it
-must name an existing file, an absent one is refused (`Error: tg-agent root not found:
---config …`, exit 1, nothing written; a project without `config.yaml` is named with
-`--root`/`TG_AGENT_ROOT`); otherwise `--root` / `TG_AGENT_ROOT` names it; otherwise
-`~/.tg-agent` when it holds `config.yaml`; otherwise the command fails with a one-line cause
-and writes nothing. A
-`config.yaml` that cannot be read or parsed, that holds no mapping of sections, and a root
-the process cannot write its log file or data directories into are refused the same way —
-one `Error:` line naming the file or the root, exit 1 (#2351). From the
-root come `config.yaml`, `.env`, the database, `data/` and the PID files — the same target no
-matter which directory the command was launched from. A key or section of `config.yaml` that
-nothing reads is ignored with one WARNING on stderr naming the key and the file (a typo such as
-`colect_interval_minutes`: the value you meant is not applied); a value the configuration
-refuses — `scheduler.collect_interval_minutes` below 1 — exits 1 from every command that
-loads it, `worker` and `serve` included, with `Error: <file>: invalid configuration —
+must name an existing file, an absent one is refused with `CONFIG_NOT_FOUND`; otherwise
+`--root` / `TG_AGENT_ROOT` names it; otherwise `~/.tg-agent` when it holds `config.yaml`;
+otherwise the command fails with a one-line cause and writes nothing. Every project needs a
+`config.yaml`, whichever way the root is named (#2420): a missing file, an empty /
+whitespace-only / comment-only one, an explicit `null`, a scalar or a list, malformed YAML,
+an unreadable file and a value the configuration refuses exit 1 from every command of that
+root — `worker`, `serve` and `settings set` included — with one line on stderr and a stable
+identifier: `Error: [CONFIG_NOT_FOUND]: <abs path>: no config file there …`, `Error:
+[CONFIG_EMPTY]: <abs path>: the file is empty …`, `Error: [CONFIG_INVALID]: <abs path>:
+<reason>` (a file that cannot be read or parsed is named after the verb: `Error:
+[CONFIG_INVALID]: Cannot read config file <abs path>: …`). Nothing is created — no database,
+no `data/`, no log — and no defaults or neighbouring project are tried, so an empty result
+with exit 0 always means a valid project. A project that never had a config file keeps
+working once it holds one: write `{}` to opt into the defaults (environment-driven values
+included), or a real config. `--help` (root and subcommand) and `--version` need no
+configuration and write nothing. From the root come `config.yaml`, `.env`, the database,
+`data/` and the PID files — the same target no matter which directory the command was
+launched from. A key or section of `config.yaml` that nothing reads is ignored with one
+WARNING on stderr naming the key and the file (a typo such as `colect_interval_minutes`: the
+value you meant is not applied); a value the configuration refuses —
+`scheduler.collect_interval_minutes` below 1 — exits 1 from every command that loads it,
+`worker` and `serve` included, with `Error: [CONFIG_INVALID]: <file>: invalid configuration —
 <key> = <value>: …` (#2353). `stop`, `restart` (its stop half) and `daemon status` need the
 root's paths alone: on such a file they log the refusal as a warning and keep working, looking
-the daemon up beside the `database.path` the file still names. A file that cannot be read or
-parsed, one that holds no mapping of sections, and a `TG_PROXY` of an unsupported scheme are
-refused the same way (#2351); `stop`, `restart` and `daemon status` keep working on them too
-— at the default store when the file names no path. `database.path` in `config.yaml` names
+the daemon up beside the `database.path` the file still names — they are control commands and
+skip the preflight, so a missing or empty `config.yaml` does not take away the way to stop or
+inspect a running daemon. A file that cannot be read or parsed, one that holds no mapping of
+sections, and a `TG_PROXY` of an unsupported scheme are refused the same way (#2351); `stop`,
+`restart` and `daemon status` keep working on them too — at the default store when the file
+names no path.
+`database.path` in `config.yaml` names
 a SQLite file in a directory the process can write: an empty value (SQLite would open a
 private temporary database per connection), a directory or an unwritable directory is a
 configuration error — every command that opens the database, and `worker`/`restart` before
 anything is written or stopped, exits 1 with `Error: config database.path …` on stderr and
 creates nothing (#2352). `:memory:` is a database that lives in one process only: the next
-command starts empty — never a place to keep anything. User-supplied file paths
+command starts empty — never a place to keep anything.
+User-supplied file paths
 (`--files`, `--file`, `--manifest`, `--output/-o`, `--output-dir`, `--session-file`,
 `--project-db`, `--json-file`, `--personas`, the `channel import SOURCE` file mode
 and the `pipeline import` / `dialogs edit-message-media` FILE arguments) still mean
@@ -659,7 +671,9 @@ search-query list | get | add | edit | delete | toggle | run | stats
   **Broken input is refused, never a traceback (#2351):** a `config.yaml` that
   cannot be read or parsed or is no mapping of sections, a `.env` naming a proxy
   of an unsupported scheme, and a root the process cannot write into end every
-  command with one `Error:` line (exit 1). An integer option outside its range
+  command with one `Error:` line (exit 1); a configuration that is missing or
+  empty does too, with its own identifier (#2420: `[CONFIG_NOT_FOUND]`,
+  `[CONFIG_EMPTY]`, `[CONFIG_INVALID]` — see the top of this reference). An integer option outside its range
   is a usage error (exit 2) before the body runs: `--days` of `analytics daily`
   and `analytics authority` (1 up to as far back as a date goes —
   `--days 1000000000` overflowed the window arithmetic) and `--limit` of

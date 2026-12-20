@@ -826,7 +826,7 @@ def account_attach(ctx: typer.Context, phone: str = typer.Argument(...)) -> None
 
     apply_startup(ctx)
     try:
-        run_async(enable_project(ctx.obj.config, [phone]))
+        run_async(enable_project(ctx.obj.config, [phone], config=runtime.validated_config(ctx.obj.config)))
     except DatabasePathError as exc:
         # #2352: the enrollment checks the database path itself — refused before
         # anything is written; the command says it as every database command does.
