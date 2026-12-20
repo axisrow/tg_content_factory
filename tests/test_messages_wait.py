@@ -444,6 +444,85 @@ def test_an_unresolvable_chat_whose_failure_has_no_message_names_the_class(cli_e
     assert "Cannot resolve '@nobody' via account +10000000001: RuntimeError." in capsys.readouterr().err
 
 
+# --- a stored channel row is that channel (#2359) -------------------------- #
+
+TRACKED_CHANNEL_ID = 1900000107
+
+
+async def _add_tracked_channel(
+    cli_db, *, channel_id: int = TRACKED_CHANNEL_ID, title: str = "PkCh", username: str | None = None
+) -> int:
+    from tg_agent.models import Channel
+
+    return await cli_db.add_channel(Channel(channel_id=channel_id, title=title, username=username))
+
+
+@pytest.mark.parametrize("spelling", ["pk", "channel id"])
+async def test_wait_incoming_stored_channel_spelling_targets_the_channel(cli_db, capsys, spelling):
+    """#2359: ``--chat`` given a number that names a stored channel row — its local
+    pk, or its channel id — is that channel: the wait stands on the row's peer,
+    the one ``messages read <pk> --live`` addresses (#2249), never on a bare user
+    id built from the number."""
+    from telethon.tl.types import PeerChannel
+
+    pk = await _add_tracked_channel(cli_db)
+
+    async def feed(client, pool):
+        handler = await _attached(client)
+        await handler(_event(CHAT_ID, 10, "ответ канала"))
+
+    chat = str(pk if spelling == "pk" else TRACKED_CHANNEL_ID)
+    pool, _client = await _drive_incoming(cli_db, chat=chat, feed=feed)
+
+    assert pool.resolve_entity_with_warm.await_args.args[2] == PeerChannel(channel_id=TRACKED_CHANNEL_ID)
+    record = json.loads(capsys.readouterr().out)
+    assert record["event"] is True
+    assert record["chat_id"] == CHAT_ID
+    assert record["texts"] == ["ответ канала"]
+
+
+async def test_wait_incoming_stored_channel_username_resolves_live(cli_db, capsys):
+    """#2359: the name branch of the stored-channel lookup. ``--chat @name`` with
+    a stored row answering that name asks the pool for the string as given — a
+    stored username may be stale, and the row's peer stands in for a number
+    alone."""
+    await _add_tracked_channel(cli_db, username="pkch")
+
+    async def feed(client, pool):
+        handler = await _attached(client)
+        await handler(_event(CHAT_ID, 10, "ответ канала"))
+
+    pool, _client = await _drive_incoming(cli_db, chat="@pkch", feed=feed)
+
+    assert pool.resolve_entity_with_warm.await_args.args[2] == "@pkch"
+    record = json.loads(capsys.readouterr().out)
+    assert record["event"] is True
+    assert record["texts"] == ["ответ канала"]
+
+
+def test_wait_incoming_phone_number_is_resolved_as_a_phone(cli_env, cli_db, capsys):
+    """#2359: ``--chat +7900…`` — the phone spelling the option promises — reaches
+    Telegram as the phone it is. ``int()`` accepted the leading ``+`` and sent
+    the digits as a user id."""
+    from tg_agent.cli.commands.messages import messages_wait_incoming_impl
+
+    pool, wait_client, fake_init_db, fake_init_pool = _wait_incoming_pool(cli_db)
+
+    async def scenario():
+        await messages_wait_incoming_impl(
+            "config.yaml", chat="+79000000001", phone=PHONE, timeout=0.1, settle_ms=50, json_output=True,
+        )
+
+    with patch("tg_agent.cli.runtime.init_db", side_effect=fake_init_db), \
+         patch("tg_agent.cli.runtime.init_pool", side_effect=fake_init_pool):
+        with pytest.raises(typer.Exit) as excinfo:
+            asyncio.run(scenario())
+
+    assert excinfo.value.exit_code == 1
+    assert json.loads(capsys.readouterr().out) == {"event": False, "reason": "timeout"}
+    assert pool.resolve_entity_with_warm.await_args.args[2] == "+79000000001"
+
+
 def _refused_incoming_wait(cli_db, *, json_output, unconnected=False):
     """An incoming wait refused before any window opens; its exit code."""
     from tg_agent.cli.commands.messages import messages_wait_incoming_impl

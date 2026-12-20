@@ -31,6 +31,7 @@ from tg_agent.cli.commands.common import (
     requested_ids,
     resolve_date_bounds,
     run_async,
+    stored_channel_row,
     sync_prompt,
 )
 from tg_agent.models import MessagesResult, TelegramCommandStatus
@@ -954,6 +955,7 @@ def _print_dm_messages(result: MessagesResult, fmt: str, *, limit: int | None = 
     the read's ``dialog_type`` and ``dialog_title`` (null when nothing at
     hand names it). The new keys and columns come last; the CSV also gains
     the ``reply_to_id`` the JSON branch emits. The text output is unchanged.
+    ``grouped_id`` comes last (#2343): the album ID, null for a single post.
     """
     messages = result.messages
     if fmt == "json":
@@ -971,6 +973,7 @@ def _print_dm_messages(result: MessagesResult, fmt: str, *, limit: int | None = 
                 "dialog_id": result.dialog_id,
                 "dialog_type": result.dialog_type,
                 "dialog_title": result.dialog_title,
+                "grouped_id": m.grouped_id,
             }
             for m in messages
         ]
@@ -980,7 +983,7 @@ def _print_dm_messages(result: MessagesResult, fmt: str, *, limit: int | None = 
         writer = csv.writer(buf)
         writer.writerow([
             "id", "sender_id", "sender_name", "out", "date", "text", "media_type", "is_forward",
-            "reply_to_id", "dialog_id", "dialog_type", "dialog_title",
+            "reply_to_id", "dialog_id", "dialog_type", "dialog_title", "grouped_id",
         ])
         for m in messages:
             writer.writerow([
@@ -992,6 +995,9 @@ def _print_dm_messages(result: MessagesResult, fmt: str, *, limit: int | None = 
                 # None — nothing names the chat — is an empty cell, as the other
                 # optional columns render their absence.
                 csv_safe_cell(result.dialog_type), csv_safe_cell(result.dialog_title),
+                # The album id is an int or None — None renders as an empty cell,
+                # the way the absent reply above does.
+                m.grouped_id,
             ])
         print(buf.getvalue(), end="")
     else:
@@ -1033,9 +1039,14 @@ async def _dialogs_read(args, db, pool) -> None:
     if phone is None:
         return
     try:
+        # A number naming a stored channel row — its pk, or its channel id in
+        # either spelling — is that channel (#2359): the read goes on with the
+        # row's channel id, as if it were typed; the pk itself never reaches the
+        # action funnel as a bare id. A name resolves live as given.
+        stored = stored_channel_row(await db.get_channels(), args.chat_id)
         result = await TelegramActionService(pool).read_history(
             phone=phone,
-            chat_id=args.chat_id,
+            chat_id=stored.channel_id if stored is not None else args.chat_id,
             limit=args.limit,
             offset_id=args.offset_id,
         )
@@ -2376,7 +2387,9 @@ def dialogs_transcribe(
 @dialogs_app.command("read", context_settings=_NEG_ID_POSITIONAL)
 def dialogs_read(
     ctx: typer.Context,
-    chat_id: str = typer.Argument(..., help="Chat ID or @username"),
+    chat_id: str = typer.Argument(
+        ..., help="Chat ID or @username; a stored channel's pk names that channel (#2359)"
+    ),
     phone: str | None = typer.Option(None, "--phone", help="Account phone (default: primary account)"),
     limit: int = typer.Option(50, "--limit", min=1, help="Max messages to fetch (default: 50)"),
     offset_id: int = typer.Option(0, "--offset-id", help="Fetch messages older than this message ID"),

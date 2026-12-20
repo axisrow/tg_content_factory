@@ -80,6 +80,9 @@ Rules (the validator enforces most of them — do not wait for it to fail):
   post a rewrite of a real window ([seeding-voice.md](seeding-voice.md)).
 - **Personas**: 2–4, one per participating account (`account_phone` unique),
   each anchored to one real sender's voice from `samples`.
+  `account_phone` is an ACTIVE account of this project, spelled exactly as
+  `account list` stores it (with the `+`): the worker sends each replica from
+  its persona's account, and a number the project does not hold cannot send.
   A persona is CONSISTENT across sessions: fix vocabulary, punctuation and
   the activity window in `style` and reuse the same file for the same chat.
 - **No echo**: accounts never repeat each other's (or their own) phrasings —
@@ -122,9 +125,12 @@ hint with exit code 0, but in the 08.11 blind test exactly such words gave
 the seeds away: replace each with a word the chat uses, keep one only on
 purpose ([seeding-voice.md](seeding-voice.md) §6). `--start-at` (ISO;
 naive = UTC) additionally checks that no message lands in `quiet_hours` —
-always pass it before drafting. The scenario file must pass schema
-validation (`personas` unique names/phones, `messages` positions 1..N,
-`reply_to_position` points backwards).
+always pass it before drafting. The start must lie inside a window: no more
+than 5 minutes in the past and no more than 30 days ahead of now; outside
+it `validate` refuses the start itself (exit 1, the reason names both bounds
+and the window), and so does `add` (#2368). The scenario file must pass
+schema validation (`personas` unique names/phones, `messages` positions
+1..N, `reply_to_position` points backwards).
 
 `--transcript` renders the dialogue as it will read in the chat — persona,
 pause, reply chain, FULL text — for the owner's line-by-line review
@@ -145,13 +151,22 @@ tg-agent seeding show <thread-id> --transcript   # full-text dialogue for the ow
 personas file; reuse the same file for the same chat across sessions
 (keep it outside the repo, like style specs:
 `~/.tg-agent/seeding/<chat-id>/personas.json`, next to the chat passport,
-[seeding-voice.md](seeding-voice.md) §3). `add` validates the
+[seeding-voice.md](seeding-voice.md) §3). A persona whose
+`account_phone` is not an active account of this project is refused
+before anything is written (exit 1, `Personas: … аккаунт <phone> (<name>)
+— не аккаунт этого проекта`, then the project's accounts): map the
+personas to the project's seeding accounts first (`account list`). The
+same holds for the bare digits of an account the project does hold — the
+refusal names that account, write the number as `account list` stores it.
+`add` validates the
 scenario against the learned stats and records draft rows in
 `seeding_messages` with `status=draft` and `planned_at` derived from the
 delays — the draft schedule is visible immediately via
-`seeding show <thread-id>`. Approve/schedule/cancel live in the publisher
-workflow, not here; a thread stops accepting scenario writes once it
-leaves `draft`.
+`seeding show <thread-id>`. A `--start-at` outside the window (above) is
+refused before the write — exit 1, no replica row; such a draft could not
+pass the publisher's past rail at `schedule` anyway (#2368). Approve/
+schedule/cancel live in the publisher workflow, not here; a thread stops
+accepting scenario writes once it leaves `draft`.
 
 ## 5. Publisher: approve → schedule → watch (#1757)
 
@@ -169,23 +184,45 @@ tg-agent seeding cancel <thread-id>
 - `approve` is the owner's YES: thread `draft→scheduled`, messages
   `draft→approved` (atomic). It does NOT send anything. A thread with no
   replicas is refused before any write and stays `draft` (exit 1, `Тред #<id>
-  без реплик — нечего утверждать`) — record the scenario first.
+  без реплик — нечего утверждать`) — record the scenario first. So is a
+  thread whose persona names a number that is not an active account of this
+  project (exit 1, `Personas: … аккаунт <phone> (<name>) — не аккаунт этого
+  проекта`, then the project's accounts): a thread's personas do not change —
+  `thread-create` a fresh one with the project's accounts (#2339).
 - `schedule` runs the safety rails and puts the scenario on the schedule +
   enqueues a SEED_DUE worker task of its own (armed at the earliest `planned_at`
   across threads — a task already pending for a later time never stands in for
   it) and names this thread's first send. The rails reject the WHOLE
-  scheduling on: any link in any text (spam-reportable), a gap < 20s
-  between consecutive messages of different accounts, any message planned more
-  than 5 minutes in the past (an overdue prefix would fire as one burst —
+  scheduling on: a replica whose account is not an active account of this
+  project (the worker sends from it and nothing else can — the violation
+  names the number and the project's accounts; for a switched-off account the
+  line goes by the account's switches: look at `account list` first —
+  `Project=No` → `account toggle`, `Shared=No` → the gateway administrator's
+  `gateway account enable --shared`, since `account toggle` flips this
+  project's own switch alone, #2242), any link in any text
+  (spam-reportable), a gap < 20s between consecutive messages of different
+  accounts, any message planned more than 5 minutes in the past (an overdue
+  prefix would fire as one burst —
   re-record the scenario with a future `--start-at`), a per-account daily
   total > 12 replicas (UTC day, all threads counted), or any message landing
   in the chat's learned quiet hours — fix the schedule (re-record the
-  scenario in a fresh draft thread) and come back.
+  scenario in a fresh draft thread) and come back. The account check runs
+  twice: the rails run before the daily counts and the chat history load,
+  and the schedule's own transaction reads the accounts again — one switched
+  off or removed by another CLI in between refuses the write (exit 1, the
+  same `Scenario INVALID` lines; the replicas stay `approved`, no task).
 - The worker claims due replicas one by one (atomic `scheduled→sending`
   claim — a re-run never double-sends), sends them from each message's own
   account with the reply chain (`reply_to` = previous replica's
-  `tg_message_id`), and records `sent` (+ id) or `failed` (+ error). The
-  next SEED_DUE is chained automatically on the remaining `planned_at` —
+  `tg_message_id`), and records `sent` (+ id) or `failed` (+ error). A send
+  the pool had no client for fails naming the account — `аккаунт <phone>
+  (<persona>) — не аккаунт этого проекта (client unavailable)`, or `аккаунт
+  <phone> не подключён у воркера (…)` for an account the project does hold —
+  in the row (`seeding show` prints it on the replica's line) and in the
+  log line (#2339); the account lookup behind that reason is a diagnostic —
+  when it fails, the reason still names the phone and the original refusal.
+  The next SEED_DUE is chained automatically on the
+  remaining `planned_at` —
   no cron. One run sends one replica: a worker that comes back after the
   planned times (downtime, a restart) catches up on the planned gaps — at
   least 20 s, at most 10 min between replicas — never as one burst, and

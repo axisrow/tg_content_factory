@@ -76,6 +76,11 @@ _ITEM_IDS_SQL = "UPDATE photo_batch_items SET telegram_message_ids = ? WHERE id 
 #: The end of an item; its step journal goes with a clean one.
 _ITEM_DONE = (PhotoBatchStatus.COMPLETED, PhotoBatchStatus.FAILED, PhotoBatchStatus.CANCELLED)
 
+#: The first words of the note that ends the reads of the chat for a scheduled
+#: item the chat could not confirm (#2330). A row carrying it is listed by no
+#: run and named by no preview: nothing reads for it again.
+SETTLE_ENDED_NOTE_PREFIX = "The schedule time passed and the chat does not confirm this item's post"
+
 
 class PhotoLoaderRepository(TaskJournalMixin):
     """CRUD фото-батчей, их элементов и заданий авто-загрузки из папки."""
@@ -545,6 +550,35 @@ class PhotoLoaderRepository(TaskJournalMixin):
                 PhotoBatchStatus.RUNNING.value,
             ),
         )
+
+    async def list_scheduled_past(
+        self, before: datetime, *, limit: int = 20, item_id: int | None = None
+    ) -> list[PhotoBatchItem]:
+        """``SCHEDULED`` items whose schedule time is at or before ``before`` (#2330).
+
+        A scheduled row is no due work — the claim takes ``pending`` only — so
+        these are the ones a due run reads the chat for: their post may be out.
+        A row whose reads ended with ``SETTLE_ENDED_NOTE_PREFIX`` on it is left
+        out: the run and its preview take this one list. Earliest time first,
+        so a bounded run settles the oldest first. With ``item_id`` only that
+        item, and only if its time is past."""
+        where = (
+            "status = ? AND schedule_at IS NOT NULL AND schedule_at <= ? "
+            "AND (error IS NULL OR instr(error, ?) = 0)"
+        )
+        params: list[object] = [
+            PhotoBatchStatus.SCHEDULED.value,
+            before.astimezone(timezone.utc).isoformat(),
+            SETTLE_ENDED_NOTE_PREFIX,
+        ]
+        if item_id is not None:
+            where += " AND id = ?"
+            params.append(int(item_id))
+        cur = await self._db.execute(
+            f"SELECT * FROM photo_batch_items WHERE {where} ORDER BY schedule_at, id LIMIT ?",
+            (*params, limit),
+        )
+        return [self._to_item(row) for row in await cur.fetchall()]
 
     async def claim_next_due_item(
         self, now: datetime, *, item_id: int | None = None

@@ -27,10 +27,12 @@ NOW = __import__("datetime").datetime(
 pytestmark = pytest.mark.aiosqlite_serial
 
 
-def _add_message(db, channel_id=100, message_id=1, text="hello"):
+def _add_message(db, channel_id=100, message_id=1, text="hello", media_type=None):
     __import__("asyncio").run(
         db.insert_message(
-            Message(channel_id=channel_id, message_id=message_id, text=text, date=NOW)
+            Message(
+                channel_id=channel_id, message_id=message_id, text=text, date=NOW, media_type=media_type
+            )
         )
     )
 
@@ -222,7 +224,7 @@ def _is_empty_export(action: str, text: str) -> bool:
         return json.loads(text) == []
     if action == "csv":
         return list(csv.reader(io.StringIO(text))) == [
-            ["id", "channel_id", "message_id", "date", "text", "views", "forwards", "row_id"]
+            ["id", "channel_id", "message_id", "date", "text", "views", "forwards", "row_id", "media_type"]
         ]
     return "<item>" not in text and ET.fromstring(text).tag == "rss"
 
@@ -633,8 +635,10 @@ def test_export_json_through_the_typer_command_says_so_on_stderr(export_db):
 # ── a failed write keeps the previous export (#2026) ───────────────────────
 
 
-def test_export_write_failure_keeps_previous_file(export_db, tmp_path):
-    """A write that fails part-way leaves the previous export untouched, with no temp left."""
+def test_export_write_failure_keeps_previous_file(export_db, tmp_path, capsys):
+    """A write that fails part-way leaves the previous export untouched, with no
+    temp left — and is a refusal naming the output and the system's reason
+    (exit 1), not an OSError traceback (#2351)."""
     _add_channel(export_db, channel_id=100)
     _add_message(export_db, channel_id=100, message_id=1, text="previous export")
     out_dir = tmp_path / "out"
@@ -642,12 +646,17 @@ def test_export_write_failure_keeps_previous_file(export_db, tmp_path):
     output_path = str(out_dir / "export.json")
     _export("json", channel_id=100, output=output_path)
     previous = Path(output_path).read_bytes()
+    capsys.readouterr()
     _add_channel(export_db, channel_id=200)
     _add_message(export_db, channel_id=200, message_id=2, text="x" * 5000)
 
-    with disk_full(out_dir), pytest.raises(OSError, match="File too large"):
+    with disk_full(out_dir), pytest.raises(typer.Exit) as excinfo:
         _export("json", channel_id=200, output=output_path)
 
+    captured = capsys.readouterr()
+    assert excinfo.value.exit_code == 1
+    assert captured.out == ""
+    assert captured.err == f"Error: cannot write {output_path}: File too large\n"
     assert Path(output_path).read_bytes() == previous
     assert [p.name for p in out_dir.iterdir()] == ["export.json"]
 
@@ -727,3 +736,46 @@ def test_export_csv_id_is_the_telegram_message_id(cli_env, capsys):
     assert row["id"] == str(IDS_POST_ID)
     assert row["message_id"] == str(IDS_POST_ID)
     assert row["row_id"] == str(key)
+
+
+# ---------------------------------------------------------------------------
+# issue #2361: the stored media_type reaches the export — a photo post and a
+# text post no longer render alike.
+# ---------------------------------------------------------------------------
+
+MEDIA_POST_ID = 5002
+
+
+def _seed_photo_and_text_post(db) -> None:
+    """A photo post without a caption beside a text post."""
+    _add_message(db, channel_id=100, message_id=MEDIA_POST_ID, text="", media_type="photo")
+    _add_message(db, channel_id=100, message_id=2, text="text post")
+
+
+def test_export_json_record_carries_the_stored_media_type(cli_env, capsys):
+    """#2361: a record's `media_type` is the stored value — `photo` for a photo
+    post, `null` for a text post — appended after the existing fields."""
+    _add_channel(cli_env, channel_id=100)
+    _seed_photo_and_text_post(cli_env)
+
+    _export("json")
+
+    records = {r["message_id"]: r for r in json.loads(capsys.readouterr().out)}
+    assert records[MEDIA_POST_ID]["media_type"] == "photo"
+    assert records[2]["media_type"] is None
+    assert list(records[MEDIA_POST_ID])[-1] == "media_type"  # additive: last key
+
+
+def test_export_csv_has_a_media_type_column(cli_env, capsys):
+    """#2361: the CSV header carries `media_type`, appended last; a photo post's
+    cell is `photo`, a text post's is empty."""
+    _add_channel(cli_env, channel_id=100)
+    _seed_photo_and_text_post(cli_env)
+
+    _export("csv")
+
+    out = capsys.readouterr().out
+    assert out.splitlines()[0].split(",")[-1] == "media_type"
+    rows = {r["message_id"]: r for r in csv.DictReader(io.StringIO(out))}
+    assert rows[str(MEDIA_POST_ID)]["media_type"] == "photo"
+    assert rows["2"]["media_type"] == ""

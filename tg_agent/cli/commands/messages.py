@@ -29,11 +29,13 @@ from tg_agent.cli.commands.common import (
     resolve_channel,
     resolve_date_bounds,
     run_async,
+    stored_channel_peer,
     warn_truncated_page,
 )
 from tg_agent.models import Message
 from tg_agent.parsers import marked_channel_id
 from tg_agent.services.account_service import resolve_default_phone
+from tg_agent.telegram.collector_message_parse import get_media_type_for
 from tg_agent.telegram.collector_resolve import _channel_peer
 from tg_agent.telegram.incoming_wait import DEFAULT_SETTLE_MS, DEFAULT_WAIT_TIMEOUT_SEC
 from tg_agent.telegram.pool_dialogs import resolve_live_read_peer
@@ -50,6 +52,7 @@ from tg_agent.telegram.utils import (
     chat_id_and_type,
     describe_dialog,
     marked_peer_id,
+    message_grouped_id,
     message_id_out_of_range,
 )
 from tg_agent.utils.errors import error_text
@@ -89,6 +92,13 @@ def _print_messages(messages: list[Message], fmt: str, total: int, has_more: boo
     ``message_id`` beside it; the store row's primary key is ``row_id``. In
     the CSV it sits before the sender block, so every column #1914 pinned
     keeps its position.
+
+    ``media_type`` (#2361) is the stored media class — ``photo``, ``video``,
+    ``document`` … ; ``None`` for a text post — so a photo post and a text
+    post no longer render alike: the last JSON key, the CSV column before
+    ``row_id`` (the sender block stays last), and in the text output a
+    ``[media: <type>]`` marker on the preview line — the live text mode's
+    marker — so a photo without a caption is not an empty post.
     """
     if fmt == "json":
         items = []
@@ -110,6 +120,7 @@ def _print_messages(messages: list[Message], fmt: str, total: int, has_more: boo
                 "sender_name": msg.sender_name,
                 "sender_username": msg.sender_username,
                 "sender_kind": msg.sender_kind,
+                "media_type": msg.media_type,
             })
         print(json.dumps(items, ensure_ascii=False, indent=2))
     elif fmt == "csv":
@@ -118,7 +129,7 @@ def _print_messages(messages: list[Message], fmt: str, total: int, has_more: boo
         writer.writerow(
             ["id", "channel_id", "message_id", "date", "text",
              "topic_id", "topic_title", "views", "forwards", "reactions",
-             "row_id", "sender_id", "sender_name", "sender_username", "sender_kind"]
+             "media_type", "row_id", "sender_id", "sender_name", "sender_username", "sender_kind"]
         )
         for msg in messages:
             writer.writerow([
@@ -129,6 +140,7 @@ def _print_messages(messages: list[Message], fmt: str, total: int, has_more: boo
                 csv_safe_cell(msg.topic_title or ""),
                 msg.views, msg.forwards,
                 format_reactions_json(msg.reactions_json),
+                msg.media_type or "",
                 msg.id,
                 msg.sender_id,
                 csv_safe_cell(msg.sender_name or ""),
@@ -146,6 +158,8 @@ def _print_messages(messages: list[Message], fmt: str, total: int, has_more: boo
             preview = text[:200].replace("\n", " ")
             if len(text) > 200:
                 preview += "..."
+            if msg.media_type:
+                preview = f"{preview} [media: {msg.media_type}]".strip()
             reactions = format_reactions_json(msg.reactions_json)
             fields = [f"#{msg.message_id}{_sender_label(msg)}"]
             if msg.topic_id is not None:
@@ -249,6 +263,15 @@ def _print_live_json(
     envelope names the chat it read (#2360): ``dialog_id`` is its marked id,
     ``dialog_type`` and ``dialog_title`` what is at hand — a channel, Saved
     Messages and a bot chat no longer answer one shape.
+
+    Each record says what the text mode says about a message's media (#2343):
+    ``media_type`` — the store's vocabulary (``photo``, ``video``, ``voice``,
+    ``document``, ``web_page`` …), the one the store output of this command
+    (#2361), ``search`` and ``export`` carry, so the key means the same thing
+    in both modes; ``None`` for a text post — and ``grouped_id``, the album a
+    message belongs to, the same on every message of an album; ``None`` for a
+    single post. Both come last, after the #1872 fields in their order. A
+    photo without a caption used to be a record with ``"text": null`` alone.
     """
     items = []
     for msg in sorted(collected, key=lambda m: m.id):
@@ -270,6 +293,8 @@ def _print_live_json(
             "sender": _live_sender_name(msg),
             "reply_to": _live_reply_to(msg),
             "text": msg.text if msg.text else None,
+            "media_type": get_media_type_for(msg),
+            "grouped_id": message_grouped_id(msg),
         })
     print(json.dumps({
         "messages": items,
@@ -619,7 +644,9 @@ async def messages_wait_incoming_impl(
 ) -> None:
     """Block until an incoming message arrives in ``chat`` — the settled burst (#1871).
 
-    ``chat`` is a chat id / @username / phone, or ``"any"`` for inbox mode.
+    ``chat`` is a chat id / @username / phone, or ``"any"`` for inbox mode. A
+    number naming a stored channel row — its pk, or its channel id — is that
+    channel (#2359); a phone number is a name, never ``int()``'s user id.
     The event producer depends on who owns the connection: with the session-owner
     relay live (worker daemon or gateway) matches are pushed by the ``wait.messages``
     relay op — a relayed client never sees updates; without a daemon this process
@@ -657,11 +684,23 @@ async def messages_wait_incoming_impl(
 
         target_chat_id: int | None = None
         if chat != "any":
+            # A phone number (``+7900…``) is the name spelling the option
+            # promises, not a chat id: ``int()`` takes the leading ``+`` and the
+            # digits went to Telegram as a user id (#2359).
             try:
-                entity_id = int(chat)
+                entity_id = None if chat.startswith("+") else int(chat)
             except ValueError:
                 entity_id = None
             resolve_target = entity_id if entity_id is not None else chat
+            if entity_id is not None:
+                # A number that names a stored channel row — its pk, or its
+                # channel id in either spelling — is that channel (#2359): the
+                # wait stands on the row's peer, the one ``messages read
+                # --live`` addresses (#2249), never on a bare user id built
+                # from the number. A number naming no row stays a dialog id.
+                stored = stored_channel_peer(await db.get_channels(), chat)
+                if stored is not None:
+                    resolve_target = stored
             try:
                 entity = await pool.resolve_entity_with_warm(
                     client, phone, resolve_target, operation="cli_messages_wait_resolve"
@@ -894,12 +933,19 @@ def run(args: argparse.Namespace) -> None:
 
 messages_app = typer.Typer(no_args_is_help=True, help="Read messages from DB or live Telegram")
 
+#: The largest ``--limit`` a stored read answers (#2351): the search probes one
+#: row past its page (``LIMIT limit + 1``) and SQLite keeps an ``INTEGER`` in 64
+#: bits, so a bigger value left the command in an ``OverflowError``.
+MAX_READ_LIMIT = 2**63 - 2
+
 
 @messages_app.command("read", context_settings=_NEG_ID_POSITIONAL)
 def messages_read(
     ctx: typer.Context,
     identifier: str = typer.Argument(..., help="Channel pk, channel_id, @username, or dialog ID"),
-    limit: int = typer.Option(50, "--limit", min=1, help="Max messages (default: 50)"),
+    limit: int = typer.Option(
+        50, "--limit", min=1, max=MAX_READ_LIMIT, help="Max messages (default: 50)"
+    ),
     live: bool = typer.Option(False, "--live", help="Read from Telegram instead of DB"),
     phone: str | None = typer.Option(
         None, "--phone", help="Account phone for --live (default: primary account)"
@@ -966,7 +1012,8 @@ def messages_wait(
         None,
         "--chat",
         help="Deletion mode: channel id, bare (e.g. 1900000107) or marked (-100…) — #1926. "
-        "Incoming mode (long-poll): chat id / @username / phone, or 'any' for every conversation",
+        "Incoming mode (long-poll): chat id / @username / phone, or 'any' for every conversation; "
+        "a number naming a stored channel (its pk or channel id) is that channel (#2359)",
     ),
     timeout: int | None = typer.Option(
         None,

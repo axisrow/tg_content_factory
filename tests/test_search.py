@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections.abc import Sequence
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -1112,12 +1113,18 @@ _QUOTA_OK = SimpleNamespace(total_daily=100, remains=10, wait_till=None, query_i
 
 
 def _premium_transport(
-    calls: list[str], *, flooded: str, wait: int, flood_once: bool = False
+    calls: list[str],
+    *,
+    flooded: str,
+    wait: int,
+    flood_once: bool = False,
+    messages: Sequence = (),
+    chats: Sequence = (),
 ) -> FakeCliTelethonClient:
     """A Premium account's transport: ``flooded`` waits, everything else answers.
 
     It keeps refusing ``flooded`` — the issue's stub server — unless
-    ``flood_once`` is set.
+    ``flood_once`` is set. ``SearchPostsRequest`` answers ``messages`` and their ``chats``.
     """
     refusing = True
 
@@ -1131,7 +1138,9 @@ def _premium_transport(
             err = FloodWaitError(request=None, capture=0)
             err.seconds = wait
             raise err
-        return _QUOTA_OK if name == "CheckSearchPostsFloodRequest" else _make_search_response([])
+        if name == "CheckSearchPostsFloodRequest":
+            return _QUOTA_OK
+        return _make_search_response(list(messages), chats=list(chats))
 
     return FakeCliTelethonClient(
         me=SimpleNamespace(premium=True), invoke_side_effect=_invoke
@@ -1354,6 +1363,94 @@ def test_cli_premium_search_pause_is_kept_by_the_next_run(tmp_path, telethon_cli
     assert "Flood Wait" in err
 
 
+# ---------------------------------------------------------------------------
+# A live hit names its media (#2361)
+#
+# Two wirings set the class on a live hit — the Premium search builds its
+# hits itself, the channel read converts them — and neither had a test
+# reading it.
+# ---------------------------------------------------------------------------
+
+
+def test_cli_premium_search_hit_carries_the_media_class_of_the_live_message(
+    tmp_path, telethon_cli_spy, capsys
+):
+    """#2361: a Premium-search hit carries the media class read off the live message —
+    `photo` for a photo post, `null` for a text post — as the last field, in the
+    vocabulary the store outputs print."""
+    from telethon.tl.types import MessageMediaPhoto
+
+    channel = MagicMock()
+    channel.id = 1900000109
+    channel.title = "Synthetic Channel"
+    channel.username = None
+    photo = _make_mock_api_message(channel_id=1900000109, msg_id=7001, text="a caption")
+    photo.media = MessageMediaPhoto(photo=MagicMock(), ttl_seconds=None)
+    text_post = _make_mock_api_message(channel_id=1900000109, msg_id=7002, text="plain words")
+    db_path = str(tmp_path / "cli.db")
+    calls: list[str] = []
+    client = _premium_transport(
+        calls, flooded="NothingIsFloodedRequest", wait=0, messages=[photo, text_post], chats=[channel]
+    )
+    telethon_cli_spy.bind(PRIMARY_PHONE, client)
+    asyncio.run(
+        _seed_cli_db(
+            db_path,
+            Account(
+                phone=PRIMARY_PHONE,
+                session_string="premium-session",
+                is_primary=True,
+                is_premium=True,
+            ),
+        )
+    )
+    config = _cli_config(tmp_path)
+
+    code, out, err = _run_search_cli(db_path, config, capsys, query="needle", mode="telegram")
+
+    assert code == 0, err
+    hits = {hit["message_id"]: hit for hit in json.loads(out)["messages"]}
+    assert hits[7001]["media_type"] == "photo"
+    assert hits[7002]["media_type"] is None
+    assert list(hits[7001])[-1] == "media_type"  # additive: last key
+
+
+def test_cli_channel_search_hit_carries_the_media_class_of_the_live_message(
+    tmp_path, telethon_cli_spy, capsys
+):
+    """#2361: the channel search converts its hits by another wiring; run through
+    `main()`, a photo hit prints `photo` as the last key, a text hit `null`."""
+    from telethon.tl.types import MessageMediaPhoto
+
+    photo = _hit(703, text="a needle under a photo")
+    photo.media = MessageMediaPhoto(photo=MagicMock(), ttl_seconds=None)
+    text_post = _hit(704)
+    db_path = str(tmp_path / "cli.db")
+    asyncio.run(_seed_search_store(db_path))
+    config = _search_account(db_path, tmp_path, telethon_cli_spy, photo, text_post)
+
+    code = _run_search_command(
+        db_path,
+        config,
+        _PURGE_WORD,
+        "--mode",
+        "channel",
+        "--channel-id",
+        str(_PURGE_CHANNEL),
+        "--limit",
+        "50",
+        "--format",
+        "json",
+    )
+    captured = capsys.readouterr()
+
+    assert code == 0, captured.err
+    hits = {hit["message_id"]: hit for hit in json.loads(captured.out)["messages"]}
+    assert hits[703]["media_type"] == "photo"
+    assert hits[704]["media_type"] is None
+    assert list(hits[703])[-1] == "media_type"  # additive: last key
+
+
 @pytest.mark.parametrize("pause_family", ["resolve", "history"])
 def test_cli_my_chats_search_stays_on_the_primary_account(
     tmp_path,
@@ -1441,6 +1538,43 @@ def test_cli_channel_search_with_no_matches_is_an_empty_answer(tmp_path, teletho
     assert envelope["messages"] == []
     assert envelope["error"] is None
     assert client.iter_messages.call_count == 1  # asked, and answered with nothing
+
+
+def _seed_cli_channel(db_path: str, channel: Channel) -> int:
+    """A stored channel row in the disposable CLI store; the row's pk."""
+    db = Database(db_path, session_encryption_secret=_CLI_SECRET)
+
+    async def _seed() -> int:
+        await db.initialize()
+        try:
+            return await db.add_channel(channel)
+        finally:
+            await db.close()
+
+    return asyncio.run(_seed())
+
+
+def test_cli_channel_search_with_a_channel_pk_reads_that_channel(tmp_path, telethon_cli_spy, capsys):
+    """#2359: ``--channel-id`` given the local pk of a stored channel row is that
+    channel — the search reads the row's peer, the one ``messages read <pk> --live``
+    addresses (#2249) — never a bare user id built from the pk. The old answer was
+    «Не удалось найти канал <pk> (нет username для fallback)» with exit 1."""
+    from telethon.tl.types import PeerChannel
+
+    db_path = str(tmp_path / "cli.db")
+    client = _authorized_store(db_path, telethon_cli_spy)
+    pk = _seed_cli_channel(db_path, Channel(channel_id=1900000107, title="PkCh"))
+
+    code, out, err = _run_search_cli(
+        db_path, _cli_config(tmp_path), capsys, query="no matches", mode="channel", channel_id=pk
+    )
+
+    assert code == 0 and err == ""
+    envelope = json.loads(out)
+    assert envelope["error"] is None
+    assert envelope["total"] == 0
+    assert client.get_entity.call_args.args[0] == PeerChannel(1900000107)
+    assert client.iter_messages.call_count == 1
 
 
 def test_cli_search_refuses_a_date_window_before_any_account_is_asked(tmp_path, telethon_cli_spy, capsys):

@@ -166,8 +166,16 @@ def apply_startup(ctx: typer.Context, *, rotate_log: bool = False) -> None:
     os.environ["TG_CONFIG_PATH"] = str(config_path)
 
     load_cli_dotenv(str(config_path))
-    setup_logging(rotate=rotate_log)
-    ensure_data_dirs()
+    try:
+        setup_logging(rotate=rotate_log)
+        ensure_data_dirs()
+    except OSError as exc:
+        # A root the process cannot write its log file or data directories into
+        # is refused like a missing one — one line, exit 1 — instead of a
+        # PermissionError traceback (#2351).
+        raise click.ClickException(
+            f"cannot set up tg-agent root {root}: {error_text(exc)}"
+        ) from None
 
 
 def _version_callback(value: bool) -> None:

@@ -17,7 +17,7 @@ import asyncio
 import sys
 import time
 from collections.abc import Awaitable, Callable
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import TypeVar
 
@@ -567,31 +567,56 @@ async def auto_delete_impl(config_path: str, *, job_id: int) -> None:
     await _run_with_services(config_path, _body)
 
 
+async def _preview_run(s: _Services, item_id: int | None) -> None:
+    """Print what a ``run-due`` would do now, doing nothing of it (#2330): the
+    due photo items it would send, and the scheduled ones past their time it
+    would read the chat for — a preview of the auto jobs alone answered "0"
+    next to a due item. With ``--item-id`` that item alone, as the targeted run
+    would; the targeted run has no auto job to run, so none is previewed."""
+    due = await s.tasks.preview_due(item_id=item_id)
+    print(f"[dry-run] Would process {due.due_items} due photo item(s); nothing sent.")
+    if due.scheduled_past:
+        past = ", ".join(
+            f"#{item.id} (since {item.schedule_at.astimezone(timezone.utc).isoformat()})"
+            for item in due.scheduled_past
+            if item.schedule_at is not None  # the read lists rows with a time alone
+        )
+        print(
+            f"[dry-run] Would read the chat for {len(due.scheduled_past)} "
+            f"scheduled photo item(s) past their time: {past}"
+        )
+    if item_id is not None:
+        return
+    previews = await s.auto.run_due(dry_run=True)
+    assert isinstance(previews, list)  # narrow run_due's int|list return
+    print(f"[dry-run] Would process {len(previews)} due auto job(s); nothing sent.")
+    for preview in previews:
+        title = preview.target_title or preview.target_dialog_id
+        print(
+            f"  job #{preview.job_id} → {title} "
+            f"(dialog_id={preview.target_dialog_id}, mode={preview.send_mode.value}): "
+            f"{len(preview.files)} file(s)"
+        )
+        for file_path in preview.files:
+            print(f"    - {file_path}")
+
+
 async def run_due_impl(config_path: str, *, item_id: int | None = None, dry_run: bool = False) -> None:
     """Run due photo items and auto jobs now (or preview them with --dry-run)."""
     async def _body(s: _Services) -> None:
         if dry_run:
             # Preview only: never touch scheduled photo items (the task path has no
-            # dry-run); show the auto-job plan and exit before any send/mark.
-            previews = await s.auto.run_due(dry_run=True)
-            assert isinstance(previews, list)  # narrow run_due's int|list return
-            print(f"[dry-run] Would process {len(previews)} due auto job(s); nothing sent.")
-            for preview in previews:
-                title = preview.target_title or preview.target_dialog_id
-                print(
-                    f"  job #{preview.job_id} → {title} "
-                    f"(dialog_id={preview.target_dialog_id}, mode={preview.send_mode.value}): "
-                    f"{len(preview.files)} file(s)"
-                )
-                for file_path in preview.files:
-                    print(f"    - {file_path}")
+            # dry-run); show what the run would do and exit before any send/mark.
+            await _preview_run(s, item_id)
             return
         item_progress, item_state = _make_progress_printer("photo item")
         items = await s.tasks.run_due(item_id=item_id, on_progress=item_progress)
-        if item_id is not None and not items:
+        if item_id is not None and not items and not s.tasks.last_run_settled:
             # The named item was not claimed: nothing was sent for it, whatever
             # "not due", "already done" and "no such item" looked like in a count
-            # of 0 (#2370). Nothing is printed as processed.
+            # of 0 (#2370). Nothing is printed as processed. A scheduled item
+            # whose post the run found in the chat and completed (#2330) was run
+            # as asked: its line below says so.
             cli_error(
                 s.tasks.last_run_unclaimed or f"Photo item #{item_id} was not run: it is not a due pending item."
             )
@@ -602,6 +627,9 @@ async def run_due_impl(config_path: str, *, item_id: int | None = None, dry_run:
         # An item a flood left pending again waits for its window, due later
         # (#2054): counted on the same line, and the item keeps its own deadline.
         deferred = s.tasks.last_run_deferred
+        # A scheduled post the run found in the chat (#2330): not a due item and
+        # no send of this run — said apart, the summary line stays as it is.
+        settled = s.tasks.last_run_settled
         jobs = 0
         if item_id is None:
             auto_progress, auto_state = _make_progress_printer("auto job")
@@ -610,6 +638,8 @@ async def run_due_impl(config_path: str, *, item_id: int | None = None, dry_run:
             jobs = processed
             _print_progress_summary("auto jobs", jobs, auto_state)
         print(f"Processed due photo items={items} auto_jobs={jobs} failed={failed} deferred={deferred}")
+        if settled:
+            print(f"Scheduled posts confirmed in the chat={settled}")
         if failed:
             cli_error(
                 f"{failed} of {items} due photo item(s) were not sent: "
@@ -954,13 +984,25 @@ def photo_loader_auto_delete(
 @photo_loader_app.command("run-due")
 def photo_loader_run_due(
     ctx: typer.Context,
-    item_id: int | None = typer.Option(None, "--item-id", help="Run only one due photo item"),
+    item_id: int | None = typer.Option(
+        None,
+        "--item-id",
+        help="Run only this photo item — due to send, or scheduled past its time: the chat is read for it",
+    ),
     dry_run: bool = typer.Option(
         False,
         "--dry-run",
-        help="Preview which auto-job files would be posted (where/when) without sending or marking",
+        help=(
+            "Preview without sending, reading or marking: the due photo items, the scheduled "
+            "items past their time the run would read the chat for, and the auto-job files "
+            "(with --item-id, that item alone)"
+        ),
     ),
 ) -> None:
-    """Run due photo items and auto jobs now."""
+    """Run due photo items and auto jobs now.
+
+    A scheduled item past its time is no due work: the run reads the chat for
+    its post and completes the item when the chat holds it.
+    """
     apply_startup(ctx)
     run_async(run_due_impl(ctx.obj.config, item_id=item_id, dry_run=dry_run))

@@ -11,8 +11,10 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import signal
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -380,6 +382,187 @@ def test_daemon_start_still_refuses_a_refused_config(tmp_path, monkeypatch, fake
     assert isinstance(result.exception, ConfigError)
     assert started == []
     assert not (project / "data" / "prod.pid").exists()
+
+
+# --------------------------------------------------------------------------- #
+# #2351 — a config.yaml that cannot be read or parsed, or a bad TG_PROXY, is
+# the same for stop / status: refused for the worker, no obstacle for the operator
+# --------------------------------------------------------------------------- #
+
+# (file body, what else is wrong, the PID file the daemon is looked up by, a
+# fragment of the refusal). A file that cannot be read or parsed, or that is no
+# mapping of sections, names no database path: the default store answers. A bad
+# `TG_PROXY` is refused after the file was read: its paths stand.
+_UNUSABLE_CONFIG_SHAPES = [
+    pytest.param(
+        "database:\n  path: data/prod.db\nscheduler: [\n",
+        None,
+        "data/tg_search.pid",
+        "Invalid YAML in config file",
+        id="not-yaml",
+    ),
+    pytest.param("- a\n", None, "data/tg_search.pid", "the file holds one list value", id="not-a-mapping"),
+    pytest.param("null\n", None, "data/tg_search.pid", "the file holds one NoneType value", id="says-null"),
+    pytest.param(
+        "database:\n  path: data/prod.db\n", "unreadable", "data/tg_search.pid", "Cannot read config file",
+        id="unreadable",
+    ),
+    pytest.param(
+        "database:\n  path: data/prod.db\n", "proxy", "data/prod.pid", "TG_PROXY: unsupported scheme",
+        id="proxy-in-env",
+    ),
+]
+
+
+@pytest.fixture(autouse=True)
+def _proxy_env_restored():
+    """The `.env` a command reads stays in the process environment: drop it after the test."""
+    before = os.environ.get("TG_PROXY")
+    yield
+    if before is None:
+        os.environ.pop("TG_PROXY", None)
+    else:
+        os.environ["TG_PROXY"] = before
+
+
+@contextmanager
+def _project_with_unusable_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, body, special):
+    """A project whose config.yaml cannot be read or parsed, or whose .env names a bad proxy.
+
+    The daemon was started on the valid file; the operator then broke it. The
+    read permission of an unreadable file is given back on the way out.
+    """
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("TG_AGENT_ROOT", str(project))
+    config = project / "config.yaml"
+    config.write_text(body, encoding="utf-8")
+    try:
+        if special == "unreadable":
+            config.chmod(0o000)
+            if os.access(config, os.R_OK):
+                pytest.skip("this user reads a file without read permission (root)")
+        elif special == "proxy":
+            monkeypatch.delenv("TG_PROXY", raising=False)
+            (project / ".env").write_text("TG_PROXY=ftp://203.0.113.7:21\n", encoding="utf-8")
+        yield project
+    finally:
+        if special == "unreadable":
+            config.chmod(0o600)
+
+
+@pytest.mark.parametrize(("body", "special", "pid_file", "phrase"), _UNUSABLE_CONFIG_SHAPES)
+def test_stop_still_terminates_the_daemon_of_an_unusable_config(
+    tmp_path, monkeypatch, fake_daemon, caplog, body, special, pid_file, phrase
+):
+    """`stop` needs the root's paths alone (#2353): the daemon is stopped and
+    looked up at the store the file still names — the default one when the file
+    names none — and the refusal is said as a warning."""
+    with _project_with_unusable_config(tmp_path, monkeypatch, body, special) as project:
+        pid_path = _write_fake_registration(project / pid_file)
+
+        result = runner.invoke(app, ["stop"])
+
+    assert result.exit_code == 0, result.output
+    assert fake_daemon == [(FAKE_PID, signal.SIGTERM)]
+    assert not pid_path.exists()
+    warnings = _refusal_warnings(caplog)
+    assert warnings and all(phrase in w for w in warnings), warnings
+
+
+@pytest.mark.parametrize(("body", "special", "pid_file", "phrase"), _UNUSABLE_CONFIG_SHAPES)
+def test_daemon_status_still_reports_up_with_an_unusable_config(
+    tmp_path, monkeypatch, fake_daemon, caplog, body, special, pid_file, phrase
+):
+    with _project_with_unusable_config(tmp_path, monkeypatch, body, special) as project:
+        _write_fake_registration(project / pid_file)
+
+        result = runner.invoke(app, ["daemon", "status"])
+
+    assert result.exit_code == 0, result.output
+    assert "daemon: up" in result.output
+    assert str(FAKE_PID) in result.output
+    assert fake_daemon == [], "status never signals"
+    assert any(phrase in w for w in _refusal_warnings(caplog))
+
+
+@pytest.mark.parametrize(("body", "special", "pid_file", "phrase"), _UNUSABLE_CONFIG_SHAPES)
+def test_daemon_status_still_reports_down_with_an_unusable_config(
+    tmp_path, monkeypatch, fake_daemon, body, special, pid_file, phrase
+):
+    with _project_with_unusable_config(tmp_path, monkeypatch, body, special):
+        result = runner.invoke(app, ["daemon", "status"])
+
+    assert result.exit_code == 0, result.output
+    assert "daemon: down" in result.output
+    # The PID file was looked up beside the database the file still names.
+    assert f"{pid_file} (current store): no PID file" in result.output
+
+
+@pytest.mark.parametrize(("body", "special", "pid_file", "phrase"), _UNUSABLE_CONFIG_SHAPES)
+def test_restart_stops_the_daemon_then_refuses_to_start_on_an_unusable_config(
+    tmp_path, monkeypatch, fake_daemon, body, special, pid_file, phrase
+):
+    """The stop half goes on; the worker half refuses: no daemon is left
+    running on a broken file, and the failed start is loud (#1714)."""
+    with _project_with_unusable_config(tmp_path, monkeypatch, body, special) as project:
+        pid_path = _write_fake_registration(project / pid_file)
+        started: list[object] = []
+        monkeypatch.setattr("tg_agent.runtime.worker.run_worker", lambda cfg: started.append(cfg))
+
+        result = runner.invoke(app, ["restart"])
+
+    assert result.exit_code == 1
+    assert fake_daemon == [(FAKE_PID, signal.SIGTERM)]
+    assert not pid_path.exists()
+    assert started == []
+    assert "NO daemon is running" in result.output
+
+
+@pytest.mark.parametrize("command", ["worker", "serve"])
+@pytest.mark.parametrize(("body", "special", "pid_file", "phrase"), _UNUSABLE_CONFIG_SHAPES)
+def test_daemon_start_still_refuses_an_unusable_config(
+    tmp_path, monkeypatch, fake_daemon, caplog, command, body, special, pid_file, phrase
+):
+    """`worker` and `serve` load the file strictly: exit 1, nothing registered, no runtime."""
+    from tg_agent.config import ConfigError
+
+    with _project_with_unusable_config(tmp_path, monkeypatch, body, special) as project:
+        started: list[object] = []
+        monkeypatch.setattr("tg_agent.runtime.worker.run_worker", lambda cfg: started.append(cfg))
+
+        # The optional web panel is not installed in this venv: `serve` must reach its config.
+        with patch("tg_agent.cli.commands.serve._load_web_surface"):
+            result = runner.invoke(app, [command])
+
+        assert result.exit_code == 1
+        assert isinstance(result.exception, ConfigError)
+        assert started == []
+        assert not (project / pid_file).exists()
+
+
+def test_a_refused_proxy_password_stays_out_of_the_control_commands_log(tmp_path, monkeypatch, caplog):
+    """#2351 review: `parse_proxy_url` put the whole `TG_PROXY` into its missing-host
+    message, and `stop`, `restart` and `daemon status` log that refusal as their
+    warning — the proxy's password travelled into app.log. (The `Error:` line
+    of the commands that load strictly is pinned over the real entry point, in
+    `tests/test_cli_main.py`.)"""
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("TG_AGENT_ROOT", str(project))
+    (project / "config.yaml").write_text("database:\n  path: data/prod.db\n", encoding="utf-8")
+    (project / ".env").write_text("TG_PROXY=http://operator:PLACEHOLDER-SECRET@\n", encoding="utf-8")
+
+    result = runner.invoke(app, ["daemon", "status"])
+
+    assert result.exit_code == 0
+    warnings = _refusal_warnings(caplog)
+    assert any("TG_PROXY: missing host" in warning for warning in warnings), warnings
+    for text in (result.stderr, result.stdout, "\n".join(warnings)):
+        assert "PLACEHOLDER-SECRET" not in text
+        assert "operator" not in text
 
 
 # --------------------------------------------------------------------------- #

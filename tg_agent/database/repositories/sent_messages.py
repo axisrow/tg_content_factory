@@ -20,6 +20,22 @@ from tg_agent.utils.datetime import utc_isoformat
 if TYPE_CHECKING:
     from tg_agent.database.facade import Database
 
+#: One registry row per message id, as a send leaves it. A row that is there
+#: stays as it is.
+_INSERT_SQL = (
+    "INSERT OR IGNORE INTO sent_messages"
+    "(phone, chat_id, message_id, chat_type, recipient, text, source, ref, sent_at)"
+    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+)
+
+
+def _where_account_and_chat(phone: str, chat_id: int | None) -> tuple[str, list[object]]:
+    """``(sql, params)`` naming one account's rows of one chat — the registry's
+    own identity without the message id. A private chat keeps no chat id."""
+    if chat_id is None:
+        return "phone = ? AND chat_id IS NULL", [phone]
+    return "phone = ? AND chat_id = ?", [phone, chat_id]
+
 
 class SentMessagesRepository:
     """Record outgoing sends and answer "what did we send" for reports."""
@@ -60,17 +76,68 @@ class SentMessagesRepository:
             "SentMessagesRepository.record_many requires a Database reference"
         )
         stamp = utc_isoformat(sent_at or datetime.now(timezone.utc))
-        sql = (
-            "INSERT OR IGNORE INTO sent_messages"
-            "(phone, chat_id, message_id, chat_type, recipient, text, source, ref, sent_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
-        )
         seq = [
             (phone, chat_id, message_id, chat_type, recipient, text, source, ref, stamp)
             for message_id in message_ids
         ]
-        cur = await self._database.executemany_write(sql, seq)
+        cur = await self._database.executemany_write(_INSERT_SQL, seq)
         return cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+
+    async def claim_for_ref(
+        self,
+        phone: str,
+        chat_id: int | None,
+        message_ids: list[int],
+        *,
+        ref: str | None,
+        chat_type: str,
+        source: str,
+        recipient: str | None = None,
+        text: str | None = None,
+        sent_at: datetime | None = None,
+    ) -> str | None:
+        """Record ``message_ids`` for ``ref``, or say whose they already are
+        (#2330 review): the other ref when the registry holds one of the ids
+        for it, ``None`` when every id is (now) recorded for ``ref``.
+
+        The confirmation of a scheduled photo asks this with the post it read
+        in the chat, before it completes the item. Who holds the ids is read
+        and the rows are written in one transaction: the worker's tick and a
+        targeted run, each on a connection of its own, confirming one post for
+        two items — the first records it, the second reads whose it is. A row
+        that is there with no ref takes this one, so every later read finds
+        whose the post is. A contested claim writes nothing.
+        """
+        if not message_ids:
+            return None
+        assert self._database is not None, (
+            "SentMessagesRepository.claim_for_ref requires a Database reference"
+        )
+        ids = [int(message_id) for message_id in message_ids]
+        marks = ", ".join("?" * len(ids))
+        scope, scoped = _where_account_and_chat(phone, chat_id)
+        stamp = utc_isoformat(sent_at or datetime.now(timezone.utc))
+        seq = [
+            (phone, chat_id, message_id, chat_type, recipient, text, source, ref, stamp)
+            for message_id in ids
+        ]
+        async with self._database.transaction() as conn:
+            cur = await conn.execute(
+                f"SELECT message_id, ref FROM sent_messages WHERE {scope} AND message_id IN ({marks})",
+                (*scoped, *ids),
+            )
+            rows = await cur.fetchall()
+            held: str | None = next(
+                (row["ref"] for row in rows if row["ref"] not in (None, ref)), None
+            )
+            if held is None:
+                await conn.executemany(_INSERT_SQL, seq)
+                await conn.execute(
+                    f"UPDATE sent_messages SET ref = ? WHERE {scope} AND message_id IN ({marks})"
+                    " AND ref IS NULL",
+                    (ref, *scoped, *ids),
+                )
+        return held
 
     async def list(
         self,

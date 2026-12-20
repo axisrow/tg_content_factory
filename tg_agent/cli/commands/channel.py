@@ -30,6 +30,7 @@ from tg_agent.cli.commands.common import (
     run_async,
     stop_on_termination,
     stopped_collect_error,
+    stored_channel_peer,
 )
 from tg_agent.collection_queue import TERMINAL_CODE_MISMATCH, TERMINAL_USERNAME_CODES
 from tg_agent.filters.probe import ProbeMessage, probe_channel_snapshots
@@ -1462,7 +1463,13 @@ async def probe_impl(
         if result is None:
             cli_error(f"Client for {phone} unavailable (flood-wait or not connected).")
         client, _ = result
-        peer = int(identifier) if identifier.lstrip("-").isdigit() else identifier
+        # A number naming a stored channel row — its pk, or its channel id in
+        # either spelling — is that channel (#2359): the card is read from the
+        # row's peer, never from a bare user id built from the number. A number
+        # naming no row stays a dialog id; a name resolves live.
+        peer = stored_channel_peer(await db.get_channels(), identifier)
+        if peer is None:
+            peer = int(identifier) if identifier.lstrip("-").isdigit() else identifier
         entity = await pool.resolve_entity_with_warm(
             client, phone, peer, operation="channel_probe_resolve"
         )

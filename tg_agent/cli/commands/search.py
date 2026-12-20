@@ -6,7 +6,7 @@ import csv
 import io
 
 from tg_agent.cli import runtime
-from tg_agent.cli.commands.common import cli_error, positive_count, warn_truncated_page
+from tg_agent.cli.commands.common import cli_error, positive_count, resolve_channel, warn_truncated_page
 from tg_agent.parsers import bare_channel_id
 from tg_agent.search.engine import (
     DATE_BOUNDED_SEARCH_MODES,
@@ -53,7 +53,10 @@ def _search_envelope(result) -> dict:
     A hit's ``id`` is the Telegram message id (#2320) — the value ``messages
     read`` and the live outputs carry, the one ``dialogs delete-message``
     takes — with ``message_id`` beside it; the store row's primary key is
-    ``row_id`` (``None`` for a hit the store did not keep).
+    ``row_id`` (``None`` for a hit the store did not keep). ``media_type``
+    (#2361) is the stored media class — ``photo``, ``video``, ``document``
+    … ; ``None`` for a text post — so a photo post and a text post no longer
+    render alike.
     """
     return {
         "query": result.query,
@@ -73,6 +76,7 @@ def _search_envelope(result) -> dict:
                 "views": msg.views,
                 "forwards": msg.forwards,
                 "row_id": msg.id,
+                "media_type": msg.media_type,
             }
             for msg in result.messages
         ],
@@ -83,7 +87,8 @@ def _print_search_result(result, fmt: str) -> None:
     """Render a SearchResult as text (default), json, or csv.
 
     In json and csv a hit's ``id`` is the Telegram message id and ``row_id``
-    the store key (#2320), as ``messages read`` prints them.
+    the store key (#2320), as ``messages read`` prints them; ``media_type``
+    (#2361) is the stored media class, the last field.
     """
     if fmt == "json":
         print(safe_json_dumps(_search_envelope(result), indent=2))
@@ -93,7 +98,7 @@ def _print_search_result(result, fmt: str) -> None:
         writer = csv.writer(buf)
         writer.writerow(
             ["id", "channel_id", "message_id", "date", "text",
-             "channel_username", "channel_title", "views", "forwards", "row_id"]
+             "channel_username", "channel_title", "views", "forwards", "row_id", "media_type"]
         )
         for msg in result.messages:
             writer.writerow([
@@ -104,6 +109,7 @@ def _print_search_result(result, fmt: str) -> None:
                 csv_safe_cell(msg.channel_title or ""),
                 msg.views, msg.forwards,
                 msg.id,
+                msg.media_type or "",
             ])
         print(buf.getvalue(), end="")
         return
@@ -282,6 +288,14 @@ async def search_impl(
         # here while no provider can be built, before the engine is asked.
         if mode in SEMANTIC_SEARCH_MODES:
             await _require_embeddings_provider(db, config)
+        if mode == "channel" and channel_id is not None:
+            # A number naming a stored channel row — its pk, or its channel id
+            # in either spelling — is that channel (#2359): the live search
+            # reads the row's channel, the one ``messages read <pk> --live``
+            # addresses (#2249), never a bare id Telegram looks up as a user.
+            stored = resolve_channel(await db.get_channels(), str(channel_id))
+            if stored is not None:
+                channel_id = stored.channel_id
 
         engine = SearchEngine(db, pool, config=config)
 
