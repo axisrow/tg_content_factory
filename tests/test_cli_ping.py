@@ -1138,6 +1138,37 @@ def test_cli_run_due_in_a_gateway_project_refuses_a_marked_channel_by_its_form(c
     assert "it is a channel" in _monitors(cli_db)[0].error
 
 
+def test_cli_run_due_in_a_gateway_project_sends_nothing_where_the_history_answers_a_channel(cli_db):
+    """#2340 review: a monitor on a channel's bare id — one made before #2364, or a stale
+    one — names a positive number the dialog cache holds no row for, so the id's form
+    says a personal dialog and the unclaimed check would pass it. But the history read
+    resolves the number as the channel it is and says so with the marked id: the
+    messages are not used, the gateway is not asked, and nothing goes out — the nudge
+    path asks for a user, and a user under that number is somebody else."""
+    bare = 2000000001
+    _seed_monitors(cli_db, bare)
+    actions = _silent_dialog_actions(bare)
+    actions.read_history = AsyncMock(
+        return_value=MessagesResult(
+            phone=ACCOUNT,
+            dialog_id=-1002000000001,
+            dialog_type="channel",
+            messages=[
+                DialogMessage(id=1, dialog_id=-1002000000001, out=True, date=NOW - timedelta(days=40), text="...")
+            ],
+        )
+    )
+
+    relay = _run_due_in_a_gateway_project(cli_db, actions=actions, answer="unclaimed")
+
+    actions.send_message.assert_not_awaited()
+    relay.call.assert_not_awaited()
+    assert _monitors(cli_db)[0].error == (
+        f"the history of dialog {bare} was read as a channel (-1002000000001), not as the personal "
+        "dialog the monitor names: a ping goes to a user alone; `ping delete 1` removes the monitor"
+    )
+
+
 def test_cli_run_due_in_a_gateway_project_names_an_account_the_catalog_does_not_hold(cli_db):
     """The account is not one this gateway project was granted: the refusal names it,
     and the gateway is not asked — it could answer nothing about a foreign account."""
