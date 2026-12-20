@@ -188,8 +188,8 @@ tg-agent daemon status                           # read-only: is a daemon up, PI
 tg-agent channel collect ID                      # one channel (handed to the daemon's queue while it runs)
 tg-agent search "query" --limit 20               # search collected history
 tg-agent messages read @channel --format json    # read message history
-tg-agent dialogs send                            # real actions in real chats
-tg-agent pipeline generate                       # LLM content factory
+tg-agent dialogs send @username "text" --yes     # real actions in real chats
+tg-agent pipeline generate 1                     # LLM content factory (pipeline id)
 ```
 
 Full catalog for agents — [`skills/tg-agent/reference.md`](skills/tg-agent/reference.md); every

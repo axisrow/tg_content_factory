@@ -367,7 +367,9 @@ def register_pipeline_run_tools(db: Any, client_pool: Any, config: Any, ctx: Any
             from tg_agent.services.quality_scoring_service import QualityScoringService
 
             provider_service = await build_provider_service(db, config)
-            quality_service = QualityScoringService(db, provider_service=provider_service)
+            # Strict like the CLI (#2366): the winner's score is written on the
+            # run, so a scorer without a provider refuses instead of recording 0.5.
+            quality_service = QualityScoringService(db, provider_service=provider_service, strict=True)
             ab_service = ABTestingService(db, provider_service=provider_service, config=config)
             best_index = await ab_service.auto_select_best(
                 int(run_id), scoring_service=quality_service

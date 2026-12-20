@@ -122,6 +122,11 @@ SCHEMA_REPAIR_COLUMNS: Mapping[str, ColumnSpec] = {
         # since when; a RUNNING task is reclaimable once the lease expires.
         "claimed_by": "claimed_by TEXT",
         "claimed_at": "claimed_at TEXT",
+        # Non-reusable identity of the row's pending life (#2349 review): every
+        # insert takes MAX(generation)+1 — a task created on a reused id never
+        # shares the generation a queued item carried, and the claim is bound to
+        # it atomically.
+        "generation": "generation INTEGER NOT NULL DEFAULT 0",
     },
     "telegram_commands": {
         "run_after": "run_after TEXT",
@@ -131,6 +136,12 @@ SCHEMA_REPAIR_COLUMNS: Mapping[str, ColumnSpec] = {
     # in the same startup that adds the column — never by a later one.
     "notified_messages": {
         "confirmed_at": "confirmed_at TEXT",
+    },
+    # The attempt version (#2377 review): the claim of an unconfirmed draft is
+    # bound to the attempt the chat check inspected — two checks that both saw
+    # no reply cannot both send.
+    "dm_reply_drafts": {
+        "attempt_version": "attempt_version INTEGER NOT NULL DEFAULT 0",
     },
     # Nullable on purpose: ADD COLUMN ... NOT NULL is rejected on the existing
     # 6.8M-row table. Existing rows are filled by _backfill_message_reactions_date.
@@ -571,6 +582,76 @@ async def _never_reuse_incoming_dm_ids(db: aiosqlite.Connection) -> None:
         raise
     await db.commit()
     logger.info("Migrated incoming_dms: a journal row id is never handed out twice")
+
+
+_NO_ROWID_REUSE_TABLES: dict[str, str] = {
+    "content_pipelines": "id INTEGER PRIMARY KEY AUTOINCREMENT",
+    "generation_runs": "id INTEGER PRIMARY KEY AUTOINCREMENT",
+}
+
+
+async def _no_rowid_reuse_for_pipelines_and_runs(db: aiosqlite.Connection) -> None:
+    """The pipeline and the run stop handing out a row id twice (#2350 review).
+
+    Both ids are a plain ``INTEGER PRIMARY KEY``: deleting the highest row hands
+    its id to the next insert. Ids that outlive their rows then land on foreign
+    work — a legacy orphan run pointing at a deleted pipeline reappears as the
+    new pipeline's moderation queue, and a generation coroutine saving by run
+    id after its pipeline was deleted mid-await overwrites a stranger's run.
+    ``AUTOINCREMENT`` retires the highest id ever used; the rebuild keeps every
+    row and column (the copy and the swap under one BEGIN IMMEDIATE, the
+    children held by temporarily suspended foreign keys, as
+    ``_never_reuse_incoming_dm_ids`` does for its childless table).
+    """
+    for table, id_column in _NO_ROWID_REUSE_TABLES.items():
+        cur = await db.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (table,)
+        )
+        row = await cur.fetchone()
+        if row is None or "AUTOINCREMENT" in row[0]:
+            continue
+        tmp = f"{table}_rowid_reuse_tmp"
+        await db.execute("PRAGMA foreign_keys=OFF")
+        try:
+            await db.execute("BEGIN IMMEDIATE")
+            try:
+                ddl_row = await db.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (table,)
+                )
+                ddl = await ddl_row.fetchone()
+                if ddl is None or ddl[0] is None:
+                    await db.execute("ROLLBACK")
+                    continue
+                rebuilt = ddl[0].replace("id INTEGER PRIMARY KEY", id_column, 1).replace(
+                    f"CREATE TABLE {table}", f"CREATE TABLE {tmp}", 1
+                )
+                await db.execute(rebuilt)
+                await db.execute(f"INSERT INTO {tmp} SELECT * FROM {table}")
+                await db.execute(f"DROP TABLE {table}")
+                await db.execute("PRAGMA legacy_alter_table = 1")
+                try:
+                    await db.execute(f"ALTER TABLE {tmp} RENAME TO {table}")
+                finally:
+                    await db.execute("PRAGMA legacy_alter_table = 0")
+                if table == "content_pipelines":
+                    # The index needs is_active, a column the legacy table may
+                    # not carry yet — a later step adds it, and schema.py's
+                    # CREATE INDEX IF NOT EXISTS covers the index on the next
+                    # start either way.
+                    cols = await db.execute("PRAGMA table_info(content_pipelines)")
+                    names = {row[1] for row in await cols.fetchall()}
+                    if "is_active" in names:
+                        await db.execute(
+                            "CREATE INDEX IF NOT EXISTS idx_content_pipelines_active"
+                            " ON content_pipelines(is_active, id)"
+                        )
+            except Exception:
+                await db.execute("ROLLBACK")
+                raise
+            await db.commit()
+            logger.info("Migrated %s: a row id is never handed out twice", table)
+        finally:
+            await db.execute("PRAGMA foreign_keys=ON")
 
 
 async def _ensure_fts5_available(db: aiosqlite.Connection) -> bool:
@@ -1176,6 +1257,7 @@ async def run_migrations(db: aiosqlite.Connection) -> bool:
     await _rebuild_collection_tasks_if_channel_id_notnull(db)
     # Before SCHEMA_SQL, which puts the journal's index back on the rebuilt table.
     await _never_reuse_incoming_dm_ids(db)
+    await _no_rowid_reuse_for_pipelines_and_runs(db)
 
     channels_columns_before_repair = await table_columns(db, "channels")
     username_column_known = "username" in channels_columns_before_repair
@@ -1245,6 +1327,17 @@ async def run_migrations(db: aiosqlite.Connection) -> bool:
     await _dedupe_primary_accounts(db)
 
     await db.executescript(SCHEMA_SQL)
+
+    # The generation counter (#2349 review): seeded above the highest generation
+    # the existing rows carry, so the next insert never hands a number out twice.
+    # Production connections autocommit the INSERT. Use commit() to also
+    # finish an implicit transaction when a caller supplies such a connection.
+    await db.execute(
+        "INSERT INTO collection_task_generation (id, value) "
+        "SELECT 1, COALESCE((SELECT MAX(generation) FROM collection_tasks), 0) "
+        "WHERE NOT EXISTS (SELECT 1 FROM collection_task_generation)"
+    )
+    await db.commit()
 
     # Drop the obsolete v1 ``pipelines`` table left behind in older databases.
     await _drop_legacy_pipelines_table_if_empty(db)

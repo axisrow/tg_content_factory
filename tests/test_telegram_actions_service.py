@@ -2,21 +2,26 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from telethon.errors import ChatWriteForbiddenError, MessageIdInvalidError, MessageNotModifiedError
 from telethon.tl.functions.messages import EditMessageRequest
-from telethon.tl.types import InputPeerChannel
+from telethon.tl.types import Channel, ChatPhotoEmpty, InputPeerChannel, InputPeerUser
 
+from tests.helpers import cached_dialog_lookup
 from tg_agent.services.telegram_actions import (
+    DeleteDialogsResult,
+    LeaveDialogsResult,
     TelegramActionClientUnavailableError,
     TelegramActionEntityResolutionError,
     TelegramActionMessageNotFoundError,
     TelegramActionService,
 )
+from tg_agent.telegram.dialog_removal import DialogRemoval, RemovalOutcomes
 from tg_agent.telegram.relay import error_payload, rebuild_error
 
 
@@ -254,6 +259,58 @@ async def test_delete_dialogs_delegates_to_pool_delete_dialogs():
     assert result.success_count == 1
     assert result.failed_count == 1
     pool.delete_dialogs.assert_awaited_once_with("+1", [(100, "channel"), (200, "supergroup")])
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("method", "result_type", "pool_method"),
+    [
+        ("leave_dialogs", LeaveDialogsResult, "leave_channels"),
+        ("delete_dialogs", DeleteDialogsResult, "delete_dialogs"),
+    ],
+)
+async def test_dialogs_result_keeps_the_pool_outcomes(method, result_type, pool_method):
+    """#2337: the typed per-dialog outcome of the pool reaches the caller — the
+    status and its reason — while ``results`` keeps the booleans the callers
+    that only counts read."""
+    deferred = DialogRemoval(False, "deferred_by_gate", "deferred by gate: channel_lifecycle, retry in 91 s")
+    left = DialogRemoval(True, "done")
+    answered = RemovalOutcomes()
+    answered.record(100, deferred)
+    answered.record(200, left)
+    pool = MagicMock()
+    setattr(pool, pool_method, AsyncMock(return_value=answered))
+
+    result = await getattr(TelegramActionService(pool), method)(
+        phone="+1", dialogs=[(100, "channel"), (200, "supergroup")]
+    )
+
+    assert isinstance(result, result_type)
+    assert result.results == {100: False, 200: True}
+    assert result.outcomes == {100: deferred, 200: left}
+    assert (result.success_count, result.failed_count) == (1, 0)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("method", "pool_method"),
+    [("leave_dialogs", "leave_channels"), ("delete_dialogs", "delete_dialogs")],
+)
+async def test_dialogs_result_of_a_boolean_pool_double_derives_its_outcomes(method, pool_method):
+    """#2337: a pool that answers plain booleans is still served — ``True`` is a
+    removal that went out and ``False`` a failure, as before."""
+    pool = MagicMock()
+    setattr(pool, pool_method, AsyncMock(return_value={100: True, 200: False}))
+
+    result = await getattr(TelegramActionService(pool), method)(
+        phone="+1", dialogs=[(100, "channel"), (200, "supergroup")]
+    )
+
+    assert result.outcomes == {
+        100: DialogRemoval(True, "done"),
+        200: DialogRemoval(False, "failed", "failed"),
+    }
+    assert (result.success_count, result.failed_count) == (1, 1)
 
 
 @pytest.mark.anyio
@@ -1171,3 +1228,136 @@ async def test_delete_messages_journal_failure_never_breaks_the_delete():
     ).delete_messages(phone="+1", chat_id="me", message_ids=[9])
 
     assert result.count == 1
+
+
+# ---------------------------------------------------------------------------
+# #2360 — `read_history` names the chat it read: the marked dialog id (it
+# always answered it) with the type and title at hand — the account's dialog
+# cache, no request; else the resolved peer's own class and name.
+# ---------------------------------------------------------------------------
+
+READ_MARKED_ID = -1001900000107
+READ_PHONE = "+79000000001"
+
+
+def _history_pool(client):
+    """A pool double whose leased client resolves one peer and reports its marked id."""
+    pool = _pool_with_client(client)
+    pool.get_native_client_by_phone = AsyncMock(return_value=(client, READ_PHONE))
+    pool.release_client = AsyncMock()
+    pool._auth = SimpleNamespace(api_id=1, api_hash="hash")
+    return pool
+
+
+def _history_client(entity):
+    client = AsyncMock()
+    client.get_input_entity = AsyncMock(return_value=entity)
+    client.get_peer_id = AsyncMock(return_value=READ_MARKED_ID)
+    return client
+
+
+async def _read_history(pool):
+    with patch(
+        "tg_agent.services.telegram_actions.read_dialog_history", AsyncMock(return_value=[])
+    ):
+        return await TelegramActionService(pool).read_history(
+            phone=READ_PHONE, chat_id="@probe_room"
+        )
+
+
+@pytest.mark.anyio
+async def test_read_history_names_the_chat_from_the_dialog_cache():
+    """#2360: the dialog cache of the account that read — the list `dialogs list`
+    prints, no request — names the chat: the type the sweep classified it as and
+    its title, looked up by the marked id the read answers."""
+    pool = _history_pool(_history_client(InputPeerChannel(1900000107, 7)))
+    pool._get_cached_dialog = AsyncMock(
+        return_value={"channel_id": 1900000107, "channel_type": "supergroup", "title": "Probe Room"}
+    )
+
+    result = await _read_history(pool)
+
+    assert (result.dialog_id, result.dialog_type, result.dialog_title) == (
+        READ_MARKED_ID, "supergroup", "Probe Room"
+    )
+    pool._get_cached_dialog.assert_awaited_once_with(READ_PHONE, READ_MARKED_ID)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("peer", "dialog_type"),
+    [(-1001900000107, "channel"), (9000000042, "dm"), (-77, "group")],
+    ids=["channel", "private-chat", "basic-group"],
+)
+async def test_read_history_names_the_chat_from_the_marked_id_alone(peer, dialog_type):
+    """#2360: the type is read off the marked id the read answers — a peer
+    standing in for a resolved one (a plain namespace in a CLI double) is cast
+    nowhere — and a pool that does not expose the cache lookup (a double, an
+    older build) is asked for nothing."""
+    client = AsyncMock()
+    client.get_input_entity = AsyncMock(return_value=SimpleNamespace(id=1))
+    client.get_peer_id = AsyncMock(return_value=peer)
+    pool = _history_pool(client)
+
+    result = await _read_history(pool)
+
+    assert (result.dialog_id, result.dialog_type, result.dialog_title) == (peer, dialog_type, None)
+    pool._get_cached_dialog.assert_not_called()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("entity", "peer", "dialog_type", "dialog_title"),
+    [
+        (
+            Channel(
+                id=1900000107, title="Probe Room", photo=ChatPhotoEmpty(),
+                date=datetime(2025, 1, 1, tzinfo=timezone.utc),
+            ),
+            READ_MARKED_ID,
+            "channel",
+            "Probe Room",
+        ),
+        (InputPeerChannel(1900000107, 7), READ_MARKED_ID, "channel", None),
+        (InputPeerUser(9000000042, 7), 9000000042, "dm", None),
+    ],
+    ids=["full-entity", "input-peer-channel", "input-peer-user"],
+)
+async def test_read_history_keeps_the_ids_class_and_the_peers_name_when_no_dialog_is_cached(
+    entity, peer, dialog_type, dialog_title
+):
+    """#2360: a dialog the cache does not hold keeps the class the marked id names
+    and the name the resolved entity carries — an input peer carries none."""
+    client = _history_client(entity)
+    client.get_peer_id = AsyncMock(return_value=peer)
+    pool = _history_pool(client)
+    pool._get_cached_dialog = AsyncMock(return_value=None)
+
+    result = await _read_history(pool)
+
+    assert (result.dialog_type, result.dialog_title) == (dialog_type, dialog_title)
+
+
+@pytest.mark.anyio
+async def test_read_history_keeps_the_resolved_chat_where_the_cache_holds_another_peer_family():
+    """#2360 review: the cache lookup strips the marker, so the account's DM under
+    1900000107 answered for the channel ``-1001900000107`` — a well-shaped row named
+    that read a private chat. A row of another peer family is not the chat read: the
+    class the marked id names and the resolved peer's own name stand."""
+    pool = _history_pool(
+        _history_client(
+            Channel(
+                id=1900000107, title="Probe Room", photo=ChatPhotoEmpty(),
+                date=datetime(2025, 1, 1, tzinfo=timezone.utc),
+            )
+        )
+    )
+    pool._get_cached_dialog = cached_dialog_lookup(
+        READ_PHONE, {"channel_id": 1900000107, "channel_type": "dm", "title": "Ann"}
+    )
+
+    result = await _read_history(pool)
+
+    assert (result.dialog_id, result.dialog_type, result.dialog_title) == (
+        READ_MARKED_ID, "channel", "Probe Room"
+    )

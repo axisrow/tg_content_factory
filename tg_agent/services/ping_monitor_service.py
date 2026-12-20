@@ -12,17 +12,26 @@
 
 Сервис не зависит от scheduler/CLI-обвязки — только репозиторий БД + действия
 Telegram; задуман для переноса в будущий пакет tg_messenger как есть.
+
+Проверка, которая не удалась, — неудача прогона, а не непроверенный монитор
+(#2365): причина остаётся на строке монитора и возвращается вызывающему
+вместе с ним — `ping run-due` и задача PING_DUE читают её.
 """
 
 from __future__ import annotations
 
 import logging
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
+from telethon_floodgate import HandledFloodWaitError, TelegramRateLimitedError
+
 from tg_agent.database.repositories.ping_monitors import PingMonitorRepository
-from tg_agent.models import DialogMessage, PingMonitor
+from tg_agent.models import PingMonitor
 from tg_agent.services.telegram_actions import TelegramActionService
+from tg_agent.services.unconfirmed_send import landed_since
+from tg_agent.telegram.rpc_guard import describe_rpc_failure
 from tg_agent.utils.datetime import normalize_utc
 from tg_agent.utils.errors import error_text
 
@@ -33,14 +42,66 @@ logger = logging.getLogger(__name__)
 _PROGRESSION_DAYS = [1, 7, 30]
 
 # Пинг, ушедший без подтверждённого id (#2063): вердикт даёт история. Одной
-# страницы хватает — диалог по определению затихший. Отметка попытки ставится
-# по нашим часам, а сообщение датирует сервер: запас покрывает расхождение.
+# страницы хватает — диалог по определению затихший. Сама сверка —
+# `landed_since` (`unconfirmed_send`), общая с черновиками ответов (#2377).
 _UNCONFIRMED_LOOKBACK = 50
-_UNCONFIRMED_CLOCK_SLACK_SEC = 60
 _UNCONFIRMED_NOTE = (
     "ping send unconfirmed: the answer carried no message id; "
     "the next check reads the history before any retry"
 )
+
+
+@dataclass(frozen=True)
+class PingCheckFailure:
+    """Монитор, проверка которого подняла исключение (#2365): какой и почему.
+
+    ``error`` — тот текст, что лежит на строке монитора (через ``error_text``:
+    исключение без сообщения называется своим классом); ``describe`` — одна
+    строка, какую печатают `ping run-due` и задача PING_DUE.
+    """
+
+    monitor_id: int
+    phone: str
+    dialog_id: int
+    error: str
+
+    def describe(self) -> str:
+        return f"monitor #{self.monitor_id} (phone {self.phone}, dialog {self.dialog_id}): {self.error}"
+
+
+@dataclass(frozen=True)
+class PingRunResult:
+    """Что сделал один прогон ``run_due`` (#2365).
+
+    Проверка, поднявшая исключение, — неудача прогона: её читают `ping run-due`
+    (сводка и код выхода) и задача PING_DUE (FAILED с причиной), и она никогда
+    не считается проверенным монитором. ``checked`` — проверки, дошедшие до конца.
+    """
+
+    checked: int = 0
+    failures: tuple[PingCheckFailure, ...] = ()
+
+    @property
+    def failed(self) -> int:
+        return len(self.failures)
+
+    @property
+    def total(self) -> int:
+        return self.checked + self.failed
+
+
+def _failure_reason(exc: BaseException) -> str:
+    """Причина неудавшейся проверки одной строкой.
+
+    Отказ или пауза несут курируемую строку — какой RPC отказал и срок повтора
+    (`describe_rpc_failure`, #1828); прочее — текст или имя класса
+    (`error_text`, #1968).
+    """
+    if isinstance(exc, (HandledFloodWaitError, TelegramRateLimitedError)):
+        reason = describe_rpc_failure(exc)
+    else:
+        reason = error_text(exc)
+    return " ".join(reason.split())
 
 
 def _next_threshold_days(base_days: int, cycle_count: int) -> int:
@@ -53,21 +114,6 @@ def _next_threshold_days(base_days: int, cycle_count: int) -> int:
         return base_days
     step = _PROGRESSION_DAYS[min(cycle_count - 1, len(_PROGRESSION_DAYS) - 1)]
     return step
-
-
-def _landed_nudge(messages: list[DialogMessage], since: datetime) -> datetime | None:
-    """Когда наша сторона писала в диалоге не раньше попытки ``since``.
-
-    ``None`` — не писала. Пинг без id считается ушедшим, если после попытки в
-    истории появилось моё сообщение: в затихшем 1:1 сразу после отправки пинга
-    писать с нашей стороны можем только мы. Текст не сверяется: Markdown пинга в
-    истории выглядит иначе, чем `nudge_text`.
-    """
-    floor = since - timedelta(seconds=_UNCONFIRMED_CLOCK_SLACK_SEC)
-    return max(
-        (normalize_utc(m.date) for m in messages if m.out and normalize_utc(m.date) >= floor),
-        default=None,
-    )
 
 
 class PingMonitorService:
@@ -99,31 +145,37 @@ class PingMonitorService:
     async def delete_monitor(self, monitor_id: int) -> None:
         await self._repo.delete(monitor_id)
 
-    async def run_due(self) -> int:
-        """Проверить все активные мониторы; вернуть число проверенных.
+    async def run_due(self, *, log_failures: bool = True) -> PingRunResult:
+        """Проверить все активные мониторы; вернуть исход прогона (#2365).
 
-        Ошибка на одном мониторе пишется в его `error` и не прерывает остальные
-        (как в `PhotoAutoUploadService.run_job`).
+        Ошибка на одном мониторе пишется в его `error`, входит в отчёт прогона
+        и не прерывает остальные (как в `PhotoAutoUploadService.run_job`).
         """
         monitors = await self._repo.list(active_only=True)
         now = datetime.now(timezone.utc)
         checked = 0
+        failures: list[PingCheckFailure] = []
         for monitor in monitors:
+            monitor_id = monitor.id or 0
             try:
                 await self._check_monitor(monitor, now)
             except Exception as exc:
-                logger.exception(
-                    "Ping monitor check failed: monitor_id=%s phone=%s dialog_id=%s",
-                    monitor.id,
-                    monitor.phone,
-                    monitor.dialog_id,
-                )
-                await self._repo.update(
-                    monitor.id or 0, error=error_text(exc), last_checked_at=now
-                )
+                reason = _failure_reason(exc)
+                # The foreground CLI prints the result itself. Background
+                # callers retain the per-monitor diagnostic in their log.
+                if log_failures:
+                    logger.warning(
+                        "Ping monitor check failed: monitor_id=%s phone=%s dialog_id=%s: %s",
+                        monitor_id,
+                        monitor.phone,
+                        monitor.dialog_id,
+                        reason,
+                    )
+                await self._repo.update(monitor_id, error=reason, last_checked_at=now)
+                failures.append(PingCheckFailure(monitor_id, monitor.phone, monitor.dialog_id, reason))
                 continue
             checked += 1
-        return checked
+        return PingRunResult(checked=checked, failures=tuple(failures))
 
     async def _check_monitor(self, monitor: PingMonitor, now: datetime) -> None:
         monitor_id = monitor.id or 0
@@ -138,7 +190,19 @@ class PingMonitorService:
         last = messages[-1] if messages else None
         if unconfirmed_since is not None:
             # Прошлый пинг ушёл без id: вердикт даёт только история (#2063).
-            landed = _landed_nudge(messages, unconfirmed_since)
+            landed, ambiguous = landed_since(messages, unconfirmed_since)
+            if ambiguous:
+                # В окне попытки больше одного нашего исходящего — сверка не
+                # назовёт, какой из них пинг. Не подтверждать и не ретраить:
+                # флаг остаётся, следующий чек сверится по определившейся
+                # истории (#2377 review).
+                logger.warning(
+                    "Ping monitor #%s: the unconfirmed window holds several outgoing messages; "
+                    "the check confirms neither and sends nothing — the flag stays",
+                    monitor_id,
+                )
+                await self._repo.update(monitor_id, last_checked_at=now)
+                return
             if landed is not None:
                 # Ушёл: состояние «отправлен» по истории. Дальше — обычная
                 # проверка: она же увидит ответ контакта, пришедший уже после
@@ -146,13 +210,13 @@ class PingMonitorService:
                 await self._repo.update(
                     monitor_id,
                     cycle_count=monitor.cycle_count + 1,
-                    last_nudge_sent_at=landed,
+                    last_nudge_sent_at=normalize_utc(landed.date),
                     clear_nudge_unconfirmed=True,
                 )
                 monitor = monitor.model_copy(
                     update={
                         "cycle_count": monitor.cycle_count + 1,
-                        "last_nudge_sent_at": landed,
+                        "last_nudge_sent_at": normalize_utc(landed.date),
                     }
                 )
             else:

@@ -207,6 +207,9 @@ async def test_moderated_run_stays_pending_in_queue(db):
     """MODERATED: the run stays 'pending' with no published_at and is visible in
     the moderation queue until approved."""
     pipeline = _pipeline(PipelinePublishMode.MODERATED)
+    # The queue holds a run only while its pipeline exists (#2350): the stand-in's
+    # id is a real row here.
+    assert await db.repos.content_pipelines.add(pipeline, [], []) == pipeline.id
     await _seed_targets(db, pipeline.id)
     handler = ContentTaskHandler(_make_context(db))
 

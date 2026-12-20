@@ -8,7 +8,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from tests.agent_tools_helpers import _get_tool_handlers, _text
-from tg_agent.models import Account, PhotoBatchStatus
+from tg_agent.models import Account, PhotoAutoUploadJob, PhotoBatchStatus
+from tg_agent.services.photo_auto_upload_service import PhotoAutoUploadService
 from tg_agent.services.photo_task_service import CancelItemResult
 
 
@@ -69,6 +70,7 @@ def _make_photo_services():
     # What a run with every item sent leaves behind (#1969).
     photo_task_svc.last_run_failed = 0
     photo_task_svc.last_run_deferred = 0
+    photo_task_svc.last_run_settled = 0
 
     auto_upload_svc = MagicMock()
     auto_upload_svc.list_jobs = AsyncMock(return_value=[])
@@ -938,6 +940,23 @@ class TestRunPhotoDue:
         assert "item #9: deferred until 2026-12-04T12:10:00+00:00" in text
 
     @pytest.mark.anyio
+    async def test_names_the_scheduled_posts_confirmed_in_the_chat(self, mock_db):
+        """#2330: a scheduled photo item past its time is no due work (#2076); the
+        run reads the chat for it and completes it — the receipt says so apart
+        from what it sent."""
+        photo_task_svc, auto_upload_svc = _make_photo_services()
+        photo_task_svc.last_run_settled = 1
+        mock_pool, _ = _make_mock_pool()
+
+        with _photo_ctx(photo_task_svc, auto_upload_svc):
+            handlers = _get_tool_handlers(mock_db, client_pool=mock_pool)
+            result = await handlers["run_photo_due"]({"confirm": True})
+        text = _text(result)
+        assert "Обработано: items=3, auto_jobs=2" in text
+        assert "подтверждено в чате=1" in text
+        assert "не отправлено" not in text
+
+    @pytest.mark.anyio
     async def test_dry_run_previews_without_send_or_confirm(self, mock_db):
         """dry_run=true returns a preview without confirmation, never sends, and never
         touches the photo-item path."""
@@ -1064,6 +1083,28 @@ class TestCreateAutoUpload:
         assert job.target_type == "saved"
         assert job.target_dialog_id == 555
 
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("blank", ["", "  "], ids=["empty", "blank"])
+    async def test_an_empty_folder_creates_no_job(self, mock_db, blank):
+        """#2376: an empty `folder_path` names no folder — the tool's own gate
+        takes `""`, the service a blank one — and no job is written either way.
+        The real service; pins the boundary."""
+        bundle = MagicMock()
+        bundle.create_auto_job = AsyncMock(return_value=1)
+        bundle.list_auto_jobs = AsyncMock(return_value=[])
+        real = PhotoAutoUploadService(bundle, MagicMock())  # type: ignore[arg-type]
+        mock_pool, _ = _make_mock_pool()
+        mock_db.get_accounts = AsyncMock(return_value=[_make_account()])
+
+        with _photo_ctx(MagicMock(), real):
+            handlers = _get_tool_handlers(mock_db, client_pool=mock_pool)
+            result = await handlers["create_auto_upload"](
+                {"phone": "+79001234567", "target": "12345", "folder_path": blank, "confirm": True}
+            )
+
+        assert "Folder not" in _text(result) or "обязательны" in _text(result)
+        bundle.create_auto_job.assert_not_awaited()
+
 
 class TestUpdateAutoUpload:
     @pytest.mark.anyio
@@ -1104,3 +1145,61 @@ class TestUpdateAutoUpload:
                 {"job_id": 3, "folder_path": "/new_folder", "interval_minutes": 60, "confirm": True}
             )
         assert "обновлена" in _text(result)
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("blank", ["", "  "], ids=["empty", "blank"])
+    async def test_an_empty_folder_is_refused(self, mock_db, blank):
+        """#2376: `folder_path=""` was missing from the tool's own change list and
+        went through to the job as the working directory of whoever runs it. The
+        real service refuses it: the reason is the answer, nothing is written."""
+        bundle = MagicMock()
+        bundle.get_auto_job = AsyncMock(
+            return_value=PhotoAutoUploadJob(
+                id=3,
+                phone="+79001234567",
+                target_dialog_id=-1002000000001,
+                folder_path="/shots",
+                interval_minutes=60,
+            )
+        )
+        bundle.list_auto_jobs = AsyncMock(return_value=[])
+        bundle.update_auto_job = AsyncMock()
+        real = PhotoAutoUploadService(bundle, MagicMock())  # type: ignore[arg-type]
+        mock_pool, _ = _make_mock_pool()
+
+        with _photo_ctx(MagicMock(), real):
+            handlers = _get_tool_handlers(mock_db, client_pool=mock_pool)
+            result = await handlers["update_auto_upload"]({"job_id": 3, "folder_path": blank, "confirm": True})
+
+        assert "Folder not given" in _text(result)
+        bundle.update_auto_job.assert_not_awaited()
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("interval", [0, -1], ids=["zero", "negative"])
+    async def test_an_interval_below_one_reaches_no_job(self, mock_db, interval):
+        """#2355: the tool's own gate took a sub-1 interval; the service is the
+        one rule for every caller of ``update_job``. The real service: refused
+        with the reason, nothing written."""
+        bundle = MagicMock()
+        bundle.get_auto_job = AsyncMock(
+            return_value=PhotoAutoUploadJob(
+                id=3,
+                phone="+79001234567",
+                target_dialog_id=-1002000000001,
+                folder_path="/shots",
+                interval_minutes=60,
+            )
+        )
+        bundle.list_auto_jobs = AsyncMock(return_value=[])
+        bundle.update_auto_job = AsyncMock()
+        real = PhotoAutoUploadService(bundle, MagicMock())  # type: ignore[arg-type]
+        mock_pool, _ = _make_mock_pool()
+
+        with _photo_ctx(MagicMock(), real):
+            handlers = _get_tool_handlers(mock_db, client_pool=mock_pool)
+            result = await handlers["update_auto_upload"](
+                {"job_id": 3, "interval_minutes": interval, "confirm": True}
+            )
+
+        assert "обновлена" not in _text(result)
+        bundle.update_auto_job.assert_not_awaited()

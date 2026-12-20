@@ -16,8 +16,10 @@ python -m tg_agent.main analytics trending-channels  # топ каналов п�
 python -m tg_agent.main analytics velocity           # сообщений в день
 python -m tg_agent.main analytics peak-hours         # пиковые часы активности
 python -m tg_agent.main analytics calendar           # расписание публикаций
-python -m tg_agent.main analytics export             # экспорт данных
 ```
+
+Экспорт собранных сообщений — отдельная группа `export` (`export json|csv|rss`), а не
+подкоманда `analytics`; подробнее — [экспорт](../reference/cli.md#export).
 
 ## Agent Tools
 

@@ -102,8 +102,10 @@ def apply_startup(ctx: typer.Context, *, rotate_log: bool = False) -> None:
 
     Establishes the deterministic project root first (#1959): explicit
     ``--config``, then ``--root``/``TG_AGENT_ROOT``, then the well-known
-    ``~/.tg-agent`` — never the invocation directory. The process then
-    ``chdir``s to that root, so every cwd-relative resolution downstream (the
+    ``~/.tg-agent`` — never the invocation directory. A deliberate
+    ``--config`` must name an existing file (#2316): an absent one is
+    refused here like a missing directory. The process then ``chdir``s to
+    that root, so every cwd-relative resolution downstream (the
     default ``config.yaml``, ``data/``, the relative ``database.path``, PID
     files, the global-store marker) lands in the root no matter where the CLI
     was launched from. Without a root the CLI fails with a one-line cause
@@ -164,8 +166,16 @@ def apply_startup(ctx: typer.Context, *, rotate_log: bool = False) -> None:
     os.environ["TG_CONFIG_PATH"] = str(config_path)
 
     load_cli_dotenv(str(config_path))
-    setup_logging(rotate=rotate_log)
-    ensure_data_dirs()
+    try:
+        setup_logging(rotate=rotate_log)
+        ensure_data_dirs()
+    except OSError as exc:
+        # A root the process cannot write its log file or data directories into
+        # is refused like a missing one — one line, exit 1 — instead of a
+        # PermissionError traceback (#2351).
+        raise click.ClickException(
+            f"cannot set up tg-agent root {root}: {error_text(exc)}"
+        ) from None
 
 
 def _version_callback(value: bool) -> None:
@@ -188,8 +198,8 @@ def main_callback(
         None,
         "--config",
         help=(
-            "Deliberate config override; its directory becomes the project root. "
-            "Without it the root comes from --root/TG_AGENT_ROOT, then ~/.tg-agent "
+            "Deliberate config override naming an existing file; its directory becomes the "
+            "project root. Without it the root comes from --root/TG_AGENT_ROOT, then ~/.tg-agent "
             "(when it holds config.yaml) — never the invocation directory (#1959)."
         ),
     ),

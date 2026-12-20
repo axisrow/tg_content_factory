@@ -449,10 +449,12 @@ def test_an_unresolvable_chat_whose_failure_has_no_message_names_the_class(cli_e
 TRACKED_CHANNEL_ID = 1900000107
 
 
-async def _add_tracked_channel(cli_db, *, channel_id: int = TRACKED_CHANNEL_ID, title: str = "PkCh") -> int:
+async def _add_tracked_channel(
+    cli_db, *, channel_id: int = TRACKED_CHANNEL_ID, title: str = "PkCh", username: str | None = None
+) -> int:
     from tg_agent.models import Channel
 
-    return await cli_db.add_channel(Channel(channel_id=channel_id, title=title))
+    return await cli_db.add_channel(Channel(channel_id=channel_id, title=title, username=username))
 
 
 @pytest.mark.parametrize("spelling", ["pk", "channel id"])
@@ -479,6 +481,25 @@ async def test_wait_incoming_stored_channel_spelling_targets_the_channel(cli_db,
     assert record["texts"] == ["ответ канала"]
 
 
+async def test_wait_incoming_stored_channel_username_resolves_live(cli_db, capsys):
+    """#2359: the name branch of the stored-channel lookup. ``--chat @name`` with
+    a stored row answering that name asks the pool for the string as given — a
+    stored username may be stale, and the row's peer stands in for a number
+    alone."""
+    await _add_tracked_channel(cli_db, username="pkch")
+
+    async def feed(client, pool):
+        handler = await _attached(client)
+        await handler(_event(CHAT_ID, 10, "ответ канала"))
+
+    pool, _client = await _drive_incoming(cli_db, chat="@pkch", feed=feed)
+
+    assert pool.resolve_entity_with_warm.await_args.args[2] == "@pkch"
+    record = json.loads(capsys.readouterr().out)
+    assert record["event"] is True
+    assert record["texts"] == ["ответ канала"]
+
+
 def test_wait_incoming_phone_number_is_resolved_as_a_phone(cli_env, cli_db, capsys):
     """#2359: ``--chat +7900…`` — the phone spelling the option promises — reaches
     Telegram as the phone it is. ``int()`` accepted the leading ``+`` and sent
@@ -500,6 +521,62 @@ def test_wait_incoming_phone_number_is_resolved_as_a_phone(cli_env, cli_db, caps
     assert excinfo.value.exit_code == 1
     assert json.loads(capsys.readouterr().out) == {"event": False, "reason": "timeout"}
     assert pool.resolve_entity_with_warm.await_args.args[2] == "+79000000001"
+
+
+def _refused_incoming_wait(cli_db, *, json_output, unconnected=False):
+    """An incoming wait refused before any window opens; its exit code."""
+    from tg_agent.cli.commands.messages import messages_wait_incoming_impl
+
+    pool, wait_client, fake_init_db, fake_init_pool = _wait_incoming_pool(cli_db)
+    if unconnected:
+        pool.clients = {}
+    else:
+        pool.resolve_entity_with_warm = AsyncMock(side_effect=RuntimeError("peer not found"))
+
+    async def scenario():
+        await messages_wait_incoming_impl(
+            "config.yaml", chat="@nobody", phone=PHONE, timeout=1, settle_ms=50,
+            json_output=json_output,
+        )
+
+    with patch("tg_agent.cli.runtime.init_db", side_effect=fake_init_db), \
+         patch("tg_agent.cli.runtime.init_pool", side_effect=fake_init_pool):
+        with pytest.raises(typer.Exit) as excinfo:
+            asyncio.run(scenario())
+    return excinfo.value.exit_code
+
+
+@pytest.mark.parametrize(
+    ("unconnected", "fragment"),
+    [
+        pytest.param(False, "Cannot resolve '@nobody' via account +10000000001: peer not found.", id="chat"),
+        pytest.param(True, "Account +10000000001 not connected.", id="account"),
+    ],
+)
+def test_a_refused_wait_answers_in_json_under_the_json_flag(
+    cli_env, cli_db, capsys, unconnected, fragment
+):
+    """#2348: a ``--json`` run answers in JSON whatever happened — a refusal is a
+    record with the timeout's keys and the reason inside, on stdout; the reason
+    itself stays on stderr and the exit code is 1."""
+    assert _refused_incoming_wait(cli_db, json_output=True, unconnected=unconnected) == 1
+
+    captured = capsys.readouterr()
+    reason = captured.err.strip()
+    assert fragment in reason
+    assert json.loads(captured.out) == {"event": False, "reason": reason}
+
+
+@pytest.mark.parametrize("unconnected", [False, True])
+def test_a_refused_wait_keeps_stdout_empty_without_the_json_flag(
+    cli_env, cli_db, capsys, unconnected
+):
+    """The plain-text run is refused as before: the reason on stderr alone."""
+    assert _refused_incoming_wait(cli_db, json_output=False, unconnected=unconnected) == 1
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.strip()
 
 
 # --- burst collector unit level ------------------------------------------- #

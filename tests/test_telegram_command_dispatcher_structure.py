@@ -47,6 +47,8 @@ EXPECTED_COMMAND_TYPES = [
     "dialogs.edit_admin",
     "dialogs.edit_permissions",
     "dialogs.kick",
+    "dialogs.add_member",
+    "dialogs.export_invite",
     "dialogs.create_channel",
     "dialogs.download_media",
     "search.telegram",

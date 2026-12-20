@@ -8,6 +8,7 @@ from typing import cast
 
 from tg_agent.cli.commands.common import cli_error, enqueue_scheduler_reconcile
 from tg_agent.cli.pipeline import requests, responses
+from tg_agent.database.repositories.content_pipelines import PipelineDeleteRefusedError
 from tg_agent.services.pipeline_refs import parse_pipeline_target_refs
 from tg_agent.services.pipeline_service import (
     PipelineService,
@@ -26,6 +27,30 @@ def _parse_target_refs(values: list[str]) -> list[PipelineTargetRef]:
     )
 
 
+def _read_json_object(path: str, *, what: str) -> dict:
+    """The JSON object `path` holds, or a refusal naming the file (#2351).
+
+    A file that is missing, cannot be parsed or is not an object used to leave
+    the command in a FileNotFoundError / JSONDecodeError traceback, and an array
+    reached the service, where it was dropped with a log line alone — `pipeline
+    add --json-file` then added the pipeline without its graph.
+    """
+    import json as _json
+
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = _json.load(handle)
+    except OSError as exc:
+        cli_error(f"Error: {what} {path} cannot be read: {exc.strerror or error_text(exc)}.")
+    except (_json.JSONDecodeError, UnicodeDecodeError) as exc:
+        cli_error(f"Error: {what} {path} is not valid JSON: {error_text(exc)}.")
+    if not isinstance(data, dict):
+        kind = "null" if data is None else type(data).__name__
+        shown = kind if data is None else ("an " if kind[0] in "aeiou" else "a ") + kind
+        cli_error(f"Error: {what} {path} must hold a JSON object, not {shown}.")
+    return data
+
+
 async def _pipeline_list(args: requests.PipelineListCommand, db, config, svc: PipelineService) -> None:
     items = await svc.get_with_relations()
     return responses.render_pipeline_list(items)
@@ -41,10 +66,7 @@ async def _pipeline_add_from_json(
     svc: PipelineService,
     json_file: str,
 ) -> int | None:
-    import json as _json
-
-    with open(json_file) as _f:
-        graph_data = _json.load(_f)
+    graph_data = _read_json_object(json_file, what="--json-file")
     data = {
         "name": args.name,
         "prompt_template": args.prompt_template or ".",
@@ -296,7 +318,12 @@ async def _pipeline_toggle(args: requests.PipelineToggleCommand, db, config, svc
 
 
 async def _pipeline_delete(args: requests.PipelineDeleteCommand, db, config, svc: PipelineService) -> None:
-    if not await svc.delete(args.id):
+    try:
+        deleted = await svc.delete(args.id)
+    except PipelineDeleteRefusedError as exc:
+        # A run is still being published: its delivery record must outlast the send (#2350).
+        cli_error(error_text(exc))
+    if not deleted:
         cli_error(f"Pipeline id={args.id} not found")
     await enqueue_scheduler_reconcile(db, "cli:pipeline.delete")
     print(f"Deleted pipeline id={args.id}")
@@ -325,13 +352,11 @@ async def _pipeline_refinement_steps(
             cli_error(error_text(exc))
         print(f"Set {len(steps)} refinement step(s) for pipeline id={args.id}.")
     else:
-        steps = pipeline.refinement_steps or []
-        if not steps:
-            print(f"Pipeline id={args.id} has no refinement steps.")
-        else:
-            import json
+        # The read answers a JSON document whatever the pipeline holds (#2348):
+        # `[]` for one without steps, never a sentence a parser fails on.
+        import json
 
-            print(json.dumps(steps, ensure_ascii=False, indent=2))
+        print(json.dumps(pipeline.refinement_steps or [], ensure_ascii=False, indent=2))
 
 
 async def _pipeline_export(args: requests.PipelineExportCommand, db, config, svc: PipelineService) -> None:
@@ -352,10 +377,7 @@ async def _pipeline_export(args: requests.PipelineExportCommand, db, config, svc
 
 
 async def _pipeline_import(args: requests.PipelineImportCommand, db, config, svc: PipelineService) -> None:
-    import json
-
-    with open(args.file, encoding="utf-8") as fh:
-        data = json.load(fh)
+    data = _read_json_object(args.file, what="pipeline file")
     try:
         pipeline_id = await svc.import_json(data, name_override=getattr(args, "name", None))
         await enqueue_scheduler_reconcile(db, "cli:pipeline.import")
