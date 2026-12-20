@@ -18,8 +18,8 @@ from telethon_floodgate import (
 
 from tg_agent.cli import runtime
 from tg_agent.cli.commands.common import (
-    MAX_CLI_LIMIT,
     _NEG_ID_POSITIONAL,
+    MAX_CLI_LIMIT,
     OutputFormat,
     SentMessageSource,
     apply_startup,

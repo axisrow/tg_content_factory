@@ -55,8 +55,8 @@ from tg_agent.cli.commands.analytics import analytics_app
 from tg_agent.cli.commands.channel import channel_app
 from tg_agent.cli.commands.collect import collect_app
 from tg_agent.cli.commands.common import (
-    MAX_CLI_LIMIT,
     _NEG_ID_POSITIONAL,
+    MAX_CLI_LIMIT,
     AnalyticsGenre,
     AnalyticsUseful,
     ExportFormat,
