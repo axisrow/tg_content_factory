@@ -1104,11 +1104,16 @@ search-query list | get | add | edit | delete | toggle | run | stats
   `media_type` is the last field/column — the media class (`photo`, `video`,
   `document` …), `null` / an empty cell for a text post (#2361); a Premium-search
   hit carries the class read off the live message.
-- **`--channel-id` scopes every mode that accepts it (#2374):** on the DB modes
+- **`--channel-id` scopes every mode that reads it (#2374):** on the DB modes
   (`local`/`semantic`/`hybrid`) it constrains the hits to that one stored channel —
   the answer never carries other channels' posts — and it is the channel of
   `--mode channel`. The id may be bare (`1234567890`) or marked (`-1001234567890`):
-  both name the same channel. (`--mode telegram` and `my_chats` take no channel.)
+  both name the same channel. The option is never taken and dropped: `--mode telegram`
+  and `my_chats` search a scope no channel narrows, and `--purge-cache` and
+  `--index-now` are no search — with any of them `--channel-id` is refused like the
+  refusals below (#2240): exit 1, the reason on stderr naming the modes that read it,
+  nothing on stdout, no store opened and no Premium quota spent. A live search of one
+  channel is `--mode channel --channel-id N`.
 - **`--max-length` is 1 or more (#2446):** `--max-length 0` and a negative value used to
   build a `LENGTH(text) <= 0` filter — every message excluded, an empty answer with
   exit 0 that read as "nothing found". Both are usage errors now, exit 2 on stderr
@@ -1127,12 +1132,13 @@ search-query list | get | add | edit | delete | toggle | run | stats
   `flood_wait` (the wait in seconds, `null` otherwise). Batch exits non-zero
   when any envelope has an `error`.
 - **A refused search is not an empty answer either (#2240):** a request the command
-  refuses before it searches — a date window on `my_chats`/`channel`, a live mode with
-  no connected account, no query (except with `--index-now`), a batch without
-  `--format json`, `--purge-cache` without a single query — exits 1 with the reason on
-  stderr and prints nothing on stdout; no Telegram request is made. A search that ran
-  and found nothing is an answer: exit 0 and a JSON envelope with `total: 0`,
-  `messages: []`, `error: null`.
+  refuses before it searches — a date window on `my_chats`/`channel`, `--channel-id`
+  where nothing reads it (`telegram`/`my_chats`, `--purge-cache`, `--index-now`,
+  #2374), a live mode with no connected account, no query (except with `--index-now`),
+  a batch without `--format json`, `--purge-cache` without a single query — exits 1
+  with the reason on stderr and prints nothing on stdout; no Telegram request is made.
+  A search that ran and found nothing is an answer: exit 0 and a JSON envelope with
+  `total: 0`, `messages: []`, `error: null`.
 - **The hits of a live search are a purgeable cache (#2333):** every live mode —
   `telegram`, `my_chats`, `channel` — stores its hits in `messages` marked with the
   query, and `search "<query>" --purge-cache` removes exactly the rows marked with

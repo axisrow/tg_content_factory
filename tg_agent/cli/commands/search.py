@@ -9,6 +9,7 @@ from tg_agent.cli import runtime
 from tg_agent.cli.commands.common import cli_error, positive_count, resolve_channel, warn_truncated_page
 from tg_agent.parsers import bare_channel_id
 from tg_agent.search.engine import (
+    CHANNEL_SCOPED_SEARCH_MODES,
     DATE_BOUNDED_SEARCH_MODES,
     SEMANTIC_SEARCH_MODES,
     TELEGRAM_SEARCH_MODES,
@@ -221,9 +222,10 @@ async def search_impl(
     (JSON output only).
 
     A request this body refuses before it searches — an unsupported date
-    window, no connected account, a missing query, a batch in another format
-    — is a failed command (#2240): the reason on stderr, exit 1, nothing on
-    stdout. A search that ran and found nothing is an answer: exit 0.
+    window, ``--channel-id`` where nothing reads it, no connected account, a
+    missing query, a batch in another format — is a failed command (#2240):
+    the reason on stderr, exit 1, nothing on stdout. A search that ran and
+    found nothing is an answer: exit 0.
     """
     if mode == "tg":  # SearchMode.tg alias (#1753) — normalize before any dispatch
         mode = "telegram"
@@ -244,6 +246,19 @@ async def search_impl(
         # every mode: the repository's ``m.channel_id = ?`` and the live
         # ``PeerChannel`` lookup both take the bare id.
         channel_id = bare_channel_id(channel_id)
+        # The option is never taken and dropped (#2374). The DB modes and the
+        # channel mode read it; a live search of all of Telegram or of the
+        # account's own dialogs does not, and neither does a side task — refused
+        # here, before the store is opened and a Premium quota is spent.
+        if mode not in CHANNEL_SCOPED_SEARCH_MODES:
+            supported = ", ".join(sorted(CHANNEL_SCOPED_SEARCH_MODES))
+            cli_error(
+                f"--channel-id is only supported with modes: {supported} (got '{mode}'). "
+                "A live search of one channel is --mode channel."
+            )
+        if purge_cache or index_now:
+            task = "--purge-cache" if purge_cache else "--index-now"
+            cli_error(f"--channel-id is not read with {task}: it scopes a search alone.")
     config, db = await runtime.init_db(config_path)
 
     if purge_cache:
