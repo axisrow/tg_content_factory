@@ -873,8 +873,8 @@ def test_auto_create_refuses_a_second_job_for_the_same_folder(tmp_path, cli_init
     `run-due --dry-run` listed the folder's file once per job, and the run
     posted it once per job. The second job is refused: exit 1, the reason on
     stderr, and the plan lists the file once — with a trailing slash, and with
-    the folder typed in another case (one directory on macOS and Windows,
-    which armed the second job the same way). The real service and store."""
+    the folder typed in another case (one directory on a macOS volume, which
+    armed the second job the same way). The real service and store."""
     folder = tmp_path / "shots"
     folder.mkdir()
     (folder / "photo.png").write_bytes(b"\x89PNG")

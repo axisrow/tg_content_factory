@@ -161,7 +161,7 @@ def _spelled(folder: Path, spelling: str) -> Path:
         return Path(f"{folder}/")
     if spelling == "case":
         # `shots` was made; `SHOTS` is there too only where the filesystem does
-        # not tell the two apart (macOS, Windows).
+        # not tell the two apart (a macOS volume, for one).
         upper = folder.with_name(folder.name.upper())
         if not upper.is_dir():
             pytest.skip("the filesystem here tells SHOTS from shots: two folders, not one")
@@ -1191,8 +1191,8 @@ async def test_a_paused_job_still_owns_its_folder(tmp_path):
 
 async def test_a_folder_in_another_case_posts_its_file_once(tmp_path):
     """#2367 (another spelling): the same folder typed in another case — one
-    directory where the filesystem does not tell the two apart, macOS and
-    Windows among them — armed a second job, and the run due posted the
+    directory where the filesystem does not tell the two apart, a macOS
+    volume among them — armed a second job, and the run due posted the
     folder's file once per job."""
     async with _one_folder_stand(tmp_path) as (worker, publisher, folder):
         await worker.create_job(_saved_messages_job(folder))

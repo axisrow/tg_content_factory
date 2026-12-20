@@ -38,10 +38,11 @@ def _same_folder(first: str, second: str) -> bool:
     """Whether two folder keys name one directory.
 
     Equal keys do. Two that are not equal may all the same: on a filesystem
-    that does not tell ``shots`` from ``SHOTS`` (macOS, Windows) they are one
-    directory, which ``resolve`` keeps apart — so the filesystem is asked,
-    with ``os.path.samefile``. A folder that is gone is told by its key alone:
-    the filesystem cannot speak for it, and nothing is raised here."""
+    that matches names without regard to their case — a macOS volume, for one
+    — ``shots`` and ``SHOTS`` are one directory, which ``resolve`` keeps
+    apart; so the filesystem is asked, with ``os.path.samefile``. A folder
+    that is gone is told by its key alone: the filesystem cannot speak for
+    it, and nothing is raised here."""
     if first == second:
         return True
     try:
@@ -88,8 +89,8 @@ def _watching_job(
     of one channel are one chat, as the resolver sees them, and two different
     peer kinds under one number are not — and the folder by
     :func:`_folder_key`, two keys being one folder when the filesystem says
-    so (:func:`_same_folder` — on macOS and Windows ``shots`` and ``SHOTS``
-    are one directory, and a second job was armed on it, #2367). A paused job
+    so (:func:`_same_folder` — on a macOS volume ``shots`` and ``SHOTS`` are
+    one directory, and a second job was armed on it, #2367). A paused job
     counts: resumed, it posts what the other job sent meanwhile, its own
     ledger knowing none of it."""
     dialog = _dialog_key(target_dialog_id, target_type)
