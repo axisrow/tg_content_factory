@@ -37,16 +37,15 @@ async def enable_impl(config_path: str, phones: list[str] | None = None) -> None
 
     if not phones:
         cli_error("Select shared accounts explicitly: global enable --account PHONE (repeatable).")
+    config = validated_config(config_path)
     try:
-        binding = await enable_project(config_path, phones)
+        binding = await enable_project(config_path, phones, config=config)
     except DatabasePathError as exc:
         # #2352: the enrollment checks the database path itself — refused before
         # anything is written; the command says it as every database command does.
         cli_error(f"Error: {error_text(exc)}")
-    # The binding just written decides database.path: re-read, strictly (#2420).
-    config = reload_validated_config(config_path)
     print(f"Shared gateway enabled: {binding.store_root}")
-    print(f"Project database: {config.database.path}")
+    print(f"Project database: {binding.database_path or config.database.path}")
     _maybe_suggest_key(config)
 
 

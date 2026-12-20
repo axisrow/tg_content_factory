@@ -236,10 +236,8 @@ def validated_config(config_path: str) -> AppConfig:
 def reload_validated_config(config_path: str) -> AppConfig:
     """The configuration re-read strictly from *config_path*, the slot refreshed (#2420).
 
-    For the few commands that change what the configuration depends on under
-    themselves — `global enable` / `global disable` write or remove the
-    gateway marker, which decides `database.path` — and then report the
-    result. The re-read is the strict load, never `load_config`: a file that
+    Used when `global disable` removes the gateway marker and needs
+    to report the resulting local `database.path`. The re-read is the strict load, never `load_config`: a file that
     vanished or was emptied since the preflight is refused, not taken for the
     defaults. The slot takes the new object, so a later `init_db` of the same
     command sees the marker's effect and not the stale preflight object.

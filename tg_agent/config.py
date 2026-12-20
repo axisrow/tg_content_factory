@@ -641,6 +641,12 @@ def _read_config_document(path: Path) -> tuple[object, bool]:
         raise ConfigError(
             f"Invalid YAML in config file {source}: {yaml_error_text(exc)}. The file was not loaded."
         ) from exc
+    except ValueError as exc:
+        # PyYAML constructors can raise ValueError for invalid scalars, such
+        # as an impossible date. Do not copy the scalar or the exception text.
+        raise ConfigError(
+            f"Invalid YAML in config file {source}: a scalar value is invalid. The file was not loaded."
+        ) from exc
     explicit_null = (
         isinstance(node, yaml.ScalarNode)
         and node.tag == _NULL_TAG

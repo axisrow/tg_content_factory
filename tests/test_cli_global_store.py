@@ -189,6 +189,35 @@ def test_enable_requires_explicit_account_grants(tmp_path, monkeypatch):
     assert not (global_store_root() / GLOBAL_DB_NAME).exists()
 
 
+@pytest.mark.parametrize(
+    "argv", [["global", "enable", "--account", PHONE_A], ["account", "attach", PHONE_A]]
+)
+def test_enrollment_uses_the_admitted_database_without_reloading(tmp_path, monkeypatch, argv):
+    _chdir_project(tmp_path, monkeypatch)
+    from tg_agent.gateway import enrollment
+
+    def unexpected_reload(*args, **kwargs):
+        pytest.fail("enrollment must consume the configuration admitted by the CLI")
+
+    class DatabaseObservedError(Exception):
+        pass
+
+    seen = []
+
+    def observe_database(path, **kwargs):
+        seen.append(Path(path))
+        raise DatabaseObservedError
+
+    monkeypatch.setattr(enrollment, "load_config", unexpected_reload)
+    monkeypatch.setattr(enrollment, "Database", observe_database)
+    monkeypatch.setattr(enrollment, "write_private_json", lambda *args: None)
+
+    result = runner.invoke(app, argv)
+
+    assert isinstance(result.exception, DatabaseObservedError), repr(result.exception)
+    assert seen == [tmp_path / "local.db"]
+
+
 def test_enable_over_legacy_marker_no_longer_refuses(tmp_path, monkeypatch):
     """#1724: a legacy marker no longer blocks enable — it is an inert pointer.
 

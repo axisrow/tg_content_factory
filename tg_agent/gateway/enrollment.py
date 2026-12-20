@@ -14,7 +14,7 @@ from uuid import uuid4
 import yaml
 
 from tg_agent.cli.process_control import is_expected_server_process, pid_file_path, read_pid
-from tg_agent.config import global_marker_path, global_store_root, load_config
+from tg_agent.config import AppConfig, global_marker_path, global_store_root, load_config
 from tg_agent.database import Database
 from tg_agent.database.connection import check_database_path
 from tg_agent.gateway.catalog import GatewayAdministrator, ProjectAccountCatalog
@@ -112,14 +112,23 @@ async def disable_project(config_path: str):
         await db.close()
 
 
-async def enable_project(config_path: str, phones: list[str], *, database_path: Path | None = None,
-                         store_root: Path | None = None) -> ProjectBinding:
+async def enable_project(
+    config_path: str,
+    phones: list[str],
+    *,
+    config: AppConfig | None = None,
+    database_path: Path | None = None,
+    store_root: Path | None = None,
+) -> ProjectBinding:
     marker = global_marker_path()
     existing = read_binding(marker)
     # A legacy plain-path marker no longer blocks enable (#1724): it is an
     # inert pointer since the redirect removal — enable simply replaces it
     # with a binding. The project database stays local either way.
-    config = load_config(config_path, apply_marker=False)
+    # CLI callers pass the configuration already admitted at startup. The
+    # legacy migration path retains its existing reload after writing the new path.
+    if config is None:
+        config = load_config(config_path, apply_marker=False)
     # #2352: the enrollment opens the database itself, not through init_db. The
     # rule runs before the PID file is read and before the credential file is
     # written: with a directory named, that file (a project id and a token)

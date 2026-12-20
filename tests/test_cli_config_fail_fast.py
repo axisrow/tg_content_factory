@@ -569,12 +569,28 @@ class TestHelpAndVersionNeedNoConfig:
 class TestControlCommandsStayUsable:
     """The way to stop or inspect a running daemon must not depend on a readable file."""
 
+    def test_invalid_yaml_date_is_refused_without_a_traceback(self, sandbox):
+        project = sandbox["tmp"] / "project-invalid-date"
+        project.mkdir()
+        config = project / "config.yaml"
+        config.write_text("web: {host: 2026-02-30}\n", encoding="utf-8")
+
+        result = _run_cli(
+            ["--root", str(project), "channel", "list"], cwd=sandbox["invoke"], home=sandbox["home"]
+        )
+
+        assert result.returncode == 1
+        assert f"Error: [CONFIG_INVALID]: Invalid YAML in config file {config}" in result.stderr
+        assert "Traceback" not in result.stderr
+        assert "2026-02-30" not in result.stderr
+
     @pytest.mark.parametrize(
         ("body", "identifier"),
         [
             ("", "CONFIG_EMPTY"),
             ("null\n", "CONFIG_INVALID"),
             ("scheduler: [\n", "CONFIG_INVALID"),
+            ("web: {host: 2026-02-30}\n", "CONFIG_INVALID"),
         ],
     )
     def test_stop_and_daemon_status_answer_on_a_refused_config(self, sandbox, body, identifier):
