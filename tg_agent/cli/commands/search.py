@@ -234,7 +234,8 @@ async def search_impl(
     # out, an empty answer with exit 0 (#2446). Refused before the store opens,
     # on the argparse adapter path as on direct callers; the Typer option's
     # ``min=1`` refuses earlier still, at the parse.
-    max_length = positive_count(max_length, "--max-length")
+    if max_length is not None:
+        max_length = positive_count(max_length, "--max-length")
     if channel_id is not None:
         if channel_id == 0:
             # An id of 0 names no peer: left in, it fell through the
