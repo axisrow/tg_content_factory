@@ -44,7 +44,7 @@ def test_cli_count_options_declare_upper_bound(fn, param_name: str, expected_max
 
 
 #: One past ``MAX_CLI_LIMIT`` — the first value the option refuses.
-HUGE = str(2**63)
+HUGE = str(2**63 - 1)
 
 
 @pytest.mark.parametrize(
