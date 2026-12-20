@@ -215,9 +215,9 @@ async def test_ping_monitor_send_declares_user_kind(real_pool_harness_factory):
     ):
         service = PingMonitorService(repo, actions)
         with frozen:
-            checked = await service.run_due()
+            result = await service.run_due()
 
-    assert checked == 1
+    assert result.checked == 1
     # The nudge reached the known user with zero resolve RPCs — no channel
     # probe, no dialog sweep, only the send itself.
     assert _request_names(dispatched) == ["SendMessageRequest"]
