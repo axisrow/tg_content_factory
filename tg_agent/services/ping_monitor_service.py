@@ -21,7 +21,10 @@ Telegram; задуман для переноса в будущий пакет tg
 отправлять автоматические сообщения в диалоге: ``None`` — может, строка —
 почему нет (#2340). Причина отказа остаётся на строке монитора (`ping list`
 печатает её) и в одной строке лога; диалог, который никто не застолбил, —
-собственный чат аккаунта, и пинг в него уходит.
+собственный чат аккаунта, и пинг в него уходит. Чтение истории должно ответить
+тот диалог, что назван в мониторе: положительный id, под которым кэш диалогов
+не знает строки, читается как канал — его сообщения не используются и ничего
+не уходит (#2340 review).
 """
 
 from __future__ import annotations
@@ -38,6 +41,7 @@ from tg_agent.models import PingMonitor
 from tg_agent.services.telegram_actions import TelegramActionService
 from tg_agent.services.unconfirmed_send import landed_since
 from tg_agent.telegram.rpc_guard import describe_rpc_failure
+from tg_agent.telegram.utils import marked_dialog_type
 from tg_agent.utils.datetime import normalize_utc
 from tg_agent.utils.errors import error_text
 
@@ -194,6 +198,21 @@ class PingMonitorService:
             limit=_UNCONFIRMED_LOOKBACK if unconfirmed_since is not None else 1,
         )
         messages = result.messages
+        if result.dialog_id != monitor.dialog_id:
+            # The read resolved the stored id to another peer (#2340 review): a
+            # bare channel id the dialog cache holds no row for reads as the
+            # channel, while its form says a personal dialog. The messages are
+            # not this monitor's, and the nudge path asks for a user — a user
+            # under that number is somebody else.
+            refusal = (
+                f"the history of dialog {monitor.dialog_id} was read as a "
+                f"{result.dialog_type or marked_dialog_type(result.dialog_id)} ({result.dialog_id}), "
+                f"not as the personal dialog the monitor names: a ping goes to a user alone; "
+                f"`ping delete {monitor_id}` removes the monitor"
+            )
+            logger.warning("ping %s skipped: %s", monitor_id, refusal)
+            await self._repo.update(monitor_id, error=refusal)
+            return
         last = messages[-1] if messages else None
         if unconfirmed_since is not None:
             # Прошлый пинг ушёл без id: вердикт даёт только история (#2063).
