@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -158,6 +159,13 @@ def _spelled(folder: Path, spelling: str) -> Path:
     """``folder`` under ``spelling``: each names the same directory."""
     if spelling == "trailing-slash":
         return Path(f"{folder}/")
+    if spelling == "case":
+        # `shots` was made; `SHOTS` is there too only where the filesystem does
+        # not tell the two apart (macOS, Windows).
+        upper = folder.with_name(folder.name.upper())
+        if not upper.is_dir():
+            pytest.skip("the filesystem here tells SHOTS from shots: two folders, not one")
+        return upper
     if spelling == "dot-dot":
         return folder / "sub" / ".."
     if spelling == "symlink":
@@ -182,12 +190,20 @@ async def test_create_job_refuses_a_second_job_for_the_same_folder(service, bund
 
 @pytest.mark.parametrize(
     ("stored", "requested"),
-    [("plain", "trailing-slash"), ("plain", "dot-dot"), ("plain", "symlink"), ("symlink", "plain")],
+    [
+        ("plain", "trailing-slash"),
+        ("plain", "dot-dot"),
+        ("plain", "symlink"),
+        ("symlink", "plain"),
+        ("plain", "case"),
+        ("case", "plain"),
+    ],
 )
 async def test_create_job_compares_folders_resolved(service, bundle, tmp_path, stored, requested):
     """The folder is told by its resolved path: a trailing slash, a ``..``
     segment or a symlink names the directory the first job already watches,
-    whichever of the two was spelled that way."""
+    whichever of the two was spelled that way — and so does the case of its
+    name where the filesystem does not tell the two apart."""
     folder = _shots(tmp_path)
     bundle.list_auto_jobs.return_value = [_job_on(_spelled(folder, stored), id=1)]
 
@@ -195,6 +211,40 @@ async def test_create_job_compares_folders_resolved(service, bundle, tmp_path, s
         await service.create_job(_job_on(_spelled(folder, requested), id=None))
 
     bundle.create_auto_job.assert_not_awaited()
+
+
+async def test_create_job_takes_the_filesystem_s_word_that_two_keys_are_one_folder(
+    service, bundle, tmp_path, monkeypatch
+):
+    """Equal resolved paths are one folder; two that are not equal may be one
+    all the same, and ``os.path.samefile`` is what asks the filesystem. Its
+    answer is doubled here, so the test reads the same where every spelling
+    is its own folder: ``shots`` and ``elsewhere`` are two folders to this
+    disk and one to the double."""
+    shots, alias = tmp_path / "shots", tmp_path / "elsewhere"
+    shots.mkdir()
+    alias.mkdir()
+    bundle.list_auto_jobs.return_value = [_job_on(shots, id=1)]
+    monkeypatch.setattr(
+        os.path, "samefile", lambda first, second: {Path(first), Path(second)} == {shots, alias}
+    )
+
+    with pytest.raises(ValueError, match="Auto job #1 already watches folder"):
+        await service.create_job(_job_on(alias, id=None))
+
+    bundle.create_auto_job.assert_not_awaited()
+
+
+async def test_a_job_whose_folder_is_gone_owns_no_folder(service, bundle, tmp_path):
+    """A job whose folder was deleted uploads nothing from it: a job for
+    another folder is not refused over it. The missing folder is one the
+    filesystem cannot speak for — that raises nothing."""
+    (tmp_path / "shots").mkdir()
+    bundle.list_auto_jobs.return_value = [_job_on(tmp_path / "gone", id=1)]
+
+    assert await service.create_job(_job_on(tmp_path / "shots", id=None)) == 1
+
+    bundle.create_auto_job.assert_awaited_once()
 
 
 async def test_create_job_knows_the_dialog_under_both_ids(service, bundle, tmp_path):
@@ -311,6 +361,22 @@ async def test_update_job_refuses_the_folder_another_job_watches(service, bundle
 
     with pytest.raises(ValueError, match="Auto job #1 already watches folder"):
         await service.update_job(2, folder_path=str(theirs))
+
+    bundle.update_auto_job.assert_not_awaited()
+
+
+async def test_update_job_refuses_the_folder_in_another_case(service, bundle, tmp_path):
+    """#2367 (a comment, another spelling): `auto-update <id> --folder` onto
+    the folder another job watches, typed in another case, is refused the
+    same way, and the job keeps its folder."""
+    mine, theirs = tmp_path / "mine", tmp_path / "theirs"
+    mine.mkdir()
+    theirs.mkdir()
+    bundle.get_auto_job.return_value = _job_on(mine, id=2)
+    bundle.list_auto_jobs.return_value = [_job_on(theirs, id=1), _job_on(mine, id=2)]
+
+    with pytest.raises(ValueError, match="Auto job #1 already watches folder"):
+        await service.update_job(2, folder_path=str(_spelled(theirs, "case")))
 
     bundle.update_auto_job.assert_not_awaited()
 
@@ -1121,6 +1187,25 @@ async def test_a_paused_job_still_owns_its_folder(tmp_path):
 
         with pytest.raises(ValueError, match="Auto job #1 already watches folder"):
             await worker.create_job(request)
+
+
+async def test_a_folder_in_another_case_posts_its_file_once(tmp_path):
+    """#2367 (another spelling): the same folder typed in another case — one
+    directory where the filesystem does not tell the two apart, macOS and
+    Windows among them — armed a second job, and the run due posted the
+    folder's file once per job."""
+    async with _one_folder_stand(tmp_path) as (worker, publisher, folder):
+        await worker.create_job(_saved_messages_job(folder))
+        refusal = None
+        try:
+            await worker.create_job(_saved_messages_job(_spelled(folder, "case"), interval_minutes=60))
+        except ValueError as exc:
+            refusal = str(exc)
+
+        runs = await worker.run_due()
+        assert publisher.sent_paths == [str(folder / "photo.png")]  # posted once, not once per job
+        assert runs == 1
+        assert refusal is not None and "already watches folder" in refusal
 
 
 # ---------------------------------------------------------------------------
