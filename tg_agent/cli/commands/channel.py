@@ -2267,7 +2267,7 @@ def channel_probe(
         ..., help="Channel @username, t.me link, or numeric ID (a tracked channel's pk included)"
     ),
     limit: int = typer.Option(
-        300, "--limit", help="How many recent posts to sample (default: 300)"
+        300, "--limit", min=1, help="How many recent posts to sample (default: 300)"
     ),
     as_json: bool = typer.Option(
         False, "--json", help="Output as JSON (a refusal is a JSON object with an error key, exit 1)"
