@@ -7,8 +7,12 @@ import inspect
 import pytest
 from typer.testing import CliRunner
 
-from tg_agent.cli.commands.analytics import analytics_calendar, analytics_trending_emojis
-from tg_agent.cli.commands.common import MAX_CLI_DAYS, MAX_CLI_LIMIT
+from tg_agent.cli.commands.analytics import (
+    MAX_ANALYTICS_DAYS,
+    analytics_calendar,
+    analytics_trending_emojis,
+)
+from tg_agent.cli.commands.common import MAX_CLI_LIMIT
 from tg_agent.cli.commands.dialogs import dialogs_join_status, dialogs_sent_list
 from tg_agent.cli.commands.image import image_generated
 from tg_agent.cli.commands.messages import messages_sent
@@ -26,7 +30,7 @@ from tg_agent.cli.typer_commands import search
         (dialogs_sent_list, "limit", MAX_CLI_LIMIT),
         (dialogs_join_status, "limit", MAX_CLI_LIMIT),
         (analytics_calendar, "limit", MAX_CLI_LIMIT),
-        (analytics_trending_emojis, "days", MAX_CLI_DAYS),
+        (analytics_trending_emojis, "days", MAX_ANALYTICS_DAYS),
         (analytics_trending_emojis, "limit", MAX_CLI_LIMIT),
         (pipeline_moderation_list, "limit", MAX_CLI_LIMIT),
         (photo_loader_items, "limit", MAX_CLI_LIMIT),
@@ -39,18 +43,23 @@ def test_cli_count_options_declare_upper_bound(fn, param_name: str, expected_max
     assert option.max == expected_max
 
 
+#: One past ``MAX_CLI_LIMIT`` — the first value the option refuses.
+HUGE = str(2**63)
+
+
 @pytest.mark.parametrize(
     "argv",
     [
-        ["search", "needle", "--limit", "2147483647"],
-        ["messages", "sent", "--limit", "2147483647"],
-        ["dialogs", "sent-list", "--limit", "2147483647"],
-        ["dialogs", "join-status", "--limit", "2147483647"],
-        ["analytics", "calendar", "--limit", "2147483647"],
-        ["analytics", "trending-emojis", "--days", "2147483647"],
-        ["pipeline", "moderation-list", "--limit", "2147483647"],
-        ["photo-loader", "items", "--limit", "2147483647"],
-        ["image", "generated", "--limit", "2147483647"],
+        ["search", "needle", "--limit", HUGE],
+        ["messages", "sent", "--limit", HUGE],
+        ["dialogs", "sent-list", "--limit", HUGE],
+        ["dialogs", "join-status", "--limit", HUGE],
+        ["analytics", "calendar", "--limit", HUGE],
+        ["analytics", "trending-emojis", "--days", HUGE],
+        ["analytics", "trending-emojis", "--limit", HUGE],
+        ["pipeline", "moderation-list", "--limit", HUGE],
+        ["photo-loader", "items", "--limit", HUGE],
+        ["image", "generated", "--limit", HUGE],
     ],
 )
 def test_cli_refuses_huge_count_values_with_exit_2(argv: list[str]):

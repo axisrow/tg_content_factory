@@ -564,8 +564,12 @@ def requested_ids(values, *, cast, what: str) -> list[int]:
 
 _Count = TypeVar("_Count", int, None)
 
-MAX_CLI_LIMIT = 10_000
-MAX_CLI_DAYS = 3_650
+#: The largest ``--limit`` a CLI count option accepts (#2451). The bound is
+#: what actually breaks (#2417): the value feeds SQL ``LIMIT`` clauses (the
+#: search probe asks one row past its page, ``LIMIT limit + 1``) and SQLite
+#: keeps an ``INTEGER`` in 64 bits, so anything larger overflows before a row
+#: is read — exactly the ceiling ``messages read --limit`` already declares.
+MAX_CLI_LIMIT = 2**63 - 2
 
 
 def positive_count(value: _Count, option: str) -> _Count:

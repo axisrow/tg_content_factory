@@ -9,9 +9,8 @@ import typer
 
 from tg_agent.cli import runtime
 from tg_agent.cli.commands.common import (
-    MAX_CLI_DAYS,
-    MAX_CLI_LIMIT,
     _NEG_ID_POSITIONAL,
+    MAX_CLI_LIMIT,
     AnalyticsGenre,
     AnalyticsUseful,
     apply_startup,
@@ -900,7 +899,9 @@ def analytics_calendar(
 @analytics_app.command("trending-emojis")
 def analytics_trending_emojis(
     ctx: typer.Context,
-    days: int = typer.Option(7, "--days", min=1, max=MAX_CLI_DAYS, help="Number of days (default: 7)"),
+    days: int = typer.Option(
+        7, "--days", min=1, max=MAX_ANALYTICS_DAYS, help="Number of days (default: 7)"
+    ),
     limit: int = typer.Option(20, "--limit", min=1, max=MAX_CLI_LIMIT),
 ) -> None:
     """Trending emojis in messages."""

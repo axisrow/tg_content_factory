@@ -376,6 +376,9 @@ python -m tg_agent.main analytics calendar [--limit N] [--pipeline-id ID]
 python -m tg_agent.main analytics trending-emojis [--days N] [--limit N]
 ```
 
+Count options are bounded — `--limit` up to 9223372036854775806 and `--days` up to the analytics
+window maximum; a value past its bound is a usage error, exit 2, before the report runs (#2451).
+
 ## provider
 
 ```bash
