@@ -21,12 +21,15 @@ import typer
 from tg_agent.cli.commands import seeding as seeding_cli
 from tg_agent.config import AppConfig
 from tg_agent.models import (
+    Account,
     Channel,
     Message,
     SeedingMessage,
+    SeedingMessageStatus,
     SeedingThread,
     SeedingThreadStatus,
 )
+from tg_agent.services.seeding_publisher import SeedingPublisherService
 
 CHAT_ID = -100999
 
@@ -85,8 +88,23 @@ def _run_impl(coro_factory, cli_db, capsys):
     return result, capsys.readouterr().out
 
 
-def _make_thread(db, *, personas: dict[str, str] | None = None, chat_id: int = CHAT_ID) -> int:
+#: Два аккаунта проекта в этом файле — персоны по умолчанию назначены им.
+PROJECT_PHONES = ("+79990000001", "+79990000002")
+
+
+def _add_accounts(db, *phones: str, active: bool = True) -> None:
+    """Строки ``accounts``: их подключает пул и ими воркер отправляет реплики (#2339)."""
     _reopen(db)
+    for phone in phones:
+        asyncio.run(
+            db.repos.accounts.add_account(
+                Account(phone=phone, session_string="synthetic-session", is_active=active)
+            )
+        )
+
+
+def _make_thread(db, *, personas: dict[str, str] | None = None, chat_id: int = CHAT_ID) -> int:
+    _add_accounts(db, *PROJECT_PHONES)
     return asyncio.run(
         db.repos.seeding.create_thread(
             SeedingThread(
@@ -356,6 +374,43 @@ def test_validate_impl_chat_mismatch(cli_db, capsys, tmp_path):
     assert "не совпадает с --chat" in err
 
 
+def test_validate_impl_marked_chat_matches_a_bare_scenario(cli_db, capsys, tmp_path):
+    """#2358: сценарий с голым id валидируется и с ``--chat -100<bare>`` — та же
+    форма, что принимают остальные seeding-чтения; сравнение шло по сырым id."""
+    bare_chat = 1001900193
+    _reopen(cli_db)
+    asyncio.run(
+        cli_db.repos.channels.add_channel(
+            Channel(channel_id=bare_chat, title="Голый чат", channel_type="supergroup")
+        )
+    )
+    base = datetime.now(timezone.utc).replace(tzinfo=None, second=0, microsecond=0) - timedelta(hours=6)
+    for i, minute in enumerate((0, 5, 11, 58, 240)):
+        asyncio.run(
+            cli_db.repos.messages.insert_message(
+                Message(
+                    channel_id=bare_chat,
+                    message_id=i + 1,
+                    date=base + timedelta(minutes=minute),
+                    text=f"тестовое сообщение номер {i + 1}",
+                    sender_id=(i % 2) + 1,
+                    sender_name="Аня" if i % 2 == 0 else "Борис",
+                )
+            )
+        )
+    path = _scenario_file(tmp_path, chat_id=bare_chat, delays=[400, 600])
+
+    violations, out = _run_impl(
+        lambda: seeding_cli.validate_impl(
+            "cfg", scenario_path=path, chat=-1001001900193, days=14, start_at=None
+        ),
+        cli_db,
+        capsys,
+    )
+    assert violations == []
+    assert "Scenario OK." in out
+
+
 def test_validate_impl_schema_error_exits(cli_db, capsys, tmp_path):
     _seed_chat(cli_db)
     path = _write_json(tmp_path, "scenario.json", {"chat_channel_id": CHAT_ID, "personas": [], "messages": 5})
@@ -389,6 +444,7 @@ def test_validate_impl_missing_file(cli_db, capsys, tmp_path):
 
 
 def test_thread_create_impl_writes_draft_thread(cli_db, capsys, tmp_path):
+    _add_accounts(cli_db, *PROJECT_PHONES)
     personas_path = _personas_file(tmp_path)
 
     thread_id, out = _run_impl(
@@ -573,6 +629,16 @@ def test_list_impl_status_filter_before_limit(cli_db, capsys):
     assert "неизвестный статус" in capsys.readouterr().err
 
 
+def test_list_impl_status_hint_names_the_failed_thread_status(cli_db, capsys):
+    """Подсказка ``--status`` называет ``failed`` — терминальный статус треда, чьи реплики все
+    упали (#2356)."""
+    with pytest.raises(typer.Exit):
+        _run_impl(
+            lambda: seeding_cli.list_impl("cfg", status="bogus", limit=50), cli_db, capsys
+        )
+    assert "draft|scheduled|active|done|failed|cancelled" in capsys.readouterr().err
+
+
 def test_list_impl_empty(cli_db, capsys):
     _seed_chat(cli_db)
 
@@ -733,6 +799,26 @@ def test_approve_impl_empty_thread(cli_db, capsys):
     with pytest.raises(typer.Exit):
         _run_impl(lambda: seeding_cli.approve_impl("cfg", thread_id=thread_id), cli_db, capsys)
     assert "нечего утверждать" in capsys.readouterr().err
+
+
+def test_approve_impl_empty_thread_stays_draft_and_takes_the_scenario(cli_db, capsys, tmp_path):
+    """Вариант комментария (#2356): отказ апрува треда без реплик пишется ДО перехода. Тред
+    оказывался ``scheduled`` с нулём реплик, и совет отказа («seeding add») отвергался в свою
+    очередь — завершить тред мог лишь ``seeding cancel``."""
+    base = _seed_chat(cli_db)
+    thread_id = _make_thread(cli_db)
+
+    with pytest.raises(typer.Exit):
+        _run_impl(lambda: seeding_cli.approve_impl("cfg", thread_id=thread_id), cli_db, capsys)
+    assert "нечего утверждать" in capsys.readouterr().err
+    _reopen(cli_db)
+    assert asyncio.run(cli_db.repos.seeding.get_thread(thread_id)).status.value == "draft"
+
+    # The refusal's advice holds: the scenario goes in, and the approve passes.
+    ids, _ = _add(cli_db, tmp_path, thread_id, capsys, base)
+    assert len(ids) == 2
+    approved, _ = _run_impl(lambda: seeding_cli.approve_impl("cfg", thread_id=thread_id), cli_db, capsys)
+    assert approved == 2
 
 
 def _approve(cli_db, tmp_path, thread_id, capsys, base, start=None):
@@ -901,12 +987,388 @@ def test_status_impl_prints_summary(cli_db, capsys, tmp_path):
     assert "0/2 sent" in out
 
 
+def _schedule_and_read_task_id(cli_db, tmp_path, thread_id, capsys, base, start) -> int:
+    """Approve + schedule the thread; return the id of the SEED_DUE task its schedule armed."""
+    _approve(cli_db, tmp_path, thread_id, capsys, base, start=start)
+    _, out = _run_impl(
+        lambda: seeding_cli.schedule_impl("cfg", thread_id=thread_id, days=14), cli_db, capsys
+    )
+    return int(out.split("SEED_DUE-задача #")[1].split()[0])
+
+
+def test_status_impl_names_this_threads_task(cli_db, capsys, tmp_path):
+    """The SEED_DUE line names this thread's task — the active one firing at or before its first
+    planned send — with its id, status and run_after (#2357)."""
+    base = _seed_round_clock_chat(cli_db)
+    thread_id = _make_thread(cli_db)
+    first = _future_start()
+    task_id = _schedule_and_read_task_id(cli_db, tmp_path, thread_id, capsys, base, first)
+    _reopen(cli_db)
+    task = asyncio.run(cli_db.repos.tasks.get_collection_task(task_id))
+
+    _, out = _run_impl(
+        lambda: seeding_cli.status_impl("cfg", thread_id=thread_id), cli_db, capsys
+    )
+
+    assert (
+        f"SEED_DUE-задача: активна — #{task_id} (pending, run_after {task.run_after})" in out
+    )
+
+
+def test_status_impl_does_not_pass_another_threads_task_off_as_this_threads(cli_db, capsys, tmp_path):
+    """Only another thread's task is active, armed for a later time: it runs nothing of this
+    thread (#2357) — the line says so instead of `активна`, and names the worker-start way out."""
+    base = _seed_round_clock_chat(cli_db)
+    first = _future_start()
+    later = _make_thread(cli_db)
+    _schedule_and_read_task_id(cli_db, tmp_path, later, capsys, base, first + timedelta(hours=1))
+    own = _make_thread(cli_db)
+    own_task = _schedule_and_read_task_id(cli_db, tmp_path, own, capsys, base, first)
+    _reopen(cli_db)
+    # The persisted gap of #2244 by hand: this thread's task is gone, its replicas stay scheduled.
+    assert asyncio.run(cli_db.repos.tasks.cancel_collection_task(own_task))
+
+    _, out = _run_impl(lambda: seeding_cli.status_impl("cfg", thread_id=own), cli_db, capsys)
+
+    assert "scheduled: 2" in out
+    assert "SEED_DUE-задача: нет — реплик scheduled без задачи: 2; старт воркера перевзведёт цепочку" in out
+
+
+class _RefusingTransport:
+    """Контракт ``TelegramActionService.send_message`` при отказе: аккаунту нечем отправить (#2356)."""
+
+    def __init__(self):
+        self.calls = 0
+
+    async def send_message(
+        self, *, phone, recipient, text, link_preview=False, reply_to=None, source="unknown", ref=None
+    ):
+        self.calls += 1
+        raise RuntimeError("CHAT_WRITE_FORBIDDEN")
+
+
+def test_status_impl_reports_a_thread_whose_every_replica_failed(cli_db, capsys, tmp_path):
+    """Шаги вопроса (#2356): каждая реплика упала на отправке. ``status`` говорит ``failed``, а
+    не ``scheduled`` без задачи; список идущих к отправке тредов его не называет, и отменять
+    уже нечего."""
+    base = _seed_round_clock_chat(cli_db)
+    thread_id = _make_thread(cli_db)
+    first = _future_start()
+    _schedule_and_read_task_id(cli_db, tmp_path, thread_id, capsys, base, first)
+    transport = _RefusingTransport()
+    publisher = SeedingPublisherService(cli_db, transport)
+    clock = first + timedelta(minutes=20)  # the whole dialogue is overdue
+    _reopen(cli_db)
+    assert asyncio.run(publisher.run_due(now=clock)) == 0
+
+    floor = asyncio.run(publisher._read_send_floor())
+    assert floor is not None and floor > clock  # the paced gap, persisted
+    # A run firing inside the paced gap claims and sends nothing: the earliest
+    # permitted send is enforced at the run's start (#2357 review).
+    assert asyncio.run(publisher.run_due(now=clock + timedelta(seconds=20))) == 0
+    assert transport.calls == 1
+    assert asyncio.run(publisher.run_due(now=floor)) == 0
+    assert transport.calls == 2
+
+    _, out = _run_impl(lambda: seeding_cli.status_impl("cfg", thread_id=thread_id), cli_db, capsys)
+
+    assert "status=failed" in out
+    assert "0/2 sent, 2 failed" in out
+    assert "статусы реплик: failed: 2" in out
+    assert "SEED_DUE-задача: нет" in out
+
+    _, out = _run_impl(lambda: seeding_cli.list_impl("cfg", status="scheduled", limit=50), cli_db, capsys)
+    assert "No seeding threads." in out
+    _, out = _run_impl(lambda: seeding_cli.list_impl("cfg", status="failed", limit=50), cli_db, capsys)
+    assert str(thread_id) in out and "0/2" in out
+    with pytest.raises(typer.Exit):
+        _run_impl(lambda: seeding_cli.cancel_impl("cfg", thread_id=thread_id), cli_db, capsys)
+    assert "терминальный" in capsys.readouterr().err
+
+
 def test_status_impl_unknown_thread(cli_db, capsys):
     _seed_chat(cli_db)
 
     with pytest.raises(typer.Exit):
         _run_impl(lambda: seeding_cli.status_impl("cfg", thread_id=999), cli_db, capsys)
     assert "не найден" in capsys.readouterr().err
+
+
+# --------------------------------------------------------------------------- #
+# Аккаунт персоны — активный аккаунт проекта (#2339)
+# --------------------------------------------------------------------------- #
+
+#: Номера этого раздела — вид +7900000000N (правило #1453).
+SEEDING_ACCOUNT = "+79000000001"
+SECOND_SEEDING_ACCOUNT = "+79000000002"
+#: Так выглядит персона композера, пока её не сопоставили с реальным аккаунтом посева.
+FOREIGN_PHONE = "+79000000009"
+FOREIGN_LINE = f"аккаунт {FOREIGN_PHONE} (Мота) — не аккаунт этого проекта"
+#: Совет при выключенном аккаунте: ``account toggle`` переворачивает только проектный
+#: переключатель, общий — администратора шлюза (#2242); в проекте без шлюза колонок Project
+#: и Shared нет.
+SWITCHED_OFF_ADVICE = (
+    "(Active=No; сверь account list: Project=No — включи: account toggle, он переворачивает "
+    "только проектный переключатель; Shared=No — аккаунт выключен общим переключателем шлюза, "
+    "его включает администратор: gateway account enable --shared; без колонок Project и Shared "
+    "— включи: account toggle)"
+)
+
+
+def _personas_file_for(tmp_path: Path, *personas: tuple[str, str], name: str = "personas.json") -> str:
+    return _write_json(tmp_path, name, [{"name": who, "account_phone": phone} for who, phone in personas])
+
+
+def _threads(db) -> list[SeedingThread]:
+    _reopen(db)
+    return asyncio.run(db.repos.seeding.list_threads(limit=50))
+
+
+def _seed_due_count(db) -> int:
+    async def _count() -> int:
+        cur = await db.db.execute("SELECT COUNT(*) AS n FROM collection_tasks WHERE task_type = 'seed_due'")
+        return (await cur.fetchone())["n"]
+
+    _reopen(db)
+    return asyncio.run(_count())
+
+
+def _thread_create(cli_db, capsys, path: str) -> None:
+    _run_impl(
+        lambda: seeding_cli.thread_create_impl("cfg", chat=CHAT_ID, personas_path=path, ref=None),
+        cli_db,
+        capsys,
+    )
+
+
+def test_thread_create_refuses_before_the_write_a_persona_that_is_no_account_of_the_project(
+    cli_db, capsys, tmp_path
+):
+    """Шаги вопроса (#2339): персона называет номер, которого нет среди аккаунтов проекта. Такой тред
+    доходил до schedule, а на плановое время воркер падал на каждой реплике с «client unavailable».
+    Отказ — до записи: треда нет, причина называет номер и аккаунты проекта."""
+    _add_accounts(cli_db, SEEDING_ACCOUNT, SECOND_SEEDING_ACCOUNT)
+    path = _personas_file_for(
+        tmp_path, ("Аня", SEEDING_ACCOUNT), ("Мота", FOREIGN_PHONE), name="unmapped.json"
+    )
+
+    with pytest.raises(typer.Exit) as excinfo:
+        _thread_create(cli_db, capsys, path)
+
+    assert excinfo.value.exit_code == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert FOREIGN_LINE in captured.err
+    assert "Аня" not in captured.err  # персона на аккаунте проекта не названа
+    assert (
+        f"аккаунты проекта: {SEEDING_ACCOUNT}, {SECOND_SEEDING_ACCOUNT}" in captured.err
+    )
+    assert _threads(cli_db) == []
+
+
+def test_thread_create_refuses_the_account_spelled_without_the_plus(cli_db, capsys, tmp_path):
+    """Вариант комментария (#2339): номер подключённого аккаунта без «+» принимался, и реплика падала
+    на отправке тем же «client unavailable». Отказ называет аккаунт проекта рядом с этим номером."""
+    _add_accounts(cli_db, SEEDING_ACCOUNT)
+    bare = SEEDING_ACCOUNT.lstrip("+")
+    path = _personas_file_for(tmp_path, ("Аня", bare), name="bare.json")
+
+    with pytest.raises(typer.Exit):
+        _thread_create(cli_db, capsys, path)
+
+    err = capsys.readouterr().err
+    assert f"аккаунт {bare} (Аня) — не аккаунт этого проекта" in err
+    assert f"в проекте есть {SEEDING_ACCOUNT}" in err
+    assert _threads(cli_db) == []
+
+
+def test_thread_create_refuses_before_the_write_a_persona_on_a_switched_off_account(
+    cli_db, capsys, tmp_path
+):
+    """Выключенный аккаунт пул не подключает — его номер реплику тоже не отправит. Совет ведёт к
+    ``account list`` и обоим переключателям: ``account toggle`` включает только проектный."""
+    _add_accounts(cli_db, SEEDING_ACCOUNT, active=False)
+    path = _personas_file_for(tmp_path, ("Аня", SEEDING_ACCOUNT))
+
+    with pytest.raises(typer.Exit):
+        _thread_create(cli_db, capsys, path)
+
+    err = capsys.readouterr().err
+    assert (
+        f"аккаунт {SEEDING_ACCOUNT} (Аня) — аккаунт проекта выключен {SWITCHED_OFF_ADVICE}" in err
+    )
+    assert _threads(cli_db) == []
+
+
+def test_thread_create_takes_personas_on_the_accounts_of_the_project(cli_db, capsys, tmp_path):
+    _add_accounts(cli_db, SEEDING_ACCOUNT, SECOND_SEEDING_ACCOUNT)
+    path = _personas_file_for(tmp_path, ("Аня", SEEDING_ACCOUNT), ("Мота", SECOND_SEEDING_ACCOUNT))
+
+    thread_id, out = _run_impl(
+        lambda: seeding_cli.thread_create_impl("cfg", chat=CHAT_ID, personas_path=path, ref=None),
+        cli_db,
+        capsys,
+    )
+
+    assert f"#{thread_id}" in out
+    assert [t.personas for t in _threads(cli_db)] == [
+        {"Аня": SEEDING_ACCOUNT, "Мота": SECOND_SEEDING_ACCOUNT}
+    ]
+
+
+def test_add_refuses_before_the_write_a_scenario_whose_persona_is_no_account_of_the_project(
+    cli_db, capsys, tmp_path
+):
+    """Тред записан до проверки (его персона — не аккаунт проекта): сценарий с той же персоной не
+    пишется, и отказ советует то, что осуществимо — новый тред с аккаунтами проекта."""
+    base = _seed_chat(cli_db)
+    _add_accounts(cli_db, SEEDING_ACCOUNT)
+    thread_id = _make_thread(cli_db, personas={"Аня": SEEDING_ACCOUNT, "Мота": FOREIGN_PHONE})
+    payload = _scenario_dict()
+    payload["personas"] = [
+        {"name": "Аня", "account_phone": SEEDING_ACCOUNT},
+        {"name": "Мота", "account_phone": FOREIGN_PHONE},
+    ]
+    payload["messages"][1]["persona"] = "Мота"
+    path = _write_json(tmp_path, "scenario.json", payload)
+
+    with pytest.raises(typer.Exit):
+        _run_impl(
+            lambda: seeding_cli.add_impl(
+                "cfg", scenario_path=path, thread_id=thread_id, days=14, start_at=_start_at(base)
+            ),
+            cli_db,
+            capsys,
+        )
+
+    err = capsys.readouterr().err
+    assert FOREIGN_LINE in err
+    assert f"аккаунты проекта: {SEEDING_ACCOUNT}" in err
+    assert "thread-create" in err
+    _reopen(cli_db)
+    assert asyncio.run(cli_db.repos.seeding.list_messages_for_thread(thread_id)) == []
+
+
+def test_approve_refuses_before_the_write_a_thread_whose_persona_is_no_account_of_the_project(
+    cli_db, capsys
+):
+    """Шаги вопроса (#2339): approve — явное «да» владельца — не переводит тред, чья персона не
+    отправит ни одной реплики: тред остаётся draft, реплики draft."""
+    _seed_round_clock_chat(cli_db)
+    _add_accounts(cli_db, SEEDING_ACCOUNT)
+    thread_id = _make_thread(cli_db, personas={"Мота": FOREIGN_PHONE})
+    _reopen(cli_db)
+    asyncio.run(
+        cli_db.repos.seeding.create_messages(
+            thread_id,
+            [
+                SeedingMessage(
+                    thread_id=thread_id,
+                    position=1,
+                    account_phone=FOREIGN_PHONE,
+                    persona_name="Мота",
+                    text="первая реплика",
+                    planned_at=_future_start(),
+                )
+            ],
+        )
+    )
+
+    with pytest.raises(typer.Exit):
+        _run_impl(lambda: seeding_cli.approve_impl("cfg", thread_id=thread_id), cli_db, capsys)
+
+    err = capsys.readouterr().err
+    assert FOREIGN_LINE in err
+    assert f"аккаунты проекта: {SEEDING_ACCOUNT}" in err
+    assert "thread-create" in err
+    _reopen(cli_db)
+    thread = asyncio.run(cli_db.repos.seeding.get_thread(thread_id))
+    assert thread.status is SeedingThreadStatus.DRAFT
+    rows = asyncio.run(cli_db.repos.seeding.list_messages_for_thread(thread_id))
+    assert [r.status.value for r in rows] == ["draft"]
+
+
+def _approved_past_the_gates(cli_db, *, phone: str) -> int:
+    """Тред, записанный и апрувнутый через хранилище — как тред, дошедший до schedule до проверки."""
+    thread_id = _make_thread(cli_db, personas={"Мота": phone})
+    _reopen(cli_db)
+    start = _future_start()
+    asyncio.run(
+        cli_db.repos.seeding.create_messages(
+            thread_id,
+            [
+                SeedingMessage(
+                    thread_id=thread_id,
+                    position=position,
+                    account_phone=phone,
+                    persona_name="Мота",
+                    text=f"реплика номер {position} длиннее",
+                    planned_at=start + timedelta(minutes=position),
+                )
+                for position in (1, 2)
+            ],
+        )
+    )
+    asyncio.run(cli_db.repos.seeding.approve_thread(thread_id))
+    return thread_id
+
+
+def test_schedule_refuses_before_the_write_and_arms_nothing_for_a_number_that_cannot_send(
+    cli_db, capsys
+):
+    """Шаги вопроса (#2339): schedule — последняя калитка перед SEED_DUE. Реплики на номере, которого
+    нет среди аккаунтов проекта, не ставятся в расписание и ничего не вооружают."""
+    _seed_round_clock_chat(cli_db)
+    _add_accounts(cli_db, SEEDING_ACCOUNT, SECOND_SEEDING_ACCOUNT)
+    thread_id = _approved_past_the_gates(cli_db, phone=FOREIGN_PHONE)
+
+    with pytest.raises(typer.Exit):
+        _run_impl(lambda: seeding_cli.schedule_impl("cfg", thread_id=thread_id, days=14), cli_db, capsys)
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "Scenario INVALID" in captured.err and FOREIGN_LINE in captured.err
+    assert f"аккаунты проекта: {SEEDING_ACCOUNT}, {SECOND_SEEDING_ACCOUNT}" in captured.err
+    _reopen(cli_db)
+    rows = asyncio.run(cli_db.repos.seeding.list_messages_for_thread(thread_id))
+    assert [r.status.value for r in rows] == ["approved", "approved"]
+    assert _seed_due_count(cli_db) == 0
+
+
+def test_schedule_refuses_the_account_spelled_without_the_plus_and_names_it(cli_db, capsys):
+    """Вариант комментария (#2339): bare digits connected account — `seeding schedule` printed
+    `Запланировано 1 реплик`, and the replica failed at its time. The rail names the project's account."""
+    _seed_round_clock_chat(cli_db)
+    _add_accounts(cli_db, SEEDING_ACCOUNT)
+    bare = SEEDING_ACCOUNT.lstrip("+")
+    thread_id = _approved_past_the_gates(cli_db, phone=bare)
+
+    with pytest.raises(typer.Exit):
+        _run_impl(lambda: seeding_cli.schedule_impl("cfg", thread_id=thread_id, days=14), cli_db, capsys)
+
+    err = capsys.readouterr().err
+    assert f"аккаунт {bare} (Мота) — не аккаунт этого проекта" in err
+    assert f"в проекте есть {SEEDING_ACCOUNT}" in err
+    assert _seed_due_count(cli_db) == 0
+
+
+def test_show_prints_the_stored_reason_of_a_failed_replica(cli_db, capsys):
+    """Хранимая причина упавшей реплики видна там, куда смотрят на тред (#2339)."""
+    reason = f"{FOREIGN_LINE} (client unavailable)"
+    thread_id = _approved_past_the_gates(cli_db, phone=FOREIGN_PHONE)
+    (first, _) = asyncio.run(cli_db.repos.seeding.list_messages_for_thread(thread_id))
+    # Законный путь к failed: scheduled → failed, как пишет прогон публикатора.
+    asyncio.run(cli_db.repos.seeding.set_message_status(first.id, SeedingMessageStatus.SCHEDULED))
+    asyncio.run(
+        cli_db.repos.seeding.set_message_status(first.id, SeedingMessageStatus.FAILED, error_text=reason)
+    )
+    capsys.readouterr()
+
+    _, out = _run_impl(lambda: seeding_cli.show_impl("cfg", thread_id=thread_id), cli_db, capsys)
+
+    assert "# 1 [failed] Мота" in out
+    assert reason in out
+    assert out.count(reason) == 1 and "# 2 [approved] Мота" in out
 
 
 # --------------------------------------------------------------------------- #
@@ -1143,3 +1605,47 @@ def test_samples_live_unresolvable_chat_without_a_message_names_the_class(cli_db
         )
     err = capsys.readouterr().err
     assert f"Cannot resolve chat {MARKED_CHAT_ID} via account +79990000001: TimeoutError." in err
+
+
+TRACKED_CHANNEL_ID = 1900000107
+
+
+def _tracked_channel_pk(db) -> int:
+    """A stored channel row whose pk differs from its Telegram id; the row's pk."""
+    return asyncio.run(db.add_channel(Channel(channel_id=TRACKED_CHANNEL_ID, title="PkCh")))
+
+
+def test_samples_live_channel_pk_reads_that_channel(cli_db, capsys, monkeypatch):
+    """#2359: ``--chat <pk>`` naming a stored channel row is that channel — the live
+    read addresses the row's peer and the samples speak the row's channel id, never
+    a bare user id built from the local pk (the rule of ``messages read <pk> --live``,
+    #2249)."""
+    from telethon.tl.types import PeerChannel
+
+    pk = _tracked_channel_pk(cli_db)
+    pool = _FakeNativePool(_raw_native_msgs(7))
+    _patch_live_pools(monkeypatch, cli_db, pool)
+
+    samples = seeding_cli.run_async(
+        seeding_cli.samples_impl("cfg", chat=pk, days=1, live=True, min_messages=4, min_speakers=3)
+    )
+
+    assert pool.resolved_target == PeerChannel(TRACKED_CHANNEL_ID)
+    assert samples.chat_channel_id == TRACKED_CHANNEL_ID
+    assert samples.message_count == 7
+    assert f"Chat {TRACKED_CHANNEL_ID}:" in capsys.readouterr().out
+
+
+def test_stats_live_channel_pk_reads_that_channel(cli_db, capsys, monkeypatch):
+    """#2359: the same rule for ``seeding stats <pk> --live``."""
+    from telethon.tl.types import PeerChannel
+
+    pk = _tracked_channel_pk(cli_db)
+    pool = _FakeNativePool(_raw_native_msgs(7))
+    _patch_live_pools(monkeypatch, cli_db, pool)
+
+    stats = seeding_cli.run_async(seeding_cli.stats_impl("cfg", chat=pk, days=14, live=True, limit=5))
+
+    assert pool.resolved_target == PeerChannel(TRACKED_CHANNEL_ID)
+    assert stats.chat_channel_id == TRACKED_CHANNEL_ID
+    assert stats.message_count == 5

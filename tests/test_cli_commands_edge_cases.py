@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import csv
+import json
 import logging
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -181,6 +182,41 @@ class TestPrintMessages:
         assert "#500" in out
         assert "#501" in out
         assert "sender=" not in out
+
+    def test_text_format_marks_the_stored_media(self, capsys):
+        """#2361: a post's media is named on the preview line — `[media: photo]`
+        after a caption, alone for a photo without one; a text post keeps no
+        marker."""
+        photo_with_caption = self._make_msg(message_id=500, text="look", media_type="photo")
+        bare_photo = self._make_msg(message_id=501, text=None, media_type="photo")
+        text_post = self._make_msg(message_id=502, text="plain words")
+        _print_messages([photo_with_caption, bare_photo, text_post], "text", total=3)
+        # The Total line and a blank one precede the messages; each is header, preview, blank.
+        lines = capsys.readouterr().out.splitlines()
+        previews = [lines[3], lines[6], lines[9]]
+        assert [line.strip() for line in previews] == ["look [media: photo]", "[media: photo]", "plain words"]
+
+    def test_json_format_carries_the_stored_media_type(self, capsys):
+        """#2361: `media_type` is the stored value — `photo` for a photo post — and
+        the key is there (null) for a text post, as the sender keys are."""
+        msgs = [self._make_msg(message_id=500, media_type="photo"), self._make_msg(message_id=501)]
+        _print_messages(msgs, "json", total=2)
+        records = {m["message_id"]: m for m in json.loads(capsys.readouterr().out)}
+        assert records[500]["media_type"] == "photo"
+        assert records[501]["media_type"] is None
+        assert list(records[500])[-1] == "media_type"  # additive: last key
+
+    def test_csv_format_media_type_before_row_id(self, capsys):
+        """#2361: `media_type` sits before `row_id` — the sender block stays last."""
+        msgs = [self._make_msg(media_type="photo")]
+        _print_messages(msgs, "csv", total=1)
+        header, row = capsys.readouterr().out.splitlines()[:2]
+        columns = header.split(",")
+        assert columns[-6:] == [
+            "media_type", "row_id", "sender_id", "sender_name", "sender_username", "sender_kind"
+        ]
+        cells = row.split(",")
+        assert cells[columns.index("media_type")] == "photo"
 
     def test_csv_format(self, capsys):
         msgs = [self._make_msg()]
@@ -894,6 +930,10 @@ class TestSchedulerTaskCancel:
 
         db = MagicMock()
         db.repos = MagicMock()
+        # The cancel reads the row first: its type decides whether a schedule is released (#2357).
+        db.repos.tasks.get_collection_task = AsyncMock(
+            return_value=MagicMock(task_type="channel_collect")
+        )
         db.repos.tasks.cancel_collection_task = AsyncMock(return_value=True)
         db.repos.telegram_commands.find_active_by_type = AsyncMock(return_value=None)
         db.repos.telegram_commands.create_command = AsyncMock(return_value=7)
@@ -917,6 +957,9 @@ class TestSchedulerTaskCancel:
 
         db = MagicMock()
         db.repos = MagicMock()
+        db.repos.tasks.get_collection_task = AsyncMock(
+            return_value=MagicMock(task_type="channel_collect")
+        )
         db.repos.tasks.cancel_collection_task = AsyncMock(return_value=False)
         db.close = AsyncMock()
 
@@ -941,7 +984,8 @@ class TestSchedulerClearPending:
 
         db = MagicMock()
         db.repos = MagicMock()
-        db.repos.tasks.delete_pending_channel_tasks = AsyncMock(return_value=5)
+        # One atomic DELETE … RETURNING: the ids and the deletion are one op (#2349).
+        db.repos.tasks.delete_pending_channel_tasks = AsyncMock(return_value=[1, 2, 3, 4, 5])
         db.repos.telegram_commands.find_active_by_type = AsyncMock(return_value=None)
         db.repos.telegram_commands.create_command = AsyncMock(return_value=8)
         db.close = AsyncMock()

@@ -34,6 +34,7 @@ from tg_agent.cli.commands import export as export_cmd
 from tg_agent.cli.commands import filter as filter_cmd
 from tg_agent.cli.commands import global_store as global_store_cmd
 from tg_agent.cli.commands import image as image_cmd
+from tg_agent.cli.commands import init as init_cmd
 from tg_agent.cli.commands import messages as messages_cmd
 from tg_agent.cli.commands import notification as notification_cmd
 from tg_agent.cli.commands import photo_loader as photo_loader_cmd
@@ -93,7 +94,7 @@ from tg_agent.cli.commands.telegraph import telegraph_app
 from tg_agent.cli.commands.test import test_app
 from tg_agent.cli.commands.test_db import test_db_app
 from tg_agent.cli.commands.translate import translate_app
-from tg_agent.cli.typer_app import app, apply_startup, run_async
+from tg_agent.cli.typer_app import CliState, app, apply_startup, run_async
 
 _COMMAND_MODULE_ALIASES_FOR_TEST_PATCHING = (
     account_cmd,
@@ -174,6 +175,37 @@ def worker(ctx: typer.Context) -> None:
 
 
 # --------------------------------------------------------------------------- #
+# init — first-run onboarding (#2437)
+# --------------------------------------------------------------------------- #
+
+
+@app.command()
+def init(
+    ctx: typer.Context,
+    force: bool = typer.Option(
+        False,
+        "--force",
+        help="Overwrite an existing config.yaml with the skeleton (default: refuse).",
+    ),
+) -> None:
+    """Create the default project root (~/.tg-agent/config.yaml) and print next steps.
+
+    The one command that runs before ``apply_startup``: it exists to create the
+    root the #1959 resolver demands. Target: a deliberate ``--config`` (global
+    option; the file itself, its parent becomes the root), then ``--root``/
+    ``TG_AGENT_ROOT``, then ``~/.tg-agent``.
+    """
+    state = ctx.ensure_object(CliState)
+    # Deliberately no apply_startup here (#2437): init must work exactly where
+    # root resolution fails — it creates what the resolver looks for.
+    init_cmd.init_impl(
+        root=state.root,
+        config=state.config if state.config_explicit else None,
+        force=force,
+    )
+
+
+# --------------------------------------------------------------------------- #
 # stop / restart
 # --------------------------------------------------------------------------- #
 
@@ -226,13 +258,18 @@ def search(
     query: list[str] = typer.Argument(
         None, help="Search query (repeat positionally for batch mode: search \"q1\" \"q2\")"
     ),
-    limit: int = typer.Option(20, "--limit", help="Max results"),
+    limit: int = typer.Option(20, "--limit", min=1, help="Max results"),
     mode: SearchMode = typer.Option(
         SearchMode.local,
         "--mode",
         help="Search mode: local, semantic, hybrid, telegram (alias: tg), my_chats, channel",
     ),
-    channel_id: int | None = typer.Option(None, "--channel-id", help="Channel ID for --mode=channel"),
+    channel_id: int | None = typer.Option(
+        None,
+        "--channel-id",
+        help="Channel ID (bare or -100… marked): scopes local/semantic/hybrid to one stored channel; "
+        "required for --mode=channel, where a stored channel's pk names that channel (#2359)",
+    ),
     min_length: int | None = typer.Option(None, "--min-length", help="Min message length"),
     max_length: int | None = typer.Option(None, "--max-length", help="Max message length"),
     fts: bool = typer.Option(False, "--fts", help="Use FTS5 boolean syntax"),
@@ -257,7 +294,7 @@ def search(
     purge_cache: bool = typer.Option(
         False,
         "--purge-cache",
-        help="Delete messages cached by a previous Premium global search for <query> and exit",
+        help="Delete messages cached by a previous live search (telegram/my_chats/channel) for <query> and exit",
     ),
 ) -> None:
     """Search messages."""

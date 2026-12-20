@@ -3,7 +3,13 @@ from __future__ import annotations
 import aiosqlite
 import pytest
 
-from tg_agent.database.migrations import ensure_columns, ensure_indexes, run_migrations, table_columns
+from tg_agent.database.migrations import (
+    _no_rowid_reuse_for_pipelines_and_runs,
+    ensure_columns,
+    ensure_indexes,
+    run_migrations,
+    table_columns,
+)
 
 
 @pytest.fixture
@@ -308,3 +314,82 @@ async def test_run_migrations_preserves_legacy_data_without_rewrites(fresh_db):
     assert (await cur.fetchone())["forward_from_channel_id"] == -100123456
     cur = await fresh_db.execute("SELECT COUNT(*) AS cnt FROM message_reactions")
     assert (await cur.fetchone())["cnt"] == 0
+
+
+@pytest.mark.anyio
+async def test_rowid_reuse_rebuild_keeps_a_legacy_pipeline_and_its_children(fresh_db):
+    """#2350 review: a legacy table rebuilds whole — the plain ``INTEGER PRIMARY
+    KEY`` DDL carries rows, ALTER-added columns, the index and the child rows of
+    both pipeline tables across the AUTOINCREMENT rebuild; the id of a deleted
+    top row is never handed out again, and a second start is a no-op."""
+    await fresh_db.executescript("""
+        CREATE TABLE content_pipelines (
+            id INTEGER PRIMARY KEY,
+            name TEXT NOT NULL,
+            is_active INTEGER DEFAULT 1
+        );
+        ALTER TABLE content_pipelines ADD COLUMN last_error TEXT;
+        CREATE TABLE generation_runs (
+            id INTEGER PRIMARY KEY,
+            pipeline_id INTEGER REFERENCES content_pipelines(id),
+            status TEXT
+        );
+        CREATE INDEX idx_content_pipelines_active ON content_pipelines(is_active, id);
+    """)
+    await fresh_db.execute(
+        "INSERT INTO content_pipelines (id, name, is_active, last_error) VALUES"
+        " (1, 'first', 1, NULL), (2, 'highest', 0, 'boom')"
+    )
+    await fresh_db.execute(
+        "INSERT INTO generation_runs (id, pipeline_id, status) VALUES (1, 2, 'completed')"
+    )
+    await fresh_db.commit()
+
+    await _no_rowid_reuse_for_pipelines_and_runs(fresh_db)
+
+    # Every row and the column order survived the copy.
+    cur = await fresh_db.execute(
+        "SELECT id, name, is_active, last_error FROM content_pipelines ORDER BY id"
+    )
+    assert [tuple(row) for row in await cur.fetchall()] == [
+        (1, "first", 1, None),
+        (2, "highest", 0, "boom"),
+    ]
+    cur = await fresh_db.execute("PRAGMA table_info(content_pipelines)")
+    assert [row[1] for row in await cur.fetchall()] == [
+        "id",
+        "name",
+        "is_active",
+        "last_error",
+    ]
+
+    # Both tables are AUTOINCREMENT now, the index and the children stand.
+    for table in ("content_pipelines", "generation_runs"):
+        cur = await fresh_db.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (table,)
+        )
+        assert "AUTOINCREMENT" in (await cur.fetchone())[0]
+    cur = await fresh_db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_content_pipelines_active'"
+    )
+    assert await cur.fetchone() is not None
+    cur = await fresh_db.execute(
+        "SELECT COUNT(*) AS cnt FROM generation_runs WHERE pipeline_id = 2"
+    )
+    assert (await cur.fetchone())["cnt"] == 1
+
+    # The deleted top row's id is retired: the next insert takes a fresh one.
+    # (The migration left foreign keys on — the child goes first.)
+    await fresh_db.execute("DELETE FROM generation_runs WHERE pipeline_id = 2")
+    await fresh_db.execute("DELETE FROM content_pipelines WHERE id = 2")
+    await fresh_db.execute("INSERT INTO content_pipelines (name) VALUES ('next')")
+    await fresh_db.commit()
+    cur = await fresh_db.execute("SELECT id, name FROM content_pipelines ORDER BY id")
+    assert [tuple(row) for row in await cur.fetchall()] == [(1, "first"), (3, "next")]
+
+    # A second start skips both tables: the data is exactly what it left.
+    await _no_rowid_reuse_for_pipelines_and_runs(fresh_db)
+    cur = await fresh_db.execute("SELECT id FROM content_pipelines ORDER BY id")
+    assert [row[0] for row in await cur.fetchall()] == [1, 3]
+    cur = await fresh_db.execute("SELECT name FROM sqlite_sequence WHERE name = 'content_pipelines'")
+    assert await cur.fetchone() is not None

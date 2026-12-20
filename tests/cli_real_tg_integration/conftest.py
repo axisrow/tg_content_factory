@@ -639,7 +639,7 @@ def cli_run_direct(
 # `scheduler task-cancel` calls are issued through this differently-named raw
 # wrapper so they do not have to be cleanup-allowlisted (they are reads / targeted
 # cancels, not blind deletes). The blind-delete literals
-# (`dialogs delete-message`, `dialogs leave`, `photo-loader batch-cancel`) stay in
+# (`dialogs delete-message`, `dialogs delete`, `photo-loader batch-cancel`) stay in
 # each test's `finally` as `cli_run_direct(...)`, as the policy requires.
 
 _FLOOD_OR_READ_ERROR_RE = re.compile(
@@ -1630,11 +1630,13 @@ def live_scratch_group(cli_real_cli_env: CliRealCliEnv) -> LiveCliDialogTarget:
     )
     if not verdict.ok:
         pytest.fail(f"group {group_id} left in place: {verdict.reason}", pytrace=False)
+    # The account created the group, and `dialogs leave` refuses the creator
+    # (#2341): the cleanup deletes it.
     try:
         cleanup = _capture_cli(
             cli_real_cli_env,
             "dialogs",
-            "leave",
+            "delete",
             group_id,
             "--phone",
             phone,
@@ -1642,7 +1644,7 @@ def live_scratch_group(cli_real_cli_env: CliRealCliEnv) -> LiveCliDialogTarget:
             timeout=60,
         )
     except subprocess.TimeoutExpired:
-        pytest.fail(f"group {group_id} may still exist: cleanup leave timed out", pytrace=False)
+        pytest.fail(f"group {group_id} may still exist: cleanup delete timed out", pytrace=False)
     cleanup_failure = cli_result_failure_summary(cleanup)
     if cleanup_failure is not None:
         pytest.fail(f"group {group_id} may still exist: {cleanup_failure}", pytrace=False)

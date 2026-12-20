@@ -2485,7 +2485,23 @@ async def test_insert_messages_batch_does_not_swallow_busy(db, monkeypatch):
     async def busy_writer(*args, **kwargs):
         raise DatabaseBusyError("Database is busy. Retry the request in a few seconds.")
 
-    monkeypatch.setattr(db, "executemany_write", busy_writer)
+    # The collection path (no query tag) writes through the transaction now:
+    # a busy refusal at its BEGIN/executemany propagates the same way.
+    import contextlib
+
+    @contextlib.asynccontextmanager
+    async def busy_transaction():
+        class BusyConn:
+            async def executemany(self, sql, data):
+                await busy_writer(sql, data)
+
+        yield BusyConn()
+
+    async def fake_executemany_write(sql, data):
+        await busy_writer(sql, data)
+
+    monkeypatch.setattr(db, "executemany_write", fake_executemany_write)
+    monkeypatch.setattr(db, "transaction", busy_transaction)
 
     with pytest.raises(DatabaseBusyError):
         await db.insert_messages_batch(msgs)

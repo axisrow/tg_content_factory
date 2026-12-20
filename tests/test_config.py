@@ -134,6 +134,19 @@ def test_parse_proxy_url_rejects_bad_scheme_and_missing_host():
         parse_proxy_url("socks5://")
 
 
+def test_parse_proxy_url_missing_host_does_not_echo_the_url():
+    """#2351 review: the refusal carried the whole URL, the user and the password
+    included — and the loader hands that text on as the command's `Error:` line
+    and as the warning the control commands log."""
+    with pytest.raises(ValueError) as excinfo:
+        parse_proxy_url("http://operator:PLACEHOLDER-SECRET@")
+
+    message = str(excinfo.value)
+    assert "PLACEHOLDER-SECRET" not in message
+    assert "operator" not in message
+    assert "TG_PROXY" in message and "missing host" in message
+
+
 def test_load_config_tg_proxy_env_override(tmp_path, monkeypatch):
     monkeypatch.setenv("TG_PROXY", "socks5://u:p@h:1080")
     config = load_config(tmp_path / "missing.yaml")
@@ -251,6 +264,29 @@ def test_load_config_names_a_mistyped_section_as_the_unknown_key(
     assert "schedul" in warnings[0]
     assert "scheduler" in warnings[0]  # the section they meant
     assert "schedul.collect_interval_minutes" not in warnings[0]
+
+
+def test_load_config_names_an_unknown_key_whose_unset_placeholder_dropped_it(
+    tmp_path, caplog, no_fallback_model_env, monkeypatch
+):
+    """#2353 review: the unknown-key check ran on the SUBSTITUTED mapping, and a
+    key whose placeholder resolved to an empty string was dropped by it — a
+    mistyped key behind ``${INTERVAL}`` with the variable unset warned about
+    nothing and left the default in force, silently. The keys are read off the
+    raw mapping; the substituted values are what the model still validates."""
+    monkeypatch.delenv("INTERVAL", raising=False)
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text('scheduler:\n  colect_interval_minutes: "${INTERVAL}"\n')
+    caplog.set_level("WARNING")
+
+    config = load_config(config_file)
+
+    assert config.scheduler.collect_interval_minutes == 60  # the dropped key defaulted, the file loads
+    warnings = _config_warnings(caplog)
+    assert len(warnings) == 1, warnings
+    assert str(config_file) in warnings[0]
+    assert "scheduler.colect_interval_minutes" in warnings[0]  # the typo, still named
+    assert "scheduler.collect_interval_minutes" in warnings[0]
 
 
 def test_load_config_lists_every_unknown_key_of_a_file_in_one_warning(
@@ -569,6 +605,9 @@ def test_load_config_refuses_a_file_that_is_not_yaml(tmp_path):
         pytest.param("- a\n", "list", id="list"),
         pytest.param("42\n", "int", id="scalar"),
         pytest.param("just a string\n", "str", id="string"),
+        pytest.param("false\n", "bool", id="false-scalar"),
+        pytest.param("0\n", "int", id="zero-scalar"),
+        pytest.param("[]\n", "list", id="empty-list"),
     ],
 )
 def test_load_config_refuses_a_file_that_is_not_a_mapping(tmp_path, body, holds):
@@ -625,6 +664,65 @@ def test_load_config_refuses_a_file_that_is_not_text(tmp_path):
 
     assert str(excinfo.value).startswith(f"Cannot read config file {path.resolve()}: ")
     assert "The file was not loaded." in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "body",
+    ["null\n", "~\n", "Null\n", "NULL\n", "---\n# a marker, a comment, then the word\nnull\n", "\ufeffnull\n"],
+    ids=["null", "tilde", "capitalised", "upper", "after-a-marker", "behind-a-bom"],
+)
+def test_load_config_refuses_a_file_that_says_null(tmp_path, body):
+    """#2351 review: `yaml.safe_load` answers None for an explicit `null` / `~`
+    document as well as for an empty one, and the loader took both for the
+    default configuration — the silent default database the refusal of the
+    other non-mappings exists to prevent. A text that still says something
+    without its comments and document markers names null on purpose: the same
+    refusal, with `NoneType`."""
+    path = tmp_path / "null.yaml"
+    path.write_text(body, encoding="utf-8")
+
+    with pytest.raises(ConfigError) as excinfo:
+        load_config(path)
+
+    message = str(excinfo.value)
+    assert message.startswith(
+        f"{path.resolve()}: invalid configuration — the file holds one NoneType value, "
+        "expected a mapping of sections"
+    )
+    assert "The file was not loaded." in message
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "",
+        "\n",
+        "# a comment and nothing else\n",
+        "# one comment\n# another\n",
+        "---\n",
+        "---\n# a marker, a comment\n",
+        "\ufeff# a comment behind a byte-order mark\n",
+        "\ufeff\n",
+    ],
+    ids=[
+        "empty",
+        "blank-line",
+        "comment",
+        "comments",
+        "marker",
+        "marker-and-comment",
+        "bom-and-comment",
+        "bom-alone",
+    ],
+)
+def test_load_config_keeps_the_defaults_for_an_absent_document(tmp_path, body):
+    """An empty file and a comments-only one hold no document: the default
+    configuration — a UTF-8 byte-order mark in front included (an editor writes
+    one, and the YAML parser skips it)."""
+    path = tmp_path / "absent.yaml"
+    path.write_text(body, encoding="utf-8")
+
+    assert load_config(path).database.path == AppConfig().database.path
 
 
 # --- the strict CLI load: missing, empty and invalid are three refusals (#2420) ---

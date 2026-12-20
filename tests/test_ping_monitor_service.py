@@ -6,11 +6,14 @@ TelegramActionService (никакой живой Telegram).
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from telethon_floodgate import TelegramRateLimitedError
 
 from tg_agent.models import DialogMessage, MessagesResult, PingMonitor
 from tg_agent.services.ping_monitor_service import (
@@ -20,6 +23,8 @@ from tg_agent.services.ping_monitor_service import (
 from tg_agent.services.telegram_actions import SendMessageResult
 
 NOW = datetime(2026, 10, 17, 12, 0, tzinfo=timezone.utc)
+# What the live history read of an id that is no dialog raises (#2365).
+_NO_DIALOG = "Cannot find any entity corresponding to 900000002"
 # One page of history settles a send that awaits its verdict (#2063).
 _LOOKBACK = 50
 
@@ -129,9 +134,9 @@ async def test_run_due_contact_replied_resets_cycle_without_ping():
     actions = _actions(_msg(out=False, minutes_ago=5))
     service = PingMonitorService(repo, actions)
 
-    checked = await service.run_due()
+    result = await service.run_due()
 
-    assert checked == 1
+    assert result.checked == 1
     actions.send_message.assert_not_awaited()
     repo.update.assert_awaited_once_with(
         1,
@@ -149,9 +154,9 @@ async def test_run_due_outgoing_below_threshold_no_ping():
     actions = _actions(_msg(out=True, minutes_ago=10 * 24 * 60))
     service = PingMonitorService(repo, actions)
 
-    checked = await service.run_due()
+    result = await service.run_due()
 
-    assert checked == 1
+    assert result.checked == 1
     actions.send_message.assert_not_awaited()
     repo.update.assert_awaited_once_with(
         1,
@@ -168,9 +173,9 @@ async def test_run_due_first_ping_after_base_threshold():
     actions = _actions(_msg(out=True, minutes_ago=31 * 24 * 60))
     service = PingMonitorService(repo, actions)
 
-    checked = await service.run_due()
+    result = await service.run_due()
 
-    assert checked == 1
+    assert result.checked == 1
     actions.send_message.assert_awaited_once_with(
         phone="+1234", recipient=777, text="привет, как ты?", is_user=True,
         source="ping", ref="1",
@@ -231,9 +236,9 @@ async def test_run_due_empty_dialog_just_checks_in():
     actions = _actions(None)
     service = PingMonitorService(repo, actions)
 
-    checked = await service.run_due()
+    result = await service.run_due()
 
-    assert checked == 1
+    assert result.checked == 1
     actions.send_message.assert_not_awaited()
     repo.update.assert_awaited_once_with(1, last_checked_at=NOW, error="")
 
@@ -259,9 +264,9 @@ async def test_run_due_error_on_one_monitor_does_not_stop_others():
     actions.send_message = AsyncMock()
     service = PingMonitorService(repo, actions)
 
-    checked = await service.run_due()
+    result = await service.run_due()
 
-    assert checked == 1
+    assert result.checked == 1
     error_calls = [
         c for c in repo.update.call_args_list if c.kwargs.get("error") == "flood wait"
     ]
@@ -276,11 +281,11 @@ async def test_run_due_send_failure_records_error_without_cycle_bump():
     actions.send_message = AsyncMock(side_effect=RuntimeError("cannot send"))
     service = PingMonitorService(repo, actions)
 
-    checked = await service.run_due()
+    result = await service.run_due()
 
     # Ошибка записи обновления — монитор не считается проверенным, но
     # cycle_count не растёт: ретрай на следующем прогоне снова пришлёт пинг.
-    assert checked == 0
+    assert result.checked == 0
     last_update = repo.update.call_args.kwargs
     assert last_update["error"] == "cannot send"
     assert "cycle_count" not in last_update
@@ -326,9 +331,9 @@ async def test_send_without_a_message_id_is_kept_apart_from_the_sent_state():
     actions = _actions(_msg(out=True, minutes_ago=31 * 24 * 60))
     actions.send_message = AsyncMock(return_value=SendMessageResult(phone="+1234", message_id=None))
 
-    checked = await PingMonitorService(repo, actions).run_due()
+    result = await PingMonitorService(repo, actions).run_due()
 
-    assert checked == 1
+    assert result.checked == 1
     actions.send_message.assert_awaited_once()
     final = repo.update.call_args.kwargs
     assert final["nudge_unconfirmed_at"] == NOW
@@ -345,15 +350,71 @@ async def test_next_check_does_not_ping_twice_when_the_nudge_had_landed():
     repo = _repo([monitor])
     actions = _history(_actions(None), _msg(out=True, minutes_ago=31 * 24 * 60), _own(59, message_id=13))
 
-    checked = await PingMonitorService(repo, actions).run_due()
+    result = await PingMonitorService(repo, actions).run_due()
 
-    assert checked == 1
+    assert result.checked == 1
     actions.read_history.assert_awaited_once_with(phone="+1234", chat_id=777, limit=_LOOKBACK)
     actions.send_message.assert_not_awaited()
     delivered = _delivered_state(repo)
     assert [kwargs["cycle_count"] for kwargs in delivered] == [1]
     assert delivered[0]["last_nudge_sent_at"] == landed_at
     assert _marker_cleared(repo)
+
+
+async def test_several_outgoing_messages_in_the_window_confirm_nothing():
+    """#2377 review: the unconfirmed window holds several of our outgoing messages
+    (another one on each side of the attempt) — the check cannot name the nudge:
+    it confirms neither, sends nothing, and the flag stays for the next check."""
+    monitor = _monitor(nudge_unconfirmed_at=NOW - timedelta(hours=1))
+    repo = _repo([monitor])
+    actions = _history(
+        _actions(None),
+        _msg(out=True, minutes_ago=31 * 24 * 60),
+        _own(61, message_id=11),  # a minute after the attempt: inside the window
+        _own(59, message_id=12),  # a minute before it: inside the clock slack
+    )
+
+    result = await PingMonitorService(repo, actions).run_due()
+
+    assert result.checked == 1
+    assert result.failures == ()
+    actions.read_history.assert_awaited_once_with(phone="+1234", chat_id=777, limit=_LOOKBACK)
+    actions.send_message.assert_not_awaited()
+    assert not _marker_cleared(repo)
+    assert _delivered_state(repo) == []
+
+
+async def test_our_message_sent_long_after_the_attempt_does_not_blur_the_nudge(caplog):
+    """#2429 review: the window has a ceiling — the send timeout. The nudge landed
+    a minute after the attempt; our later outgoing (the owner's manual reply) is
+    not part of the attempt: the nudge is confirmed by its timestamp, no warning
+    is written, and the flag is cleared. Before the ceiling such a message made
+    every later check ambiguous forever."""
+    landed_at = NOW - timedelta(minutes=59)
+    monitor = _monitor(nudge_unconfirmed_at=NOW - timedelta(hours=1))
+    repo = _repo([monitor])
+    actions = _history(
+        _actions(None),
+        _msg(out=True, minutes_ago=31 * 24 * 60),
+        _own(59, message_id=13),  # a minute after the attempt: the nudge
+        _own(5, message_id=14),  # an hour later: outside the send-timeout ceiling
+    )
+
+    with caplog.at_level("WARNING", logger="tg_agent.services.ping_monitor_service"):
+        result = await PingMonitorService(repo, actions).run_due()
+
+    assert result.checked == 1
+    assert result.failures == ()
+    actions.send_message.assert_not_awaited()
+    delivered = _delivered_state(repo)
+    assert [kwargs["cycle_count"] for kwargs in delivered] == [1]
+    assert delivered[0]["last_nudge_sent_at"] == landed_at
+    assert _marker_cleared(repo)
+    assert not [
+        r
+        for r in caplog.records
+        if r.name == "tg_agent.services.ping_monitor_service" and r.levelno >= logging.WARNING
+    ]
 
 
 async def test_reply_after_a_landed_unconfirmed_nudge_resets_the_cycle():
@@ -370,9 +431,9 @@ async def test_reply_after_a_landed_unconfirmed_nudge_resets_the_cycle():
         reply,
     )
 
-    checked = await PingMonitorService(repo, actions).run_due()
+    result = await PingMonitorService(repo, actions).run_due()
 
-    assert checked == 1
+    assert result.checked == 1
     actions.send_message.assert_not_awaited()
     delivered = _delivered_state(repo)
     assert delivered[0]["cycle_count"] == 1
@@ -389,9 +450,9 @@ async def test_next_check_sends_the_nudge_once_when_it_never_landed():
     repo = _repo([monitor])
     actions = _history(_actions(None), _msg(out=True, minutes_ago=31 * 24 * 60))
 
-    checked = await PingMonitorService(repo, actions).run_due()
+    result = await PingMonitorService(repo, actions).run_due()
 
-    assert checked == 1
+    assert result.checked == 1
     actions.read_history.assert_awaited_once_with(phone="+1234", chat_id=777, limit=_LOOKBACK)
     actions.send_message.assert_awaited_once()
     final = repo.update.call_args.kwargs
@@ -406,9 +467,9 @@ async def test_reply_after_an_unconfirmed_nudge_resets_the_cycle_without_pinging
     repo = _repo([monitor])
     actions = _history(_actions(None), _msg(out=False, minutes_ago=5))
 
-    checked = await PingMonitorService(repo, actions).run_due()
+    result = await PingMonitorService(repo, actions).run_due()
 
-    assert checked == 1
+    assert result.checked == 1
     actions.send_message.assert_not_awaited()
     final = repo.update.call_args.kwargs
     assert final["cycle_count"] == 0
@@ -422,9 +483,87 @@ async def test_failed_history_read_leaves_the_unconfirmed_nudge_to_the_next_chec
     actions = _actions(None)
     actions.read_history = AsyncMock(side_effect=RuntimeError("flood wait"))
 
-    checked = await PingMonitorService(repo, actions).run_due()
+    result = await PingMonitorService(repo, actions).run_due()
 
-    assert checked == 0
+    assert result.checked == 0
     assert repo.update.call_args.kwargs["error"] == "flood wait"
     assert not _marker_cleared(repo)
     actions.send_message.assert_not_awaited()
+
+
+# --- a check that failed is the run's failure, not an unchecked monitor (#2365) ---
+
+
+async def test_run_due_reports_a_monitor_whose_check_failed():
+    """#2365: a check that raised comes back to the caller — the monitor and the
+    reason the row keeps — and is not counted as checked. `ping run-due` and the
+    PING_DUE task read it; the other monitors are still checked."""
+    failing = _monitor(id=1, phone="+79000000001", dialog_id=900000002)
+    healthy = _monitor(id=2, phone="+79000000002", dialog_id=900000003)
+    repo = _repo([failing, healthy])
+    actions = MagicMock()
+    read: list[int] = []
+
+    async def read_history(**kwargs):
+        read.append(kwargs["chat_id"])
+        if kwargs["chat_id"] == 900000002:
+            raise ValueError(_NO_DIALOG)
+        return MessagesResult(phone="+79000000002", dialog_id=900000003, messages=[])
+
+    actions.read_history = AsyncMock(side_effect=read_history)
+    actions.send_message = AsyncMock()
+    service = PingMonitorService(repo, actions)
+
+    result = await service.run_due()
+
+    assert (result.checked, result.failed) == (1, 1)
+    assert [failure.describe() for failure in result.failures] == [
+        f"monitor #1 (phone +79000000001, dialog 900000002): {_NO_DIALOG}"
+    ]
+    # The reason is on the row too — `ping list` prints it.
+    repo.update.assert_any_call(1, error=_NO_DIALOG, last_checked_at=NOW)
+    assert read == [900000002, 900000003]
+
+
+async def test_run_due_names_the_class_of_a_failure_without_a_message():
+    """A message-less exception is its class name — on the row and in the report,
+    never an empty reason (#1968)."""
+    repo = _repo([_monitor(id=3, phone="+79000000003", dialog_id=900000004)])
+    actions = _actions(None)
+    actions.read_history = AsyncMock(side_effect=asyncio.TimeoutError())
+
+    result = await PingMonitorService(repo, actions).run_due()
+
+    assert result.failures[0].error == "TimeoutError"
+    assert repo.update.call_args.kwargs["error"] == "TimeoutError"
+
+
+async def test_run_due_describes_a_guard_refusal_with_its_receipt():
+    """A check the flood guard refused is reported with the curated receipt — the
+    retry deadline (#1828) — on the row and in the report, not the raw text."""
+    repo = _repo([_monitor(id=4, phone="+79000000004", dialog_id=900000005)])
+    actions = _actions(None)
+    actions.read_history = AsyncMock(side_effect=TelegramRateLimitedError("+79000000004", "default", 497.0))
+
+    result = await PingMonitorService(repo, actions).run_due()
+
+    assert result.failures[0].error == "refused by the local flood guard; retry in 497s"
+    assert repo.update.call_args.kwargs["error"] == "refused by the local flood guard; retry in 497s"
+
+
+async def test_run_due_logs_a_failed_check_as_one_line(caplog):
+    """The failure is reported, not a traceback in the log: one WARNING line naming
+    the monitor and the reason, as `PhotoAutoUploadService.run_job` does."""
+    repo = _repo([_monitor(id=1, phone="+79000000001", dialog_id=900000002)])
+    actions = _actions(None)
+    actions.read_history = AsyncMock(side_effect=ValueError(_NO_DIALOG))
+    service = PingMonitorService(repo, actions)
+
+    with caplog.at_level(logging.WARNING, logger="tg_agent.services.ping_monitor_service"):
+        await service.run_due()
+
+    records = [r for r in caplog.records if r.name == "tg_agent.services.ping_monitor_service"]
+    assert [(r.levelname, r.exc_info) for r in records] == [("WARNING", None)]
+    message = records[0].getMessage()
+    assert "monitor_id=1" in message
+    assert _NO_DIALOG in message

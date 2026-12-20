@@ -57,20 +57,26 @@ def resolve_cli_root(config: str | None = None, root: str | None = None) -> Path
     The returned path is absolute and exists (steps 1–2 verify the
     directory; step 1 also the config file; step 3 verifies the config file).
     """
-    if config:
+    if config is not None:
+        # An empty --config "" is an explicit argument too: spelled falsy it
+        # fell through to --root/defaults here, while the caller kept marking
+        # the option explicit and resolved "" to the caller directory as the
+        # config path — a directory load_config refused late, after startup
+        # directories were created (#2316).
         path = Path(config).expanduser()
         if not path.is_absolute():
             path = Path.cwd() / path
         parent = path.parent
+        shown = config if config else '""'
         if not parent.is_dir():
             raise CliRootNotFoundError(
-                f"tg-agent root not found: --config {config} points into a missing directory {parent}"
+                f"tg-agent root not found: --config {shown} points into a missing directory {parent}"
             )
         # The tolerance of a project that never had a config file is gone
         # (#2420): a path somebody typed names a file, and so does --root.
         if not path.is_file():
             raise CliConfigNotFoundError(
-                f"tg-agent root not found: --config {config} "
+                f"tg-agent root not found: --config {shown} "
                 f"{'is not a file' if path.exists() else 'does not exist'} — a deliberate --config "
                 f"names the config file to load"
             )
@@ -89,7 +95,8 @@ def resolve_cli_root(config: str | None = None, root: str | None = None) -> Path
     raise CliRootNotFoundError(
         f"no tg-agent root: no --config, no --root/{ROOT_ENV}, and ~/{USER_ROOT}/{DEFAULT_CONFIG_NAME} "
         "is absent — the current directory is never used (#1959); set TG_AGENT_ROOT to the project "
-        f"root holding {DEFAULT_CONFIG_NAME}, or pass --config explicitly"
+        f"root holding {DEFAULT_CONFIG_NAME}, or pass --config explicitly; "
+        f"first run? create the default root with: tg-agent init (#2437)"
     )
 
 

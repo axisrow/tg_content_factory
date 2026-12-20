@@ -29,18 +29,21 @@ FAKE_PID = 123
 FAKE_IDENTITY = "fake-start-identity-123"
 
 
-def _project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+def _project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, database_path: str = "data/tg_search.db"
+) -> Path:
     """Isolated project directory: own config.yaml, cwd, named root (#1959).
 
     Since #1959 the CLI never treats the invocation directory as the project:
     tests name the root the same way an operator now does (TG_AGENT_ROOT).
+    ``database_path`` is the raw YAML scalar of ``database.path``.
     """
     project = tmp_path / "project"
     project.mkdir()
     monkeypatch.chdir(project)
     monkeypatch.setenv("TG_AGENT_ROOT", str(project))
     (project / "config.yaml").write_text(
-        "database:\n  path: data/tg_search.db\n", encoding="utf-8"
+        f"database:\n  path: {database_path}\n", encoding="utf-8"
     )
     return project
 
@@ -399,6 +402,7 @@ _UNUSABLE_CONFIG_SHAPES = [
         id="not-yaml",
     ),
     pytest.param("- a\n", None, "data/tg_search.pid", "the file holds one list value", id="not-a-mapping"),
+    pytest.param("null\n", None, "data/tg_search.pid", "the file holds one NoneType value", id="says-null"),
     pytest.param(
         "database:\n  path: data/prod.db\n", "unreadable", "data/tg_search.pid", "Cannot read config file",
         id="unreadable",
@@ -536,3 +540,84 @@ def test_daemon_start_still_refuses_an_unusable_config(
         assert isinstance(result.exception, ConfigError)
         assert started == []
         assert not (project / pid_file).exists()
+
+
+def test_a_refused_proxy_password_stays_out_of_the_control_commands_log(tmp_path, monkeypatch, caplog):
+    """#2351 review: `parse_proxy_url` put the whole `TG_PROXY` into its missing-host
+    message, and `stop`, `restart` and `daemon status` log that refusal as their
+    warning — the proxy's password travelled into app.log. (The `Error:` line
+    of the commands that load strictly is pinned over the real entry point, in
+    `tests/test_cli_main.py`.)"""
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("TG_AGENT_ROOT", str(project))
+    (project / "config.yaml").write_text("database:\n  path: data/prod.db\n", encoding="utf-8")
+    (project / ".env").write_text("TG_PROXY=http://operator:PLACEHOLDER-SECRET@\n", encoding="utf-8")
+
+    result = runner.invoke(app, ["daemon", "status"])
+
+    assert result.exit_code == 0
+    warnings = _refusal_warnings(caplog)
+    assert any("TG_PROXY: missing host" in warning for warning in warnings), warnings
+    for text in (result.stderr, result.stdout, "\n".join(warnings)):
+        assert "PLACEHOLDER-SECRET" not in text
+        assert "operator" not in text
+
+
+# --------------------------------------------------------------------------- #
+# #2352 — a database.path no database can be opened at refuses the daemon
+# entries before anything is written or stopped
+# --------------------------------------------------------------------------- #
+
+_UNUSABLE_DATABASE_PATHS = ['""', "data/store"]  # empty (a private temporary DB), a directory
+
+
+@pytest.mark.parametrize("database_path", _UNUSABLE_DATABASE_PATHS)
+def test_worker_refuses_an_unusable_database_path(tmp_path, monkeypatch, database_path):
+    """#2352: `worker` names the configuration error — `Error: config
+    database.path …` on stderr, exit 1, nothing on stdout — before the PID
+    file is registered and before the worker runtime is loaded."""
+    project = _project(tmp_path, monkeypatch, database_path=database_path)
+    (project / "data" / "store").mkdir(parents=True)
+    started: list[object] = []
+    monkeypatch.setattr(
+        "tg_agent.runtime.worker.run_worker", lambda cfg: started.append(cfg)
+    )
+
+    result = runner.invoke(app, ["worker"])
+
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    assert "Error: config database.path" in result.stderr
+    assert started == [], "no worker may start on a path no database can be opened at"
+    assert list(project.glob("data/*.pid")) == []
+    assert list((project / "data" / "store").iterdir()) == []
+
+
+@pytest.mark.parametrize("database_path", _UNUSABLE_DATABASE_PATHS)
+def test_restart_refuses_an_unusable_database_path_before_stopping_the_daemon(
+    tmp_path, monkeypatch, fake_daemon, database_path
+):
+    """#2352: a config that cannot start a worker must not take the running
+    daemon down with it. `restart` refuses before its stop phase: no signal is
+    sent, the PID file stays, and no RESTART FAILED banner claims a stop."""
+    project = _project(tmp_path, monkeypatch, database_path=database_path)
+    (project / "data" / "store").mkdir(parents=True)
+    legacy_store = _legacy_store(tmp_path, project)
+    legacy_pid = _write_fake_registration(legacy_store / "tg_search.pid")
+    started: list[object] = []
+    monkeypatch.setattr(
+        "tg_agent.runtime.worker.run_worker", lambda cfg: started.append(cfg)
+    )
+
+    result = runner.invoke(app, ["restart"])
+
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    assert "Error: config database.path" in result.stderr
+    assert "RESTART FAILED" not in result.stderr
+    assert fake_daemon == [], "the daemon was not stopped for a config that cannot start"
+    assert legacy_pid.exists()
+    assert started == []
+    assert list(project.glob("data/*.pid")) == []

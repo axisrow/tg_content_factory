@@ -15,7 +15,13 @@ import typer
 from tests.helpers import patch_serve_create_app
 from tg_agent.config import AppConfig
 from tg_agent.database import Database
-from tg_agent.models import Account, Channel, CollectionTaskStatus, NotificationBot
+from tg_agent.models import (
+    Account,
+    Channel,
+    CollectionTaskStatus,
+    NotificationBot,
+    StatsAllTaskPayload,
+)
 
 pytestmark = pytest.mark.aiosqlite_serial
 
@@ -296,7 +302,7 @@ class TestMyTelegramCommand:
         assert excinfo.value.exit_code == 1
         captured = capsys.readouterr()
         assert "Done: 1 left, 1 failed." in captured.out
-        assert "1 of 2 dialog(s) failed: -100222" in captured.err
+        assert "1 of 2 dialog(s) not left: -100222 (failed: failed)" in captured.err
 
     def test_leave_aborted_on_no_confirmation(self, cli_env_with_pool, capsys):
         """Test dialogs leave aborts when user answers 'n' to confirmation."""
@@ -848,6 +854,29 @@ class TestSchedulerCommandRW:
         assert _sched_count_pending_tasks(db_path) == 0
         assert "Cleared 2 pending" in capsys.readouterr().out
 
+    def test_clear_pending_leaves_other_task_types(
+        self, tmp_path, cli_init_patch, sched_pool_patch, capsys
+    ):
+        """#2349: the command is about the channel_collect queue; its line says so."""
+        db_path = str(tmp_path / "sched_clear_other.db")
+        seed = Database(db_path)
+        asyncio.run(seed.initialize())
+        try:
+            channel_task_id = _sched_seed_collection_task(seed, channel_id=222_012)
+
+            async def _seed_stats() -> int:
+                return await seed.create_stats_task(StatsAllTaskPayload(channel_ids=[222_012]))
+
+            stats_task_id = asyncio.run(_seed_stats())
+        finally:
+            asyncio.run(seed.close())
+
+        _sched_run_with_db(db_path, cli_init_patch, _ns(scheduler_action="clear-pending"))
+
+        assert _sched_read_task_status(db_path, channel_task_id) is None
+        assert _sched_read_task_status(db_path, stats_task_id) == "pending"
+        assert "Cleared 1 pending channel_collect tasks" in capsys.readouterr().out
+
     def test_queue_pause_sets_setting(self, tmp_path, cli_init_patch, sched_pool_patch, capsys):
         db_path = _sched_init_empty_db(tmp_path, "sched_qpause.db")
 
@@ -855,6 +884,20 @@ class TestSchedulerCommandRW:
 
         assert _sched_read_setting(db_path, "collection_queue_paused") == "1"
         assert "Collection queue paused" in capsys.readouterr().out
+
+    def test_queue_pause_names_the_collection_queue_alone(
+        self, tmp_path, cli_init_patch, sched_pool_patch, capsys
+    ):
+        """#2349: the pause gates channel_collect alone — its line and `status` say so."""
+        db_path = _sched_init_empty_db(tmp_path, "sched_qpause_scope.db")
+
+        _sched_run_with_db(db_path, cli_init_patch, _ns(scheduler_action="queue-pause"))
+        out = capsys.readouterr().out
+        assert "Collection queue paused (channel_collect only)" in out
+        assert "Other task types" in out and "keep running" in out
+
+        _sched_run_with_db(db_path, cli_init_patch, _ns(scheduler_action="status"))
+        assert "channel_collect queue paused: yes" in capsys.readouterr().out
 
     def test_queue_resume_clears_setting(self, tmp_path, cli_init_patch, sched_pool_patch, capsys):
         db_path = _sched_init_empty_db(tmp_path, "sched_qresume.db")
@@ -871,7 +914,52 @@ class TestSchedulerCommandRW:
 
         _sched_run_with_db(db_path, cli_init_patch, _ns(scheduler_action="queue-status"))
 
-        assert "empty" in capsys.readouterr().out
+        out = capsys.readouterr().out
+        assert "empty" in out
+        assert "Other pending tasks" not in out
+
+    def test_queue_status_lists_other_pending_task_types(
+        self, tmp_path, cli_init_patch, sched_pool_patch, capsys
+    ):
+        """#2349: the queue report is about channel_collect; other types' tasks are listed beside it."""
+        db_path = str(tmp_path / "sched_qstatus_other.db")
+        seed = Database(db_path)
+        asyncio.run(seed.initialize())
+        try:
+
+            async def _seed() -> tuple[int, int]:
+                stats_id = await seed.create_stats_task(StatsAllTaskPayload(channel_ids=[222_013]))
+                seed_due_id = await seed.repos.tasks.create_generic_task("seed_due")
+                await seed.repos.tasks.update_collection_task(
+                    seed_due_id, CollectionTaskStatus.RUNNING
+                )
+                return stats_id, seed_due_id
+
+            stats_id, seed_due_id = asyncio.run(_seed())
+        finally:
+            asyncio.run(seed.close())
+
+        _sched_run_with_db(db_path, cli_init_patch, _ns(scheduler_action="queue-status"))
+        out = capsys.readouterr().out
+        assert "Collection queue (channel_collect): empty." in out
+        assert (
+            "Other pending tasks (not cleared by clear-pending): "
+            "seed_due=0 pending/1 running, stats_all=1 pending" in out
+        )
+
+        _sched_run_with_db(
+            db_path,
+            cli_init_patch,
+            _ns(scheduler_action="queue-status", scheduler_format="json"),
+        )
+        data = json.loads(capsys.readouterr().out)
+        assert data["remaining"] == 0
+        assert data["other_pending"] == {
+            "seed_due": {"pending": 0, "running": 1},
+            "stats_all": {"pending": 1, "running": 0},
+        }
+        assert _sched_read_task_status(db_path, stats_id) == "pending"
+        assert _sched_read_task_status(db_path, seed_due_id) == "running"
 
     def test_queue_status_remaining_without_throughput(
         self, tmp_path, cli_init_patch, sched_pool_patch, capsys

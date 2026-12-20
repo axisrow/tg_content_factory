@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import sys
+from collections.abc import Iterable
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
@@ -36,8 +37,11 @@ from tg_agent.cli.commands.common import (
     apply_startup,
     caller_path,
     cli_error,
+    positive_count,
     raise_connect_deferral,
+    resolve_channel,
     run_async,
+    same_channel_id,
 )
 from tg_agent.models import (
     CollectionTaskType,
@@ -65,8 +69,14 @@ from tg_agent.services.seeding_composer import (
     load_chat_messages,
     validate_scenario,
 )
-from tg_agent.services.seeding_publisher import validate_schedule_rails
+from tg_agent.services.seeding_publisher import (
+    check_persona_accounts,
+    describe_project_accounts,
+    thread_account_violations,
+    validate_schedule_rails,
+)
 from tg_agent.telegram.collector_message_parse import build_message_from_telethon
+from tg_agent.telegram.collector_resolve import _channel_peer
 from tg_agent.utils.errors import error_text
 
 
@@ -157,8 +167,15 @@ def _print_live_note(count: int) -> None:
 
 async def _fetch_live_chat_messages(
     config_path: str, *, chat: int, phone: str | None, limit: int
-) -> list[Message]:
-    """Последние ``limit`` сообщений чата из Telegram (read-only, как ``messages read --live``).
+) -> tuple[list[Message], int]:
+    """Последние ``limit`` сообщений чата из Telegram (read-only, как ``messages read --live``)
+    и id канала, как которого чат прочитан.
+
+    Число, называющее строку сохранённого канала — её pk или канал id в любой
+    форме, — это тот канал (#2359): чтение адресуется peer'ом строки её
+    сохранённого типа (как ``messages read --live``, #2249), сообщения несут
+    id канала строки, и он же возвращается — статистика называет id канала,
+    а не локальный pk.
 
     Шлюз ``read_messages`` (строки шлюза — готовые ``Message``-дампы) либо
     нативный клиент ``iter_messages`` + ``build_message_from_telethon``.
@@ -166,6 +183,12 @@ async def _fetch_live_chat_messages(
     config, db = await runtime.init_db(config_path)
     pool = None
     try:
+        given = chat
+        stored = resolve_channel(await db.get_channels(), str(chat))
+        target: object = chat
+        if stored is not None:
+            target = _channel_peer(stored, stored.channel_id)
+            chat = stored.channel_id
         _, pool = await runtime.init_pool(config, db)
         if not pool.clients:
             cli_error("No connected accounts.")
@@ -183,11 +206,11 @@ async def _fetch_live_chat_messages(
         try:
             try:
                 entity = await pool.resolve_entity_with_warm(
-                    client, phone, chat, operation="seeding_live_read"
+                    client, phone, target, operation="seeding_live_read"
                 )
             except Exception as exc:
                 cli_error(
-                    f"Cannot resolve chat {chat} via account {phone}: {error_text(exc)}. "
+                    f"Cannot resolve chat {given} via account {phone}: {error_text(exc)}. "
                     "The dialog may live on another account — retry with --phone."
                 )
             collected: list = []
@@ -202,7 +225,7 @@ async def _fetch_live_chat_messages(
                 )
             except HandledFloodWaitError as exc:
                 cli_error(f"Flood wait: {exc.info.detail}")
-            return [build_message_from_telethon(msg, bare_channel_id(chat)) for msg in collected]
+            return [build_message_from_telethon(msg, bare_channel_id(chat)) for msg in collected], chat
         except typer.Exit:
             # cli_error() from the inner paths must not be re-reported as
             # "Error reading chat" by the broad handler below (#1486,
@@ -211,7 +234,7 @@ async def _fetch_live_chat_messages(
         except Exception as exc:
             # telethon errors (TypeNotFoundError on never-collected channels,
             # #1800 review) surface as a clean CLI error, not a traceback.
-            cli_error(f"Error reading chat {chat} live: {error_text(exc)}")
+            cli_error(f"Error reading chat {given} live: {error_text(exc)}")
     finally:
         if pool:
             await pool.disconnect_all()
@@ -234,7 +257,7 @@ async def stats_impl(
     limit: int = DEFAULT_LIVE_LIMIT,
 ) -> ChatStatistics:
     if live:
-        messages = await _fetch_live_chat_messages(config_path, chat=chat, phone=phone, limit=limit)
+        messages, chat = await _fetch_live_chat_messages(config_path, chat=chat, phone=phone, limit=limit)
         stats = compute_chat_statistics(messages, chat_channel_id=chat, window_days=days)
         print(stats.model_dump_json(indent=2))
         _print_live_note(len(messages))
@@ -326,7 +349,7 @@ async def samples_impl(
     из Telegram, ничего не записывается.
     """
     if live:
-        messages = await _fetch_live_chat_messages(config_path, chat=chat, phone=phone, limit=limit)
+        messages, chat = await _fetch_live_chat_messages(config_path, chat=chat, phone=phone, limit=limit)
         _print_live_note(len(messages))
     else:
         messages, registered = await _load_chat_profile(config_path, chat=chat, days=days)
@@ -386,7 +409,9 @@ async def validate_impl(
     transcript: bool = False,
 ) -> list[str]:
     scenario = _load_scenario(scenario_path)
-    if scenario.chat_channel_id != chat:
+    # Either spelling names the same chat (#2358): the scenario may carry the bare
+    # id and ``--chat`` Telegram's marked form, or the other way round.
+    if not same_channel_id(scenario.chat_channel_id, chat):
         cli_error(
             f"Сценарий для чата {scenario.chat_channel_id} не совпадает с --chat {chat} — "
             "валидация по чужому профилю даст неверный вердикт таймингов."
@@ -417,16 +442,56 @@ async def validate_impl(
     return violations
 
 
+_FIX_PERSONAS_ADVICE = "Назначь персонам аккаунты проекта в personas-файле и повтори."
+_RECREATE_THREAD_ADVICE = (
+    "Персоны записанного треда не меняются: пересоздай тред (seeding thread-create), "
+    "назначив персонам аккаунты проекта."
+)
+
+
+async def _refuse_unsendable_persona_accounts(
+    db, personas: Iterable[tuple[str, str]], *, advice: str
+) -> None:
+    """Отказ до записи (#2339): каждая персона — на активном аккаунте этого проекта.
+
+    Публикатор отправляет реплику от аккаунта её персоны; номер вне хранилища
+    аккаунтов — персона композера до сопоставления с реальным аккаунтом посева,
+    или аккаунт проекта без «+» — не отправит ничего, а падала такая реплика
+    лишь в воркере, в своё плановое время. Отказ называет номер и аккаунты
+    проекта. Ту же проверку проходит ``seeding schedule`` — рельсой.
+    """
+    accounts = await check_persona_accounts(db, personas)
+    if not accounts.unsendable:
+        return
+    cli_error(
+        "Personas: реплику отправляет аккаунт персоны, и это должен быть активный аккаунт "
+        "этого проекта. Отказ до записи — ничего не записано:\n"
+        + "\n".join(
+            f"  - {line}"
+            for line in (*accounts.unsendable, describe_project_accounts(accounts.active_phones))
+        )
+        + f"\n{advice}"
+    )
+
+
 async def thread_create_impl(config_path: str, *, chat: int, personas_path: str, ref: str | None) -> int:
     """Создать тред посева (status=draft); personas_json = «имя → phone».
 
     Полные стили персон (словарь/пунктуация/окно активности) остаются в
     локальном personas-файле композера — консистентность между сессиями
     держится им; в БД хранится карта персон на аккаунты (контракт #1755).
+
+    Персона без аккаунта проекта отказывается ДО записи (#2339): тред с таким
+    номером дошёл бы до schedule, а воркер падал бы на каждой реплике.
     """
     personas = _load_personas(personas_path)
     _, db = await runtime.init_db(config_path)
     try:
+        await _refuse_unsendable_persona_accounts(
+            db,
+            [(p.name, p.account_phone) for p in personas],
+            advice=_FIX_PERSONAS_ADVICE,
+        )
         thread_id = await db.repos.seeding.create_thread(
             SeedingThread(
                 chat_channel_id=chat,
@@ -465,7 +530,7 @@ async def add_impl(
                 f"Тред #{thread_id} в статусе '{thread.status.value}' — сценарий "
                 "пишется только в draft (апрув/планирование — у публикатора)."
             )
-        if thread.chat_channel_id != scenario.chat_channel_id:
+        if not same_channel_id(thread.chat_channel_id, scenario.chat_channel_id):
             cli_error(
                 f"Сценарий для чата {scenario.chat_channel_id} не совпадает с тредом "
                 f"#{thread_id} (чат {thread.chat_channel_id})."
@@ -476,6 +541,10 @@ async def add_impl(
                 "Personas сценария не совпадают с тредом — персоны треда "
                 f"{sorted(thread.personas)}, сценария {sorted(scenario_map)}."
             )
+        # Тред мог быть записан до проверки его персон (#2339).
+        await _refuse_unsendable_persona_accounts(
+            db, scenario_map.items(), advice=_RECREATE_THREAD_ADVICE
+        )
         messages = await load_chat_messages(db, scenario.chat_channel_id, days=days)
         if not messages and not await chat_registered(db, scenario.chat_channel_id):
             cli_error(_NOT_REGISTERED_HINT.format(chat=scenario.chat_channel_id))
@@ -514,15 +583,14 @@ async def add_impl(
 
 
 async def list_impl(config_path: str, *, status: str | None, limit: int) -> None:
+    limit = positive_count(limit, "--limit")
     status_enum: SeedingThreadStatus | None = None
     if status is not None:
         try:
             status_enum = SeedingThreadStatus(status)
         except ValueError:
-            cli_error(
-                f"--status: неизвестный статус {status!r} "
-                "(допустимо: draft|scheduled|active|done|cancelled)"
-            )
+            allowed = "|".join(s.value for s in SeedingThreadStatus)
+            cli_error(f"--status: неизвестный статус {status!r} (допустимо: {allowed})")
     _, db = await runtime.init_db(config_path)
     try:
         threads = await db.repos.seeding.list_threads(limit=limit, status=status_enum)
@@ -593,7 +661,10 @@ async def show_impl(config_path: str, *, thread_id: int, transcript: bool = Fals
         planned = m.planned_at.strftime("%Y-%m-%d %H:%M") if m.planned_at else "-"
         reply = f" reply→#{m.reply_to_position}" if m.reply_to_position is not None else ""
         text = m.text[:60] + ("…" if len(m.text) > 60 else "")
-        print(f"  #{m.position:>2} [{m.status.value}] {m.persona_name} @ {planned}{reply}  {text}")
+        # Хранимая причина падения — на строке реплики (#2339): какой аккаунт
+        # не отправил, видно там, куда смотрят на тред.
+        reason = f"  — {m.error_text}" if m.error_text else ""
+        print(f"  #{m.position:>2} [{m.status.value}] {m.persona_name} @ {planned}{reply}  {text}{reason}")
 
 
 seeding_app = typer.Typer(
@@ -614,7 +685,10 @@ async def approve_impl(config_path: str, *, thread_id: int) -> int:
     """Явное «да» владельца: тред draft→scheduled, реплики draft→approved.
 
     Атомарно (репозиторий): наполовину апрувнутого треда не бывает. Отправка
-    ещё НЕ включается — расписание ставит отдельный ``schedule``.
+    ещё НЕ включается — расписание ставит отдельный ``schedule``. Тред без
+    реплик отказывается ДО записи (#2356): он остаётся draft, и совет отказа
+    (``seeding add``) осуществим. Персона треда без аккаунта проекта — тоже
+    ДО записи (#2339): одобрять нечего, отправить это никто не сможет.
     """
     _, db = await runtime.init_db(config_path)
     try:
@@ -626,6 +700,9 @@ async def approve_impl(config_path: str, *, thread_id: int) -> int:
                 f"Тред #{thread_id} в статусе '{thread.status.value}' — approve "
                 "применим только к draft."
             )
+        await _refuse_unsendable_persona_accounts(
+            db, thread.personas.items(), advice=_RECREATE_THREAD_ADVICE
+        )
         approved = await db.repos.seeding.approve_thread(thread_id)
         if approved is None:
             cli_error(
@@ -646,9 +723,10 @@ async def approve_impl(config_path: str, *, thread_id: int) -> int:
 async def schedule_impl(config_path: str, *, thread_id: int, days: int) -> int:
     """Рельсы безопасности + постановка в расписание + постановка SEED_DUE.
 
-    Рельсы (publishing-rails #1757): ссылки запрещены, минимальный зазор
-    между аккаунтами, дневной лимит на аккаунт, тихие часы чата. Нарушение —
-    отклонение всей постановки (CLI не надеется на валидацию композера).
+    Рельсы (publishing-rails #1757): аккаунты реплик — активные аккаунты
+    проекта (#2339), ссылки запрещены, минимальный зазор между аккаунтами,
+    дневной лимит на аккаунт, тихие часы чата. Нарушение — отклонение всей
+    постановки (CLI не надеется на валидацию композера).
 
     Своя SEED_DUE на каждый schedule (#1793): задача вооружается на ближайший
     ``planned_at`` всех тредов. Дедуп по типу задачи пропускал постановку, пока
@@ -661,6 +739,11 @@ async def schedule_impl(config_path: str, *, thread_id: int, days: int) -> int:
     (дедуп по активной задаче более позднего срока) не восстанавливали.
     Теперь отказ откатывает обе записи — чистый ретрай проходит как обычный
     schedule; уже персистентный разрыв закрывает reconcile старта воркера.
+
+    Аккаунты реплик судятся дважды (#2339): рельсой — до дневных счётчиков и
+    загрузки истории чата, — и ещё раз под той же транзакцией, что и записи:
+    за время рельсов другой CLI мог выключить аккаунт или удалить его, и тогда
+    постановка откатывается целиком — реплики остаются approved, задачи нет.
     """
     _, db = await runtime.init_db(config_path)
     try:
@@ -668,6 +751,8 @@ async def schedule_impl(config_path: str, *, thread_id: int, days: int) -> int:
         if violations:
             _violations_error(violations)
         async with db.transaction() as conn:
+            if violations := await thread_account_violations(db, thread_id):
+                _violations_error(violations)
             scheduled = await db.repos.seeding.schedule_thread_messages(thread_id, conn=conn)
             if scheduled == 0:
                 cli_error(
@@ -692,13 +777,26 @@ async def schedule_impl(config_path: str, *, thread_id: int, days: int) -> int:
 
 
 async def cancel_impl(config_path: str, *, thread_id: int) -> int:
-    """Отмена треда: тред → cancelled, не-отправленные реплики → cancelled."""
+    """Отмена треда: тред → cancelled, не-отправленные реплики → cancelled.
+
+    Последняя scheduled-реплика ушла — её SEED_DUE-задача осиротела (#2357):
+    отменяется той же транзакцией. Задача, которая ещё ждёт реплик другого
+    треда, остаётся.
+    """
     _, db = await runtime.init_db(config_path)
     try:
         thread = await db.repos.seeding.get_thread(thread_id)
         if thread is None:
             cli_error(f"Тред #{thread_id} не найден.")
-        cancelled_thread, cancelled_messages = await db.repos.seeding.cancel_thread(thread_id)
+        async with db.transaction() as conn:
+            cancelled_thread, cancelled_messages = await db.repos.seeding.cancel_thread(
+                thread_id, conn=conn
+            )
+            orphan_tasks = (
+                await db.repos.seeding.cancel_orphan_chain_task(conn=conn)
+                if cancelled_thread
+                else 0
+            )
     finally:
         await db.close()
     if not cancelled_thread:
@@ -707,11 +805,18 @@ async def cancel_impl(config_path: str, *, thread_id: int) -> int:
         )
     print(f"Тред #{thread_id} отменён; реплик отменено: {cancelled_messages}.")
     print("Реплики в 'sending'/'sent' не тронуты: полёт или уже свершившийся факт.")
+    if orphan_tasks:
+        print(f"SEED_DUE-задач отменено: {orphan_tasks} (scheduled-реплик не осталось).")
     return cancelled_messages
 
 
 async def status_impl(config_path: str, *, thread_id: int) -> None:
-    """Сводка публикатора по треду: статусы реплик, due/next, SEED_DUE-задача."""
+    """Сводка публикатора по треду: статусы реплик, due/next, SEED_DUE-задача.
+
+    Строка SEED_DUE говорит о задаче этого треда (#2357): активная, стреляющая
+    не позже его первой planned-отправки, — с id, статусом и сроком; чужая
+    более поздняя задача его не обслуживает, и тогда строка называет выход.
+    """
     _, db = await runtime.init_db(config_path)
     try:
         thread = await db.repos.seeding.get_thread(thread_id)
@@ -738,7 +843,20 @@ async def status_impl(config_path: str, *, thread_id: int) -> None:
             ),
             default=None,
         )
-        seed_task_active = await db.repos.tasks.has_active_task(CollectionTaskType.SEED_DUE)
+        seed_task_line = "нет"
+        if next_planned is not None:
+            covering = await db.repos.tasks.covering_task(
+                CollectionTaskType.SEED_DUE, covered_by=next_planned
+            )
+            if covering is not None:
+                when = covering.run_after or "-"
+                seed_task_line = f"активна — #{covering.id} ({covering.status.value}, run_after {when})"
+            else:
+                seed_task_line = (
+                    "нет — реплик scheduled без задачи: "
+                    f"{counts[SeedingMessageStatus.SCHEDULED.value]}; "
+                    "старт воркера перевзведёт цепочку"
+                )
     finally:
         await db.close()
     parts = ", ".join(f"{name}: {count}" for name, count in sorted(counts.items())) or "-"
@@ -746,14 +864,17 @@ async def status_impl(config_path: str, *, thread_id: int) -> None:
     print(f"  прогресс: {progress.sent}/{progress.total} sent, {progress.failed} failed")
     print(f"  статусы реплик: {parts}")
     print(f"  due сейчас: {due}; следующая отправка: {next_planned or '-'}")
-    print(f"  SEED_DUE-задача: {'активна' if seed_task_active else 'нет'}")
+    print(f"  SEED_DUE-задача: {seed_task_line}")
 
 
 @seeding_app.command("stats", context_settings=_NEG_ID_POSITIONAL)
 def stats_command(
     ctx: typer.Context,
     chat: int = typer.Argument(
-        ..., metavar="chat-id", help="Chat id: bare (1234567890) or Telegram-marked (-1001234567890)"
+        ...,
+        metavar="chat-id",
+        help="Chat id: bare (1234567890) or Telegram-marked (-1001234567890); "
+        "with --live a stored channel's pk names that channel (#2359)",
     ),
     days: int = typer.Option(14, "--days", min=1, help="Window over collected messages"),
     live: bool = typer.Option(
@@ -773,7 +894,10 @@ def stats_command(
 def samples_command(
     ctx: typer.Context,
     chat: int = typer.Option(
-        ..., "--chat", help="Chat id: bare (1234567890) or Telegram-marked (-1001234567890)"
+        ...,
+        "--chat",
+        help="Chat id: bare (1234567890) or Telegram-marked (-1001234567890); "
+        "with --live a stored channel's pk names that channel (#2359)",
     ),
     days: int = typer.Option(14, "--days", min=1, help="Window over collected messages"),
     windows: int = typer.Option(4, "--windows", min=0, help="How many most recent conversation windows"),
@@ -822,7 +946,11 @@ def samples_command(
 def validate_command(
     ctx: typer.Context,
     scenario_path: str = typer.Argument(..., metavar="scenario.json"),
-    chat: int = typer.Option(..., "--chat", help="Chat id whose learned stats validate the timing"),
+    chat: int = typer.Option(
+        ...,
+        "--chat",
+        help="Chat id, bare (1234567890) or Telegram-marked (-1001234567890): its stats validate the timing",
+    ),
     days: int = typer.Option(14, "--days", min=1, help="Window over collected messages"),
     start_at: str | None = typer.Option(
         None, "--start-at", help="ISO datetime (naive = UTC) — enables the quiet-hour checks"
@@ -892,7 +1020,7 @@ def add_command(
 def list_command(
     ctx: typer.Context,
     status: str | None = typer.Option(None, "--status", help="Filter by thread status"),
-    limit: int = typer.Option(50, "--limit", help="Max rows"),
+    limit: int = typer.Option(50, "--limit", min=1, help="Max rows"),
 ) -> None:
     """List seeding threads with sent/total progress (fresh first)."""
     apply_startup(ctx)

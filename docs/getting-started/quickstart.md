@@ -6,9 +6,12 @@
 
 ```bash
 pip install tg-agent
-tg-agent account add      # интерактивно: телефон + код входа — вводит человек
-tg-agent account list     # проверка
+tg-agent account add --phone "+79000000001"                 # отправить код входа (приходит в Telegram — вводит человек)
+tg-agent account add --phone "+79000000001" --code 12345    # проверить код
+tg-agent account list                                         # проверка
 ```
+
+`account add` — алиас `account send-code` / `verify-code`: без `--code` отправляет код, с `--code` проверяет его; `--phone` обязателен. Сначала задайте `SESSION_ENCRYPTION_KEY` — без ключа аккаунт не добавится ([Настройка](configuration.md)).
 
 Проект задаётся корнем (#1959): CLI никогда не берёт его из текущего каталога —
 `--config` делает корнем свой каталог, иначе `--root`/`TG_AGENT_ROOT`, иначе

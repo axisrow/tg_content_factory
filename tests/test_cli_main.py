@@ -38,6 +38,9 @@ def _run_main(argv: list[str]):
     return 0
 
 
+# root writes into any directory: the permission case cannot be built there
+_RUNNING_AS_ROOT = hasattr(os, "geteuid") and os.geteuid() == 0
+
 class TestMainEntryPoint:
     """The Typer entry point's exit-code contract."""
 
@@ -145,6 +148,57 @@ class TestMainEntryPoint:
         assert list(qa_root.iterdir()) == []
 
     @pytest.mark.parametrize(
+        ("database_path", "reason"),
+        (
+            ('""', "is empty"),
+            ("data/store", "is a directory"),
+            pytest.param(
+                "data/locked/tg_search.db",
+                "not writable",
+                marks=pytest.mark.skipif(_RUNNING_AS_ROOT, reason="root writes into any directory"),
+            ),
+        ),
+    )
+    def test_unusable_database_path_is_a_refusal_on_stderr(
+        self, tmp_path, cli_startup_databases, capsys, database_path, reason
+    ):
+        """#2352: a ``database.path`` no database can be opened at is a
+        configuration error — ``Error: config database.path …`` on stderr,
+        exit 1, nothing on stdout, no traceback — for the issue's own three
+        commands. Nothing is stored for it and nothing is created in its place.
+        """
+        qa_root = tmp_path / "qa-root"
+        (qa_root / "data" / "store").mkdir(parents=True)
+        (qa_root / "config.yaml").write_text(
+            f"database:\n  path: {database_path}\n", encoding="utf-8"
+        )
+        locked = qa_root / "data" / "locked"
+        locked.mkdir()
+        locked.chmod(0o555)
+        try:
+            for command in (
+                ("settings", "set", "qa_probe", "r2"),
+                ("settings", "get"),
+                ("channel", "list"),
+            ):
+                code = _run_main(["--config", str(qa_root / "config.yaml"), *command])
+
+                assert code == 1
+                out = capsys.readouterr()
+                assert out.out == ""
+                assert out.err.startswith("Error: config database.path")
+                assert reason in out.err
+                assert "Traceback" not in out.err
+            # No private temporary database answered the write, no fixture was
+            # built beside the path, and the place it names is as it was.
+            assert cli_startup_databases == []
+            assert list((qa_root / "data" / "store").iterdir()) == []
+            assert list(locked.iterdir()) == []
+            assert not list((qa_root / "data").glob("*.db"))
+        finally:
+            locked.chmod(0o755)
+
+    @pytest.mark.parametrize(
         ("refusal", "line"),
         (
             (
@@ -204,6 +258,7 @@ class TestRefusedConfigLeavesAsOneErrorLine:
             pytest.param("broken.yaml", "scheduler: [\n", "Invalid YAML in config file", id="not-yaml"),
             pytest.param("list.yaml", "- a\n", "the file holds one list value", id="list"),
             pytest.param("scalar.yaml", "42\n", "the file holds one int value", id="scalar"),
+            pytest.param("null.yaml", "null\n", "the file holds one NoneType value", id="says-null"),
         ],
     )
     def test_a_config_file_that_cannot_be_loaded(self, tmp_path, capsys, name, body, phrase):
@@ -279,6 +334,24 @@ class TestRefusedConfigLeavesAsOneErrorLine:
         assert out.err == (
             "Error: [CONFIG_INVALID]: TG_PROXY: unsupported scheme 'ftp' (expected socks5:// or http://)\n"
         )
+
+    def test_a_proxy_password_the_env_of_the_root_names_stays_out_of_the_error_line(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        """#2351 review: `TG_PROXY=http://user:password@` names no host, and the
+        refusal used to carry the whole URL on stderr — the password included."""
+        monkeypatch.delenv("TG_PROXY", raising=False)
+        (tmp_path / ".env").write_text("TG_PROXY=http://operator:PLACEHOLDER-SECRET@\n", encoding="utf-8")
+        try:
+            code, escaped = run_cli_main(["--root", str(tmp_path), "channel", "list"])
+        finally:
+            os.environ.pop("TG_PROXY", None)
+
+        out = capsys.readouterr()
+        assert escaped is None, f"the entry point let {escaped!r} escape"
+        assert code == 1
+        assert out.out == ""
+        assert out.err == "Error: TG_PROXY: missing host in the http proxy URL\n"
 
 
 def test_main_is_module_entrypoint():

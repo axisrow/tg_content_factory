@@ -173,7 +173,7 @@ DAG-конвейер source→filter→llm_generate→image→publish; шабл�
 
 | Поверхность | Есть | Детали |
 |---|:---:|---|
-| CLI | ✅ | `dialogs list/refresh/resolve/leave/join/topics/cache-*/send/forward/edit-message/delete-message/create-channel/create-group/pin-message/react/unpin-message/download-media/participants/edit-admin/edit-permissions/kick/broadcast-stats/archive/unarchive/mark-read`, `dialogs queue {status,cancel,clear-pending}` |
+| CLI | ✅ | `dialogs list/refresh/resolve/leave/join/topics/cache-*/send/forward/edit-message/delete-message/create-channel/create-group/pin-message/react/unpin-message/download-media/participants/edit-admin/edit-permissions/kick/add-member/export-invite/broadcast-stats/archive/unarchive/mark-read`, `dialogs queue {status,cancel,clear-pending}` |
 | Agent-tools | ✅ | `dialogs.py` (11) + `messaging.py` (22) — send/react/forward/pin/admin/kick/archive… (большинство phone-bound) |
 
 **Backend:** `TelegramActionService`, `TelegramCommandService`, `TelegramCommandDispatcher` (**1161 строка, горячая зона**).

@@ -4,6 +4,7 @@ import argparse
 import logging
 import sys
 
+from tg_agent.cli.commands.common import refuse_unusable_database_path
 from tg_agent.cli.process_control import (
     ensure_no_sibling_daemon,
     pid_file_path,
@@ -27,8 +28,10 @@ def serve_worker(config_path: str) -> None:
     empty file would be a false success on the defaults — `restart` reaches
     this with no validated object (its stop half is a control command), so the
     refusal is made here for that path.
+    A database path that cannot be opened is refused before PID registration (#2352).
     """
     config = validated_config(config_path)
+    refuse_unusable_database_path(config.database.path)
     pid_path = pid_file_path(config)
     try:
         # Refuse a double-spawn next to a daemon still registered on a

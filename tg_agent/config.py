@@ -270,7 +270,10 @@ def parse_proxy_url(url: str) -> dict | None:
             f"TG_PROXY: unsupported scheme {parsed.scheme!r} (expected socks5:// or http://)"
         )
     if not parsed.hostname:
-        raise ValueError(f"TG_PROXY: missing host in {url!r}")
+        # The URL itself stays out (#2351 review): it carries the proxy's user and
+        # password, and this refusal is printed as the command's Error line and
+        # written to app.log by the control commands.
+        raise ValueError(f"TG_PROXY: missing host in the {parsed.scheme} proxy URL")
     proxy: dict = {
         "proxy_type": parsed.scheme,
         "addr": parsed.hostname,
@@ -597,8 +600,8 @@ def _read_config_source(path: Path) -> dict:
     / pydantic `ValidationError` traceback. It is a refusal the way a missing
     root is: one line, with the file and what is wrong with it.
     """
-    raw, _explicit_null = _read_config_document(path)
-    if raw is None:
+    raw, explicit_null = _read_config_document(path)
+    if raw is None and not explicit_null:
         return {}
     _require_mapping(path, raw)
     return raw
@@ -690,8 +693,7 @@ def _assemble_config(path: Path, raw: dict) -> AppConfig:
     # default name once it has chdir'ed into the project root (#1959).
     source = path.resolve()
     substituted = _walk_and_substitute(raw)
-    if isinstance(substituted, dict):
-        _warn_unknown_keys(source, substituted)
+    _warn_unknown_keys(source, raw)
     return _validated_config(source, substituted)
 
 

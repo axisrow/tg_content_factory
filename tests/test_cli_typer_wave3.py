@@ -21,16 +21,17 @@ tokens to the body is what is under test.
 from __future__ import annotations
 
 import os
+import re
 import sys
 from unittest.mock import MagicMock, patch
 
+import pytest
 from typer.testing import CliRunner
 
-from tests.helpers import fake_tg_tui_modules
+from tests.helpers import fake_tg_tui_modules, plain_terminal_text
 from tg_agent.cli.typer_app import app
 
 runner = CliRunner()
-
 
 # --------------------------------------------------------------------------- #
 # search-query → list / get / add / edit / delete / toggle / run / stats
@@ -477,6 +478,25 @@ def test_scheduler_queue_status_passes_format():
         result = runner.invoke(app, ["scheduler", "queue-status", "--format", "json"])
     assert result.exit_code == 0
     mock_impl.assert_called_once_with("config.yaml", output_format="json")
+
+
+def test_scheduler_queue_status_unknown_format_is_a_usage_error():
+    """#2348: ``--format`` holds — anything but text/json is a usage error (exit 2),
+    never the text report with exit 0 reading as the format that was asked for."""
+    for bad_format in ("csv", "yaml", "jso", "JSON"):
+        mock_impl = MagicMock()
+        with (
+            patch("tg_agent.cli.typer_commands.scheduler_cmd.queue_status_impl", mock_impl),
+            patch("tg_agent.cli.typer_commands.run_async"),
+        ):
+            result = runner.invoke(app, ["scheduler", "queue-status", "--format", bad_format])
+        assert result.exit_code == 2, bad_format
+        mock_impl.assert_not_called()
+        assert result.stdout == ""
+        # Rich draws the usage error — on CI with every dash of the flag styled apart
+        # and wrapped in a box: the refusal is read without the rendering (#2347).
+        shown = plain_terminal_text(result.output)
+        assert "--format" in shown and bad_format in shown
 
 
 def test_scheduler_no_arg_subcommands_delegate():
@@ -1153,6 +1173,65 @@ def test_photo_loader_auto_update_empty_caption_clears():
     ):
         runner.invoke(app, ["photo-loader", "auto-update", "5", "--folder", "/x"])
     assert mock_impl.call_args.kwargs["caption"] is None
+
+
+def _usage_line(result) -> str:
+    """A usage error as a person reads it: no colour, the box drawn as spaces,
+    one line (Rich draws it under CliRunner too, wrapped at its width)."""
+    text = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
+    return " ".join(re.sub(r"[╭╮╰╯│─╱]", " ", text).split())
+
+
+@pytest.mark.parametrize(
+    ("argv", "impl_name"),
+    [
+        (
+            ["auto-create", "--phone", "+1", "--target", "me", "--folder", "", "--interval", "60"],
+            "auto_create_impl",
+        ),
+        (["auto-update", "5", "--folder", ""], "auto_update_impl"),
+        (["auto-update", "5", "--folder", "  "], "auto_update_impl"),
+    ],
+    ids=["auto-create", "auto-update", "auto-update-blank"],
+)
+def test_photo_loader_refuses_an_empty_folder(argv, impl_name):
+    """#2376: `--folder ""` is a usage error (exit 2) raised before
+    ``apply_startup`` — ``caller_path`` resolves the empty value to the working
+    directory of the command, and the job uploaded whatever lay there. Neither
+    the startup nor the body runs."""
+    mock_impl = MagicMock()
+    with (
+        patch(f"tg_agent.cli.typer_commands.photo_loader_cmd.{impl_name}", mock_impl),
+        patch("tg_agent.cli.typer_commands.apply_startup") as mock_startup,
+        patch("tg_agent.cli.typer_commands.run_async") as mock_run,
+    ):
+        result = runner.invoke(app, ["photo-loader", *argv])
+
+    assert result.exit_code == 2
+    assert "Invalid value for --folder:" in _usage_line(result)
+    mock_startup.assert_not_called()
+    mock_run.assert_not_called()
+    mock_impl.assert_not_called()
+
+
+@pytest.mark.parametrize("interval", ["0", "-5"], ids=["zero", "negative"])
+def test_photo_loader_auto_update_refuses_an_interval_below_one(interval):
+    """#2355: `auto-update <id> --interval 0` was stored as it came and left a
+    row no command could read. A positive integer option refuses the rest at the
+    surface: a usage error (exit 2) before ``apply_startup``, the body unrun."""
+    mock_impl = MagicMock()
+    with (
+        patch("tg_agent.cli.typer_commands.photo_loader_cmd.auto_update_impl", mock_impl),
+        patch("tg_agent.cli.typer_commands.apply_startup") as mock_startup,
+        patch("tg_agent.cli.typer_commands.run_async") as mock_run,
+    ):
+        result = runner.invoke(app, ["photo-loader", "auto-update", "5", "--interval", interval])
+
+    assert result.exit_code == 2
+    assert "Invalid value for --interval:" in _usage_line(result)
+    mock_startup.assert_not_called()
+    mock_run.assert_not_called()
+    mock_impl.assert_not_called()
 
 
 def test_settings_bare_runs_get_on_direct_typer_surface():

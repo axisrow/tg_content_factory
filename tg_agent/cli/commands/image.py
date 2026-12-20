@@ -17,6 +17,7 @@ from tg_agent.cli import runtime
 from tg_agent.cli.commands.common import (
     apply_startup,
     cli_error,
+    positive_count,
     run_async,
 )
 from tg_agent.services.image_generation_service import ImageGenerationService
@@ -133,6 +134,7 @@ async def providers_impl(config_path: str) -> None:
 
 async def generated_impl(config_path: str, *, limit: int = 20) -> None:
     """List recently generated images."""
+    limit = positive_count(limit, "--limit")
     _, db = await runtime.init_db(config_path)
     try:
         images = await db.repos.generated_images.list_recent(limit=limit)
@@ -221,7 +223,7 @@ def image_providers(ctx: typer.Context) -> None:
 @image_app.command("generated")
 def image_generated(
     ctx: typer.Context,
-    limit: int = typer.Option(20, "--limit", help="Max images to show"),
+    limit: int = typer.Option(20, "--limit", min=1, help="Max images to show"),
 ) -> None:
     """List generated images."""
     apply_startup(ctx)

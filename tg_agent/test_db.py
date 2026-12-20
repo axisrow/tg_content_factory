@@ -37,6 +37,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from tg_agent.database import Database
+from tg_agent.database.connection import check_database_path
 
 if TYPE_CHECKING:
     from tg_agent.config import AppConfig
@@ -252,9 +253,15 @@ async def resolve_startup_db_path(config: AppConfig) -> str:
     Callers assign the result back to ``config.database.path`` so every
     downstream consumer (the relay endpoint path, daemon provenance, the
     wake channel) stays consistent with the file actually opened.
+
+    A path no database can be opened at — empty, a directory, an unwritable
+    directory — is refused here (:class:`DatabasePathError`, #2352) before the
+    fallback builds anything. The CLI's ``init_db`` and the worker container
+    both come through here, so the rule holds for every startup.
     """
     raw = config.database.path
-    if fallback_disabled() or not raw or raw == ":memory:":
+    check_database_path(raw)
+    if fallback_disabled() or raw == ":memory:":
         return raw
     if await asyncio.to_thread(os.path.exists, raw):
         return raw

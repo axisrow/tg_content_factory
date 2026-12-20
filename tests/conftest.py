@@ -97,6 +97,34 @@ def _restore_cwd_after_cli():
     os.chdir(cwd)
 
 
+@pytest.fixture
+def cli_startup_databases(monkeypatch):
+    """Every ``Database`` a CLI startup builds, closed at teardown (#2352).
+
+    ``init_db`` builds it through the ``Database`` name of
+    ``tg_agent.cli.runtime``. A startup that fails after its connections are
+    open keeps them, and an aiosqlite worker thread outlives the test — the
+    interpreter then never exits. A test that expects a startup refusal gets
+    the list of what was built (empty when nothing was opened for the path);
+    whatever a regression leaves open is closed here, so that regression fails
+    the test instead of hanging the run.
+    """
+    from tg_agent.cli import runtime as cli_runtime
+
+    built: list[Database] = []
+    real_database = cli_runtime.Database
+
+    def build(*args, **kwargs) -> Database:
+        db = real_database(*args, **kwargs)
+        built.append(db)
+        return db
+
+    monkeypatch.setattr(cli_runtime, "Database", build)
+    yield built
+    for db in built:
+        asyncio.run(db.close())
+
+
 @pytest.fixture(autouse=True)
 def _hide_host_gateway_binding(monkeypatch):
     from tg_agent.gateway.project import read_binding as _real_read_binding

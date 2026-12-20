@@ -2,19 +2,27 @@
 
 One export run turns one or more chats into a single JSON file shaped as
 ``{"chats": {"<marked dialog id>": {chat_id, chat_title, messages_exported,
-messages}}}``. The walk goes newest→oldest in pages of up to
-:data:`EXPORT_PAGE_SIZE` messages through the existing ``read_history``
+messages, limit, offset_date}}}``. The walk goes newest→oldest in pages of up
+to :data:`EXPORT_PAGE_SIZE` messages through the existing ``read_history``
 action — the same action the CLI's ``dialogs read`` uses, so the native pool
 and the gateway's ``RemoteActionService`` serve it alike. A ``limit`` sizes
 each request to what it still lacks (#2275).
 
 The output file doubles as resume state: a re-run with ``resume=True``
-skips every chat already present under its marked id, so a partial export
-(flood-wait break, crash, Ctrl-C) continues instead of starting over. A chat
-asked for by numeric id is matched against the file before any request
-(#2081): an exported chat costs no page, and one that became unreadable since
-does not stop the chats after it. Each checkpoint lands whole or not at all,
-so a write the disk refuses leaves the chats exported before it (#2073).
+skips a chat only when the entry the file holds covers the request (#2346),
+so a partial export (flood-wait break, crash, Ctrl-C) continues instead of
+starting over. Each entry says what its chat was read with — ``limit`` and
+``offset_date`` beside ``messages_exported``, ``null`` for the unbounded
+form — and the skip is judged on that (:func:`_covers`): a chat read under
+a smaller limit, under an earlier cutoff, to no record, or by a build that
+recorded none of it is read again. A chat asked for by numeric id is matched
+against the file before any request (#2081): an exported chat costs no page,
+and one that became unreadable since does not stop the chats after it. Each
+checkpoint lands whole or not at all, so a write the disk refuses leaves the
+chats exported before it (#2073). ``resume=False`` turns the skip off for the
+chats of the run alone: each replaces its entry, and the file keeps every
+other chat and the other scope's map. A chat that kept nothing is an empty
+result — recorded, reported as empty, never counted as exported.
 
 With ``topic_id`` the run exports one forum topic of each chat instead
 (#2284). The pages are the topic's thread alone — ``read_history(topic_id=…)``,
@@ -64,12 +72,19 @@ EXPORT_PAGE_SIZE = 100
 
 @dataclass
 class ChatHistoryExportReport:
-    """Summary of one export run (what the CLI prints)."""
+    """Summary of one export run (what the CLI prints).
+
+    ``chats_processed`` counts the locations that kept at least one record;
+    ``chats_empty`` those that kept none — an empty chat, or a cutoff that
+    removed everything (#2346). An empty result is in the file, and is no
+    export for a later run to skip on.
+    """
 
     output_path: str
     chats_processed: int
     chats_skipped: int
     messages_exported: int
+    chats_empty: int = 0
 
 
 def parse_export_offset_date(raw: str | None) -> datetime | None:
@@ -96,6 +111,9 @@ def parse_export_offset_date(raw: str | None) -> datetime | None:
 
 
 def _message_record(msg: DialogMessage) -> dict:
+    """One exported message; ``grouped_id`` — the album it belongs to, ``None``
+    for a single post — is the last field (#2343), so the photos of an album
+    are told apart from single photos in the file."""
     return {
         "id": msg.id,
         "dialog_id": msg.dialog_id,
@@ -107,6 +125,7 @@ def _message_record(msg: DialogMessage) -> dict:
         "media_type": msg.media_type,
         "reply_to_id": msg.reply_to_id,
         "is_forward": msg.is_forward,
+        "grouped_id": msg.grouped_id,
     }
 
 
@@ -200,17 +219,78 @@ def _exported_keys(identifier: str) -> set[str]:
     return {str(marked_channel_id(bare)), str(bare), str(-bare)}
 
 
-def _is_exported(entries: dict, dialog_key: str, topic_key: str | None) -> bool:
-    """Is the export at this location already in the file?
+@dataclass(frozen=True)
+class _ReadScope:
+    """What a chat was read with: at most ``limit`` records, dated before
+    ``cutoff``; ``None`` is the unbounded form of either."""
+
+    limit: int | None
+    cutoff: datetime | None
+
+
+def _entry_scope(entry: object) -> _ReadScope | None:
+    """The scope an entry says its chat was read with; ``None`` when it cannot.
+
+    An entry written before the scope was recorded carries neither key, and a
+    hand-edited one may carry anything: neither can say what the file holds.
+    """
+    if not isinstance(entry, dict) or "limit" not in entry or "offset_date" not in entry:
+        return None
+    limit, raw_cutoff = entry["limit"], entry["offset_date"]
+    if limit is not None and (type(limit) is not int or limit < 1):
+        return None
+    cutoff = None
+    if raw_cutoff is not None:
+        if not isinstance(raw_cutoff, str):
+            return None
+        try:
+            cutoff = datetime.fromisoformat(raw_cutoff)
+        except ValueError:
+            return None
+        if cutoff.tzinfo is None:
+            return None
+    return _ReadScope(limit=limit, cutoff=cutoff)
+
+
+def _covers(stored: _ReadScope, asked: _ReadScope, exported: int) -> bool:
+    """Do the records of one read hold everything another asks the chat for?
+
+    ``stored`` is the scope an entry was read with and ``exported`` how many
+    records it kept; ``asked`` is the scope of the request. A stored limit
+    covers one at most as large, a stored cutoff one at or after it. As a
+    limit selects the newest records of its own window, the same limit means
+    the same records only in the same window: a limit-bound read of a wider
+    window may hold nothing but what the request's cutoff drops, so another
+    window is covered only by a read that kept the whole of its own — fewer
+    records than its limit. A read that kept nothing covers no request: the
+    chat may be empty, or the cutoff may have removed everything.
+    """
+    if exported <= 0:
+        return False
+    if not (stored.cutoff is None or (asked.cutoff is not None and stored.cutoff >= asked.cutoff)):
+        return False
+    if not (stored.limit is None or (asked.limit is not None and stored.limit >= asked.limit)):
+        return False
+    return stored.cutoff == asked.cutoff or stored.limit is None or exported < stored.limit
+
+
+def _is_exported(entries: dict, dialog_key: str, topic_key: str | None, asked: _ReadScope) -> bool:
+    """Is the export at this location already in the file — covering ``asked``?
 
     ``entries`` is the map of the run's scope: a chat is the entry its marked
     id keys in ``chats``; a topic is the entry its own id keys among its chat's
     topics, so its location is the pair (chat, topic) — one finished topic
     stands for no other, nor for another chat's topic of the same id (#2284).
+    The entry must then cover the request (#2346): one that kept nothing, that
+    does not say what it was read with, or that was read narrower than the
+    request is no export of it, and the location is read again.
     """
-    if topic_key is None:
-        return dialog_key in entries
-    return topic_key in entries.get(dialog_key, {})
+    entry = entries.get(dialog_key) if topic_key is None else entries.get(dialog_key, {}).get(topic_key)
+    stored = _entry_scope(entry)
+    if stored is None:
+        return False
+    exported = entry.get("messages_exported")
+    return _covers(stored, asked, exported if type(exported) is int else 0)
 
 
 async def _persist_export(path: Path, result: dict) -> None:
@@ -246,6 +326,10 @@ async def export_chat_history(
     and, for a topic, ``get_forum_topic``.
     Chats are keyed in the file by their marked dialog id; ``chat_title``
     carries the caller's identifier string (no extra entity fetch).
+    ``resume`` skips a listed location only when the entry the file holds was
+    read with a ``limit`` and a cutoff covering this run's (#2346); without
+    it every listed location is read again and replaces its entry. Either
+    way the file keeps what it holds for every other location.
     """
     if limit is not None and limit <= 0:
         raise ValueError("limit must be a positive integer")
@@ -254,14 +338,18 @@ async def export_chat_history(
     cutoff = parse_export_offset_date(offset_date)
     out = Path(output_path)
 
-    result = _load_prior_export(out) if resume else {}
+    # The file is kept whatever ``resume`` says: a `--no-resume` run replaces
+    # the entries of its own chats alone and leaves every other chat and the
+    # other scope's map as they are (#2346).
+    result = _load_prior_export(out)
     # Where the exports of this run live: a chat under its marked id in
     # ``chats``, a topic under its own id among its chat's topics (#2284). The
     # other map is left as the file has it — absent, if nothing wrote it.
     scope = result.setdefault("chats" if topic_id is None else "topics", {})
     topic_key = None if topic_id is None else str(topic_id)
+    asked = _ReadScope(limit=limit, cutoff=cutoff)
 
-    stats = {"processed": 0, "skipped": 0, "messages": 0}
+    stats = {"processed": 0, "skipped": 0, "empty": 0, "messages": 0}
     for identifier in chat_identifiers:
         identifier = identifier.strip()
         if not identifier:
@@ -269,7 +357,7 @@ async def export_chat_history(
         # A numeric id is checked against the file before any request (#2081),
         # where its export lives.
         if resume and any(
-            _is_exported(scope, key, topic_key) for key in _exported_keys(identifier)
+            _is_exported(scope, key, topic_key, asked) for key in _exported_keys(identifier)
         ):
             stats["skipped"] += 1
             continue
@@ -280,7 +368,7 @@ async def export_chat_history(
             phone=phone, chat_id=identifier, limit=page_size, offset_id=0, topic_id=topic_id
         )
         numeric_id = str(newest.dialog_id)
-        if resume and _is_exported(scope, numeric_id, topic_key):
+        if resume and _is_exported(scope, numeric_id, topic_key, asked):
             stats["skipped"] += 1
             continue
         if topic_id is not None:
@@ -296,12 +384,16 @@ async def export_chat_history(
             "chat_title": identifier,
             "messages_exported": len(records),
             "messages": records,
+            # What the chat was read with: a later run skips it against these (#2346).
+            "limit": limit,
+            "offset_date": cutoff.isoformat() if cutoff is not None else None,
         }
         if topic_id is None:
             scope[numeric_id] = entry
         else:
             scope.setdefault(numeric_id, {})[topic_key] = {**entry, "topic_id": topic_id}
-        stats["processed"] += 1
+        # A location that kept nothing is an empty result, not an export (#2346).
+        stats["processed" if records else "empty"] += 1
         stats["messages"] += len(records)
         # Persist after every chat: an interrupted run keeps its finished chats.
         await _persist_export(out, result)
@@ -310,5 +402,6 @@ async def export_chat_history(
         output_path=str(out),
         chats_processed=stats["processed"],
         chats_skipped=stats["skipped"],
+        chats_empty=stats["empty"],
         messages_exported=stats["messages"],
     )

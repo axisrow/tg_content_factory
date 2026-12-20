@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import typer
 
-from tg_agent.cli.commands.common import apply_startup, cli_error, run_async
+from tg_agent.cli.commands.common import apply_startup, cli_error, refuse_unusable_database_path, run_async
 from tg_agent.cli.runtime import validated_config
 from tg_agent.test_db import build_test_db, seed_dir, test_db_path
 from tg_agent.utils.errors import error_text
@@ -22,6 +22,7 @@ async def build_impl(config_path: str) -> None:
     # Where the database goes comes from the validated configuration (#2420):
     # a permissive reload of an emptied file would build beside the default one.
     config = validated_config(config_path)
+    refuse_unusable_database_path(config.database.path)
     out = test_db_path(config.database.path)
     if out is None:
         cli_error("Error: config database.path is ':memory:' — there is nothing to build")
