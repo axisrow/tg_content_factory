@@ -875,8 +875,9 @@ search-query list | get | add | edit | delete | toggle | run | stats
   the same folder posted every file twice. `photo-loader auto-create` refuses
   it — exit 1, `Error: Auto job #N already watches folder …` on stderr,
   nothing on stdout — whatever the interval, however the folder is spelled (a
-  trailing slash, `..`, a symlink), whether job #N is paused, and by the peer
-  the target names: a channel under its bare id and under the marked `-100…`
+  trailing slash, `..`, a symlink, or on macOS and Windows another case),
+  whether job #N is paused, and by the peer the target names: a channel under
+  its bare id and under the marked `-100…`
   form is one chat, while a Saved Messages or user job and a channel job
   under one number, or a basic group and a user under one, are different
   peers and pass (#2367 review); change,
