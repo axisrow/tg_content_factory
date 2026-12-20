@@ -258,7 +258,7 @@ class TestRefusedConfigLeavesAsOneErrorLine:
             pytest.param("broken.yaml", "scheduler: [\n", "Invalid YAML in config file", id="not-yaml"),
             pytest.param("list.yaml", "- a\n", "the file holds one list value", id="list"),
             pytest.param("scalar.yaml", "42\n", "the file holds one int value", id="scalar"),
-            pytest.param("null.yaml", "null\n", "the file holds one NoneType value", id="says-null"),
+            pytest.param("null.yaml", "null\n", "the file holds null", id="says-null"),
         ],
     )
     def test_a_config_file_that_cannot_be_loaded(self, tmp_path, capsys, name, body, phrase):
@@ -351,7 +351,7 @@ class TestRefusedConfigLeavesAsOneErrorLine:
         assert escaped is None, f"the entry point let {escaped!r} escape"
         assert code == 1
         assert out.out == ""
-        assert out.err == "Error: TG_PROXY: missing host in the http proxy URL\n"
+        assert out.err == "Error: [CONFIG_INVALID]: TG_PROXY: missing host in the http proxy URL\n"
 
 
 def test_main_is_module_entrypoint():
