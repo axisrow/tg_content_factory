@@ -663,7 +663,13 @@ search-query list | get | add | edit | delete | toggle | run | stats
   is a usage error (exit 2) before the body runs: `--days` of `analytics daily`
   and `analytics authority` (1 up to as far back as a date goes —
   `--days 1000000000` overflowed the window arithmetic) and `--limit` of
-  `messages read` and `debug logs` (1 or more). `export json|csv|rss -o FILE`
+  `messages read` and `debug logs` (1 or more). The #2451 count family — the
+  `--limit` of `search`, `messages sent`, `dialogs sent-list` and
+  `join-status`, `analytics calendar` and `trending-emojis`, `pipeline
+  moderation-list`, `photo-loader items`, `image generated` — carries the same
+  ceiling, `9223372036854775806`: the largest page the store answers, since the
+  value feeds `LIMIT limit + 1` arithmetic, and `--days` of `analytics
+  trending-emojis` shares the daily/authority window bound. `export json|csv|rss -o FILE`
   names a missing or unwritable directory (`Error: cannot write FILE: …`,
   exit 1, nothing written); `pipeline import` and `pipeline add --json-file`
   name a file that is missing, not valid JSON or not an object, and

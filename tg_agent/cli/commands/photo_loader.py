@@ -26,6 +26,7 @@ from pydantic import ValidationError
 
 from tg_agent.cli import runtime
 from tg_agent.cli.commands.common import (
+    MAX_CLI_LIMIT,
     PhotoMode,
     apply_startup,
     caller_path,
@@ -875,7 +876,7 @@ def photo_loader_publish(
 def photo_loader_items(
     ctx: typer.Context,
     batch_id: int | None = typer.Option(None, "--batch-id", help="Filter by batch id"),
-    limit: int = typer.Option(100, "--limit", min=1, help="Max items to show"),
+    limit: int = typer.Option(100, "--limit", min=1, max=MAX_CLI_LIMIT, help="Max items to show"),
 ) -> None:
     """List photo batch items."""
     apply_startup(ctx)

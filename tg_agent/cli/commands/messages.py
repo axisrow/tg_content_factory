@@ -19,6 +19,7 @@ from telethon_floodgate import (
 from tg_agent.cli import runtime
 from tg_agent.cli.commands.common import (
     _NEG_ID_POSITIONAL,
+    MAX_CLI_LIMIT,
     OutputFormat,
     SentMessageSource,
     apply_startup,
@@ -1084,7 +1085,7 @@ def messages_sent(
     ),
     date_from: str | None = typer.Option(None, "--date-from", help="Start date YYYY-MM-DD"),
     date_to: str | None = typer.Option(None, "--date-to", help="End date YYYY-MM-DD"),
-    limit: int = typer.Option(200, "--limit", min=1, help="Max rows (newest first)"),
+    limit: int = typer.Option(200, "--limit", min=1, max=MAX_CLI_LIMIT, help="Max rows (newest first)"),
     output_format: OutputFormat = typer.Option(
         OutputFormat.text, "--format", help="Output format (default: text)"
     ),
