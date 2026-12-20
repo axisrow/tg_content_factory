@@ -23,6 +23,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from typer.testing import CliRunner
 
+from tests.helpers import cli_add_channel
 from tg_agent.cli.typer_app import app
 from tg_agent.config import AppConfig
 from tg_agent.database import Database
@@ -35,7 +36,6 @@ from tg_agent.models import (
     PipelineNodeType,
 )
 from tg_agent.services.provider_service import RuntimeProviderRegistry
-from tests.helpers import cli_add_channel
 
 pytestmark = pytest.mark.aiosqlite_serial
 

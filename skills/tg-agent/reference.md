@@ -1819,6 +1819,16 @@ tool) resolves strictly too (#2331): with no provider registered or an unregiste
 `--llm-model`, it refuses on stderr (exit 1) without changing the pipeline. A DAG
 without an LLM node needs no provider.
 
+`pipeline run --limit N` sizes the context of that run (#2445): the source
+messages a `fetch_messages` or `retrieve_context` node reads — the option
+replaces the node's own `limit` for this run — and the 8 a chain pipeline
+retrieves; without it the pipeline's own limits stand (a deep-agents backend
+reads no context and takes none). `--ab-variants` (`pipeline add`, `pipeline
+generate`) and `--max-tokens` (`pipeline run`, `generate`, `generate-stream`)
+are counts like `--limit`: below 1 they are a usage error (exit 2) before
+anything is written or run — never a 0 quietly replaced by one variant or by
+the default budget (#2447).
+
 `pipeline approve | reject | bulk-approve | bulk-reject` are operator decisions
 (`moderation_origin='human'`, journaled in `decisions`): automation never overrides
 them — the AUTO pipeline and agent tools cannot re-approve a run the operator
