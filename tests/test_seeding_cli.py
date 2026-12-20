@@ -404,6 +404,43 @@ def test_validate_impl_chat_mismatch(cli_db, capsys, tmp_path):
     assert "не совпадает с --chat" in err
 
 
+def test_validate_impl_marked_chat_matches_a_bare_scenario(cli_db, capsys, tmp_path):
+    """#2358: сценарий с голым id валидируется и с ``--chat -100<bare>`` — та же
+    форма, что принимают остальные seeding-чтения; сравнение шло по сырым id."""
+    bare_chat = 1001900193
+    _reopen(cli_db)
+    asyncio.run(
+        cli_db.repos.channels.add_channel(
+            Channel(channel_id=bare_chat, title="Голый чат", channel_type="supergroup")
+        )
+    )
+    base = datetime.now(timezone.utc).replace(tzinfo=None, second=0, microsecond=0) - timedelta(hours=6)
+    for i, minute in enumerate((0, 5, 11, 58, 240)):
+        asyncio.run(
+            cli_db.repos.messages.insert_message(
+                Message(
+                    channel_id=bare_chat,
+                    message_id=i + 1,
+                    date=base + timedelta(minutes=minute),
+                    text=f"тестовое сообщение номер {i + 1}",
+                    sender_id=(i % 2) + 1,
+                    sender_name="Аня" if i % 2 == 0 else "Борис",
+                )
+            )
+        )
+    path = _scenario_file(tmp_path, chat_id=bare_chat, delays=[400, 600])
+
+    violations, out = _run_impl(
+        lambda: seeding_cli.validate_impl(
+            "cfg", scenario_path=path, chat=-1001001900193, days=14, start_at=None
+        ),
+        cli_db,
+        capsys,
+    )
+    assert violations == []
+    assert "Scenario OK." in out
+
+
 def test_validate_impl_schema_error_exits(cli_db, capsys, tmp_path):
     _seed_chat(cli_db)
     path = _write_json(tmp_path, "scenario.json", {"chat_channel_id": CHAT_ID, "personas": [], "messages": 5})
@@ -691,6 +728,18 @@ def test_start_at_help_text_states_the_window():
     for name in ("validate", "add"):
         option = next(p for p in seeding.commands[name].params if p.name == "start_at")
         assert "5 min" in option.help and "30 days" in option.help, name
+
+
+def test_start_at_window_refusal_comes_before_the_scenario_load(cli_db, capsys, tmp_path):
+    """Порядок «первая строка» не пинился существующими тестами: каждый из них читает
+    существующий файл сценария. Файла нет — окно всё равно отвечает первым (#2368): проверка
+    стоит до ``_load_scenario``, а отказ называет окно, а не «Файл не найден»."""
+    _seed_round_clock_chat(cli_db)
+    missing = str(tmp_path / "no-such-scenario.json")
+    start = seeding_cli._parse_start_at("2020-01-01T01:30:00+00:00")
+
+    _assert_window_refusal(_refused(_validate_at(missing, start), cli_db, capsys), start)
+    _assert_window_refusal(_refused(_add_at(missing, 1, start), cli_db, capsys), start)
 
 
 # --------------------------------------------------------------------------- #
@@ -1131,9 +1180,15 @@ def test_status_impl_reports_a_thread_whose_every_replica_failed(cli_db, capsys,
     publisher = SeedingPublisherService(cli_db, transport)
     clock = first + timedelta(minutes=20)  # the whole dialogue is overdue
     _reopen(cli_db)
-    for _ in range(2):  # one replica per run (#2357)
-        assert asyncio.run(publisher.run_due(now=clock)) == 0
-        clock += timedelta(seconds=20)
+    assert asyncio.run(publisher.run_due(now=clock)) == 0
+
+    floor = asyncio.run(publisher._read_send_floor())
+    assert floor is not None and floor > clock  # the paced gap, persisted
+    # A run firing inside the paced gap claims and sends nothing: the earliest
+    # permitted send is enforced at the run's start (#2357 review).
+    assert asyncio.run(publisher.run_due(now=clock + timedelta(seconds=20))) == 0
+    assert transport.calls == 1
+    assert asyncio.run(publisher.run_due(now=floor)) == 0
     assert transport.calls == 2
 
     _, out = _run_impl(lambda: seeding_cli.status_impl("cfg", thread_id=thread_id), cli_db, capsys)
@@ -1170,6 +1225,15 @@ SECOND_SEEDING_ACCOUNT = "+79000000002"
 #: Так выглядит персона композера, пока её не сопоставили с реальным аккаунтом посева.
 FOREIGN_PHONE = "+79000000009"
 FOREIGN_LINE = f"аккаунт {FOREIGN_PHONE} (Мота) — не аккаунт этого проекта"
+#: Совет при выключенном аккаунте: ``account toggle`` переворачивает только проектный
+#: переключатель, общий — администратора шлюза (#2242); в проекте без шлюза колонок Project
+#: и Shared нет.
+SWITCHED_OFF_ADVICE = (
+    "(Active=No; сверь account list: Project=No — включи: account toggle, он переворачивает "
+    "только проектный переключатель; Shared=No — аккаунт выключен общим переключателем шлюза, "
+    "его включает администратор: gateway account enable --shared; без колонок Project и Shared "
+    "— включи: account toggle)"
+)
 
 
 def _personas_file_for(tmp_path: Path, *personas: tuple[str, str], name: str = "personas.json") -> str:
@@ -1242,7 +1306,8 @@ def test_thread_create_refuses_the_account_spelled_without_the_plus(cli_db, caps
 def test_thread_create_refuses_before_the_write_a_persona_on_a_switched_off_account(
     cli_db, capsys, tmp_path
 ):
-    """Выключенный аккаунт пул не подключает — его номер реплику тоже не отправит."""
+    """Выключенный аккаунт пул не подключает — его номер реплику тоже не отправит. Совет ведёт к
+    ``account list`` и обоим переключателям: ``account toggle`` включает только проектный."""
     _add_accounts(cli_db, SEEDING_ACCOUNT, active=False)
     path = _personas_file_for(tmp_path, ("Аня", SEEDING_ACCOUNT))
 
@@ -1250,7 +1315,9 @@ def test_thread_create_refuses_before_the_write_a_persona_on_a_switched_off_acco
         _thread_create(cli_db, capsys, path)
 
     err = capsys.readouterr().err
-    assert f"аккаунт {SEEDING_ACCOUNT} (Аня) — аккаунт проекта выключен" in err
+    assert (
+        f"аккаунт {SEEDING_ACCOUNT} (Аня) — аккаунт проекта выключен {SWITCHED_OFF_ADVICE}" in err
+    )
     assert _threads(cli_db) == []
 
 
@@ -1658,3 +1725,47 @@ def test_samples_live_unresolvable_chat_without_a_message_names_the_class(cli_db
         )
     err = capsys.readouterr().err
     assert f"Cannot resolve chat {MARKED_CHAT_ID} via account +79990000001: TimeoutError." in err
+
+
+TRACKED_CHANNEL_ID = 1900000107
+
+
+def _tracked_channel_pk(db) -> int:
+    """A stored channel row whose pk differs from its Telegram id; the row's pk."""
+    return asyncio.run(db.add_channel(Channel(channel_id=TRACKED_CHANNEL_ID, title="PkCh")))
+
+
+def test_samples_live_channel_pk_reads_that_channel(cli_db, capsys, monkeypatch):
+    """#2359: ``--chat <pk>`` naming a stored channel row is that channel — the live
+    read addresses the row's peer and the samples speak the row's channel id, never
+    a bare user id built from the local pk (the rule of ``messages read <pk> --live``,
+    #2249)."""
+    from telethon.tl.types import PeerChannel
+
+    pk = _tracked_channel_pk(cli_db)
+    pool = _FakeNativePool(_raw_native_msgs(7))
+    _patch_live_pools(monkeypatch, cli_db, pool)
+
+    samples = seeding_cli.run_async(
+        seeding_cli.samples_impl("cfg", chat=pk, days=1, live=True, min_messages=4, min_speakers=3)
+    )
+
+    assert pool.resolved_target == PeerChannel(TRACKED_CHANNEL_ID)
+    assert samples.chat_channel_id == TRACKED_CHANNEL_ID
+    assert samples.message_count == 7
+    assert f"Chat {TRACKED_CHANNEL_ID}:" in capsys.readouterr().out
+
+
+def test_stats_live_channel_pk_reads_that_channel(cli_db, capsys, monkeypatch):
+    """#2359: the same rule for ``seeding stats <pk> --live``."""
+    from telethon.tl.types import PeerChannel
+
+    pk = _tracked_channel_pk(cli_db)
+    pool = _FakeNativePool(_raw_native_msgs(7))
+    _patch_live_pools(monkeypatch, cli_db, pool)
+
+    stats = seeding_cli.run_async(seeding_cli.stats_impl("cfg", chat=pk, days=14, live=True, limit=5))
+
+    assert pool.resolved_target == PeerChannel(TRACKED_CHANNEL_ID)
+    assert stats.chat_channel_id == TRACKED_CHANNEL_ID
+    assert stats.message_count == 5

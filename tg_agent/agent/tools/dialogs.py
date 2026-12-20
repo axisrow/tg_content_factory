@@ -20,13 +20,14 @@ from tg_agent.agent.tools._registry import (
     require_confirmation,
 )
 from tg_agent.agent.tools._telegram_runtime import prepare_telegram_tool
-from tg_agent.parsers import normalize_identifier
+from tg_agent.parsers import bare_channel_id, marked_channel_id, normalize_identifier
 from tg_agent.services.join_watch import DEFAULT_WATCH_SEC
 from tg_agent.services.telegram_actions import (
     JoinLimitExceededError,
     TelegramActionClientUnavailableError,
     TelegramActionService,
 )
+from tg_agent.telegram.dialog_removal import DONE, DialogRemoval
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +38,67 @@ _TYPE_ALIASES: dict[str, set[str]] = {
 }
 
 
+def _resolve_tool_dialog_types(ids: list[int], my_dialogs: list[dict]) -> list[tuple[int, str]]:
+    """Pair each dialog id with its cached ``channel_type`` (#2336).
+
+    ``dialog_cache`` stores bare-positive ids while callers may pass Telegram's
+    marked ``-100…`` form. Unknown ids fall back to ``"channel"`` → ``PeerChannel``
+    (never a guessed ``"dm"`` — #842 review).
+
+    An unmarked ``-<n>`` is a basic group's id. A channel/supergroup the cache
+    keeps under the same bare number is another peer, and that fallback would
+    hand the pool this very channel — such a list is refused whole, before the
+    service is asked (2382 review).
+    """
+    by_bare = {bare_channel_id(d["channel_id"]): d for d in my_dialogs}
+    resolved: list[tuple[int, str]] = []
+    for cid in ids:
+        bare = bare_channel_id(cid)
+        cached = by_bare.get(bare)
+        ctype = cached["channel_type"] if cached else None
+        over_a_channel = (
+            cached is not None
+            and cid < 0
+            and bare == abs(cid)
+            and ctype not in ("dm", "bot", "saved", "group")
+            and cached["channel_id"] != cid
+        )
+        if over_a_channel:
+            # An unmarked ``-<n>`` over a channel-like row the bare key alone
+            # reached — a row kept under the very id typed is the peer the
+            # caller names: the fallback below would address that channel.
+            raise ToolInputError(
+                f"{cid}: id базовой группы, но под этим номером в диалогах аккаунта стоит "
+                f"{ctype} — id неоднозначен, ничего не отправлено. "
+                f"Назовите канал голым id {bare} или помеченным: {marked_channel_id(bare)}."
+            )
+        # A negative id whose bare number carries a different peer family is a
+        # miss (#2336, #2391 review): the row is not the peer it names.
+        if ctype is None or (
+            cid < 0 and (ctype in ("dm", "bot", "saved") or (bare != abs(cid) and ctype == "group"))
+        ):
+            ctype = "channel"
+        resolved.append((cid, ctype))
+    return resolved
+
+
+def _not_done_lines(result, verb: str) -> str:
+    """A line per dialog a leave/delete did not do, in its own word (#2337).
+
+    A request the local gate held back is a deferral with its deadline — not a
+    failure to retry at once — and a chat the account is not in, or an id that
+    names nothing, is a miss with nothing to retry: the agent reads what became
+    of each dialog instead of a bare count. The words are the CLI table's.
+    """
+    outcomes = getattr(result, "outcomes", None)
+    if not isinstance(outcomes, dict):
+        return ""
+    lines = [
+        f"\n{channel_id}: {removal.line(verb)}"
+        for channel_id, removal in outcomes.items()
+        if isinstance(removal, DialogRemoval) and removal.status != DONE
+    ]
+    return "".join(lines)
 
 
 # Permission metadata for this module's tools (#245). Single source of
@@ -243,21 +305,14 @@ def register(db, client_pool, embedding_service, **kwargs):
             from tg_agent.services.channel_service import ChannelService
 
             my_dialogs = await ChannelService(db, client_pool, None).get_my_dialogs(phone)
-            type_map = {d["channel_id"]: d["channel_type"] for d in my_dialogs}
-            # For IDs present in the dialog cache, pass the exact type so leave_channels
-            # routes DMs/bots/legacy-groups to the right Peer (audit #837/7). For an UNKNOWN
-            # id (stale/empty cache, or a manually supplied id) fall back to "channel" —
-            # leave_channels then builds PeerChannel, the safe default. Channel ids here are
-            # bare-positive, so guessing an unknown positive id as "dm" would build a PeerUser
-            # and try to remove the wrong peer; "channel" preserves the pre-#837/7 PeerChannel
-            # behavior for unknown ids.
-            dialog_ids = [(cid, type_map.get(cid, "channel")) for cid in ids]
+            dialog_ids = _resolve_tool_dialog_types(ids, my_dialogs)
             result = await TelegramActionService(client_pool).leave_dialogs(
                 phone=phone,
                 dialogs=dialog_ids,
             )
             return _text_response(
                 f"Выход завершён: {result.success_count}/{len(result.results)} диалогов покинуты."
+                + _not_done_lines(result, "left")
             )
         except Exception as e:
             return _text_response(f"Ошибка выхода из диалогов: {e}")
@@ -303,14 +358,14 @@ def register(db, client_pool, embedding_service, **kwargs):
             from tg_agent.services.channel_service import ChannelService
 
             my_dialogs = await ChannelService(db, client_pool, None).get_my_dialogs(phone)
-            type_map = {d["channel_id"]: d["channel_type"] for d in my_dialogs}
-            dialog_ids = [(cid, type_map.get(cid, "channel")) for cid in ids]
+            dialog_ids = _resolve_tool_dialog_types(ids, my_dialogs)
             result = await TelegramActionService(client_pool).delete_dialogs(
                 phone=phone,
                 dialogs=dialog_ids,
             )
             return _text_response(
                 f"Удаление завершено: {result.success_count}/{len(result.results)} диалогов удалены."
+                + _not_done_lines(result, "deleted")
             )
         except Exception as e:
             return _text_response(f"Ошибка удаления диалогов: {e}")

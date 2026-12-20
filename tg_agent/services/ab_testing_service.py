@@ -195,18 +195,32 @@ class ABTestingService:
 
         Args:
             run_id: The generation run ID
-            scoring_service: Optional QualityScoringService for scoring
+            scoring_service: Optional QualityScoringService for scoring. One that
+                scores for a persisted choice is built ``strict=True``: without
+                a provider behind it the refusal leaves here (#2366).
 
         Returns:
             Index of the selected variant
 
         Raises:
-            ValueError: the run is publishing/published — the choice is written
+            ValueError: the run is unknown or has fewer than two variants —
+                there is nothing to select, and variant 0 is not an answer
+                (#2366); the run is publishing/published — the choice is written
                 through :meth:`select_variant` and refused the same way (#2023).
         """
         result = await self.get_variants(run_id)
-        if result is None or len(result.variants) <= 1:
-            return 0
+        if result is None:
+            raise ValueError(f"Run id={run_id} not found")
+        if len(result.variants) <= 1:
+            # Answering 0 here reported a selection where there was nothing to
+            # select (#2366): the CLI printed `Auto-selected variant 0`, exit 0.
+            raise ValueError(f"Run id={run_id} has fewer than two variants, nothing to auto-select")
+        # A publishing/published run keeps its variant: refused before anything is
+        # scored (#2023). The strict scorer (#2366 review) would otherwise refuse
+        # on its own path first — the provider is not called for a refused run.
+        run = await self._db.repos.generation_runs.get(run_id)
+        if run is not None and run.moderation_status in ("publishing", "published"):
+            raise ValueError(f"Run id={run_id} is publishing/published, its variant cannot be changed")
 
         best_quality = None
         if scoring_service is None:

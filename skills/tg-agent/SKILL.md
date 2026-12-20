@@ -30,9 +30,12 @@ tg-agent --version
   `.env` copies — `tg-agent key set` (macOS Keychain / Windows Credential Manager / secret-tool;
   `key status` / `key clear` manage it). An explicit env/config key still wins; nothing is
   stored unless the owner runs `key set`.
-- Check an account is authorized: `tg-agent account list`. If none, first authorization is
-  **interactive** — the user must run `tg-agent account add` themselves (they receive a
-  Telegram login code). Never try to automate the code entry.
+- Check an account is authorized: `tg-agent account list`. If none, the user authorizes one in
+  two steps — the commands prompt for nothing, the phone goes on the command line:
+  `tg-agent account add --phone <PHONE>` sends the login code (alias of `account send-code`);
+  `tg-agent account add --phone <PHONE> --code <CODE>` verifies it (alias of
+  `account verify-code`; `--password` when two-step verification is on). A bare `account add`
+  is a usage error (exit 2). Never try to automate the code entry.
 - Fresh project shows `No accounts found`? Accounts are per-project by default. Attach the
   project to the machine-wide account gateway once with `tg-agent global enable --account
   <PHONE>` (repeatable; requires explicit grants) — shared accounts become visible without
@@ -44,11 +47,37 @@ tg-agent --version
   enable|disable --shared`; the `Shared` column) — the account is usable while both are on.
 - `.env` is picked up from the project root, which the CLI resolves deterministically and
   never from the current directory (#1959): a deliberate `--config` makes its directory the
-  root; otherwise `--root`/`TG_AGENT_ROOT` names it; otherwise `~/.tg-agent` when configured.
+  root — it must name an existing file, an absent one is refused with `Error: …`, exit 1 and
+  nothing created (#2316; a project that has no `config.yaml` is named with
+  `--root`/`TG_AGENT_ROOT` and runs on the defaults); otherwise `--root`/`TG_AGENT_ROOT`
+  names it; otherwise `~/.tg-agent` when configured.
   Without a root the command fails with a one-line cause instead of inventing state.
+- `config.yaml` is read from the same root. A key or section nothing reads is ignored with one
+  WARNING on stderr naming the key and the file — the value you meant is not applied (a typo
+  such as `colect_interval_minutes`). A value the configuration refuses —
+  `scheduler.collect_interval_minutes` below 1 — exits 1 from every command that loads it, the
+  worker and `serve` included: `Error: <file>: invalid configuration —
+  scheduler.collect_interval_minutes = -5: …` (#2353). So does a file that cannot be read
+  or parsed, that is not a mapping of sections, and a `TG_PROXY` of an unsupported scheme
+  in `.env` — one `Error:` line naming the file or the variable (#2351); a root the
+  process cannot write into fails every command of that root the same way — fix the file
+  or the root, do not retry. `stop`, `restart` (its stop half) and
+  `daemon status` keep working on such a file: the refusal is logged as a warning and the
+  daemon is looked up beside the `database.path` the file still names — the default one
+  when the file cannot be read or parsed. Boolean switches set with `settings set` (`auto_delete_filtered`,
+  `auto_delete_on_collect`, `translation_auto_on_collect`, `agent_dev_mode_enabled`, beside
+  the pause gate and the scheduler keys) take true/false, yes/no, 1/0, on/off and are stored
+  as `1`/`0`; any other spelling exits 1.
+- `database.path` in `config.yaml` must name a SQLite file in a directory the process can
+  write: an empty value, a directory or an unwritable directory makes every command that
+  opens the database (and `worker`/`restart`, before anything is written or stopped) exit 1 with
+  `Error: config database.path …` on stderr and create nothing (#2352). `:memory:` lives
+  in one process only — the next command starts empty — so never keep data in it.
 - If Telegram connections time out (MTProto IPs blocked on this network), set
   `TG_PROXY=socks5://user:pass@host:port` (no-auth `socks5://host:port`, or
-  `http://host:port`) in `.env`. Unset/empty = direct connection.
+  `http://host:port`) in `.env`. Unset/empty = direct connection. Another scheme
+  (`ftp://`) is refused — `Error: TG_PROXY: unsupported scheme 'ftp' (expected
+  socks5:// or http://)`, exit 1, in every command of the root (#2351).
 
 ## How to run commands
 
@@ -57,7 +86,10 @@ tg-agent <group> <command> [args]
 ```
 
 Use `tg-agent <group> --help` and `tg-agent <group> <command> --help` liberally — flags are
-not repeated here. Many commands support `--format json` for parseable output.
+not repeated here. Many commands support `--format json` for parseable output. Count options
+take 1 or more: `--limit 0` / `--limit -1` (and `--days 0`; `--offset` starts at 0) is a usage
+error — exit 2, nothing on stdout (#2369) — never an empty or a cut answer (the exceptions are
+in [reference.md](reference.md)).
 
 Task → group (details in [reference.md](reference.md)):
 
@@ -69,14 +101,14 @@ Task → group (details in [reference.md](reference.md)):
 | Per-channel posting style specs (local-only, never committed) | `style init|list|show --channel <id>` — voice specs live in `~/.tg-agent/designs/`; bootstrap a missing one, read it before rendering for a channel |
 | Publish an article as a telegra.ph page (long-form behind a TG post) | `telegraph login --short-name N` once (stores the account token in settings), then `telegraph create --title "..." --file article.md [--format json]` — prints the page URL to pair with `dialogs send` |
 | Channel discovery by keywords (premium search) | [discovery.md](discovery.md) — keyword sweep → candidates short-list → toggle on explicit approval |
-| Read message history | `messages read <id> [--query TEXT --date-from D --date-to D --topic-id ID --limit N --format json]`; incremental: `messages read <id> --live --after-id N --format json` → `{"messages": […], "newest_id": N, "has_more": bool}` — loop with `--after-id <newest_id>` |
+| Read message history | `messages read <id> [--query TEXT --date-from D --date-to D --topic-id ID --limit N --format json]`; incremental: `messages read <id> --live --after-id N --format json` → `{"messages": […], "newest_id": N, "has_more": bool}` — loop with `--after-id <newest_id>`; the envelope names the chat it read (`dialog_id` is the marked id, #2360); `id` is the Telegram message id in every mode (#2320) — the store JSON/CSV add `row_id` (the store key), as do `search --format json|csv` and `export json|csv`; the store output also carries `media_type` (#2361: `photo`, `video`, `document` …, `null` for a text post — text mode marks it `[media: photo]`), as do `search --format json|csv` and `export json|csv`; the live JSON's records carry `media_type` in that vocabulary and `grouped_id` (the album a message belongs to, `null` for a single post) as their last two fields (#2343); a DB page that `--limit` cut is one `Warning: truncated at --limit N` line on stderr in json/csv (stdout unchanged, exit 0 — `export json|csv|rss` and `search --format csv` print the same line; a full `dialogs read` page in json/csv gets a `Warning: --limit N reached` line) |
 | Check whether a sent message was deleted (bot cleaners) | `messages wait --message-id N [--phone P] [--chat ID] [--timeout S]` — local store, no Telegram calls; exit 0 = deleted, 1 = alive |
-| Wait for a peer's reply (event-driven, no polling loop) | `messages wait --chat ID|@USER|PHONE|any [--settle-ms 6000] [--timeout 60] [--json]` — one blocking call; rapid messages arrive as ONE settled burst (`message_count`, `texts`); exit 0 = burst JSON, 1 = `{"event": false, "reason": "timeout"}` |
+| Wait for a peer's reply (event-driven, no polling loop) | `messages wait --chat ID|@USER|PHONE|any [--settle-ms 6000] [--timeout 60] [--json]` — one blocking call; rapid messages arrive as ONE settled burst (`message_count`, `texts`); exit 0 = burst JSON, 1 = `{"event": false, "reason": …}` (timeout, or a refusal: a chat the account cannot resolve) |
 | Client reports: everything we sent (what/when/account/feature + deletion status) | `messages sent [--phone P] [--chat ID] [--source SRC] [--date-from D --date-to D] [--format csv]` — local store, no Telegram calls |
-| Client reports with links: every send with its t.me link (channel post, forum topic, comment) | `dialogs sent-list [--chat ID|@user] [--phone P] [--source SRC] [--date-from D --date-to D] [--limit N] [--format table|json]` — local store, no Telegram calls; a forum reply gets its topic once the chat is collected |
+| Client reports with links: every send with its t.me link (channel post, forum topic, comment) | `dialogs sent-list [--chat ID|@user] [--phone P] [--source SRC] [--date-from D --date-to D] [--limit N] [--format table|json]` — local store, no Telegram calls; a forum reply gets its topic once the chat is collected; JSON items carry `text_truncated` beside the 100-character `text` |
 | Join a chat — at most 2 joins per account in 24 h, then a 50 s anti-bot watch | `dialogs join <target> [--phone P] [--force] [--watch S]` — a third join is refused before any Telegram request (exit 1; stderr names the two joins), `--force` is the only bypass and only on the user's explicit word; `Join request sent …` (exit 0) means the chat admits by request and it is not a join yet. The **last line is the verdict**: `clean …; member`, `challenge from @bot after N s — needs a human check` or `restricted …` — tell the user, the button is theirs to press — or `kicked …` (exit 1); `--watch 0` skips the check. The join's own line **with exit 1** means Telegram answered but a part of its record was not kept — stderr names which: a journal row that was not written ends the command there (it is not counted by the limit and is not in `join-status`, so never send a second join to recover the record); a dialog cache that was not cleared follows the verdict and needs `dialogs refresh` |
 | Join journal: the latest event of each account x chat pair | `dialogs join-status [--phone P] [--limit N] [--format table|json]` — local store, no Telegram calls; `--refresh` re-checks each joined chat and each waiting join request on Telegram (one request per chat) and journals what changed |
-| Search collected history | `search "query" ["query2" ...] [--limit N --mode local|semantic|hybrid|telegram|my_chats|channel]` — 2+ queries = batch JSON; `--date-from D --date-to D` window works on DB modes and `telegram` (client-side filter there — see [reference.md](reference.md) #1750 note); a refused request (a date window on `my_chats`/`channel`, no connected account, no query) exits 1 with the reason on stderr — an empty result is exit 0 with `total: 0` |
+| Search collected history | `search "query" ["query2" ...] [--limit N --mode local|semantic|hybrid|telegram|my_chats|channel]` — 2+ queries = batch JSON; `--date-from D --date-to D` window works on DB modes and `telegram` (client-side filter there — see [reference.md](reference.md) #1750 note); a refused request (a date window on `my_chats`/`channel`, no connected account, no query, no embeddings provider for `semantic`/`hybrid`/`--index-now`) exits 1 with the reason on stderr — an empty result is exit 0 with `total: 0`; in json/csv a hit's `id` is the Telegram message id and `row_id` the store key (#2320), and `media_type` is the last field (#2361); `id` is unique within one channel only — key a hit across channels by `channel_id` with `id`, or by `row_id` |
 | Search-discovered channel candidates (premium search cache) | `channel candidates [--json]`, full queue `channel pending-list`; decide per candidate: `channel toggle` (approve) / `channel reject` |
 | Channels: list, add, collect, stats, import | `channel`, `filter` |
 | Chats: read, send, edit, forward, media, participants, admins — real actions, see Safety | `dialogs` |
@@ -107,19 +139,50 @@ Sending a wrong message or kicking a wrong member is not reversible by you.
   user explicitly asked for this action. Confirm target chat + content before first send in
   a task.
 - **Destructive / hard to undo** (`delete`, `kick`, `leave`, `edit-admin`, `edit-permissions`,
-  `create-channel`, `create-group`, `channel delete`, `filter purge*`/`hard-delete`): always ask
+  `add-member`, `create-channel`, `create-group`, `channel delete`, `filter purge*`/`hard-delete`): always ask
   an explicit yes/no confirmation naming the exact target before running, even if the user
-  described the intent. `dialogs delete` is permanent (DeleteChannel/DeleteChat): on an owned
-  channel it deletes the channel itself for all members, not just a local entry.
+  described the intent. `dialogs delete` is permanent (DeleteChannel/DeleteChat/DeleteHistory): on
+  an owned channel it deletes the channel itself for all members, not just a local entry; on a
+  private dialog (`dm`, `bot`) it clears the conversation history for this account, not just the
+  list entry; on Saved Messages (`saved`) it clears the whole Saved Messages history. `dialogs
+  leave` never leaves a channel/supergroup this account created (#2341): refused whole before the prompt
+  when the dialog cache knows it (exit 1, nothing sent), otherwise that channel's line is
+  `not left: the account created this channel — …` with no leave request — transfer ownership
+  first, or `dialogs delete` when the channel should go. On a private dialog or Saved Messages
+  `dialogs leave` sends that same DeleteHistory (#2372): the chat is not merely "left" — its
+  history goes for this account, all of Saved Messages for `saved`. The type decides, not the
+  verb: read it in the preview before answering, or in `dialogs list` before `--yes` (it skips
+  the preview). A chat the user only wants out of the way takes `dialogs archive`, which touches
+  no history. Read the table per dialog and by the exit code, not by the word `failed` (#2337):
+  `deferred by gate: channel_lifecycle, retry in 91 s`
+  is a request the local rate guard held back — nothing was sent, wait out the deadline and run
+  the command again; `already not a member` and `not found` are misses and exit 0 (the account is
+  not in the chat); `refused: …` / `failed: …` exit 1 with the reason. Every outcome but the verb
+  itself is listed on stderr with its reason when the command exits 1.
   `dialogs edit-admin` without `--rights` grants **all** admin rights; for a grant that is
   less than that — a bot that should only publish in a channel — pass the rights:
   `dialogs edit-admin CHAT @bot --rights post_messages --yes` switches every other right off
   and reads back what Telegram recorded (exit 1 when the record differs; `other` in the record
-  is Telegram's own beside any right — printed, not counted).
+  is Telegram's own beside any right — printed, not counted). `kick`, `edit-permissions` and a
+  demote (`edit-admin --no-admin`) read the target's standing first (#2325):
+  `<user> is not a member of <chat> — nothing to change.` (exit 0) means nothing was sent and
+  nothing needed to be — do not retry it; the creator of the chat is refused with exit 1.
+  `dialogs add-member CHAT USER` adds one user or bot to a group or channel and confirms
+  unless `--yes`: name the chat and the user exactly, as for `kick`.
+- **Invite links** (`dialogs export-invite CHAT`, #2301): exports a **new** link and prints
+  `Invite link for CHAT: https://t.me/+…` — existing links are not read. `--title`,
+  `--expire-date ISO` (a naive one is UTC), `--usage-limit N`; without them the link never
+  expires and admits anyone. Treat the printed link as a credential: prefer
+  `--usage-limit 1 --expire-date …` for a one-off, and do not paste it where the user did
+  not ask for it.
 - **No bulk messaging** (broadcast to many chats) unless the user spelled out the exact
   recipient list and content.
 - On `FloodWait` errors: stop and wait the reported seconds (or tell the user); do not retry
   in a loop.
+- First run on a clean machine: when a command fails with the `no tg-agent root` cause,
+  the fix is `tg-agent init` — it creates the default root (`~/.tg-agent/config.yaml`
+  skeleton) and prints the onboarding steps; it refuses to overwrite an existing config
+  without `--force` (#2437).
 - A tool may return a local floodgate deferral reply («Локальный floodgate откладывает
   "…": повторите через N сек/мин … НЕ повторяйте вызов немедленно (код: FLOODGATE-ERR-…»)
   before any Telegram work happens (#1851): schedule the retry after the stated delay or

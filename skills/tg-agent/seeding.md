@@ -195,14 +195,22 @@ tg-agent seeding cancel <thread-id>
   it) and names this thread's first send. The rails reject the WHOLE
   scheduling on: a replica whose account is not an active account of this
   project (the worker sends from it and nothing else can — the violation
-  names the number and the project's accounts), any link in any text
+  names the number and the project's accounts; for a switched-off account the
+  line goes by the account's switches: look at `account list` first —
+  `Project=No` → `account toggle`, `Shared=No` → the gateway administrator's
+  `gateway account enable --shared`, since `account toggle` flips this
+  project's own switch alone, #2242), any link in any text
   (spam-reportable), a gap < 20s between consecutive messages of different
   accounts, any message planned more than 5 minutes in the past (an overdue
   prefix would fire as one burst —
   re-record the scenario with a future `--start-at`), a per-account daily
   total > 12 replicas (UTC day, all threads counted), or any message landing
   in the chat's learned quiet hours — fix the schedule (re-record the
-  scenario in a fresh draft thread) and come back.
+  scenario in a fresh draft thread) and come back. The account check runs
+  twice: the rails run before the daily counts and the chat history load,
+  and the schedule's own transaction reads the accounts again — one switched
+  off or removed by another CLI in between refuses the write (exit 1, the
+  same `Scenario INVALID` lines; the replicas stay `approved`, no task).
 - The worker claims due replicas one by one (atomic `scheduled→sending`
   claim — a re-run never double-sends), sends them from each message's own
   account with the reply chain (`reply_to` = previous replica's
@@ -211,7 +219,9 @@ tg-agent seeding cancel <thread-id>
   (<persona>) — не аккаунт этого проекта (client unavailable)`, or `аккаунт
   <phone> не подключён у воркера (…)` for an account the project does hold —
   in the row (`seeding show` prints it on the replica's line) and in the
-  log line (#2339). The next SEED_DUE is chained automatically on the
+  log line (#2339); the account lookup behind that reason is a diagnostic —
+  when it fails, the reason still names the phone and the original refusal.
+  The next SEED_DUE is chained automatically on the
   remaining `planned_at` —
   no cron. One run sends one replica: a worker that comes back after the
   planned times (downtime, a restart) catches up on the planned gaps — at
@@ -233,7 +243,10 @@ tg-agent seeding cancel <thread-id>
   `planned_at` is still within the past rail. What a thread that already sent
   (`active`) still has `scheduled` stays so (`M scheduled replica(s) of active
   threads stay — the next worker start re-arms them`) — `seeding cancel
-  <thread>` is what stops it. `cancel` stops a thread (unsent messages
+  <thread>` is what stops it. Nothing is released while a replica is `sending`
+  — the cancelled task's run is in flight and its own tail re-arms the rest
+  (`a seeding send is in flight: M scheduled replica(s) stay scheduled — the
+  chain re-arms them`). `cancel` stops a thread (unsent messages
   cancelled; in-flight or already-sent are untouched) and cancels a SEED_DUE
   task no scheduled replica waits for any more.
 - `status` shows message status counts, how many are due now, the next

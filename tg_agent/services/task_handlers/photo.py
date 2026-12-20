@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from typing import Any
 
 from tg_agent.models import CollectionTask, CollectionTaskStatus, CollectionTaskType
 from tg_agent.services.task_handlers.base import TaskHandlerContext
@@ -42,6 +43,11 @@ class PhotoTaskHandler:
             # An item a flood left pending again is neither sent nor lost (#2054):
             # it counts as no work done here and does not fail the task.
             deferred = ctx.photo_task_service.last_run_deferred
+            # A scheduled item past its time is no due work (#2076): the run read
+            # the chat for its post and completed it (#2330). It is not among the
+            # due items, and a completed task says it as this tick's own doing.
+            settled = ctx.photo_task_service.last_run_settled
+            confirmed = f"{settled} scheduled photo item(s) confirmed in the chat" if settled else ""
             if failed:
                 # A claimed item whose send failed is FAILED on its row; the task
                 # that ran it must not say COMPLETED — the content handlers' rule
@@ -63,21 +69,21 @@ class PhotoTaskHandler:
                 )
                 return
             if deferred:
+                waiting = (
+                    f"{deferred} of {processed} due photo item(s) deferred by a flood wait: "
+                    + "; ".join(ctx.photo_task_service.last_run_errors[:5])
+                )
                 await ctx.tasks.update_collection_task(
                     task.id,
                     CollectionTaskStatus.COMPLETED,
                     messages_collected=processed - deferred,
-                    note=(
-                        f"{deferred} of {processed} due photo item(s) deferred by a flood wait: "
-                        + "; ".join(ctx.photo_task_service.last_run_errors[:5])
-                    ),
+                    note=f"{waiting}; {confirmed}" if confirmed else waiting,
                 )
                 return
-            await ctx.tasks.update_collection_task(
-                task.id,
-                CollectionTaskStatus.COMPLETED,
-                messages_collected=processed,
-            )
+            done: dict[str, Any] = {"messages_collected": processed}
+            if confirmed:
+                done["note"] = confirmed
+            await ctx.tasks.update_collection_task(task.id, CollectionTaskStatus.COMPLETED, **done)
         except Exception as exc:
             await ctx.tasks.update_collection_task(
                 task.id,

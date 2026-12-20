@@ -12,6 +12,8 @@ from tg_agent.config import (
     load_config,
     read_global_store_marker,
 )
+from tg_agent.database.connection import DatabasePathError
+from tg_agent.utils.errors import error_text
 
 
 def _restart_hint() -> None:
@@ -35,7 +37,12 @@ async def enable_impl(config_path: str, phones: list[str] | None = None) -> None
 
     if not phones:
         cli_error("Select shared accounts explicitly: global enable --account PHONE (repeatable).")
-    binding = await enable_project(config_path, phones)
+    try:
+        binding = await enable_project(config_path, phones)
+    except DatabasePathError as exc:
+        # #2352: the enrollment checks the database path itself — refused before
+        # anything is written; the command says it as every database command does.
+        cli_error(f"Error: {error_text(exc)}")
     config = load_config(config_path)
     print(f"Shared gateway enabled: {binding.store_root}")
     print(f"Project database: {config.database.path}")
@@ -53,7 +60,10 @@ def disable_impl(config_path: str) -> None:
     if read_binding(marker) is not None:
         from tg_agent.gateway.enrollment import disable_project
 
-        run_async(disable_project(config_path))
+        try:
+            run_async(disable_project(config_path))
+        except DatabasePathError as exc:
+            cli_error(f"Error: {error_text(exc)}")
         print("Shared gateway disabled for this project; project data and shared accounts retained.")
         print(f"Project database: {load_config(config_path).database.path}")
         return

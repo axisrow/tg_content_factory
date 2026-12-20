@@ -76,6 +76,14 @@ CATCH_UP_MAX_GAP_SECONDS = 600
 #: границей параметра.
 _RUN_CLAIM_LIMIT = 50
 
+#: Персистентный пол отправки догона (#2357): setting держит самый ранний момент,
+#: когда хвост можно отправлять. Зазор пейсировки жил только в ``run_after``
+#: цепочечной задачи — рестарт воркера в зазоре ставил дубль «due now» мимо
+#: правильно отложенной задачи, и второй pending SEED_DUE обходил зазор. Пол
+#: переживает процесс: пишется вместе с отложенной задачей, читается в claim
+#: рана, reconcile вооружает на него же.
+SEND_FLOOR_SETTING = "seeding_send_not_before"
+
 _RESTART_ERROR_TEXT = (
     "воркер перезапущен во время отправки; исход RPC неизвестен — "
     "сверь чат вручную и перепланируй осознанно"
@@ -100,6 +108,18 @@ class PersonaAccounts(NamedTuple):
     active_phones: list[str]
 
 
+#: Совет при выключенном аккаунте. В проекте на шлюзе у аккаунта два переключателя (#2242), и
+#: ``account toggle`` переворачивает только проектный — под выключенным общим он выключил бы и
+#: проектный. Поэтому совет ведёт к ``account list``: проектный включает владелец, общий —
+#: администратор шлюза; в проекте без шлюза колонок Project и Shared нет.
+_SWITCHED_OFF_ADVICE = (
+    "(Active=No; сверь account list: Project=No — включи: account toggle, он переворачивает "
+    "только проектный переключатель; Shared=No — аккаунт выключен общим переключателем шлюза, "
+    "его включает администратор: gateway account enable --shared; без колонок Project и Shared "
+    "— включи: account toggle)"
+)
+
+
 async def check_persona_accounts(
     db: "Database", personas: Iterable[tuple[str, str]]
 ) -> PersonaAccounts:
@@ -111,7 +131,8 @@ async def check_persona_accounts(
     проекта, записанный без «+» — не отправит ничего, а узнаётся это было лишь
     в воркере: реплика падала в своё плановое время с «client unavailable».
     Строка отказа называет номер; аккаунт проекта, отличающийся лишь «+», —
-    тоже, чтобы номер записали так, как его хранит ``account list``.
+    тоже, чтобы номер записали так, как его хранит ``account list``. Строка
+    выключенного аккаунта советует по переключателям (``_SWITCHED_OFF_ADVICE``).
     """
     accounts = await db.repos.accounts.get_account_summaries()
     by_phone = {account.phone: account for account in accounts}
@@ -133,8 +154,7 @@ async def check_persona_accounts(
             unsendable.append(line)
         elif not account.is_active:
             unsendable.append(
-                f"аккаунт {phone} ({name}) — аккаунт проекта выключен "
-                "(Active=No; включи: account toggle)"
+                f"аккаунт {phone} ({name}) — аккаунт проекта выключен {_SWITCHED_OFF_ADVICE}"
             )
     return PersonaAccounts(
         unsendable, sorted(account.phone for account in accounts if account.is_active)
@@ -146,6 +166,28 @@ def describe_project_accounts(active_phones: list[str]) -> str:
     if active_phones:
         return f"аккаунты проекта: {', '.join(active_phones)}"
     return "аккаунты проекта: нет (account add)"
+
+
+async def thread_account_violations(db: "Database", thread_id: int) -> list[str]:
+    """Строки отказа по аккаунтам approved-реплик треда (#2339); пусто — отправит каждая.
+
+    Судья расписания в двух местах: первая рельса и — ещё раз — транзакция самой
+    постановки. Рельсы идут до дневных счётчиков и загрузки истории чата, и за это
+    время другой CLI мог выключить аккаунт или удалить его: под ``BEGIN IMMEDIATE``
+    записи решение читается заново, и отказ откатывает постановку целиком.
+    """
+    messages = await db.repos.seeding.list_messages_for_thread(thread_id)
+    accounts = await check_persona_accounts(
+        db,
+        [
+            (m.persona_name, m.account_phone)
+            for m in messages
+            if m.status is SeedingMessageStatus.APPROVED
+        ],
+    )
+    if not accounts.unsendable:
+        return []
+    return [*accounts.unsendable, describe_project_accounts(accounts.active_phones)]
 
 
 def _utc(value: datetime) -> datetime:
@@ -225,13 +267,7 @@ async def validate_schedule_rails(
 
     # 0. Аккаунты персон — активные аккаунты этого проекта (#2339): реплику
     # отправляет её аккаунт, и номер вне хранилища аккаунтов не отправит ничего.
-    accounts = await check_persona_accounts(
-        db, [(m.persona_name, m.account_phone) for m in ordered]
-    )
-    if accounts.unsendable:
-        violations.extend(
-            [*accounts.unsendable, describe_project_accounts(accounts.active_phones)]
-        )
+    violations.extend(await thread_account_violations(db, thread_id))
 
     # 1. Ссылки запрещены эпиком (spam-reportable) — ретроспективная проверка:
     # композер мог быть обойдён прямой записью в БД.
@@ -345,6 +381,15 @@ class SeedingPublisherService:
         после planned_at, не отправляет просроченный долг залпом.
         """
         now = now or datetime.now(timezone.utc)
+        # The persisted floor guards the claim (#2357): the pacing delay lives
+        # in a durable setting, not only in the chain task's run_after — a
+        # duplicate SEED_DUE a startup reconcile queued mid-gap, or any task
+        # firing early, claims and sends nothing. The task armed at the floor
+        # owns the overdue tail; if nothing covers it any more, re-arm it.
+        floor = await self._read_send_floor()
+        if floor is not None and now < floor:
+            await self._enqueue_next_run(dedup_active=True)
+            return 0
         sent = 0
         touched: set[int] = set()
         paced_by: SeedingMessage | None = None
@@ -392,14 +437,29 @@ class SeedingPublisherService:
         """Причина отказа на строке реплики (#2339): «нет клиента» называет аккаунт,
         от которого реплика должна была уйти. Хранилище знает, чем этот номер не
         подходит проекту (его там нет, он выключен) — иначе аккаунт на месте, и
-        это воркер его не подключил."""
+        это воркер его не подключил.
+
+        Чтение хранилища — диагностика, и только: откажись оно, причина всё равно
+        назовёт номер и исходный отказ — реплика падёт, а хвост получит свою
+        задачу, как при любом другом сбое отправки."""
         reason = error_text(exc)
         if not isinstance(exc, TelegramActionClientUnavailableError):
             return reason
-        accounts = await check_persona_accounts(self._db, [(msg.persona_name, msg.account_phone)])
+        not_connected = f"аккаунт {msg.account_phone} не подключён у воркера ({reason})"
+        try:
+            accounts = await check_persona_accounts(self._db, [(msg.persona_name, msg.account_phone)])
+        except Exception as lookup_error:
+            logger.warning(
+                "Seeding account lookup failed for message #%s (thread %s, account %s): %s",
+                msg.position,
+                msg.thread_id,
+                msg.account_phone,
+                error_text(lookup_error),
+            )
+            return not_connected
         if accounts.unsendable:
             return f"{accounts.unsendable[0]} ({reason})"
-        return f"аккаунт {msg.account_phone} не подключён у воркера ({reason})"
+        return not_connected
 
     async def _send_one(self, msg: SeedingMessage) -> int:
         thread = await self._db.repos.seeding.get_thread(msg.thread_id)
@@ -480,22 +540,36 @@ class SeedingPublisherService:
         """
         next_at = await self._db.repos.seeding.earliest_scheduled_planned_at()
         if next_at is None:
+            await self._clear_send_floor()
             return None
         title = "Отправка посевных реплик (SEED_DUE)"
-        if dedup_active:
-            return await self._db.repos.tasks.create_generic_task_if_inactive(
-                CollectionTaskType.SEED_DUE,
-                title=title,
-                run_after=next_at,
-                covered_by=next_at,
-                pending_only=True,
-            )
+        now = now or datetime.now(timezone.utc)
         run_after = next_at
-        if paced_by is not None and now is not None and next_at <= now:
+        if paced_by is not None and next_at <= now:
             assert paced_by.planned_at is not None, "a claimed replica carries its planned_at"
             gap = (next_at - paced_by.planned_at).total_seconds()
             run_after = now + timedelta(
                 seconds=max(min(gap, CATCH_UP_MAX_GAP_SECONDS), CROSS_PERSONA_MIN_GAP_SECONDS)
+            )
+        # Пол переживает процесс (#2357): рестарт в зазоре не ставит дубль
+        # «due now» поверх правильно отложенной задачи — reconcile вооружает
+        # на тот же пол, и дедуп по покрытию видит отложенную задачу. Пока
+        # долг остаётся (armed позже плана), пол обновляется; когда хвоста
+        # больше нет, следующий момент — план, и пол снимается.
+        floor = await self._read_send_floor()
+        if floor is not None and floor > run_after:
+            run_after = floor
+        if run_after > next_at:
+            await self._write_send_floor(run_after)
+        else:
+            await self._clear_send_floor()
+        if dedup_active:
+            return await self._db.repos.tasks.create_generic_task_if_inactive(
+                CollectionTaskType.SEED_DUE,
+                title=title,
+                run_after=run_after,
+                covered_by=run_after,
+                pending_only=True,
             )
         return await self._db.repos.tasks.create_generic_task(
             CollectionTaskType.SEED_DUE,
@@ -503,6 +577,21 @@ class SeedingPublisherService:
             run_after=run_after,
             idempotency_key=f"seed_due_chain:{run_after.astimezone(timezone.utc).isoformat()}",
         )
+
+    async def _write_send_floor(self, when: datetime) -> None:
+        """Зафиксировать самый ранний момент отправки хвоста (persists, #2357)."""
+        await self._db.set_setting(SEND_FLOOR_SETTING, when.astimezone(timezone.utc).isoformat())
+
+    async def _clear_send_floor(self) -> None:
+        """Снять пол: долг разобран, следующий момент — плановый (persists, #2357)."""
+        await self._db.set_setting(SEND_FLOOR_SETTING, "")
+
+    async def _read_send_floor(self) -> datetime | None:
+        """Прочитать пол отправки; пусто/нет setting — пола нет."""
+        raw = await self._db.get_setting(SEND_FLOOR_SETTING)
+        if not raw:
+            return None
+        return datetime.fromisoformat(raw)
 
     async def reconcile_on_startup(self) -> int:
         """reconcile старта воркера (#1757): зависшие ``sending`` → ``failed``
@@ -512,12 +601,24 @@ class SeedingPublisherService:
 
         Провалив зависшие реплики, старт закрывает и их треды (#2356): такая
         реплика могла быть последней живой — как реплика упавшего прогона, —
-        и ни один прогон этот тред больше не тронет."""
-        stuck_threads = await self._db.repos.seeding.list_sending_thread_ids()
-        stuck = await self._db.repos.seeding.fail_stuck_sending(_RESTART_ERROR_TEXT)
+        и ни один прогон этот тред больше не тронет.
+
+        Recovery и закрытие недозакрытых тредов — один коммит (#2357 review):
+        разрыв между «реплики failed» и «треды обновлены» (сбой записи или
+        смерть процесса) раньше оставлял тред ``scheduled`` без SENDING-реплик
+        и без задачи, и settlement не ретраился никогда. Внутри транзакции
+        ``settle_finished_threads`` доводит до конца и этот разрыв, и такой же
+        после финальной отправки рана — реплики не трогаются, повторной
+        отправки не существует."""
+        async with self._db.transaction() as conn:
+            stuck = await self._db.repos.seeding.fail_stuck_sending(_RESTART_ERROR_TEXT, conn=conn)
+            settled = await self._db.repos.seeding.settle_finished_threads(conn=conn)
         if stuck:
             logger.warning("Seeding reconcile: %d stuck 'sending' replicas failed on startup", stuck)
-        for thread_id in stuck_threads:
-            await self._sync_thread_status(thread_id)
+        if settled:
+            logger.warning(
+                "Seeding reconcile: %d thread(s) whose replicas are all terminal closed by the startup sweep",
+                settled,
+            )
         await self._enqueue_next_run(dedup_active=True)
         return stuck

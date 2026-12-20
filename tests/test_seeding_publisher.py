@@ -8,6 +8,7 @@ guarded-исход: повторный due-прогон не может отпр
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -31,6 +32,7 @@ from tg_agent.services.seeding_publisher import (
     PER_ACCOUNT_DAILY_LIMIT,
     SeedingPublisherService,
     _learn_chat_stats,
+    check_persona_accounts,
     validate_schedule_rails,
 )
 from tg_agent.services.telegram_actions import TelegramActionClientUnavailableError
@@ -41,6 +43,15 @@ PHONE_B = "+222"
 #: Аккаунт проекта и номер, которого в проекте нет (вид +7900000000N, правило #1453).
 PROJECT_PHONE = "+79000000001"
 FOREIGN_PHONE = "+79000000009"
+#: Совет при выключенном аккаунте: ``account toggle`` переворачивает только проектный
+#: переключатель, общий — администратора шлюза (#2242); в проекте без шлюза колонок Project
+#: и Shared нет.
+SWITCHED_OFF_ADVICE = (
+    "(Active=No; сверь account list: Project=No — включи: account toggle, он переворачивает "
+    "только проектный переключатель; Shared=No — аккаунт выключен общим переключателем шлюза, "
+    "его включает администратор: gateway account enable --shared; без колонок Project и Shared "
+    "— включи: account toggle)"
+)
 
 
 class FakeActions:
@@ -128,6 +139,22 @@ class NoClientActions:
         self, *, phone, recipient, text, link_preview=False, reply_to=None, source="unknown", ref=None
     ):
         raise TelegramActionClientUnavailableError("client unavailable")
+
+
+class UnavailableOnceActions(FakeActions):
+    """Тот же отказ пула — один раз: следующая отправка уходит."""
+
+    def __init__(self):
+        super().__init__()
+        self.refused = False
+
+    async def send_message(
+        self, *, phone, recipient, text, link_preview=False, reply_to=None, source="unknown", ref=None
+    ):
+        if not self.refused:
+            self.refused = True
+            raise TelegramActionClientUnavailableError("client unavailable")
+        return await super().send_message(phone=phone, recipient=recipient, text=text, reply_to=reply_to)
 
 
 async def _seed_chat_profile(db, *, base: datetime) -> None:
@@ -319,6 +346,44 @@ async def test_a_project_account_left_without_a_client_fails_naming_it_as_not_co
 
     msg = (await db.repos.seeding.list_messages_for_thread(thread_id))[0]
     assert msg.error_text == f"аккаунт {PROJECT_PHONE} не подключён у воркера (client unavailable)"
+
+
+@pytest.mark.anyio
+async def test_a_failed_account_lookup_leaves_the_refusal_named_and_the_tail_armed(
+    db, monkeypatch, caplog
+):
+    """Ревью #2339: чтение хранилища за причиной отказа — диагностика. Откажи оно — реплика всё
+    равно падёт с причиной, где есть номер и исходный отказ, а хвост получит свою задачу:
+    ждущая за ней реплика уходит следующим прогоном."""
+    now = datetime.now(timezone.utc)
+    thread_id = await _armed_thread(
+        db,
+        [
+            _row(1, planned_at=now - timedelta(minutes=5), phone=PROJECT_PHONE),
+            _row(2, planned_at=now - timedelta(minutes=5)),
+        ],
+    )
+
+    async def unreadable(**kwargs):
+        raise RuntimeError("disk I/O error")
+
+    monkeypatch.setattr(db.repos.accounts, "get_account_summaries", unreadable)
+    publisher = SeedingPublisherService(db, UnavailableOnceActions())
+
+    with caplog.at_level(logging.WARNING, logger="tg_agent.services.seeding_publisher"):
+        assert await publisher.run_due(now=now) == 0
+
+    first, second = await db.repos.seeding.list_messages_for_thread(thread_id)
+    assert first.status is SeedingMessageStatus.FAILED  # written, not left `sending`
+    assert first.error_text == f"аккаунт {PROJECT_PHONE} не подключён у воркера (client unavailable)"
+    assert second.status is SeedingMessageStatus.SCHEDULED
+    assert "disk I/O error" in caplog.text
+    assert [t["status"] for t in await _list_seed_due_tasks(db)] == ["pending"]
+    assert await _last_run_after(db) == (now + timedelta(seconds=CROSS_PERSONA_MIN_GAP_SECONDS)).isoformat()
+
+    assert await publisher.run_due(now=now + timedelta(seconds=CROSS_PERSONA_MIN_GAP_SECONDS)) == 1
+    second = (await db.repos.seeding.list_messages_for_thread(thread_id))[1]
+    assert second.status is SeedingMessageStatus.SENT
 
 
 @pytest.mark.anyio
@@ -525,6 +590,57 @@ async def test_reconcile_settles_the_threads_of_the_replicas_it_fails(db):
 
 
 @pytest.mark.anyio
+async def test_next_startup_settles_a_thread_a_break_between_recovery_writes_left_unsynced(db):
+    """#2357 review: recovery писал реплики и треды двумя коммитами — прерывание между ними
+    (сбой записи или смерть процесса после ``fail_stuck_sending``) оставляло тред без
+    SENDING-реплик и без задачи, и settlement не ретраился никогда. Теперь sweep идёт в той же
+    транзакции; разрыв, смоделированный прямым repo-вызовом (sync не дошёл), доводит следующий
+    старт: ``done`` — если что-то уже ушло, ``failed`` — нет; отправки нет ни одной."""
+    now = datetime.now(timezone.utc)
+    past = now - timedelta(minutes=5)
+    sent_one = await _armed_thread(db, [_row(1, planned_at=past), _row(2, planned_at=past)])
+    assert await SeedingPublisherService(db, FakeActions()).run_due(now=now) == 1
+    nothing_sent = await _armed_thread(db, [_row(1, planned_at=past)])
+    for thread_id in (sent_one, nothing_sent):
+        rows = await db.repos.seeding.list_messages_for_thread(thread_id)
+        assert await db.repos.seeding.set_message_status(rows[-1].id, SeedingMessageStatus.SENDING)
+
+    # The break: the replica write committed, the thread write never happened.
+    assert await db.repos.seeding.fail_stuck_sending("перезапущен") == 2
+    actions = FakeActions()
+
+    stuck = await SeedingPublisherService(db, actions).reconcile_on_startup()
+
+    assert stuck == 0  # no SENDING rows are left for the plain path
+    assert actions.calls == []  # settlement never sends
+    assert (await db.repos.seeding.get_thread(sent_one)).status.value == "done"
+    assert (await db.repos.seeding.get_thread(nothing_sent)).status.value == "failed"
+
+
+@pytest.mark.anyio
+async def test_startup_settles_a_thread_the_final_send_left_unsynced(db):
+    """#2357 review: финал рана — та же двух-записная точка, что recovery: последняя реплика
+    записана, тред не успел. Реплики все терминальны, но тред ещё ``scheduled`` — следующий
+    старт закрывает его sweep'ом: ``done`` (отправка была), без resend."""
+    now = datetime.now(timezone.utc)
+    past = now - timedelta(minutes=5)
+    thread_id = await _armed_thread(db, [_row(1, planned_at=past), _row(2, planned_at=past)])
+    rows = await db.repos.seeding.list_messages_for_thread(thread_id)
+    assert (await db.repos.seeding.get_thread(thread_id)).status.value == "scheduled"
+    for row in rows:  # both sends landed, the process died before the thread write
+        assert await db.repos.seeding.set_message_status(
+            row.id, SeedingMessageStatus.SENT, tg_message_id=1000 + row.position
+        )
+    actions = FakeActions()
+
+    stuck = await SeedingPublisherService(db, actions).reconcile_on_startup()
+
+    assert stuck == 0
+    assert actions.calls == []
+    assert (await db.repos.seeding.get_thread(thread_id)).status.value == "done"
+
+
+@pytest.mark.anyio
 async def test_reconcile_rearms_seed_due_and_dedups(db):
     now = datetime.now(timezone.utc)
     future = now + timedelta(hours=3)
@@ -675,7 +791,9 @@ async def test_cancelling_the_last_seed_due_leaves_an_active_threads_rest_schedu
     async with db.transaction() as conn:
         assert await db.repos.tasks.cancel_collection_task(task["id"], conn=conn)
         assert await db.repos.seeding.release_scheduled_without_task(conn=conn) == 0
-        assert await db.repos.seeding.count_scheduled(conn=conn) == 1
+        assert (
+            await db.repos.seeding.count_by_status(SeedingMessageStatus.SCHEDULED, conn=conn) == 1
+        )
 
     assert [m.status for m in await db.repos.seeding.list_messages_for_thread(thread_id)] == [
         SeedingMessageStatus.SENT,
@@ -684,6 +802,67 @@ async def test_cancelling_the_last_seed_due_leaves_an_active_threads_rest_schedu
     # The next worker start re-arms what is left of the dialogue.
     await SeedingPublisherService(db, FakeActions()).reconcile_on_startup()
 
+    assert [t["status"] for t in await _list_seed_due_tasks(db)] == ["cancelled", "pending"]
+
+
+@pytest.mark.anyio
+async def test_cancelling_the_last_seed_due_mid_send_leaves_the_rest_scheduled(db):
+    """Отмена RUNNING-задачи, пока её RPC в полёте (находка ревью #2357): реплика ``sending`` —
+    возврат в approved запрещён. Иначе отправка приземляется, тред становится active поверх
+    approved-остатка, и хвост рана не находит ничего — остаток не поднялся бы ничем."""
+
+    class _HeldTransport(FakeActions):
+        """Держит RPC в полёте, пока тест не отпустит."""
+
+        def __init__(self):
+            super().__init__()
+            self.entered = asyncio.Event()
+            self.gate = asyncio.Event()
+
+        async def send_message(self, **kwargs):
+            self.entered.set()
+            await self.gate.wait()
+            return await super().send_message(**kwargs)
+
+    now = datetime.now(timezone.utc)
+    thread_id = await _armed_thread(
+        db,
+        [
+            _row(1, planned_at=now - timedelta(minutes=1)),
+            _row(2, planned_at=now + timedelta(hours=1)),
+            _row(3, planned_at=now + timedelta(hours=2)),
+        ],
+    )
+    task_id = await db.repos.tasks.create_generic_task(CollectionTaskType.SEED_DUE, run_after=now)
+    claimed = await db.repos.tasks.claim_next_due_generic_task(now, ["seed_due"])
+    assert claimed is not None and claimed.id == task_id  # the live worker's claim
+    transport = _HeldTransport()
+    run = asyncio.create_task(SeedingPublisherService(db, transport).run_due(now=now))
+    await transport.entered.wait()  # the first replica is `sending`, its RPC in flight
+    assert [m.status for m in await db.repos.seeding.list_messages_for_thread(thread_id)] == [
+        SeedingMessageStatus.SENDING,
+        SeedingMessageStatus.SCHEDULED,
+        SeedingMessageStatus.SCHEDULED,
+    ]
+
+    async with db.transaction() as conn:
+        assert await db.repos.tasks.cancel_collection_task(task_id, conn=conn)
+        assert await db.repos.seeding.release_scheduled_without_task(conn=conn) == 0
+    assert [m.status for m in await db.repos.seeding.list_messages_for_thread(thread_id)] == [
+        SeedingMessageStatus.SENDING,
+        SeedingMessageStatus.SCHEDULED,
+        SeedingMessageStatus.SCHEDULED,
+    ]
+
+    transport.gate.set()
+    assert await run == 1  # the send lands: the thread goes active, the run's tail re-arms the rest
+
+    assert (await db.repos.seeding.get_thread(thread_id)).status is SeedingThreadStatus.ACTIVE
+    assert [m.status for m in await db.repos.seeding.list_messages_for_thread(thread_id)] == [
+        SeedingMessageStatus.SENT,
+        SeedingMessageStatus.SCHEDULED,
+        SeedingMessageStatus.SCHEDULED,
+    ]
     assert [t["status"] for t in await _list_seed_due_tasks(db)] == ["cancelled", "pending"]
 
 
@@ -878,9 +1057,42 @@ async def test_rails_refuse_a_switched_off_account(db):
     violations = await validate_schedule_rails(db, thread_id, now=base)
 
     assert violations == [
-        f"аккаунт {PROJECT_PHONE} (Боря) — аккаунт проекта выключен (Active=No; включи: account toggle)",
+        f"аккаунт {PROJECT_PHONE} (Боря) — аккаунт проекта выключен {SWITCHED_OFF_ADVICE}",
         "аккаунты проекта: нет (account add)",
     ]
+
+
+@pytest.mark.anyio
+async def test_an_account_off_by_the_shared_gateway_switch_gets_the_switch_advice(db):
+    """Ревью #2339: в проекте на шлюзе у аккаунта два переключателя (#2242), и ``account toggle``
+    переворачивает только проектный. Под выключенным общим аккаунт читается выключенным при
+    включённом проектном — и toggle выключил бы проектный. Отказ гейта и причина упавшей реплики
+    посылают к ``account list`` и называют команду общего переключателя — администратора шлюза."""
+    now = datetime.now(timezone.utc)
+    thread_id = await _armed_thread(
+        db, [_row(1, planned_at=now - timedelta(minutes=5), phone=PROJECT_PHONE)]
+    )
+    # The gateway switched the account off everywhere; this project's own switch is still on.
+    await db.repos.accounts.sync_gateway_catalog(
+        [
+            {
+                "id": "acc-" + PROJECT_PHONE, "phone": PROJECT_PHONE, "active": False,
+                "project_active": True, "shared_active": False, "flood_until": 0, "is_primary": True,
+            }
+        ]
+    )
+
+    verdict = await check_persona_accounts(db, [("Боря", PROJECT_PHONE)])
+
+    assert verdict.unsendable == [
+        f"аккаунт {PROJECT_PHONE} (Боря) — аккаунт проекта выключен {SWITCHED_OFF_ADVICE}"
+    ]
+    assert verdict.active_phones == []
+
+    assert await SeedingPublisherService(db, NoClientActions()).run_due(now=now) == 0
+
+    msg = (await db.repos.seeding.list_messages_for_thread(thread_id))[0]
+    assert msg.error_text == f"{verdict.unsendable[0]} (client unavailable)"
 
 
 @pytest.mark.anyio

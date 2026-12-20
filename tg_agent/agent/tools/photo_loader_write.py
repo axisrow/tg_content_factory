@@ -321,7 +321,11 @@ def register_batch_write_tools(db: Any, ctx: Any, client_pool: Any) -> list[Any]
                 if deferred
                 else ""
             )
-            return _text_response(f"Обработано: items={items}, auto_jobs={jobs}{not_sent}{waiting}")
+            # A scheduled item past its time is no due work (#2076): the run read
+            # the chat for its post and completed it (#2330) — not among the items.
+            settled = tasks_svc.last_run_settled
+            confirmed = f", подтверждено в чате={settled}" if settled else ""
+            return _text_response(f"Обработано: items={items}, auto_jobs={jobs}{not_sent}{waiting}{confirmed}")
         except Exception as exc:
             return _text_response(f"Ошибка обработки фото: {exc}")
 

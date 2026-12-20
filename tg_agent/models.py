@@ -242,6 +242,9 @@ class DialogMessage(BaseModel):
     media_type: str | None = None
     reply_to_id: int | None = None
     is_forward: bool = False
+    # The album the message belongs to (#2343): Telegram's ``grouped_id``, the
+    # same value on every message of an album; None for a single post.
+    grouped_id: int | None = None
 
 
 class MessagesResult(BaseModel):
@@ -250,6 +253,11 @@ class MessagesResult(BaseModel):
     phone: str
     dialog_id: int
     messages: list[DialogMessage] = Field(default_factory=list)
+    # What the read can say about the chat beside its marked id (#2360): the
+    # dialog cache's channel_type (or the resolved peer's class) and its title;
+    # None when nothing at hand names it.
+    dialog_type: str | None = None
+    dialog_title: str | None = None
 
 
 class CollectionTaskStatus(StrEnum):
@@ -428,6 +436,9 @@ class DmReplyDraft(BaseModel):
     created_at: datetime | None = None
     updated_at: datetime | None = None
     sent_message_id: int | None = None
+    # Версия попытки (#2377 review): клейм неподтверждённого черновика продвигает
+    # её; сверка чата привязывает клейм и подтверждение к прочитанной версии.
+    attempt_version: int = 0
 
 
 # Входящее старше порога не получает автоматического черновика — защита от
@@ -703,6 +714,11 @@ class CollectionTask(BaseModel):
     # task and since when; a RUNNING task is reclaimable once the lease expires.
     claimed_by: str | None = None
     claimed_at: datetime | None = None
+    # Non-reusable identity of the row's current pending life (#2349 review):
+    # every insert takes MAX(generation)+1, so a task created on a reused id
+    # never shares the generation the queued item carried — the claim is bound
+    # to it atomically.
+    generation: int = 0
 
 
 class ChannelStats(BaseModel):

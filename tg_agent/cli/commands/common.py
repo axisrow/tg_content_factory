@@ -5,6 +5,7 @@ import signal
 import sys
 from collections.abc import Coroutine, Iterator
 from contextlib import contextmanager
+from datetime import date, datetime, timedelta, timezone
 from enum import Enum
 from typing import Any, NoReturn, TypeVar
 
@@ -12,8 +13,12 @@ import typer
 
 from tg_agent.cli.typer_app import apply_startup as _apply_startup
 from tg_agent.cli.typer_app import run_async as _run_async
+from tg_agent.database.connection import DatabasePathError, check_database_path
+from tg_agent.database.live_accounts import account_row_exists
+from tg_agent.parsers import bare_channel_id, marked_channel_id
 from tg_agent.services.telegram_command_service import TelegramCommandService
-from tg_agent.utils.datetime import parse_date_bound, parse_datetime_bound
+from tg_agent.telegram.collector_resolve import _channel_peer
+from tg_agent.utils.datetime import normalize_utc, parse_date_bound, parse_datetime_bound
 from tg_agent.utils.errors import error_text
 
 _T = TypeVar("_T")
@@ -144,6 +149,58 @@ class TriBool(str, Enum):
     false = "false"
 
 
+class GenerationRunStatus(str, Enum):
+    """``pipeline runs --status`` choices — the lifecycle a run's ``status`` takes.
+
+    A run is created ``pending``, goes ``running`` while it generates and ends
+    ``completed`` or ``failed`` (``GenerationRunsRepository``). Declared so a
+    typo is a usage error, not «No generation runs found.» (#2347).
+    """
+
+    pending = "pending"
+    running = "running"
+    completed = "completed"
+    failed = "failed"
+
+
+class SentMessageSource(str, Enum):
+    """``messages sent`` / ``dialogs sent-list`` ``--source`` choices (#2347).
+
+    The feature that made a send, as the send layer writes it into the
+    sent-messages registry — one member per registry writer. A value nothing
+    writes answered an empty report with exit 0, which read as "nothing was
+    sent through that feature".
+    """
+
+    dialogs_send = "dialogs_send"
+    dialogs_queue = "dialogs_queue"
+    dialogs_forward = "dialogs_forward"
+    dialogs_queue_forward = "dialogs_queue_forward"
+    dm_draft = "dm_draft"
+    seeding = "seeding"
+    ping = "ping"
+    agent = "agent"
+    agent_forward = "agent_forward"
+    pipeline_publish = "pipeline_publish"
+    pipeline_forward = "pipeline_forward"
+    photo_publish = "photo_publish"
+
+
+class DmDraftStatus(str, Enum):
+    """``dm drafts list --status`` choices (#2347) — the reply-draft state machine.
+
+    ``draft`` → ``approved``/``rejected`` → ``sending`` → ``sent``/``unconfirmed``
+    (``DmReplyDraftsRepository``).
+    """
+
+    draft = "draft"
+    approved = "approved"
+    rejected = "rejected"
+    sending = "sending"
+    sent = "sent"
+    unconfirmed = "unconfirmed"
+
+
 def apply_startup(ctx: typer.Context) -> None:
     """Run CLI startup through ``typer_commands`` so existing patch paths still work."""
     from tg_agent.cli import typer_commands
@@ -247,6 +304,43 @@ def cli_error(message: str, *, code: int = 1) -> NoReturn:
     raise typer.Exit(code)
 
 
+def warn_truncated_page(
+    *, limit: int, shown: int, bound: int, cap: int | None = None, what: str = "run"
+) -> None:
+    """Say on stderr that ``--limit`` cut a result whose stdout cannot say it (#2345).
+
+    A JSON array, a CSV grid and an RSS feed have no envelope for ``has_more``,
+    so the text modes' ``Total: N+ messages (showing N)`` is said here instead:
+    one stderr line, exit 0, the stdout schema untouched. ``bound`` is the lower
+    bound the page established (``page.total`` with ``has_more`` set — the
+    ``N+`` of the text modes) and ``shown`` what the output carries. At ``cap``
+    there is no ``--limit`` left to raise, and the line does not offer it: it
+    names the cap as the most one ``what`` (an export, a read) carries.
+    """
+    if cap is not None and limit >= cap:
+        advice = f"{cap} is the most one {what} carries"
+    else:
+        advice = "raise --limit for the rest"
+    print(
+        f"Warning: truncated at --limit {limit}: {shown} of {bound}+ messages included ({advice}).",
+        file=sys.stderr,
+    )
+
+
+def refuse_unusable_database_path(db_path: str) -> None:
+    """Refuse a ``database.path`` no database can be opened at (#2352).
+
+    The configuration error's one CLI rendering: :func:`check_database_path`'s
+    reason through :func:`cli_error`. Called before anything is opened, built
+    or stopped for the path — by ``init_db``, and by the daemon entries before
+    the PID file is written and before a restart's stop phase.
+    """
+    try:
+        check_database_path(db_path)
+    except DatabasePathError as exc:
+        cli_error(f"Error: {error_text(exc)}")
+
+
 async def enqueue_scheduler_reconcile(db, requested_by: str) -> None:
     """Tell the live worker to re-read scheduler state after a CLI mutation.
 
@@ -280,6 +374,53 @@ def raise_connect_deferral(pool: object, phone: str | None) -> None:
         deferral = deferrals.get(phone)
         if deferral is not None:
             raise deferral
+
+
+async def require_account_phone(config, db, phone: str) -> None:
+    """A ``--phone`` option must name an account of this project (#2364).
+
+    The number is stored on a row the worker later sends from (a ping monitor,
+    a reply draft, a photo batch or job) or switches a setting to that account,
+    and nothing downstream could ever get a client for a number that is no
+    account: the row failed at its due tick, with exit 0 where it was given.
+    Checked where the reference is given — as ``pipeline add --target`` does —
+    before anything is written and before a pool opens. The row is read without
+    decrypting its session, so an account with an unusable one is still an account.
+
+    A gateway-bound project refreshes its account mirror first (#2364 review):
+    the mirror answers the check, and a grant attached after the last sync made
+    a newly attached phone «not an account of this project» while a stale mirror
+    let a removed one pass a DB-only write. Best effort — the gateway being down
+    leaves the cached copy answering, as before; a project with no gateway
+    section has nothing to refresh and no mirror to judge.
+    """
+    from tg_agent.cli import runtime
+
+    if isinstance(getattr(config, "gateway", None), dict) and bool(config.gateway):
+        # launch=False: this check runs before a phone is judged — starting a
+        # stopped gateway would connect active accounts for a command that may
+        # refuse without touching Telegram at all (#2364 review).
+        await runtime.refresh_gateway_catalog(config, db, launch=False)
+    if not await account_row_exists(db, phone):
+        cli_error(f"Account {phone} is not an account of this project. See `account list`.")
+
+
+def require_connected_phone(pool, phone: str) -> None:
+    """A ``--phone`` option must name an account this process's pool connected (#2364).
+
+    For a command that opens the pool for that account anyway — a lookup, a
+    send — "is an account" also means connected (#2237): a row for an account
+    with no client here is one the worker would fail with ``no_client``. A
+    command that only writes the reference (a setting, a monitor by id) connects
+    for no check: ``require_account_phone`` alone. A connect the flood guard
+    deferred is the wait, not a dead account (#2238): it leaves as itself for
+    main()'s curated ``Refused:`` line before the ``not connected`` line is said.
+    """
+    clients = getattr(pool, "clients", None)
+    if isinstance(clients, dict) and phone in clients:
+        return
+    raise_connect_deferral(pool, phone)
+    cli_error(f"Account {phone} not connected.")
 
 
 def interrupted_collect_advice(*, full: bool, collected: int) -> str:
@@ -369,6 +510,29 @@ def split_ids(values) -> list[str]:
     return [part.strip() for item in values for part in item.split(",") if part.strip()]
 
 
+def marked_id_misses_cached_peer(dialog_id: int, channel_type: str | None) -> bool:
+    """Whether a negative id's bare-number cache match is another peer (#2336, #2391 review).
+
+    User ids are always positive; a marked id is always a channel/supergroup. A
+    cached row that is a DM, a bot, Saved Messages — or a legacy basic group,
+    whose small negative id is not a marked one — shares the bare number with a
+    different peer: the marked id names a channel the cache does not hold, and
+    importing or addressing that row would save another peer under it. A
+    negative id that is not marked (a basic group's own ``-<n>``) names its
+    group — so a cached CHANNEL row under the same number is the mismatch the
+    other way (#2391 review): ``-107`` is a ``PeerChat`` id, never the
+    ``PeerChannel(107)`` a channel-shaped cache row would resolve to.
+    """
+    if dialog_id >= 0:
+        return False
+    bare = bare_channel_id(dialog_id)
+    if channel_type in ("dm", "bot", "saved"):
+        return True
+    if bare != abs(dialog_id):  # the marked form names a channel
+        return channel_type == "group"
+    return channel_type != "group"  # an unmarked negative is a basic group's id
+
+
 def positive_id(raw: str) -> int:
     """A message id: digits only."""
     if not raw.isdigit():
@@ -380,17 +544,40 @@ def requested_ids(values, *, cast, what: str) -> list[int]:
     """The id arguments as ints — or a refusal of the whole list (#1965).
 
     A token that does not parse refuses the request before any of it runs: a
-    destructive command must not execute half of a mistyped list.
+    destructive command must not execute half of a mistyped list. An id named
+    twice — in one argument or across two — is one id at its first place
+    (#2354): the preview, the request and the count describe the one thing that
+    was asked, and a repeat never reaches Telegram as a second deletion.
     """
     ids: list[int] = []
     for raw in split_ids(values):
         try:
-            ids.append(cast(raw))
+            value = cast(raw)
         except ValueError:
             cli_error(f"Invalid {what}: {raw!r}: nothing was done.")
+        if value not in ids:
+            ids.append(value)
     if not ids:
         cli_error(f"No valid {what}s provided.")
     return ids
+
+
+_Count = TypeVar("_Count", int, None)
+
+
+def positive_count(value: _Count, option: str) -> _Count:
+    """A count below 1 is a usage error on every entry point (#2369): exit 2, as ``min=1`` on the option.
+
+    ``typer.Option(default, ..., min=1)`` refuses the value while the command
+    line is parsed — before anything is opened. The ``*_impl`` bodies are also
+    reached through the argparse ``run(args)`` adapters and by direct callers,
+    so they ask the same question here, first thing — before the store or a
+    pool is opened — and the bodies that used to raise a 0 to 1 (``max(1, …)``)
+    refuse it instead. ``None`` — an option not given — passes.
+    """
+    if value is not None and value < 1:
+        raise typer.BadParameter("Input should be greater than or equal to 1", param_hint=option)
+    return value
 
 
 def resolve_date_bounds(
@@ -402,36 +589,144 @@ def resolve_date_bounds(
     keep exact precision; anything else raises ``typer.BadParameter`` (usage
     error, exit 2) instead of letting the raw string reach a lexicographic SQL
     comparison and silently mis-window the query (#1593).
+
+    The two bounds are then compared (#2321): a window that ends before it
+    starts is an invalid request, not an empty project, and is refused the same
+    way — it used to reach every consumer as two contradictory SQL bounds and
+    come back "nothing found" with exit 0.
     """
 
-    def bound(value: str | None) -> str | None:
+    def bound(value: str | None) -> tuple[str | None, date | datetime | None]:
         if not value:
-            return None
+            return None, None
         try:
-            return parse_date_bound(value).isoformat()
+            parsed = parse_date_bound(value)
         except ValueError:
-            return parse_datetime_bound(value).isoformat()
+            parsed = parse_datetime_bound(value)
+        return parsed.isoformat(), parsed
 
     try:
-        first = bound(date_from)
+        first, lower = bound(date_from)
     except ValueError as exc:
         raise typer.BadParameter(f"--date-from: {error_text(exc)}") from exc
     try:
-        second = bound(date_to)
+        second, upper = bound(date_to)
     except ValueError as exc:
         raise typer.BadParameter(f"--date-to: {error_text(exc)}") from exc
+    if lower is not None and upper is not None and _window_is_empty(lower, upper):
+        raise typer.BadParameter(
+            f"--date-from {first} is after --date-to {second}: the window ends before it starts."
+        )
     return first, second
 
 
+def _window_is_empty(lower: date | datetime, upper: date | datetime) -> bool:
+    """Whether the two parsed bounds leave no message date between them.
+
+    Both are read on the timescale every consumer gives them: a date-only bound
+    is the start of its day, a date-only upper bound covers its whole day — each
+    store turns it into an exclusive next-day bound — and a datetime is that
+    exact instant, inclusive on the upper side. So the comparison is the one the
+    SQL would make: nothing lies in ``>= lower AND < next day`` once lower
+    reaches that next day, and nothing lies in ``>= lower AND <= upper`` once
+    lower is past the instant.
+    """
+
+    def instant(value: date | datetime) -> datetime:
+        if isinstance(value, datetime):
+            return normalize_utc(value)
+        return datetime(value.year, value.month, value.day, tzinfo=timezone.utc)
+
+    if isinstance(upper, date) and not isinstance(upper, datetime):
+        return instant(lower) >= instant(upper) + timedelta(days=1)
+    return instant(lower) > instant(upper)
+
+
+def same_channel_id(left: int, right: int) -> bool:
+    """``True`` when two channel ids name one channel (#2358).
+
+    The store keeps the bare id, a caller may hand in Telegram's marked
+    ``-100<bare>`` form, and an older row may sit under a small negative id.
+    Both numbers go through ``bare_channel_id`` — never a prefix stripped by
+    string — so every spelling finds its row and a negative id is still found
+    the way it was: ``-850`` and ``-850`` match, ``-1001001900183`` and
+    ``1001900183`` match, ``-850`` and ``850`` match.
+    """
+    return bare_channel_id(left) == bare_channel_id(right)
+
+
+def channel_id_keys(channel_id: int) -> list[int]:
+    """Every id a channel row may be stored under for *channel_id* (#2358).
+
+    The spellings ``same_channel_id`` equates with the given id, the given one
+    first so an exact match wins — the list a store lookup goes through when it
+    cannot compare in memory.
+    """
+    bare = bare_channel_id(channel_id)
+    keys = [channel_id]
+    for key in (bare, -bare, marked_channel_id(bare)):
+        if key not in keys and bare_channel_id(key) == bare:
+            keys.append(key)
+    return keys
+
+
+async def stored_channel_id(db, channel_id: int) -> int | None:
+    """The id the store keeps a channel row under, for a channel id in either
+    spelling (#2358); ``None`` when no row answers to any of them.
+
+    Reads by id through ``get_channel_by_channel_id`` — a row awaiting approval
+    is reached too (#1313). The caller goes on with the returned id, so the SQL
+    behind the lookup (``m.channel_id = ?``) sees the row's own spelling.
+    """
+    for key in channel_id_keys(channel_id):
+        if await db.get_channel_by_channel_id(key) is not None:
+            return key
+    return None
+
+
 def resolve_channel(channels: list, identifier: str):
+    """The stored channel row an identifier names: pk, then channel id, then username.
+
+    A numeric identifier is a pk (``channels.id``, compared as written — a pk is
+    never marked) or a Telegram channel id in either spelling, compared through
+    :func:`same_channel_id` (#2358).
+    """
     try:
         num = int(identifier)
         ch = next((c for c in channels if c.id == num), None)
         if ch:
             return ch
-        return next((c for c in channels if c.channel_id == num), None)
+        return next((c for c in channels if same_channel_id(c.channel_id, num)), None)
     except ValueError:
         pass
 
     uname = identifier.lstrip("@").lower()
     return next((c for c in channels if (c.username or "").lower() == uname), None)
+
+
+def stored_channel_row(channels: list, identifier: str):
+    """The stored channel row a numeric identifier names — or ``None`` (#2359).
+
+    The rule ``messages read --live`` follows since #2249, for every live read
+    that takes a numeric identifier: a number naming a local channel row — by
+    ``resolve_channel``'s precedence, the pk first and then the channel id in
+    either spelling — is that channel. A number naming no row and a name answer
+    ``None``: the caller keeps its own path, and a name resolves live.
+    """
+    try:
+        int(identifier)
+    except ValueError:
+        return None
+    return resolve_channel(channels, identifier)
+
+
+def stored_channel_peer(channels: list, identifier: str):
+    """The MTProto peer of the stored channel row a numeric identifier names — or ``None`` (#2359).
+
+    The row :func:`stored_channel_row` names, addressed by the peer of its
+    stored type (``_channel_peer``: a legacy basic group is a ``PeerChat``,
+    not a ``PeerChannel``). A local pk is thereby never sent to Telegram as a
+    bare user id.
+    """
+    local = stored_channel_row(channels, identifier)
+    return _channel_peer(local, local.channel_id) if local is not None else None

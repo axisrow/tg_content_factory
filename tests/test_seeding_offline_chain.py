@@ -29,6 +29,7 @@ from tg_agent.cli.typer_app import app
 from tg_agent.config import load_config
 from tg_agent.database import Database
 from tg_agent.models import Account, Channel, CollectionTaskStatus, Message, SeedingMessage, SeedingThread
+from tg_agent.services import seeding_publisher
 from tg_agent.services.seeding_publisher import SeedingPublisherService
 from tg_agent.services.telegram_actions import TelegramActionClientUnavailableError
 
@@ -48,7 +49,7 @@ SCENARIO = json.loads((FIXTURES / "synthetic_scenario.json").read_text(encoding=
 PERSONAS = [m["persona"] for m in SCENARIO["messages"]]
 TEXTS = [m["text"] for m in SCENARIO["messages"]]
 DELAYS = [m["delay_seconds"] for m in SCENARIO["messages"]]
-PHONES = {p["name"]: p["account_phone"] for p in SCENARIO["personas"]}
+PHONES: dict[str, str] = {p["name"]: p["account_phone"] for p in SCENARIO["personas"]}
 
 runner = CliRunner()
 
@@ -103,7 +104,7 @@ def stand(tmp_path, monkeypatch):
 
     monkeypatch.setattr(seeding_cli.runtime, "init_db", init_db)
     monkeypatch.setattr(db, "close", keep_open)
-    yield SimpleNamespace(caller=caller, db=db, transport=_FakeTransport())
+    yield SimpleNamespace(caller=caller, db=db, db_path=db_path, transport=_FakeTransport())
     asyncio.run(close())
 
 
@@ -451,15 +452,19 @@ def test_approve_of_a_thread_without_a_scenario_is_refused_before_the_write(stan
 
 
 def _rows_past_the_composer(
-    stand, replicas: list[tuple], *, chat: int = BARE_CHAT_ID, phones: dict[str, str] | None = None
+    stand,
+    replicas: list[tuple[str, str, datetime]],
+    *,
+    chat: int = BARE_CHAT_ID,
+    phones: dict[str, str] | None = None,
 ) -> int:
     """A thread whose ``(persona, text, planned_at)`` rows went straight to the store — the
     only way a set the composer refuses can reach the schedule rails. ``phones`` gives a persona
     a number other than the fixture's: one nobody mapped to an account of the project (#2339)."""
-    phones = phones or {}
+    numbers: dict[str, str] = phones or {}
     thread = SeedingThread(
         chat_channel_id=chat,
-        personas={persona: phones.get(persona, PHONES[persona]) for persona, _, _ in replicas},
+        personas={persona: numbers.get(persona, PHONES[persona]) for persona, _, _ in replicas},
     )
 
     async def _write() -> int:
@@ -468,7 +473,7 @@ def _rows_past_the_composer(
             thread_id,
             [
                 SeedingMessage(
-                    thread_id=thread_id, position=position, account_phone=phones.get(persona, PHONES[persona]),
+                    thread_id=thread_id, position=position, account_phone=numbers.get(persona, PHONES[persona]),
                     persona_name=persona, text=text, planned_at=planned_at,
                 )
                 for position, (persona, text, planned_at) in enumerate(replicas, start=1)
@@ -479,7 +484,7 @@ def _rows_past_the_composer(
     return asyncio.run(_write())
 
 
-def _approved_rows_past_the_composer(stand, replicas: list[tuple], **kwargs) -> int:
+def _approved_rows_past_the_composer(stand, replicas: list[tuple[str, str, datetime]], **kwargs) -> int:
     """The same thread, approved through the command: what stands at the schedule rails."""
     thread_id = _rows_past_the_composer(stand, replicas, **kwargs)
     _ok(_cli(stand, "seeding", "approve", str(thread_id)))
@@ -618,6 +623,48 @@ def test_a_thread_armed_before_the_check_fails_its_replica_naming_the_account(st
     assert f"{UNMAPPED_LINE} (client unavailable)" in shown
 
 
+def test_schedule_reads_the_accounts_again_under_its_write_after_a_toggle_past_the_rails(
+    stand, monkeypatch
+):
+    """The review of #2339: the rails judge the accounts before the daily counts and the chat
+    history load. Another CLI switched a persona's account off in between — its own connection,
+    committed before the schedule's transaction. The write reads the accounts again under its
+    own BEGIN IMMEDIATE: the command refuses, the replicas stay `approved`, nothing is armed."""
+    thread_id = _approved(stand, _next_utc(10))
+    learn = seeding_publisher._learn_chat_stats
+    persona = SCENARIO["messages"][-1]["persona"]
+    phone = PHONES[persona]
+    switched = []
+
+    async def learn_while_another_cli_switches_the_account(*args, **kwargs):
+        """The rails' work after their account check — and the toggle that lands meanwhile, as
+        `account toggle` writes it: the project's own switch, a human decision."""
+        other = Database(str(stand.db_path), session_encryption_secret=SECRET)
+        try:
+            await other.initialize()
+            account = next(a for a in await other.repos.accounts.get_account_summaries() if a.phone == phone)
+            assert account.id is not None
+            switched.append(
+                await other.repos.accounts.set_account_active(account.id, False, origin="human", actor="cli")
+            )
+        finally:
+            await other.close()
+        return await learn(*args, **kwargs)
+
+    monkeypatch.setattr(seeding_publisher, "_learn_chat_stats", learn_while_another_cli_switches_the_account)
+
+    refused = _refused(_schedule(stand, thread_id))
+
+    assert switched == [1]
+    assert "Scenario INVALID" in refused
+    assert f"аккаунт {phone} ({persona}) — аккаунт проекта выключен" in refused
+    assert f"аккаунты проекта: {', '.join(sorted(set(PHONES.values()) - {phone}))}" in refused
+    assert [r.status.value for r in _rows(stand, thread_id)] == ["approved"] * 8
+    assert _thread_status(stand, thread_id) == "scheduled"
+    assert _seed_due_tasks(stand) == []  # nothing is armed for an account that cannot send
+    assert stand.transport.calls == []
+
+
 def test_the_dialogue_goes_out_when_due_in_order_with_its_reply_chain(stand):
     start = _next_utc(10)
     planned = _planned(start)
@@ -643,7 +690,7 @@ def test_the_dialogue_goes_out_when_due_in_order_with_its_reply_chain(stand):
     # re-applied (at least 20 s, at most 10 min) — never back-to-back (#2357); the dialogue's
     # order and the reply chain hold.
     late = planned[7] + timedelta(minutes=1)
-    assert [(c["text"], c["reply_to"]) for c in _tick(stand, late)] == [(TEXTS[2], None)]
+    assert [(c["text"], c["reply_to"]) for c in _tick(stand, late) or []] == [(TEXTS[2], None)]
     assert [t["run_after"] for t in _seed_due_tasks(stand) if t["status"] == "pending"] == [
         (late + (planned[3] - planned[2])).isoformat()
     ]
@@ -657,7 +704,7 @@ def test_the_dialogue_goes_out_when_due_in_order_with_its_reply_chain(stand):
     ):
         clock += planned[index] - planned[index - 1]
         assert _tick(stand, clock - timedelta(seconds=1)) is None  # the planned gap holds
-        assert [(c["text"], c["reply_to"]) for c in _tick(stand, clock)] == [(text, reply_to)]
+        assert [(c["text"], c["reply_to"]) for c in _tick(stand, clock) or []] == [(text, reply_to)]
     assert [(r.status.value, r.tg_message_id) for r in _rows(stand, thread_id)] == [
         ("sent", 5000 + i) for i in range(1, 9)
     ]
@@ -869,7 +916,7 @@ def test_task_cancel_settles_the_thread_and_the_retry_schedules(stand):
     assert [task["status"] for task in _seed_due_tasks(stand)] == ["cancelled", "pending"]
     assert [r.status.value for r in _rows(stand, thread_id)] == ["scheduled"] * 8
     assert _tick(stand, planned[0] - timedelta(seconds=1)) is None
-    assert [c["text"] for c in _tick(stand, planned[0] + timedelta(seconds=1))] == [TEXTS[0]]
+    assert [c["text"] for c in _tick(stand, planned[0] + timedelta(seconds=1)) or []] == [TEXTS[0]]
 
 
 def test_startup_reconcile_rearms_a_schedule_its_dead_worker_left_running(stand):
@@ -898,6 +945,87 @@ def test_startup_reconcile_rearms_a_schedule_its_dead_worker_left_running(stand)
         stand.db.repos.tasks.fail_running_generic_tasks_on_startup(late, ["seed_due"], error="interrupted")
     )
     assert failed == 1
-    assert [(c["text"], c["reply_to"]) for c in _tick(stand, late)] == [(TEXTS[0], None)]
+    assert [(c["text"], c["reply_to"]) for c in _tick(stand, late) or []] == [(TEXTS[0], None)]
     assert _tick(stand, late + timedelta(seconds=95)) is None  # the planned 96 s gap, not a burst
-    assert [c["text"] for c in _tick(stand, late + timedelta(seconds=96))] == [TEXTS[1]]
+    assert [c["text"] for c in _tick(stand, late + timedelta(seconds=96)) or []] == [TEXTS[1]]
+
+
+def test_a_restart_between_two_overdue_sends_keeps_the_gap(stand):
+    """The review's restart (#2357): the pacing delay used to live only in the chain task's
+    run_after — a worker restart in the gap re-armed a duplicate SEED_DUE due immediately
+    (`covered_by=next_at` did not see the correctly delayed task), and a second pending task
+    bypassed the delay. The floor is persisted now: the reconcile arms on it, and a run
+    firing early claims and sends nothing."""
+    start = _next_utc(10)
+    planned = _planned(start)
+    thread_id = _approved(stand, start)
+    _ok(_schedule(stand, thread_id))
+    late = planned[7] + timedelta(minutes=1)  # the whole dialogue is overdue
+    assert [(c["text"], c["reply_to"]) for c in _tick(stand, late) or []] == [(TEXTS[0], None)]
+
+    floor = late + (planned[1] - planned[0])  # the paced gap the first run armed
+    assert [(t["status"], t["run_after"]) for t in _seed_due_tasks(stand)] == [
+        ("completed", planned[0].isoformat()), ("pending", floor.isoformat()),
+    ]
+
+    # The restart: a fresh service, the worker's startup reconcile. It must arm nothing new.
+    stuck = asyncio.run(SeedingPublisherService(stand.db, stand.transport).reconcile_on_startup())
+    assert stuck == 0
+    assert [(t["status"], t["run_after"]) for t in _seed_due_tasks(stand)] == [
+        ("completed", planned[0].isoformat()), ("pending", floor.isoformat()),
+    ]
+
+    # A run firing inside the gap — a duplicate task, or the dispatcher early — sends nothing
+    # and leaves the floor standing: the armed task owns the overdue tail.
+    early = SeedingPublisherService(stand.db, stand.transport)
+    assert asyncio.run(early.run_due(now=floor - timedelta(seconds=1))) == 0
+    assert len(stand.transport.calls) == 1
+    assert [(t["status"], t["run_after"]) for t in _seed_due_tasks(stand)] == [
+        ("completed", planned[0].isoformat()), ("pending", floor.isoformat()),
+    ]
+
+    # At the floor the catch-up continues with its planned gap, one replica per run.
+    assert [c["text"] for c in _tick(stand, floor + timedelta(seconds=1)) or []] == [TEXTS[1]]
+    assert [(r.position, r.status.value) for r in _rows(stand, thread_id)][:2] == [
+        (1, "sent"), (2, "sent"),
+    ]
+
+
+def test_a_cancel_landing_after_the_sent_write_keeps_the_thread_scheduled(stand):
+    """The review's window (#2357): `scheduler task-cancel` landing after `_send_claimed`
+    committed SENT but before the thread went `active` — no replica is `sending` then, so the
+    release used to return the rest to `approved` under a thread that send was about to make
+    `active`, where no verb lifts them. Threads holding sent replicas keep their tail."""
+    start = _next_utc(10)
+    planned = _planned(start)
+    thread_id = _approved(stand, start)
+    _ok(_schedule(stand, thread_id))
+    (task,) = _seed_due_tasks(stand)
+    original_sync = SeedingPublisherService._sync_thread_status
+
+    async def _cancel_in_the_window(self, synced_thread_id):
+        async with stand.db.transaction() as conn:
+            ok = await stand.db.repos.tasks.cancel_collection_task(task["id"], conn=conn)
+            assert ok
+            released = await stand.db.repos.seeding.release_scheduled_without_task(conn=conn)
+        assert released == 0  # the thread holds a sent replica: its tail is not released
+        await original_sync(self, synced_thread_id)
+
+    with pytest.MonkeyPatch.context() as patcher:
+        patcher.setattr(SeedingPublisherService, "_sync_thread_status", _cancel_in_the_window)
+        assert [(c["text"], c["reply_to"]) for c in _tick(stand, planned[0] + timedelta(seconds=1)) or []] == [
+            (TEXTS[0], None)
+        ]
+
+    assert [(r.position, r.status.value) for r in _rows(stand, thread_id)] == [
+        (1, "sent"), *((position, "scheduled") for position in range(2, 9)),
+    ]
+    assert _thread_status(stand, thread_id) == "active"
+
+    # The dialogue continues: the run's own tail re-arms the next run on the planned gap.
+    assert [(t["status"], t["run_after"]) for t in _seed_due_tasks(stand) if t["status"] == "pending"] == [
+        ("pending", planned[1].isoformat()),
+    ]
+    assert [(c["text"], c["reply_to"]) for c in _tick(stand, planned[1] + timedelta(seconds=1)) or []] == [
+        (TEXTS[1], 5001)
+    ]

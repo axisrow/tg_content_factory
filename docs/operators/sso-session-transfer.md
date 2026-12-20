@@ -40,11 +40,12 @@ export SESSION_ENCRYPTION_KEY="<один-и-тот-же-секрет>"
 уровне настроек/БД без расшифровки — принимающий инстанс прочитает её своим
 ключом. plaintext-сессия при этом не появляется ни в одном логе или канале.
 
-!!! warning "Без ключа сессии хранятся в plaintext"
-    Если `SESSION_ENCRYPTION_KEY` не задан, новые сессии пишутся в БД **открытым
-    текстом**, а запуск с уже зашифрованной БД завершится с ошибкой. На старте
-    выводится предупреждение. Задавайте ключ до добавления первого аккаунта.
-    Подробнее — в [Configuration](../getting-started/configuration.md).
+!!! warning "Без ключа сессии не сохраняются"
+    `SESSION_ENCRYPTION_KEY` обязателен для добавления и импорта аккаунтов: без
+    него запись сессии отказывает с `SESSION_ENCRYPTION_KEY is required to add or
+    import Telegram accounts.` — открытый текст в БД не пишется никогда. Существующая
+    `enc:v2:` запись без ключа не читается (`status=missing_key`). Задавайте ключ до
+    добавления первого аккаунта. Подробнее — в [Configuration](../getting-started/configuration.md).
 
 ## Способ 2 — явный export / import
 
@@ -128,9 +129,11 @@ full access to the account» — в **stderr**. Подтверждения не 
 Два ограничения SSO-импорта, о которых оператор должен знать (выявлено при
 ревью #1156, follow-up #1158):
 
-!!! warning "1. Сессия хранится plaintext без ключа шифрования"
-    `SESSION_ENCRYPTION_KEY` опционален app-wide. Если он **не задан**,
-    импортированная сессия ляжет в БД **открытым текстом** (как и любая другая).
+!!! warning "1. Импорт без ключа шифрования отказывает"
+    `SESSION_ENCRYPTION_KEY` обязателен для импорта. Если он **не задан**,
+    `account import` не записывает сессию: команда отказывает с
+    `SESSION_ENCRYPTION_KEY is required to add or import Telegram accounts.` —
+    в БД не появляется ни plaintext, ни `enc:v2:*`.
     **Рекомендация:** задавайте `SESSION_ENCRYPTION_KEY` до импорта, чтобы сессия
     хранилась как `enc:v2:*`. См. способ 1 и
     [Configuration](../getting-started/configuration.md).

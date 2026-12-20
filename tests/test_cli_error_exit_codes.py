@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import re
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from types import SimpleNamespace
@@ -29,6 +30,7 @@ from telethon_floodgate import (
     TelegramRpcDeferredError,
 )
 
+from tests.helpers import cli_add_channel, telethon_miss, vacant_username_miss
 from tg_agent.cli.commands import (
     account,
     agent,
@@ -47,11 +49,29 @@ from tg_agent.cli.pipeline import crud, generation, graph, moderation, responses
 from tg_agent.cli.pipeline import requests as pipeline_requests
 from tg_agent.config import AppConfig
 from tg_agent.database.bundles import PipelineBundle, SearchQueryBundle
-from tg_agent.models import Message
+from tg_agent.models import Account, Message
 from tg_agent.services.photo_task_service import CancelItemResult
 from tg_agent.services.pipeline_service import PipelineScopeError, PipelineService
 from tg_agent.services.search_query_service import SearchQueryService
-from tg_agent.services.telegram_actions import TelegramActionClientUnavailableError
+from tg_agent.services.telegram_actions import (
+    TelegramActionClientUnavailableError,
+    TelegramActionNoMediaError,
+)
+from tg_agent.telegram.dialog_removal import OWN_CHANNEL_REASON, DialogRemoval
+
+try:
+    # The helper lands in tests/helpers.py with PR #2387; the copy below serves until then.
+    from tests.helpers import plain_terminal_text
+except ImportError:
+    _CSI_ESCAPES = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+    _BOX_CHARACTERS = re.compile(r"[─-▟]")
+
+    def plain_terminal_text(text: str) -> str:
+        """*text* as one line with its terminal rendering taken out (#2347)."""
+        unframed = _BOX_CHARACTERS.sub("", _CSI_ESCAPES.sub("", text))
+        return " ".join(unframed.split())
+
+
 
 pytestmark = pytest.mark.aiosqlite_serial
 
@@ -237,6 +257,19 @@ def _dlg_args(**kw) -> argparse.Namespace:
     return argparse.Namespace(**kw)
 
 
+def _dlg_pool_resolving(miss: BaseException):
+    """A real pool whose resolver answers `miss` for the pinned phone: the arm
+    `dialogs resolve` reads is the pool's own (`resolve_any_entity`)."""
+    from tg_agent.telegram.client_pool import ClientPool
+
+    pool = ClientPool(MagicMock(api_id=1, api_hash="hash", proxy=None), MagicMock())
+    pool.clients = {PHONE: object()}
+    pool.get_client_by_phone = AsyncMock(return_value=(MagicMock(), PHONE))
+    pool.release_client = AsyncMock()
+    pool.resolve_entity_with_warm = AsyncMock(side_effect=miss)  # type: ignore[method-assign]
+    return pool
+
+
 class TestDialogsExitCodes:
     @pytest.mark.parametrize(
         ("clients", "phone", "fragment"),
@@ -291,6 +324,29 @@ class TestDialogsExitCodes:
         with pytest.raises(typer.Exit) as excinfo:
             asyncio.run(_dialogs_resolve(_dlg_args(identifier="@dlg"), MagicMock(), pool))
         _assert_exit(excinfo, capsys, "Entity '@dlg' not found")
+
+    @pytest.mark.parametrize(
+        ("identifier", "miss"),
+        [
+            ("@nobody_2317", vacant_username_miss("nobody_2317")),
+            ("9000000123", telethon_miss("Could not find the input entity for PeerUser(user_id=9000000123).")),
+        ],
+        ids=["vacant-name", "numeric-id"],
+    )
+    def test_resolve_entity_a_telethon_miss_is_one_line_without_a_traceback(self, identifier, miss, capsys, caplog):
+        """#2317: a miss Telethon reports as a plain ValueError — a name nobody holds,
+        a numeric id no account knows — is the definitive miss: the one `not found`
+        line on stderr, exit 1, and the log names it in one line, never a traceback."""
+        from tg_agent.cli.commands.dialogs import _dialogs_resolve
+
+        pool = _dlg_pool_resolving(miss)
+        with caplog.at_level("WARNING", logger="tg_agent.telegram.pool_dialogs"), pytest.raises(typer.Exit) as excinfo:
+            asyncio.run(_dialogs_resolve(_dlg_args(identifier=identifier), MagicMock(), pool))
+        assert excinfo.value.exit_code == 1
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert captured.err == f"Entity '{identifier}' not found.\n"
+        assert "Traceback" not in captured.err + caplog.text
 
     @pytest.mark.parametrize(
         ("refusal", "family"),
@@ -371,6 +427,112 @@ class TestDialogsExitCodes:
                 )
             )
         _assert_exit(excinfo, capsys, fragment)
+
+    @pytest.mark.parametrize(
+        ("result", "fragment"),
+        [
+            (
+                {"status": "error", "error": "В сообщении нет голосового или видеокружка для транскрипции."},
+                "нет голосового или видеокружка",
+            ),
+            (
+                {
+                    "status": "error",
+                    "error": "GROQ_API_KEY is not configured on this server. Use another engine or set GROQ_API_KEY.",
+                },
+                "GROQ_API_KEY is not configured",
+            ),
+            (
+                {
+                    "status": "error",
+                    "error": "Unknown engine 'foobar'. Expected one of: groq, openai, telegram, whisper.",
+                },
+                "Unknown engine 'foobar'",
+            ),
+            (
+                {"status": "premium_required", "error": "Нет аккаунтов с Telegram Premium."},
+                "Нет аккаунтов с Telegram Premium",
+            ),
+            ({"status": "premium_required"}, "Telegram Premium"),
+            ({"status": "pending"}, "pending"),
+            ({"status": "error"}, "Transcription failed."),
+            ({"status": "weird"}, "Transcription failed."),
+        ],
+        ids=[
+            "no-voice-note",
+            "engine-not-configured",
+            "unknown-engine",
+            "premium-required",
+            "premium-required-without-reason",
+            "pending",
+            "failed-without-reason",
+            "unknown-status",
+        ],
+    )
+    def test_transcribe_without_a_transcript_exits_non_zero(self, result, fragment, capsys):
+        """#2334: a status that transcribed nothing — no voice note at the message
+        id, an engine unknown or not configured, no Premium account, a transcript
+        Telegram still holds as pending, a failure — is a failed command: exit 1,
+        the reason on stderr, nothing on stdout. Exit 0 with the explanation
+        printed read as a successful transcription that happens to have no text."""
+        from tg_agent.cli.commands import dialogs
+
+        svc = MagicMock()
+        svc.transcribe_voice = AsyncMock(return_value=result)
+        with pytest.raises(typer.Exit) as excinfo, patch.object(
+            dialogs, "TelegramActionService", return_value=svc
+        ):
+            asyncio.run(
+                dialogs._dialogs_transcribe(
+                    _dlg_args(engine="groq", chat_id=100, message_id=7),
+                    MagicMock(),
+                    _dlg_pool(),
+                )
+            )
+        assert excinfo.value.exit_code == 1
+        captured = capsys.readouterr()
+        assert fragment in captured.err
+        assert captured.out == ""
+
+    def test_transcribe_with_a_transcript_stays_exit_zero(self, capsys):
+        """#2334: a produced transcript is the exit-0 answer — its text on stdout,
+        nothing on stderr."""
+        from tg_agent.cli.commands import dialogs
+
+        svc = MagicMock()
+        svc.transcribe_voice = AsyncMock(
+            return_value={"status": "ok", "text": "текст голосового", "source": "groq", "cached": False}
+        )
+        with patch.object(dialogs, "TelegramActionService", return_value=svc):
+            asyncio.run(
+                dialogs._dialogs_transcribe(
+                    _dlg_args(engine="groq", chat_id=100, message_id=7),
+                    MagicMock(),
+                    _dlg_pool(),
+                )
+            )
+        captured = capsys.readouterr()
+        assert "текст голосового" in captured.out
+        assert "not verbatim" in captured.out
+        assert captured.err == ""
+
+    def test_download_media_without_media_exits_non_zero(self, capsys):
+        """#2334: a message without media is a failed download — exit 1, the reason
+        on stderr — not `No media in this message.` on stdout with exit 0; a
+        missing message id already exits 1."""
+        from tg_agent.cli.commands import dialogs
+
+        svc = MagicMock()
+        svc.download_media = AsyncMock(side_effect=TelegramActionNoMediaError("no_media"))
+        args = _dlg_args(chat_id=100, message_id=7, output_dir=".")
+        with pytest.raises(typer.Exit) as excinfo, patch.object(
+            dialogs, "TelegramActionService", return_value=svc
+        ):
+            asyncio.run(dialogs._dialogs_download_media(args, MagicMock(), _dlg_pool()))
+        assert excinfo.value.exit_code == 1
+        captured = capsys.readouterr()
+        assert "No media in this message." in captured.err
+        assert captured.out == ""
 
     def test_edit_permissions_requires_a_flag(self, capsys):
         from tg_agent.cli.commands.dialogs import _dialogs_edit_permissions
@@ -699,7 +861,7 @@ class TestPhotoLoaderExitCodes:
             file_paths=["a.png", "b.png"],
         )
 
-        async def fake_run(config_path, body):
+        async def fake_run(config_path, body, **kwargs):
             services = SimpleNamespace(
                 pool=None, tasks=SimpleNamespace(send_now=AsyncMock(return_value=item))
             )
@@ -722,7 +884,7 @@ class TestPhotoLoaderExitCodes:
 
         item = SimpleNamespace(id=7, status="completed", error=None)
 
-        async def fake_run(config_path, body):
+        async def fake_run(config_path, body, **kwargs):
             services = SimpleNamespace(
                 pool=None, tasks=SimpleNamespace(send_now=AsyncMock(return_value=item))
             )
@@ -772,6 +934,12 @@ def _channel_service_cls(dialogs_info=()):
 
 
 _LEAVE_DELETE = [("_dialogs_leave", "leave_dialogs"), ("_dialogs_delete", "delete_dialogs")]
+
+# (handler, service method, the table's verb, the summary line) of #2337's outcome tests.
+_LEAVE_DELETE_OUTCOME_CASES = [
+    ("_dialogs_leave", "leave_dialogs", "left", "Done: 1 left, 0 failed."),
+    ("_dialogs_delete", "delete_dialogs", "deleted", "Done: 1 deleted, 0 failed."),
+]
 
 
 class TestExitCodesWave4:
@@ -905,7 +1073,12 @@ class TestExitCodesWave4:
         from tg_agent.cli.commands import dialogs
 
         svc = MagicMock()
-        result = SimpleNamespace(results={100: True, 200: False}, success_count=1, failed_count=1)
+        result = SimpleNamespace(
+            results={100: True, 200: False},
+            outcomes={100: DialogRemoval(True, "done"), 200: DialogRemoval(False, "failed", "boom")},
+            success_count=1,
+            failed_count=1,
+        )
         svc.leave_dialogs = AsyncMock(return_value=result)
         svc.delete_dialogs = AsyncMock(return_value=result)
         args = _dlg_args(dialog_ids=["100,200"], yes=True)
@@ -922,6 +1095,118 @@ class TestExitCodesWave4:
         assert done in captured.out
         assert "200" in captured.err
         assert "100" not in captured.err
+
+    @pytest.mark.parametrize(("handler_name", "method", "verb", "done"), _LEAVE_DELETE_OUTCOME_CASES)
+    def test_leave_delete_deferred_by_the_local_gate_prints_the_deadline(
+        self, handler_name, method, verb, done, capsys
+    ):
+        """#2337: a removal the local gate refused is a deferral with its deadline
+        on the result line — not `failed` — and the command exits 1 with the id
+        and the reason on stderr."""
+        from tg_agent.cli.commands import dialogs
+
+        deferred = DialogRemoval(False, "deferred_by_gate", "deferred by gate: channel_lifecycle, retry in 91 s")
+        svc = MagicMock()
+        result = SimpleNamespace(
+            results={100: True, 200: False},
+            outcomes={100: DialogRemoval(True, "done"), 200: deferred},
+            success_count=1,
+            failed_count=0,
+        )
+        setattr(svc, method, AsyncMock(return_value=result))
+        args = _dlg_args(dialog_ids=["100,200"], yes=True)
+        with pytest.raises(typer.Exit) as excinfo, patch.object(
+            dialogs, "TelegramActionService", return_value=svc
+        ):
+            asyncio.run(
+                getattr(dialogs, handler_name)(
+                    args, MagicMock(), _dlg_pool(), channel_service_cls=_channel_service_cls()
+                )
+            )
+        assert excinfo.value.exit_code == 1
+        captured = capsys.readouterr()
+        deferred_line = "deferred by gate: channel_lifecycle, retry in 91 s"
+        assert f"  200: {deferred_line}" in captured.out
+        assert done in captured.out
+        assert "200: failed" not in captured.out
+        assert captured.err.strip() == f"1 of 2 dialog(s) not {verb}: 200 ({deferred_line})"
+
+    @pytest.mark.parametrize(("handler_name", "method", "verb"), [case[:3] for case in _LEAVE_DELETE_OUTCOME_CASES])
+    def test_leave_delete_a_chat_the_account_is_not_in_is_exit_0(self, handler_name, method, verb, capsys):
+        """#2337: a chat already left and an id that names nothing are misses, not
+        failures: their own line, exit 0, nothing on stderr."""
+        from tg_agent.cli.commands import dialogs
+
+        svc = MagicMock()
+        result = SimpleNamespace(
+            results={100: False, 200: False},
+            outcomes={
+                100: DialogRemoval(False, "not_a_member", "already not a member"),
+                200: DialogRemoval(False, "not_found", "not found"),
+            },
+            success_count=0,
+            failed_count=0,
+        )
+        setattr(svc, method, AsyncMock(return_value=result))
+        args = _dlg_args(dialog_ids=["100,200"], yes=True)
+        with patch.object(dialogs, "TelegramActionService", return_value=svc):
+            asyncio.run(
+                getattr(dialogs, handler_name)(
+                    args, MagicMock(), _dlg_pool(), channel_service_cls=_channel_service_cls()
+                )
+            )
+        captured = capsys.readouterr()
+        lines = captured.out.splitlines()
+        assert "  100: already not a member" in lines
+        assert "  200: not found" in lines
+        assert f"Done: 0 {verb}, 0 failed." in lines
+        assert not [line for line in lines if line.strip().endswith(": failed")]
+        assert captured.err == ""
+
+    @pytest.mark.parametrize(("handler_name", "method", "verb", "done"), _LEAVE_DELETE_OUTCOME_CASES)
+    def test_leave_delete_name_each_undone_dialog_with_its_reason(
+        self, handler_name, method, verb, done, capsys
+    ):
+        """#2337: stderr lists every dialog the command did not finish, each with
+        its own word — an own channel, a deferral, a refusal and a failure in one
+        run — and the summary counts the failures alone."""
+        from tg_agent.cli.commands import dialogs
+
+        svc = MagicMock()
+        result = SimpleNamespace(
+            results={100: False, 200: False, 300: False, 400: True},
+            outcomes={
+                100: DialogRemoval(False, "own_channel", OWN_CHANNEL_REASON),
+                200: DialogRemoval(False, "deferred_by_gate", "deferred by gate: channel_lifecycle, retry in 91 s"),
+                300: DialogRemoval(False, "refused", "Chat admin required"),
+                400: DialogRemoval(True, "done"),
+            },
+            success_count=1,
+            failed_count=1,
+        )
+        setattr(svc, method, AsyncMock(return_value=result))
+        args = _dlg_args(dialog_ids=["100,200,300,400"], yes=True)
+        with pytest.raises(typer.Exit) as excinfo, patch.object(
+            dialogs, "TelegramActionService", return_value=svc
+        ):
+            asyncio.run(
+                getattr(dialogs, handler_name)(
+                    args, MagicMock(), _dlg_pool(), channel_service_cls=_channel_service_cls()
+                )
+            )
+        assert excinfo.value.exit_code == 1
+        captured = capsys.readouterr()
+        assert f"  100: not {verb}: {OWN_CHANNEL_REASON}" in captured.out
+        assert "  300: refused: Chat admin required" in captured.out
+        # One refusal is the one failure; the own channel and the deferral are not counted as failures.
+        assert f"Done: 1 {verb}, 1 failed." in captured.out
+        err = captured.err.strip()
+        assert err == (
+            f"3 of 4 dialog(s) not {verb}: "
+            f"100 (not {verb}: {OWN_CHANNEL_REASON}), "
+            "200 (deferred by gate: channel_lifecycle, retry in 91 s), "
+            "300 (refused: Chat admin required)"
+        )
 
     @pytest.mark.parametrize(
         ("message_ids", "fragment"),
@@ -1663,7 +1948,11 @@ class TestRefusedArgumentExitCodesWave2:
         _assert_exit_clean(excinfo, capsys, "не найден")
 
     def test_ping_create_names_an_unresolvable_username(self, cli_env, capsys):
-        pool = SimpleNamespace(resolve_any_entity=AsyncMock(return_value=None), disconnect_all=AsyncMock())
+        # The account is checked before the lookup: an account of the project, connected (#2364).
+        asyncio.run(cli_env.add_account(Account(phone=PHONE, session_string="")))
+        pool = SimpleNamespace(
+            clients={PHONE: object()}, resolve_any_entity=AsyncMock(return_value=None), disconnect_all=AsyncMock()
+        )
         with patch(
             "tg_agent.cli.commands.ping.runtime.init_pool",
             new=AsyncMock(return_value=(AppConfig(), pool)),
@@ -1820,6 +2109,34 @@ class TestFilterMissExitCodes:
 
         assert "Deleted 1 messages for channel Discovered (4242)." in capsys.readouterr().out
 
+    def test_purge_messages_marked_id_reaches_the_bare_channel(self, cli_env, capsys):
+        """#2358: ``--channel-id -100<bare>`` is the row stored bare — found before the
+        prompt, and the messages deleted are that channel's."""
+        from tg_agent.models import Channel
+
+        asyncio.run(cli_env.add_channel(Channel(channel_id=1001900191, title="MarkedPurge")))
+        asyncio.run(
+            cli_env.insert_message(
+                Message(channel_id=1001900191, message_id=1, text="cached", date=datetime.now(timezone.utc))
+            )
+        )
+        with patch(f"{_FILTER}.sync_prompt", side_effect=AssertionError("--yes given")) as prompt:
+            asyncio.run(filter_commands.purge_messages_impl("c", channel_id=-1001001900191, yes=True))
+        prompt.assert_not_called()
+        assert "Deleted 1 messages for channel MarkedPurge (1001900191)." in capsys.readouterr().out
+
+    def test_purge_messages_marked_id_of_a_missing_channel_is_refused_before_the_prompt(
+        self, cli_env, capsys
+    ):
+        """The refusal of an unknown id stays ahead of the prompt, in the marked spelling too."""
+        with patch(f"{_FILTER}.sync_prompt", side_effect=AssertionError("prompted")) as prompt:
+            with pytest.raises(typer.Exit) as excinfo:
+                asyncio.run(
+                    filter_commands.purge_messages_impl("c", channel_id=-1001001999999, yes=False)
+                )
+        _assert_exit_clean(excinfo, capsys, "Channel -1001001999999 not found")
+        prompt.assert_not_called()
+
     def test_hard_delete_without_developer_mode_exits_1(self, cli_env, capsys):
         with pytest.raises(typer.Exit) as excinfo:
             asyncio.run(filter_commands.hard_delete_impl("c", pks=None, yes=True))
@@ -1962,3 +2279,289 @@ class TestFailedGenerationExitCodes:
         lines = capsys.readouterr().out.splitlines()
         assert json.loads(lines[-1]) == {"event": "error", "error": reason}
         assert asyncio.run(cli_env.repos.generation_runs.list_by_pipeline(pid)) == []
+
+
+# ---------------------------------------------------------------------------
+# fifth wave (#2370): a refusal or a not-done that printed its reason and
+# exited 0
+# ---------------------------------------------------------------------------
+
+
+def _init_pool_patch(pool):
+    """Route ``runtime.init_pool`` to *pool* for one command."""
+    return patch("tg_agent.cli.runtime.init_pool", new=AsyncMock(return_value=(AppConfig(), pool)))
+
+
+def _meta_pool(meta_by_id: dict[int, dict | None]) -> MagicMock:
+    """A pool double with one connected client and a scripted ``fetch_channel_meta``."""
+    pool = MagicMock()
+    pool.clients = {PHONE: object()}
+    pool.disconnect_all = AsyncMock()
+    pool.fetch_channel_meta = AsyncMock(side_effect=lambda cid, *_a, **_k: meta_by_id.get(cid))
+    return pool
+
+
+async def _seed_legacy_pipeline(db) -> int:
+    """A pipeline with no graph at all — the pre-DAG "legacy pipeline"."""
+    svc = PipelineService(PipelineBundle.from_database(db))
+    return await svc.import_json(
+        {"name": "Legacy", "prompt_template": "x", "source_ids": [], "target_refs": []}
+    )
+
+
+# A pipeline holding ``source_0`` and ``fetch_0`` in a row: no node asks an LLM
+# (a graph-less pipeline is the chain backend, which always does).
+ACTION_DAG_GRAPH = {
+    "nodes": [
+        {"id": "source_0", "type": "source", "name": "source", "config": {}},
+        {"id": "fetch_0", "type": "fetch_messages", "name": "fetch", "config": {}},
+    ],
+    "edges": [{"from": "source_0", "to": "fetch_0"}],
+}
+
+
+class TestExitCodesWave5:
+    """#2370: a refusal or a not-done answered on stdout with exit 0.
+
+    Each driver runs the real ``*_impl`` body over ``cli_env`` and asserts the
+    exit code and the stderr line a script would match on; the success path of
+    a command keeps its line and exit 0 (asserted beside, or by its own test).
+    """
+
+    # -- channel refresh-meta: a row that was not refreshed is not a success ----
+
+    def test_refresh_meta_single_names_the_channel_it_could_not_refresh(self, cli_env, capsys):
+        cli_add_channel(cli_env, channel_id=1900000107, title="Unreachable")
+        write = AsyncMock()
+        with (
+            _init_pool_patch(_meta_pool({})),
+            patch("tg_agent.database.facade.Database.update_channel_full_meta", new=write, create=True),
+            pytest.raises(typer.Exit) as excinfo,
+        ):
+            asyncio.run(channel.refresh_meta_impl("c", all_channels=False, identifier="1900000107"))
+        assert excinfo.value.exit_code == 1
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert "Failed to fetch metadata for Unreachable (1900000107)" in plain_terminal_text(captured.err)
+        write.assert_not_awaited()
+
+    def test_refresh_meta_all_fails_on_the_channels_it_could_not_refresh(self, cli_env, capsys):
+        """The per-channel lines and the summary stay on stdout; the count fails the command."""
+        cli_add_channel(cli_env, channel_id=1900000107, title="Reachable")
+        cli_add_channel(cli_env, channel_id=1900000108, title="Unreachable")
+        meta = {"about": "a", "linked_chat_id": None, "has_comments": False}
+        write = AsyncMock()
+        with (
+            _init_pool_patch(_meta_pool({1900000107: meta})),
+            patch("tg_agent.database.facade.Database.update_channel_full_meta", new=write, create=True),
+            pytest.raises(typer.Exit) as excinfo,
+        ):
+            asyncio.run(channel.refresh_meta_impl("c", all_channels=True, identifier=None))
+        assert excinfo.value.exit_code == 1
+        captured = capsys.readouterr()
+        assert "OK: Reachable" in captured.out
+        assert "SKIP: Unreachable" in captured.out
+        assert "Refreshed: 1, Failed: 1" in captured.out
+        assert "1 of 2 channel(s) were not refreshed" in plain_terminal_text(captured.err)
+        assert write.await_count == 1
+
+    def test_refresh_meta_all_with_every_channel_refreshed_exits_0(self, cli_env, capsys):
+        cli_add_channel(cli_env, channel_id=1900000107, title="Reachable")
+        meta = {"about": "a", "linked_chat_id": None, "has_comments": False}
+        with (
+            _init_pool_patch(_meta_pool({1900000107: meta})),
+            patch("tg_agent.database.facade.Database.update_channel_full_meta", create=True, new=AsyncMock()),
+        ):
+            asyncio.run(channel.refresh_meta_impl("c", all_channels=True, identifier=None))
+        captured = capsys.readouterr()
+        assert "Refreshed: 1, Failed: 0" in captured.out
+        assert captured.err == ""
+
+    # -- channel collect / collect --channel-id: a pending row is a refusal ----
+
+    @staticmethod
+    def _assert_pending_refusal(excinfo, capsys, identifier: str) -> None:
+        assert excinfo.value.exit_code == 1
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        err = plain_terminal_text(captured.err)
+        assert f"Channel '{identifier}' is pending approval ('PendMe')" in err
+        assert f"`channel toggle {identifier}`" in err
+        assert f"`channel reject {identifier}`" in err
+
+    @pytest.mark.parametrize("running", [False, True], ids=["without-daemon", "with-daemon"])
+    def test_channel_collect_on_a_pending_row_exits_1(self, cli_env, capsys, running):
+        """The #1701 wording stays — on stderr, with exit 1: nothing is collected or queued."""
+        cli_add_channel(cli_env, channel_id=1900000109, title="PendMe", approval_state="pending")
+        pool = MagicMock()
+        pool.clients = {PHONE: object()}
+        pool.disconnect_all = AsyncMock()
+        with (
+            patch("tg_agent.cli.commands.channel.worker_handoff.serve_is_running", return_value=running),
+            _init_pool_patch(pool),
+            pytest.raises(typer.Exit) as excinfo,
+        ):
+            asyncio.run(channel.collect_impl("c", identifier="1900000109", full=False))
+        self._assert_pending_refusal(excinfo, capsys, "1900000109")
+        if cli_env._connection.db is None:  # the command closed its db
+            asyncio.run(cli_env.initialize())
+        assert asyncio.run(cli_env.get_collection_tasks(limit=10)) == []
+
+    @pytest.mark.parametrize("running", [False, True], ids=["without-daemon", "with-daemon"])
+    def test_collect_channel_id_on_a_pending_row_exits_1(self, cli_env, capsys, running):
+        """`collect --channel-id` asks the same helper (#1701): the same refusal, the same exit."""
+        cli_add_channel(cli_env, channel_id=1900000110, title="PendMe", approval_state="pending")
+        pool = MagicMock()
+        pool.clients = {PHONE: object()}
+        pool.disconnect_all = AsyncMock()
+        with (
+            patch("tg_agent.cli.commands.collect.worker_handoff.serve_is_running", return_value=running),
+            _init_pool_patch(pool),
+            patch("tg_agent.cli.commands.collect.Collector"),
+            pytest.raises(typer.Exit) as excinfo,
+        ):
+            asyncio.run(collect.collect_impl("c", channel_id=1900000110))
+        self._assert_pending_refusal(excinfo, capsys, "1900000110")
+
+    # -- dialogs create-channel: the channel exists, without the name asked ----
+
+    def test_create_channel_without_the_username_it_was_asked_for_exits_1(self, capsys):
+        """What was created stays on stdout — a retry must not create a second one — and
+        the reason on stderr names its id too."""
+        from tg_agent.cli.commands import dialogs
+
+        svc = MagicMock()
+        svc.create_channel = AsyncMock(
+            return_value=SimpleNamespace(
+                channel_id=1900000123,
+                channel_username="",
+                invite_link="",
+                username_error="USERNAME_INVALID (caused by UpdateUsernameRequest)",
+            )
+        )
+        args = _dlg_args(dialogs_action="create-channel", title="T", about=None, username="qa_name_taken")
+        with pytest.raises(typer.Exit) as excinfo, patch.object(
+            dialogs, "TelegramActionService", return_value=svc
+        ):
+            asyncio.run(dialogs._dialogs_create_channel(args, MagicMock(), _dlg_pool()))
+        assert excinfo.value.exit_code == 1
+        captured = capsys.readouterr()
+        assert "Created channel id=1900000123 title='T'" in captured.out
+        err = plain_terminal_text(captured.err)
+        assert "Could not set username @qa_name_taken" in err
+        assert "USERNAME_INVALID (caused by UpdateUsernameRequest)" in err
+        assert "1900000123" in err
+
+    def test_create_channel_with_the_username_it_was_asked_for_exits_0(self, capsys):
+        from tg_agent.cli.commands import dialogs
+
+        svc = MagicMock()
+        svc.create_channel = AsyncMock(
+            return_value=SimpleNamespace(
+                channel_id=1900000124,
+                channel_username="qa_name_1900000124",
+                invite_link="https://t.me/qa_name_1900000124",
+                username_error=None,
+            )
+        )
+        args = _dlg_args(
+            dialogs_action="create-channel", title="T", about=None, username="qa_name_1900000124"
+        )
+        with patch.object(dialogs, "TelegramActionService", return_value=svc):
+            asyncio.run(dialogs._dialogs_create_channel(args, MagicMock(), _dlg_pool()))
+        captured = capsys.readouterr()
+        assert "Username set: @qa_name_1900000124" in captured.out
+        assert captured.err == ""
+
+    def test_create_channel_with_a_padded_username_is_a_success(self, capsys):
+        """#2370 review: the service strips the username it assigns and answers the
+        stripped value — the comparison against the untrimmed option exited 1 and
+        said the channel was created without the name Telegram did set, calling the
+        operator to retry a completed creation. Normalized once, before dispatch."""
+        from tg_agent.cli.commands import dialogs
+
+        svc = MagicMock()
+        svc.create_channel = AsyncMock(
+            return_value=SimpleNamespace(
+                channel_id=1900000125,
+                channel_username="qa_name_1900000125",
+                invite_link="https://t.me/qa_name_1900000125",
+                username_error=None,
+            )
+        )
+        args = _dlg_args(
+            dialogs_action="create-channel", title="T", about=None, username="  qa_name_1900000125 "
+        )
+        with patch.object(dialogs, "TelegramActionService", return_value=svc):
+            asyncio.run(dialogs._dialogs_create_channel(args, MagicMock(), _dlg_pool()))
+        captured = capsys.readouterr()
+        assert svc.create_channel.await_args.kwargs["username"] == "qa_name_1900000125"
+        assert "Username set: @qa_name_1900000125" in captured.out
+        assert captured.err == ""
+
+    # -- pipeline filter: a legacy pipeline has no filter to write, show, clear --
+
+    @pytest.mark.parametrize(
+        "command_type",
+        [
+            pipeline_requests.PipelineFilterSetCommand,
+            pipeline_requests.PipelineFilterShowCommand,
+            pipeline_requests.PipelineFilterClearCommand,
+        ],
+        ids=["set", "show", "clear"],
+    )
+    def test_pipeline_filter_on_a_legacy_pipeline_exits_1(self, cli_env, capsys, command_type):
+        requested = {"keywords": ["x"]} if command_type is pipeline_requests.PipelineFilterSetCommand else {}
+        legacy_id = asyncio.run(_seed_legacy_pipeline(cli_env))
+        driver = _pipeline_driver(graph._pipeline_filter, command_type(id=legacy_id, **requested))
+        with pytest.raises(typer.Exit) as excinfo:
+            asyncio.run(driver(cli_env))
+        _assert_exit_clean(excinfo, capsys, f"Pipeline id={legacy_id} has no graph (legacy pipeline)")
+
+    # -- pipeline generate-stream: nothing to stream is not an empty stream ----
+
+    def test_generate_stream_of_a_pipeline_without_llm_nodes_exits_1(self, cli_env, capsys):
+        """A prose sentence was the whole answer of a JSON-Lines stream, with exit 0:
+        the refusal is a plain stderr line — stdout carries neither a record nor prose."""
+        with_provider = AsyncMock(return_value=SimpleNamespace(has_providers=lambda: True))
+        pid = asyncio.run(_seed_pipeline(cli_env, ACTION_DAG_GRAPH))
+
+        async def body(db):
+            svc = PipelineService(PipelineBundle.from_database(db))
+            with patch("tg_agent.services.provider_service.build_provider_service", new=with_provider):
+                await generation._pipeline_generate_stream(
+                    pipeline_requests.PipelineGenerateStreamCommand(id=pid),
+                    db,
+                    AppConfig(),
+                    svc,
+                    services=SimpleNamespace(search_engine=lambda _db: object()),
+                )
+
+        with pytest.raises(typer.Exit) as excinfo:
+            asyncio.run(body(cli_env))
+        _assert_exit_clean(excinfo, capsys, "Pipeline has no LLM nodes; nothing to stream.")
+
+    # -- photo-loader run-due --item-id: the named item was not run ------------
+
+    def test_run_due_names_the_item_it_was_asked_for_and_did_not_run(self, capsys):
+        """`--item-id` answered "not due", "already done" and "no such item" with one
+        `items=0` line and exit 0; the service's reason is the command's, on stderr."""
+        from tg_agent.cli.commands import photo_loader
+
+        tasks = SimpleNamespace(
+            run_due=AsyncMock(return_value=0),
+            last_run_failed=0,
+            last_run_errors=[],
+            last_run_deferred=0,
+            last_run_settled=0,
+            last_run_unclaimed="Photo item #77 was not run: it is completed already.",
+        )
+
+        async def fake_run(config_path, body):
+            await body(SimpleNamespace(tasks=tasks))
+
+        with pytest.raises(typer.Exit) as excinfo, patch.object(
+            photo_loader, "_run_with_services", new=fake_run
+        ):
+            asyncio.run(photo_loader.run_due_impl("config.yaml", item_id=77))
+        _assert_exit_clean(excinfo, capsys, "Photo item #77 was not run: it is completed already.")

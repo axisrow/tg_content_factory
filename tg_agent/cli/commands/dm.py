@@ -14,7 +14,14 @@ from typing import Literal
 import typer
 
 from tg_agent.cli import runtime
-from tg_agent.cli.commands.common import apply_startup, cli_error, run_async
+from tg_agent.cli.commands.common import (
+    DmDraftStatus,
+    apply_startup,
+    cli_error,
+    positive_count,
+    require_account_phone,
+    run_async,
+)
 from tg_agent.services.telegram_command_service import TelegramCommandService
 from tg_agent.telegram.dm_catchup import (
     DmCatchupSettingsError,
@@ -24,6 +31,7 @@ from tg_agent.utils.errors import error_text
 
 
 async def list_impl(config_path: str, *, status: str | None, limit: int) -> None:
+    limit = positive_count(limit, "--limit")
     _, db = await runtime.init_db(config_path)
     try:
         drafts = await db.repos.dm_reply_drafts.list_drafts(status=status, limit=limit)
@@ -56,8 +64,15 @@ async def create_impl(
     phone: str | None,
     chat_id: int | None,
 ) -> None:
-    _, db = await runtime.init_db(config_path)
+    config, db = await runtime.init_db(config_path)
     try:
+        if phone is not None:
+            # #2364: the number is checked where it is given. A draft for a number
+            # that is no account was created, approved and queued at exit 0, and
+            # only the worker's `dm.send_reply` failed it — putting the draft back
+            # to `approved` like any queued reply. The journal's own phone is the
+            # listener's record, not a reference the operator gave.
+            await require_account_phone(config, db, phone)
         target_phone = phone
         target_chat_id = chat_id
         if target_phone is None or target_chat_id is None:
@@ -102,6 +117,15 @@ async def decide_impl(
         draft = await db.repos.dm_reply_drafts.get(draft_id)
         if draft is None:
             cli_error(f"Черновик #{draft_id} не найден.")
+        if draft.status == "unconfirmed" and decision == "approved":
+            # Апрув не решает неподтверждённую отправку (#2377): в approved воркер
+            # отправил бы черновик вслепую. Состояние закрывают другие глаголы —
+            # они названы в причине, exit 1, а не exit 0 с «остался».
+            cli_error(
+                f"Черновик #{draft_id} отправлен без подтверждения (Telegram не вернул "
+                f"id сообщения) — апрув это состояние не меняет. Отправить после сверки "
+                f"чата: dm drafts send {draft_id}; закрыть без отправки: dm drafts reject {draft_id}."
+            )
         changed = await db.repos.dm_reply_drafts.decide(draft_id, decision)
         if changed:
             print(f"Черновик #{draft_id}: {draft.status} → {decision}.")
@@ -110,14 +134,18 @@ async def decide_impl(
             # владельца назад не переводится — двойная отправка исключена.
             print(
                 f"Черновик #{draft_id} остался в статусе '{draft.status}' "
-                f"(решения не применяются к sending/sent/unconfirmed)."
+                "(решения не применяются к sending/sent)."
             )
     finally:
         await db.close()
 
 
 async def send_impl(config_path: str, *, draft_id: int) -> None:
-    """Поставить отправку одобренного черновика в очередь воркера."""
+    """Поставить отправку одобренного черновика в очередь воркера.
+
+    Неподтверждённый черновик (#1981) ставится той же командой: воркер сначала
+    сверяет чат с историей (#2377) и отправляет ответ, только если его там нет.
+    """
     _, db = await runtime.init_db(config_path)
     try:
         draft = await db.repos.dm_reply_drafts.get(draft_id)
@@ -129,14 +157,8 @@ async def send_impl(config_path: str, *, draft_id: int) -> None:
                 f"(message_id={draft.sent_message_id}); повторная отправка исключена."
             )
             return
-        if draft.status == "unconfirmed":
-            # Отправка без подтверждённого id (#1981): ответ мог дойти —
-            # повторная отправка исключена, чат сверяет владелец.
-            cli_error(
-                f"Черновик #{draft_id} отправлен без подтверждения: Telegram не вернул "
-                "id сообщения. Проверь чат вручную — повторная отправка исключена."
-            )
-        if draft.status != "approved":
+        resend = draft.status == "unconfirmed"
+        if not resend and draft.status != "approved":
             cli_error(
                 f"Черновик #{draft_id} в статусе '{draft.status}' — "
                 "перед отправкой нужен апрув: dm drafts approve."
@@ -147,6 +169,17 @@ async def send_impl(config_path: str, *, draft_id: int) -> None:
             payload={"draft_id": draft_id, "phone": draft.phone},
             requested_by="cli:dm",
         )
+        if resend:
+            # Отправка без подтверждённого id (#1981): ответ мог дойти, и слепой
+            # повтор исключён — воркер сначала сверит чат с историей (#2377):
+            # найденный там ответ закроет черновик, а не уйдёт вторым.
+            print(
+                f"Черновик #{draft_id} отправлен без подтверждения (Telegram не вернул "
+                f"id сообщения): команда dm.send_reply #{command_id} поставлена в очередь — "
+                "воркер сверит чат с историей и отправит ответ, только если его там нет. "
+                "Статус: dm drafts list."
+            )
+            return
         print(
             f"Команда dm.send_reply #{command_id} поставлена в очередь воркера "
             f"(черновик #{draft_id}). Статус: dm drafts list."
@@ -213,6 +246,7 @@ async def status_impl(config_path: str) -> None:
 
 async def journal_list_impl(config_path: str, *, limit: int, offset: int) -> None:
     """Журнал входящих DM (окно TTL 24ч), свежие первыми (#1580)."""
+    limit = positive_count(limit, "--limit")
     _, db = await runtime.init_db(config_path)
     try:
         rows = await db.repos.incoming_dms.list(limit=limit, offset=offset)
@@ -247,6 +281,7 @@ async def archive_list_impl(
     limit: int,
 ) -> None:
     """Постоянный архив DM (обе стороны, без TTL), свежие первыми (#1580)."""
+    limit = positive_count(limit, "--limit")
     _, db = await runtime.init_db(config_path)
     try:
         rows = await db.repos.dm_messages.list(
@@ -294,12 +329,12 @@ def dm_status(ctx: typer.Context) -> None:
 @drafts_app.command("list")
 def drafts_list(
     ctx: typer.Context,
-    status: str | None = typer.Option(None, "--status", help="Filter by status"),
-    limit: int = typer.Option(100, "--limit", help="Max rows"),
+    status: DmDraftStatus | None = typer.Option(None, "--status", help="Filter by status"),
+    limit: int = typer.Option(100, "--limit", min=1, help="Max rows"),
 ) -> None:
     """List reply drafts (fresh first)."""
     apply_startup(ctx)
-    run_async(list_impl(ctx.obj.config, status=status, limit=limit))
+    run_async(list_impl(ctx.obj.config, status=status.value if status else None, limit=limit))
 
 
 @drafts_app.command("create")
@@ -332,7 +367,7 @@ def drafts_approve(
     ctx: typer.Context,
     draft_id: int = typer.Argument(..., metavar="id"),
 ) -> None:
-    """Approve a draft for sending (no-op once sending/sent/unconfirmed)."""
+    """Approve a draft for sending (no-op once sending/sent; an unconfirmed draft is refused)."""
     apply_startup(ctx)
     run_async(decide_impl(ctx.obj.config, draft_id=draft_id, decision="approved"))
 
@@ -342,7 +377,9 @@ def drafts_reject(
     ctx: typer.Context,
     draft_id: int = typer.Argument(..., metavar="id"),
 ) -> None:
-    """Reject a draft — it can never be claimed for sending; its queued send is cancelled."""
+    """Reject a draft — it can never be claimed for sending; its queued send is cancelled.
+
+    Closes a draft whose send Telegram left unconfirmed, too."""
     apply_startup(ctx)
     run_async(decide_impl(ctx.obj.config, draft_id=draft_id, decision="rejected"))
 
@@ -352,7 +389,9 @@ def drafts_send(
     ctx: typer.Context,
     draft_id: int = typer.Argument(..., metavar="id"),
 ) -> None:
-    """Queue an approved draft for the worker to send (never sends in-process)."""
+    """Queue an approved draft for the worker to send (never sends in-process).
+
+    An unconfirmed draft is checked against the chat first: what landed there is not sent again."""
     apply_startup(ctx)
     run_async(send_impl(ctx.obj.config, draft_id=draft_id))
 
@@ -360,8 +399,8 @@ def drafts_send(
 @journal_app.command("list")
 def journal_list(
     ctx: typer.Context,
-    limit: int = typer.Option(100, "--limit", help="Max rows"),
-    offset: int = typer.Option(0, "--offset", help="Page offset"),
+    limit: int = typer.Option(100, "--limit", min=1, help="Max rows"),
+    offset: int = typer.Option(0, "--offset", min=0, help="Page offset"),
 ) -> None:
     """List the incoming-DM journal (fresh first, 24h TTL window)."""
     apply_startup(ctx)
@@ -373,7 +412,7 @@ def archive_list(
     ctx: typer.Context,
     phone: str | None = typer.Option(None, "--phone", help="Filter by account phone"),
     chat_id: int | None = typer.Option(None, "--chat-id", help="Filter by dialog chat id"),
-    limit: int = typer.Option(100, "--limit", help="Max rows"),
+    limit: int = typer.Option(100, "--limit", min=1, help="Max rows"),
 ) -> None:
     """List the persistent DM archive (both directions, fresh first)."""
     apply_startup(ctx)

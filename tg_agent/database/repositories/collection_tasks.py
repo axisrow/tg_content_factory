@@ -40,6 +40,14 @@ from tg_agent.utils.json import safe_json_dumps, safe_json_loads_dict
 
 _ALLOWED_PAYLOAD_FILTER_KEYS = frozenset({"sq_id", "pipeline_id"})
 
+#: The task types whose payload names a pipeline in ``$.pipeline_id`` — the rows
+#: a pipeline's delete cancels (#2350). DRAFT_NOTIFY names a run instead.
+_PIPELINE_TASK_TYPES = (
+    CollectionTaskType.PIPELINE_RUN.value,
+    CollectionTaskType.CONTENT_GENERATE.value,
+    CollectionTaskType.CONTENT_PUBLISH.value,
+)
+
 #: The count a task's saved place covers (#2055) — the stored posts at or below
 #: its ``resume_from``. Both PENDING-writers of a task with a place reset the
 #: count to this: the pass they interrupt is read again from the place, so what
@@ -192,12 +200,35 @@ class CollectionTasksRepository:
             claimed_at=(
                 parse_datetime(row["claimed_at"]) if "claimed_at" in row.keys() else None
             ),
+            generation=(
+                int(row["generation"]) if "generation" in row.keys() else 0
+            ),
         )
+
+    async def _next_generation(self, *, conn: aiosqlite.Connection | None = None) -> int:
+        """The next non-reusable identity for a collection-task insert (#2349 review).
+
+        ``UPDATE … RETURNING`` advances the one-row counter atomically: two
+        concurrent inserts answer different numbers, and a delete never hands a
+        spent number out again — the counter is monotonic for the life of the
+        database, unlike the rowid SQLite reuses. ``conn`` — inside the caller's
+        transaction (#2244).
+        """
+        assert self._database is not None, (
+            "CollectionTasksRepository._next_generation requires a Database reference"
+        )
+        sql = "UPDATE collection_task_generation SET value = value + 1 WHERE id = 1 RETURNING value"
+        if conn is not None:
+            cur = await conn.execute(sql)
+        else:
+            cur = await self._database.execute_write(sql)
+        row = await cur.fetchone()
+        assert row is not None, "the generation counter row is seeded by the schema"
+        return int(row["value"])
 
     @wake.notifies(wake.TASKS)
     async def create_collection_task(
-        self,
-        channel_id: int,
+        self,        channel_id: int,
         channel_title: str | None,
         *,
         channel_username: str | None = None,
@@ -216,11 +247,16 @@ class CollectionTasksRepository:
         run_after_iso = run_after.astimezone(timezone.utc).isoformat() if run_after else None
         created_at = datetime.now(timezone.utc).isoformat()
         payload_json = self._serialize_payload(payload)
+        # ``generation`` is the row's non-reusable identity (#2349 review): a
+        # task created on a reused id never shares the generation the queued
+        # item carried. MAX over the whole table never falls back, so the
+        # counter is monotonic across deletes.
+        generation = await self._next_generation()
         cur = await self._database.execute_write(
             "INSERT INTO collection_tasks "
             "(channel_id, channel_title, channel_username, task_type,"
-            " run_after, payload, parent_task_id, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            " run_after, payload, parent_task_id, created_at, generation) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 channel_id,
                 channel_title,
@@ -230,6 +266,7 @@ class CollectionTasksRepository:
                 payload_json,
                 parent_task_id,
                 created_at,
+                generation,
             ),
         )
         return cur.lastrowid or 0
@@ -277,14 +314,16 @@ class CollectionTasksRepository:
             if existing is not None:
                 return existing[0], False
 
+            generation = await self._next_generation(conn=conn)
             cur = await conn.execute(
                 "INSERT INTO collection_tasks "
                 "(channel_id, channel_title, channel_username, task_type, "
-                "run_after, payload, parent_task_id, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                "run_after, payload, parent_task_id, created_at, generation) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (channel_id, channel_title, channel_username, CollectionTaskType.CHANNEL_COLLECT.value,
                  run_after.astimezone(timezone.utc).isoformat() if run_after else None,
-                 self._serialize_payload(payload), parent_task_id, datetime.now(timezone.utc).isoformat()),
+                 self._serialize_payload(payload), parent_task_id, datetime.now(timezone.utc).isoformat(),
+                 generation),
             )
             try:
                 task_id = cur.lastrowid
@@ -309,11 +348,12 @@ class CollectionTasksRepository:
         )
         run_after_iso = run_after.astimezone(timezone.utc).isoformat() if run_after else None
         created_at = datetime.now(timezone.utc).isoformat()
+        generation = await self._next_generation()
         cur = await self._database.execute_write(
             "INSERT INTO collection_tasks "
             "(channel_id, channel_title, channel_username, task_type,"
-            " run_after, payload, parent_task_id, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            " run_after, payload, parent_task_id, created_at, generation) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 None,
                 "Обновление статистики",
@@ -323,6 +363,7 @@ class CollectionTasksRepository:
                 self._serialize_payload(payload),
                 parent_task_id,
                 created_at,
+                generation,
             ),
         )
         return cur.lastrowid or 0
@@ -339,10 +380,11 @@ class CollectionTasksRepository:
             "CollectionTasksRepository.create_filter_analyze_task requires a Database reference"
         )
         created_at = datetime.now(timezone.utc).isoformat()
+        generation = await self._next_generation()
         cur = await self._database.execute_write(
             "INSERT INTO collection_tasks "
-            "(channel_id, channel_title, channel_username, task_type, payload, created_at) "
-            "SELECT ?, ?, ?, ?, ?, ? "
+            "(channel_id, channel_title, channel_username, task_type, payload, created_at, generation) "
+            "SELECT ?, ?, ?, ?, ?, ?, ? "
             "WHERE NOT EXISTS ("
             "  SELECT 1 FROM collection_tasks WHERE task_type = ? AND status IN (?, ?)"
             ")",
@@ -353,6 +395,7 @@ class CollectionTasksRepository:
                 CollectionTaskType.FILTER_ANALYZE.value,
                 self._serialize_payload(payload),
                 created_at,
+                generation,
                 CollectionTaskType.FILTER_ANALYZE.value,
                 CollectionTaskStatus.PENDING.value,
                 CollectionTaskStatus.RUNNING.value,
@@ -428,6 +471,8 @@ class CollectionTasksRepository:
         result_payload: dict[str, Any] | None = None,
         close_deferral: bool = False,
         payload: dict[str, Any] | None = None,
+        only_from: CollectionTaskStatus | None = None,
+        generation: int | None = None,
     ) -> int:
         """Update a task's status (and optional fields). Returns affected rowcount,
         so callers can tell a real update apart from a no-op (missing id, or a
@@ -437,6 +482,14 @@ class CollectionTasksRepository:
         stored ``run_after`` is cleared and the note becomes ``note``, or none.
         ``payload`` replaces the task's payload — the queue stores a task's
         archive mark with the status its first pass starts with (#2130).
+        ``only_from`` narrows the write to rows in that status (#2349 review):
+        a claim of a dequeued item writes RUNNING only over a PENDING row —
+        clear-pending deletes rows between the dequeue and this write, and a
+        reused rowid must not be flipped RUNNING by a foreign item.
+        ``generation`` binds the claim to the row the item was queued for
+        (#2349 review): every insert takes MAX(generation)+1, so a task created
+        on the reused id answers a different generation and the claim writes
+        nothing.
         """
         assert self._database is not None, (
             "CollectionTasksRepository.update_collection_task requires a Database reference"
@@ -484,6 +537,12 @@ class CollectionTasksRepository:
         if status_value != CollectionTaskStatus.CANCELLED.value:
             where += " AND status != ?"
             params.append(CollectionTaskStatus.CANCELLED.value)
+        if only_from is not None:
+            where += " AND status = ?"
+            params.append(only_from.value)
+        if generation is not None:
+            where += " AND generation = ?"
+            params.append(generation)
         cur = await self._database.execute_write(
             f"UPDATE collection_tasks SET {', '.join(sets)} {where}",
             tuple(params),
@@ -862,20 +921,58 @@ class CollectionTasksRepository:
         row = await cur.fetchone()
         return int(row[0]) if row is not None else 0
 
-    async def delete_pending_channel_tasks(self) -> int:
-        """Удалить все ожидающие задачи сбора (очистить очередь); вернуть число удалённых."""
+    async def delete_pending_channel_tasks(
+        self, task_type: str = CollectionTaskType.CHANNEL_COLLECT.value
+    ) -> list[int]:
+        """Удалить все ожидающие задачи `task_type` (очистить очередь); вернуть их id по возрастанию.
+
+        SELECT и DELETE — одна операция (`DELETE … RETURNING id`): двумя
+        отдельными запросами между ними успевала встать строка, которую DELETE
+        удалял мимо списка id — её старый элемент очереди работал бы потом по
+        переиспользованному rowid, потому что пре-диспетчерная валидация ищет
+        строку по id (#2349). Вызвавший передаёт эти id команде
+        `collection.clear_pending`, и воркер забывает из памяти ровно их — что
+        бы ни ожидало к моменту, когда он дошёл до команды.
+        """
         assert self._database is not None, (
             "CollectionTasksRepository.delete_pending_channel_tasks requires a Database reference"
         )
         cur = await self._database.execute_write(
             "DELETE FROM collection_tasks "
-            "WHERE task_type = ? AND status = ?",
+            "WHERE task_type = ? AND status = ? "
+            "RETURNING id",
             (
-                CollectionTaskType.CHANNEL_COLLECT.value,
+                task_type,
                 CollectionTaskStatus.PENDING.value,
             ),
         )
-        return cur.rowcount or 0
+        return sorted(int(row["id"]) for row in await cur.fetchall())
+
+    async def count_active_by_type(self) -> dict[str, tuple[int, int]]:
+        """Активные (pending, running) задачи по каждому `task_type` (#2349).
+
+        `scheduler queue-status` описывает очередь `channel_collect`; задачи
+        остальных видов (stats_all, seed_due, photo_due…) он перечисляет этой
+        строкой — `clear-pending` их не трогает. Тип без активной строки в ответ
+        не входит; порядок — по имени типа.
+        """
+        cur = await self._db.execute(
+            "SELECT task_type,"
+            " SUM(CASE WHEN status = ? THEN 1 ELSE 0 END) AS pending,"
+            " SUM(CASE WHEN status = ? THEN 1 ELSE 0 END) AS running"
+            " FROM collection_tasks WHERE status IN (?, ?)"
+            " GROUP BY task_type ORDER BY task_type",
+            (
+                CollectionTaskStatus.PENDING.value,
+                CollectionTaskStatus.RUNNING.value,
+                CollectionTaskStatus.PENDING.value,
+                CollectionTaskStatus.RUNNING.value,
+            ),
+        )
+        return {
+            row["task_type"]: (row["pending"] or 0, row["running"] or 0)
+            for row in await cur.fetchall()
+        }
 
     async def fail_running_collection_tasks_on_startup(self) -> int:
         """На старте пометить «провисшие» RUNNING-задачи сбора как failed; вернуть число помеченных.
@@ -972,11 +1069,14 @@ class CollectionTasksRepository:
         task_type_value = tt.value if isinstance(tt, CollectionTaskType) else tt
         run_after_iso = run_after.astimezone(timezone.utc).isoformat() if run_after else None
         created_at = datetime.now(timezone.utc).isoformat()
+        # The counter is advanced on the caller's connection: a caller inside an
+        # open transaction (#2244) would deadlock the write lock otherwise.
+        generation = await self._next_generation(conn=conn)
         sql = (
             "INSERT INTO collection_tasks "
             "(channel_id, channel_title, channel_username, task_type,"
-            " run_after, payload, parent_task_id, created_at, idempotency_key) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            " run_after, payload, parent_task_id, created_at, idempotency_key, generation) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(idempotency_key) DO NOTHING"
         )
         params = (
@@ -989,6 +1089,7 @@ class CollectionTasksRepository:
             parent_task_id,
             created_at,
             idempotency_key,
+            generation,
         )
         if conn is not None:
             cur = await conn.execute(sql, params)
@@ -1025,6 +1126,7 @@ class CollectionTasksRepository:
         run_after: datetime | None = None,
         covered_by: datetime | None = None,
         pending_only: bool = False,
+        conn: aiosqlite.Connection | None = None,
     ) -> int | None:
         """Atomically enqueue a task unless an active (pending/running) one exists.
 
@@ -1058,10 +1160,14 @@ class CollectionTasksRepository:
             if pending_only
             else [CollectionTaskStatus.PENDING.value, CollectionTaskStatus.RUNNING.value]
         )
+        # The counter is advanced on the caller's connection, so a caller inside
+        # an open transaction (#2244) never deadlocks the write lock.
+        generation = await self._next_generation(conn=conn)
         sql = (
             "INSERT INTO collection_tasks "
-            "(channel_id, channel_title, channel_username, task_type, run_after, payload, parent_task_id, created_at) "
-            "SELECT NULL, NULL, NULL, ?, ?, ?, NULL, ? "
+            "(channel_id, channel_title, channel_username, task_type,"
+            " run_after, payload, parent_task_id, created_at, generation) "
+            "SELECT NULL, NULL, NULL, ?, ?, ?, NULL, ?, ? "
             "WHERE NOT EXISTS ("
             "    SELECT 1 FROM collection_tasks "
             f"    WHERE task_type = ? AND status IN ({', '.join('?' for _ in active_statuses)})"
@@ -1071,6 +1177,7 @@ class CollectionTasksRepository:
             run_after_iso,
             self._serialize_payload(payload),
             datetime.now(timezone.utc).isoformat(),
+            generation,
             task_type_value,
             *active_statuses,
         ]
@@ -1083,7 +1190,10 @@ class CollectionTasksRepository:
             sql += f" AND json_extract(payload, '$.{payload_filter_key}') = ?"
             params.append(payload_filter_value)
         sql += ")"
-        cur = await self._database.execute_write(sql, tuple(params))
+        if conn is not None:
+            cur = await conn.execute(sql, tuple(params))
+        else:
+            cur = await self._database.execute_write(sql, tuple(params))
         if cur.rowcount == 0:
             return None
         return cur.lastrowid or 0
@@ -1321,6 +1431,42 @@ class CollectionTasksRepository:
         else:
             cur = await self._database.execute_write(sql, tuple(params))
         return cur.rowcount > 0
+
+    async def cancel_pipeline_tasks(self, pipeline_id: int, *, conn: aiosqlite.Connection) -> int:
+        """Отменить активные задачи удаляемого пайплайна; вернуть число. Внутри транзакции вызывающего (#2350).
+
+        Берутся PENDING и RUNNING задачи, которые называют пайплайн
+        (:data:`_PIPELINE_TASK_TYPES`, ``$.pipeline_id``), и DRAFT_NOTIFY задачи
+        его запусков (``$.run_id``) — поэтому вызов идёт до того, как запуски
+        удалены. Причина остаётся в ``note``; терминальный CANCELLED не даёт
+        воркеру записать свой вердикт поверх отмены (#633), и
+        :meth:`claim_next_due_generic_task` такую строку не берёт — на старте
+        воркера задачи завершаются сами, а не с «Pipeline id=… not found».
+
+        ``conn`` — соединение открытой ``Database.transaction()`` удаляющего
+        (``ContentPipelinesRepository.delete``): ``execute_write`` внутри неё
+        дедлочил бы нереентерабельный write-lock.
+        """
+        now = datetime.now(tz=timezone.utc).isoformat()
+        placeholders = ", ".join("?" for _ in _PIPELINE_TASK_TYPES)
+        cur = await conn.execute(
+            "UPDATE collection_tasks SET status = 'cancelled', completed_at = ?, note = ? "
+            "WHERE status IN (?, ?) AND ("
+            f"(task_type IN ({placeholders}) AND json_extract(payload, '$.pipeline_id') = ?) "
+            "OR (task_type = ? AND json_extract(payload, '$.run_id') IN "
+            "(SELECT id FROM generation_runs WHERE pipeline_id = ?)))",
+            (
+                now,
+                f"Pipeline id={pipeline_id} deleted",
+                CollectionTaskStatus.PENDING.value,
+                CollectionTaskStatus.RUNNING.value,
+                *_PIPELINE_TASK_TYPES,
+                pipeline_id,
+                CollectionTaskType.DRAFT_NOTIFY.value,
+                pipeline_id,
+            ),
+        )
+        return cur.rowcount or 0
 
     async def get_last_completed_collect_task(self) -> CollectionTask | None:
         """Return the most recently completed channel_collect task."""

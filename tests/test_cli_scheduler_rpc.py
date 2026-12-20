@@ -14,11 +14,13 @@ import typer
 
 from tg_agent.cli.commands import scheduler as scheduler_cmd
 from tg_agent.models import (
+    CollectionTaskStatus,
     CollectionTaskType,
     SeedingMessage,
     SeedingMessageStatus,
     SeedingThread,
     SeedingThreadStatus,
+    StatsAllTaskPayload,
     TelegramCommandStatus,
 )
 
@@ -207,3 +209,77 @@ async def test_clear_pending_deletes_rows_and_enqueues_drain(patch_init_db, caps
     )
     assert len(commands) == 1
     assert f"#{commands[0].id}" in out
+
+
+async def test_task_cancel_mid_send_says_the_rest_stays_scheduled(patch_init_db, capsys):
+    """A send is in flight (the live worker's run holds a `sending` replica): the cancel of its
+    RUNNING task releases nothing and says so (#2357) — the remaining replicas stay scheduled for
+    the run's tail or the next worker start instead of turning `approved` under an active thread."""
+    db = patch_init_db
+    thread_id = await _scheduled_thread(db)
+    first = (await db.repos.seeding.list_messages_for_thread(thread_id))[0]
+    assert await db.repos.seeding.set_message_status(first.id, SeedingMessageStatus.SENDING)
+    now = datetime.now(timezone.utc)
+    task_id = await db.repos.tasks.create_generic_task(
+        CollectionTaskType.SEED_DUE, run_after=now
+    )
+    claimed = await db.repos.tasks.claim_next_due_generic_task(now, ["seed_due"])  # the worker's claim
+    assert claimed is not None and claimed.status is CollectionTaskStatus.RUNNING
+
+    await scheduler_cmd.task_cancel_impl("config.yaml", task_id=task_id)
+    out = capsys.readouterr().out
+
+    assert f"Task {task_id} cancelled" in out
+    assert "seeding replicas returned" not in out
+    assert (
+        "a seeding send is in flight: 1 scheduled replica(s) stay scheduled — the chain re-arms "
+        "them (the next run, or the next worker start); seeding cancel <thread> stops a thread."
+    ) in out
+    rows = await db.repos.seeding.list_messages_for_thread(thread_id)
+    assert [r.status for r in rows] == [SeedingMessageStatus.SENDING, SeedingMessageStatus.SCHEDULED]
+
+
+async def test_clear_pending_command_names_the_rows_it_deleted(patch_init_db, capsys):
+    """#2349: the queued drain carries the ids of the rows the command deleted.
+
+    The worker gets to the command whenever it does — with the worker stopped,
+    at its next start. Its scope is these rows: a task enqueued after the
+    command keeps its row and its turn. Other task types are not the command's.
+    """
+    db = patch_init_db
+    first_id = await db.repos.tasks.create_collection_task(1900000101, "a")
+    second_id = await db.repos.tasks.create_collection_task(1900000102, "b")
+    running_id = await db.repos.tasks.create_collection_task(1900000103, "running")
+    await db.repos.tasks.update_collection_task(running_id, CollectionTaskStatus.RUNNING)
+    stats_id = await db.repos.tasks.create_stats_task(StatsAllTaskPayload(channel_ids=[1900000101]))
+
+    await scheduler_cmd.clear_pending_impl("config.yaml")
+    out = capsys.readouterr().out
+
+    commands = await db.repos.telegram_commands.list_commands(
+        command_type="collection.clear_pending"
+    )
+    assert len(commands) == 1
+    assert commands[0].payload == {"task_ids": [first_id, second_id]}
+    assert f"#{commands[0].id}" in out
+    assert "Cleared 2 pending channel_collect tasks" in out
+    assert "other task types are untouched" in out
+    assert "queue-status" in out
+    # The command is about the collection queue alone.
+    running = await db.repos.tasks.get_collection_task(running_id)
+    stats = await db.repos.tasks.get_collection_task(stats_id)
+    assert running is not None and running.status == CollectionTaskStatus.RUNNING
+    assert stats is not None and stats.status == CollectionTaskStatus.PENDING
+
+
+async def test_clear_pending_on_an_empty_queue_scopes_the_late_command_to_nothing(patch_init_db):
+    """#2349: nothing pending at the command — the late command has no row to its name."""
+    db = patch_init_db
+
+    await scheduler_cmd.clear_pending_impl("config.yaml")
+
+    commands = await db.repos.telegram_commands.list_commands(
+        command_type="collection.clear_pending"
+    )
+    assert len(commands) == 1
+    assert commands[0].payload == {"task_ids": []}

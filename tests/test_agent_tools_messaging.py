@@ -6,9 +6,10 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from telethon.errors import MessageNotModifiedError
+from telethon.errors import MessageNotModifiedError, UserNotParticipantError
 
 from tests.agent_tools_helpers import _get_tool_handlers, _text, assert_tool_text
+from tests.helpers import channel_member
 from tg_agent.models import Account, TelegramCommandStatus
 
 
@@ -46,6 +47,9 @@ def _make_mock_pool():
     mock_client.send_read_acknowledge = AsyncMock()
     mock_client.edit_admin = AsyncMock()
     mock_client.edit_permissions = AsyncMock()
+    # A kick, a restriction or a demotion reads its target's standing first (#2325): an
+    # ordinary member, so the edit goes out as it did.
+    mock_client.get_participant = AsyncMock(return_value=channel_member(111))
 
     mock_session = MagicMock()
     mock_pool = MagicMock()
@@ -750,6 +754,20 @@ class TestKickParticipant:
             {"phone": "+79001234567", "chat_id": "chat", "user_id": "111", "confirm": True}
         )
         assert "исключён" in _text(result)
+
+    @pytest.mark.anyio
+    async def test_with_confirm_a_user_who_is_not_in_the_chat_is_not_reported_kicked(self, mock_db):
+        """#2325: the kick of a user who is not in the chat sends nothing, and the answer says so."""
+        mock_pool, mock_client = _make_mock_pool()
+        mock_client.get_participant = AsyncMock(side_effect=UserNotParticipantError(None))
+        mock_db.get_accounts = AsyncMock(return_value=[_make_account(phone="+79000000025")])
+        handlers = _get_tool_handlers(mock_db, client_pool=mock_pool)
+        result = await handlers["kick_participant"](
+            {"phone": "+79000000025", "chat_id": "chat", "user_id": "111", "confirm": True}
+        )
+        assert "111 is not a member of chat — nothing to change" in _text(result)
+        assert "исключён" not in _text(result)
+        mock_client.kick_participant.assert_not_awaited()
 
 
 class TestArchiveChat:

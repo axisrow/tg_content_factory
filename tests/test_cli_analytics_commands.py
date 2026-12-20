@@ -9,8 +9,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import typer
 
+from tests.helpers import cli_add_channel as _add_channel
 from tests.helpers import cli_ns, fake_asyncio_run, make_cli_config, make_cli_db
-from tg_agent.cli.commands.analytics import run, trending_emojis_impl
+from tg_agent.cli.commands.analytics import channel_impl, run, trending_emojis_impl
 from tg_agent.models import Channel, Message
 
 
@@ -414,6 +415,31 @@ def test_channel_found(capsys):
     assert "1000" in out
 
 
+def test_channel_accepts_the_marked_id(cli_env, capsys):
+    """#2358: ``analytics channel -100<bare>`` is the row stored under the bare id —
+    the help asks for the marked form, and it used to answer "not found"."""
+    import asyncio
+    from datetime import datetime, timezone
+
+    _add_channel(cli_env, channel_id=1001900186, title="MarkedStats")
+    asyncio.run(
+        cli_env.insert_message(
+            Message(
+                channel_id=1001900186,
+                message_id=1,
+                text="post",
+                date=datetime.now(timezone.utc),
+            )
+        )
+    )
+
+    asyncio.run(channel_impl("config.yaml", channel_id=-1001001900186, days=30))
+
+    out = capsys.readouterr().out
+    assert "Channel: MarkedStats" in out
+    assert "Posts total: 1" in out
+
+
 # ---------------------------------------------------------------------------
 # channel-rating (read-only list of stored verdicts)
 # ---------------------------------------------------------------------------
@@ -474,6 +500,15 @@ def test_usefulness_empty(capsys):
     out = capsys.readouterr().out
     assert "No channels with collected posts" in out
     db.filter_repo.fetch_recent_post_samples.assert_awaited_once()
+
+
+def test_usefulness_json_on_an_empty_store_prints_an_empty_list(capsys):
+    """#2348: under --json an empty report is `[]` — a parser of the output must
+    not read the text notice that the plain report prints."""
+    db = _usefulness_db({})
+    with _init_patches(db)[0], _init_patches(db)[1]:
+        run(_usefulness_args(json=True))
+    assert json.loads(capsys.readouterr().out) == []
 
 
 def test_usefulness_table_sorted_by_tier(capsys):
@@ -710,6 +745,28 @@ def test_authority_empty_window(capsys):
     with patches[0], patches[1]:
         run(_args(analytics_action="authority", days=30, apply=False, json=False, limit=100))
     assert "No posts found in the last 30 days." in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("apply", [False, True])
+def test_authority_json_on_an_empty_window_prints_the_zero_envelope(capsys, apply):
+    """#2348: under --json an empty window is the report's own envelope with nothing
+    in it — and --apply writes no tag over it."""
+    db = make_cli_db()
+    db.get_channels = AsyncMock(return_value=[])
+    db.repos.channels.set_channel_tags = AsyncMock()
+    db.repos.messages.fetch_authority_posts = AsyncMock(return_value=[])
+    patches = _init_patches(db)
+    with patches[0], patches[1]:
+        run(_args(analytics_action="authority", days=30, apply=apply, json=True, limit=100))
+    assert json.loads(capsys.readouterr().out) == {
+        "window_days": 30,
+        "posts": 0,
+        "channels": 0,
+        "tiers": {"A": 0, "B": 0, "C": 0},
+        "applied": 0,
+        "rows": [],
+    }
+    db.repos.channels.set_channel_tags.assert_not_awaited()
 
 
 def test_authority_report_scoop_first(capsys):
