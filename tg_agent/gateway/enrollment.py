@@ -227,6 +227,10 @@ async def migrate_project(config_path: str, destination: Path, phones: list[str]
     from tg_agent.config import GLOBAL_DB_NAME, read_global_store_marker
 
     destination = await asyncio.to_thread(destination.absolute)
+    # #2454: the destination is written before it is opened — the journal and the
+    # source snapshot first, then the copy — so open_connection's own check came
+    # only after both were on disk. The rule runs here, ahead of them.
+    check_database_path(str(destination))
     marker = global_marker_path()
     binding = read_binding(marker)
     if binding is not None:

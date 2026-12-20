@@ -148,7 +148,12 @@ def global_migrate(
 
     project_db = Path(caller_path(str(project_db)))  # caller-relative, pre-chdir (#1959)
     apply_startup(ctx)
-    run_async(migrate_project(ctx.obj.config, project_db, accounts))
+    try:
+        run_async(migrate_project(ctx.obj.config, project_db, accounts))
+    except DatabasePathError as exc:
+        # #2454: the migration checks its destination itself — refused before the
+        # journal and the source snapshot are written; said as every database command does.
+        cli_error(f"Error: {error_text(exc)}")
     print(f"Project migrated: {project_db}")
 
 

@@ -309,13 +309,18 @@ def _project_with_an_unusable_database_path(
         (tmp_path / "data" / "store").mkdir(parents=True)
 
 
-def _assert_refused_before_any_side_effect(tmp_path: Path, result, database_path: str) -> None:
-    """The configuration error's one line, exit 1 — and nothing was created in the project."""
+def _assert_the_refusal_line(result, reason: str) -> None:
+    """The configuration error's one line: stderr, exit 1, nothing on stdout."""
     assert isinstance(result.exception, SystemExit), repr(result.exception)
     assert result.exit_code == 1
     assert result.stdout == ""
     assert "Error: config database.path" in result.stderr
-    assert _REASON[database_path] in result.stderr
+    assert reason in result.stderr
+
+
+def _assert_refused_before_any_side_effect(tmp_path: Path, result, database_path: str) -> None:
+    """The configuration error's one line, exit 1 — and nothing was created in the project."""
+    _assert_the_refusal_line(result, _REASON[database_path])
     assert not (tmp_path / "data" / "gateway-project.json").exists()
     data = tmp_path / "data"
     if database_path == "data/store":
@@ -363,6 +368,30 @@ def test_disable_refuses_an_unusable_database_path(tmp_path, monkeypatch, databa
 
     _assert_refused_before_any_side_effect(tmp_path, result, database_path)
     assert global_marker_path().exists()
+
+
+# --------------------------------------------------------------------------- #
+# #2454: the migration writes its destination before it opens it
+# --------------------------------------------------------------------------- #
+
+
+def test_migrate_refuses_an_unusable_destination_as_the_one_line(tmp_path, monkeypatch):
+    """`global migrate --project-db` reaches its destination through
+    `gateway.enrollment.migrate_project`, which writes it before opening it. An
+    unwritable directory started the migration — the journal and the source
+    snapshot on disk, then a raw PermissionError; a directory answered "already
+    exists". The rule of #2352 runs there first, and the command says it as
+    `global enable` does: the one line, exit 1, no journal."""
+    _chdir_project(tmp_path, monkeypatch)
+    global_store_root().mkdir()
+    asyncio.run(_make_local_db(global_store_root() / GLOBAL_DB_NAME, [(PHONE_B, True)]))
+    global_marker_path().write_text(str(global_store_root()))
+    (tmp_path / "data" / "store").mkdir(parents=True)
+
+    result = runner.invoke(app, ["global", "migrate", "--project-db", "data/store"])
+
+    _assert_the_refusal_line(result, "is a directory")
+    assert not (tmp_path / "data" / "gateway-migration.json").exists()
 
 
 # --------------------------------------------------------------------------- #
