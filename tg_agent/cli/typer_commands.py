@@ -272,7 +272,7 @@ def search(
         "required for --mode=channel, where a stored channel's pk names that channel (#2359)",
     ),
     min_length: int | None = typer.Option(None, "--min-length", help="Min message length"),
-    max_length: int | None = typer.Option(None, "--max-length", help="Max message length"),
+    max_length: int | None = typer.Option(None, "--max-length", min=1, help="Max message length"),
     fts: bool = typer.Option(False, "--fts", help="Use FTS5 boolean syntax"),
     all_channels: bool = typer.Option(
         False, "--all", help="Search all channels including filtered ones"

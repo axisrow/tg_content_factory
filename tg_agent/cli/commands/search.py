@@ -228,6 +228,11 @@ async def search_impl(
     if mode == "tg":  # SearchMode.tg alias (#1753) — normalize before any dispatch
         mode = "telegram"
     limit = positive_count(limit, "--limit")
+    # A bound below 1 builds ``LENGTH(m.text) <= 0`` — every message filtered
+    # out, an empty answer with exit 0 (#2446). Refused before the store opens,
+    # on the argparse adapter path as on direct callers; the Typer option's
+    # ``min=1`` refuses earlier still, at the parse.
+    max_length = positive_count(max_length, "--max-length")
     if channel_id is not None:
         if channel_id == 0:
             # An id of 0 names no peer: left in, it fell through the
