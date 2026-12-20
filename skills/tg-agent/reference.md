@@ -1548,9 +1548,9 @@ seeding samples --chat <chat-id> [--days N] [--windows N] [--window N] [--sender
                 [--gap-minutes N] [--min-messages N] [--min-speakers N] [--format text|json]
                 [--live] [--phone P] [--limit N]
 seeding stats <chat-id> [--days N] [--live] [--phone P] [--limit N]
-seeding validate <scenario.json> --chat <chat-id> [--days N] [--start-at ISO] [--transcript]
+seeding validate <scenario.json> --chat <chat-id> [--days N] [--start-at ISO; window: 5 min back … 30 days ahead, #2368] [--transcript]
 seeding thread-create --chat <chat-id> --personas personas.json [--ref REF]
-seeding add <scenario.json> --thread <thread-id> --start-at ISO [--days N]
+seeding add <scenario.json> --thread <thread-id> --start-at ISO (window: 5 min back … 30 days ahead, #2368) [--days N]
 seeding list [--status draft|scheduled|active|done|failed|cancelled] [--limit N]
 seeding show <thread-id> [--transcript]
 seeding approve <thread-id>
@@ -1601,6 +1601,16 @@ instead of validating against an empty profile or rejecting on "quiet hours".
 «name → account_phone» in `personas_json`); `add` records the scenario as
 `seeding_messages` rows with `status=draft` and `planned_at` = `--start-at`
 + cumulative `delay_seconds` (draft schedule visible immediately).
+`--start-at` of `validate` and `add` lies inside one window (#2368): no more
+than 5 minutes in the past — the publisher's past-rail tolerance, such a
+draft would be refused at `schedule` anyway — and no more than 30 days
+ahead. A start outside it (2020 or 2099 alike) is refused by both commands
+first, before the profile is read and before anything is written: exit 1,
+nothing on stdout, `--start-at <start> UTC вне окна посева (в прошлом |
+в будущем): старт — не старше 5 мин от текущего времени и не дальше 30 дней
+вперёд; сейчас <now> UTC, окно <earliest> … <latest> UTC`. Inside the
+window the behaviour is unchanged; `validate` without `--start-at` has no
+window to check.
 Scenario writes are accepted only while the thread is in `draft`. Every
 persona's `account_phone` must be an ACTIVE account of this project, spelled
 as `account list` stores it (with the `+`) — the worker sends each replica

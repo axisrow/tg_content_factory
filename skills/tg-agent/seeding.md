@@ -125,9 +125,12 @@ hint with exit code 0, but in the 08.11 blind test exactly such words gave
 the seeds away: replace each with a word the chat uses, keep one only on
 purpose ([seeding-voice.md](seeding-voice.md) §6). `--start-at` (ISO;
 naive = UTC) additionally checks that no message lands in `quiet_hours` —
-always pass it before drafting. The scenario file must pass schema
-validation (`personas` unique names/phones, `messages` positions 1..N,
-`reply_to_position` points backwards).
+always pass it before drafting. The start must lie inside a window: no more
+than 5 minutes in the past and no more than 30 days ahead of now; outside
+it `validate` refuses the start itself (exit 1, the reason names both bounds
+and the window), and so does `add` (#2368). The scenario file must pass
+schema validation (`personas` unique names/phones, `messages` positions
+1..N, `reply_to_position` points backwards).
 
 `--transcript` renders the dialogue as it will read in the chat — persona,
 pause, reply chain, FULL text — for the owner's line-by-line review
@@ -159,9 +162,11 @@ refusal names that account, write the number as `account list` stores it.
 scenario against the learned stats and records draft rows in
 `seeding_messages` with `status=draft` and `planned_at` derived from the
 delays — the draft schedule is visible immediately via
-`seeding show <thread-id>`. Approve/schedule/cancel live in the publisher
-workflow, not here; a thread stops accepting scenario writes once it
-leaves `draft`.
+`seeding show <thread-id>`. A `--start-at` outside the window (above) is
+refused before the write — exit 1, no replica row; such a draft could not
+pass the publisher's past rail at `schedule` anyway (#2368). Approve/
+schedule/cancel live in the publisher workflow, not here; a thread stops
+accepting scenario writes once it leaves `draft`.
 
 ## 5. Publisher: approve → schedule → watch (#1757)
 
