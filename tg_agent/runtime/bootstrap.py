@@ -534,7 +534,8 @@ def _pool_is_relayed(pool) -> bool:
 
 
 def _gateway_auto_reply_guard(db, gateway_client):
-    """May this project send automatic messages in a dialog? The gateway decides."""
+    """May this project send automatic messages in a dialog? The gateway says who holds
+    the claim; the guard decides and words a refusal (#2340)."""
     from tg_agent.gateway.catalog import auto_reply_guard
 
     return auto_reply_guard(db, gateway_client)

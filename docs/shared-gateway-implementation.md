@@ -128,7 +128,12 @@ restart the gateway.
   "seen until" taken before the first pass (#2070). "Seen until" is each account's
   own: one date for the whole project let one account's newer messages hide a
   conversation another account missed (#2102).
-  Automatic pings require the exclusive reply owner.
+  Automatic pings in a dialog another project owns require the exclusive reply owner;
+  a personal dialog nobody has claimed is pinged by any project granted the account,
+  since it is the account's own chat (#2340). The claim is asked over
+  `reply_owner.state`; the boolean `reply_owner.check` answers `True` for the owner
+  alone, so a worker of an older build — which refuses on a false answer — never pings
+  a dialog another project owns.
 - **Notification bots** belong to projects again. Bots an older enrollment moved into
   the gateway are handed back whenever a project connects — worker or CLI
   (`bots.export`) — and send natively. Creating or deleting a bot is a BotFather

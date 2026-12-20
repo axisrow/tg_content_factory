@@ -30,7 +30,7 @@ from tg_agent.gateway.protocol import (
     ReplyOwner,
     UpdateGrant,
 )
-from tg_agent.gateway.store import EventCursorExpiredError, GatewayConflictError, GatewayStore
+from tg_agent.gateway.store import EventCursorExpiredError, GatewayConflictError, GatewayStore, ReplyOwnerState
 from tg_agent.telegram.relay import RELAY_PROTOCOL, OpHandler, RelayAccountUnavailableError, RelayPeer
 
 logger = logging.getLogger(__name__)
@@ -91,7 +91,8 @@ class GatewayHub:
             "events.ack": self._acknowledge,
             "events.subscribe": self._subscribe_events,
             "reply_owner": self._reply_owner,
-            "reply_owner.check": self._can_auto_reply,
+            "reply_owner.check": self._reply_owner_check_bool,
+            "reply_owner.state": self._can_auto_reply,
             "bots.export": self._export_bots,
         }
         admin_ops = {
@@ -295,9 +296,21 @@ class GatewayHub:
             raise GatewayStatusError(403, "Account is not granted to this project") from None
         return not body.release
 
-    async def _can_auto_reply(self, project: str, message: dict, _peer) -> bool:
-        return await self.store.can_auto_reply(project, str(message.get("account_id")),
-                                               int(message.get("dialog_id") or 0))
+    async def _reply_owner_check_bool(self, project: str, message: dict, _peer) -> bool:
+        """The boolean check an older worker calls (#2340 review): ``True`` is the
+        owner, every other state is ``False``. The state words are all truthy, so
+        an older worker's ``if not await guard(...)`` must never see one — it used
+        to ping a dialog another project owns. The worded state is the negotiated
+        ``reply_owner.state``; the bool op keeps its wire contract."""
+        state = await self._can_auto_reply(project, message, _peer)
+        return state == "owner"
+
+    async def _can_auto_reply(self, project: str, message: dict, _peer) -> ReplyOwnerState:
+        """Who holds the claim to automatic replies in the dialog (#2340): ``owner``,
+        ``other`` or ``unclaimed`` — the project decides; an account it is not granted
+        answers nothing about anybody's claims."""
+        account = await self._project_account(project, str(message.get("account_id")))
+        return await self.store.can_auto_reply(project, account, int(message.get("dialog_id") or 0))
 
     async def _export_bots(self, project: str, _message, _peer) -> list[dict]:
         """Notification bots the gateway kept for this project (pre-#1868 enrollments)."""

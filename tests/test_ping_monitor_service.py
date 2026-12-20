@@ -61,12 +61,14 @@ def _repo(monitors: list[PingMonitor] | None = None) -> MagicMock:
     return repo
 
 
-def _actions(last_message: DialogMessage | None) -> MagicMock:
+def _actions(last_message: DialogMessage | None, *, dialog_id: int = 777) -> MagicMock:
+    """A `TelegramActionService` double: the history read answers ``dialog_id`` — the dialog
+    the monitor names, as the live read does (#2340 review: the service judges that)."""
     actions = MagicMock()
     actions.read_history = AsyncMock(
         return_value=MessagesResult(
             phone="+1234",
-            dialog_id=777,
+            dialog_id=dialog_id,
             messages=[last_message] if last_message else [],
         )
     )
@@ -567,3 +569,134 @@ async def test_run_due_logs_a_failed_check_as_one_line(caplog):
     message = records[0].getMessage()
     assert "monitor_id=1" in message
     assert _NO_DIALOG in message
+
+
+# --- a gateway project: who may ping the dialog (#2340) ---
+
+ACCOUNT = "+79000000001"  # the account a shared gateway grants this project
+CONTACT = 900000001  # a personal dialog of ACCOUNT
+NEWS = -1001900000107  # a broadcast channel (marked id): no dialog to ping
+_REFUSAL = (
+    f"another project owns automatic replies in this dialog; "
+    f"gateway reply-owner {ACCOUNT} {CONTACT} claims it for this project once it is released"
+)
+
+
+def _guard(answer):
+    """A reply-owner guard double: ``answer`` is what it says for every dialog —
+    ``None`` (this project may send there) or the reason it may not (#2340)."""
+
+    async def guard(phone, dialog_id):
+        return answer
+
+    return guard
+
+
+async def test_run_due_pings_an_unclaimed_dialog_of_a_granted_account():
+    """#2340: a personal dialog nobody claimed is the account's own chat. The guard
+    of a gateway project answers None for it, and the ping goes out — it used to be
+    refused like a dialog another project owned, with a log line blaming that project."""
+    repo = _repo([_monitor(phone=ACCOUNT, dialog_id=CONTACT)])
+    actions = _actions(_msg(out=True, minutes_ago=31 * 24 * 60), dialog_id=CONTACT)
+    service = PingMonitorService(repo, actions, auto_reply_guard=_guard(None))
+
+    result = await service.run_due()
+
+    assert (result.checked, result.failed) == (1, 0)
+    actions.send_message.assert_awaited_once_with(
+        phone=ACCOUNT, recipient=CONTACT, text="привет, как ты?", is_user=True,
+        source="ping", ref="1",
+    )
+    assert repo.update.call_args.kwargs["cycle_count"] == 1
+
+
+async def test_run_due_keeps_the_refusal_of_a_dialog_on_the_row_and_names_it(caplog):
+    """#2340: a dialog another project owns is still not pinged, and the refusal is
+    visible: the guard's reason on the monitor's row (`ping list` prints it) and in
+    one log line. It used to be an INFO line of the service's own wording and a row
+    with `error` empty — a healthy monitor that never pinged."""
+    repo = _repo([_monitor(phone=ACCOUNT, dialog_id=CONTACT)])
+    actions = _actions(_msg(out=True, minutes_ago=31 * 24 * 60), dialog_id=CONTACT)
+    service = PingMonitorService(repo, actions, auto_reply_guard=_guard(_REFUSAL))
+
+    with caplog.at_level(logging.WARNING, logger="tg_agent.services.ping_monitor_service"):
+        result = await service.run_due()
+
+    assert result.checked == 1  # a refusal is a skip the row reports, not a failed check
+    actions.send_message.assert_not_awaited()
+    assert repo.update.call_args.kwargs == {"error": _REFUSAL}
+    assert "last_nudge_sent_at" not in repo.update.call_args.kwargs
+    records = [r for r in caplog.records if r.name == "tg_agent.services.ping_monitor_service"]
+    assert [(r.levelname, r.exc_info) for r in records] == [("WARNING", None)]
+    assert f"ping 1 skipped: {_REFUSAL}" in records[0].getMessage()
+
+
+async def test_run_due_is_not_asked_for_a_dialog_that_is_not_due():
+    """The guard judges a dialog the threshold made due alone: a quiet chat below it
+    ends its check before the gateway is asked."""
+    guard = AsyncMock(return_value=_REFUSAL)
+    repo = _repo([_monitor(phone=ACCOUNT, dialog_id=CONTACT)])
+    actions = _actions(_msg(out=True, minutes_ago=5), dialog_id=CONTACT)
+    service = PingMonitorService(repo, actions, auto_reply_guard=guard)
+
+    await service.run_due()
+
+    guard.assert_not_awaited()
+    actions.send_message.assert_not_awaited()
+    assert repo.update.call_args.kwargs["error"] == ""
+
+
+async def test_run_due_a_guard_that_cannot_answer_is_a_failed_check():
+    """The gateway refusing the check is no skip: the check fails with the reason
+    (#2365) — an unanswered question is never read as a permission or a refusal."""
+    repo = _repo([_monitor(phone=ACCOUNT, dialog_id=CONTACT)])
+    actions = _actions(_msg(out=True, minutes_ago=31 * 24 * 60), dialog_id=CONTACT)
+
+    async def guard(phone, dialog_id):
+        raise RuntimeError("gateway unavailable")
+
+    service = PingMonitorService(repo, actions, auto_reply_guard=guard)
+
+    result = await service.run_due()
+
+    assert (result.checked, result.failed) == (0, 1)
+    actions.send_message.assert_not_awaited()
+    assert repo.update.call_args.kwargs["error"] == "gateway unavailable"
+
+
+BARE_CHANNEL = 2000000001  # a channel's bare id: a positive number the dialog cache holds no row for
+
+
+@pytest.mark.parametrize(
+    ("read_as", "kind"), [(-1002000000001, "channel"), (-2000000001, "group")], ids=["channel", "group"]
+)
+@pytest.mark.parametrize("in_gateway_project", [False, True], ids=["standalone", "gateway"])
+async def test_run_due_sends_nothing_where_the_history_answers_another_peer(
+    in_gateway_project, read_as, kind, caplog
+):
+    """#2340 review: a positive id the dialog cache does not hold passes for a personal
+    dialog by its form alone — and so past the unclaimed check — but the history read
+    resolves the number as the channel or the group it is and answers with the marked
+    id. Its messages are not used, the gateway is not asked, and nothing is sent: the
+    nudge path asks for a user, and a user under that number is somebody else."""
+    repo = _repo([_monitor(phone=ACCOUNT, dialog_id=BARE_CHANNEL)])
+    actions = _actions(_msg(out=True, minutes_ago=31 * 24 * 60), dialog_id=read_as)
+    actions.read_history.return_value = actions.read_history.return_value.model_copy(update={"dialog_type": kind})
+    # The cache holds no row for the number: to the guard its form says a personal dialog.
+    guard = AsyncMock(return_value=None)
+    service = PingMonitorService(repo, actions, auto_reply_guard=guard if in_gateway_project else None)
+
+    with caplog.at_level(logging.WARNING, logger="tg_agent.services.ping_monitor_service"):
+        result = await service.run_due()
+
+    refusal = (
+        f"the history of dialog {BARE_CHANNEL} was read as a {kind} ({read_as}), not as the personal "
+        f"dialog the monitor names: a ping goes to a user alone; `ping delete 1` removes the monitor"
+    )
+    assert (result.checked, result.failed) == (1, 0)  # a refusal the row reports, not a failed check
+    guard.assert_not_awaited()
+    actions.send_message.assert_not_awaited()
+    assert repo.update.call_args.kwargs == {"error": refusal}
+    records = [r for r in caplog.records if r.name == "tg_agent.services.ping_monitor_service"]
+    assert [(r.levelname, r.exc_info) for r in records] == [("WARNING", None)]
+    assert f"ping 1 skipped: {refusal}" in records[0].getMessage()

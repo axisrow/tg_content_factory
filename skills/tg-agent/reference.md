@@ -1740,6 +1740,18 @@ monitor(s).` and exit 0. The reason stays on the monitor's row and `ping list`
 prints it in its `Error` column (`-` when the last check was clean). Under the
 daemon the PING_DUE task ends `failed` with the count and the reasons in its
 `error`, and the worker log carries the same line.
+In a project bound to the shared gateway the account's dialogs are shared with the
+other projects granted the account: a ping in a dialog another project owns automatic
+replies in is skipped, and the reason stays on the monitor's row — `another project
+owns automatic replies in this dialog; gateway reply-owner P D claims it for this
+project once it is released` — in the worker log and in `ping list`. A personal
+dialog nobody has claimed is pinged (#2340): it is the account's own chat, and the
+monitor the operator created for it is the operator's decision. A channel or a group
+is never pinged without the claim. Nor is a monitor whose history read answers
+another peer: a channel's bare id the dialog cache holds no row for reads as the
+channel under its marked id, the row keeps `the history of dialog D was read as a
+channel (-100…), not as the personal dialog the monitor names: …`, and `ping delete
+<id>` removes such a monitor — in a standalone project alike.
 
 ## content factory (LLM pipelines)
 

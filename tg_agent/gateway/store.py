@@ -10,11 +10,16 @@ import secrets
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Literal
 from uuid import uuid4
 
 import aiosqlite
 
 from tg_agent.security import SessionCipher
+
+#: What ``reply_owner.check`` answers a project for one of its accounts and a dialog
+#: (#2340): this project holds the claim, another project does, or nobody does.
+ReplyOwnerState = Literal["owner", "other", "unclaimed"]
 
 SCHEMA = """
 PRAGMA foreign_keys=ON;
@@ -381,10 +386,16 @@ class GatewayStore:
                 retained = await cur.fetchone()
         return retained[0] if retained else 0
 
-    async def can_auto_reply(self, project: str, account: str, dialog: int) -> bool:
+    async def can_auto_reply(self, project: str, account: str, dialog: int) -> ReplyOwnerState:
+        """Who holds the claim to automatic replies in ``(account, dialog)`` as ``project``
+        is concerned: ``owner`` (this project), ``other`` (another project) or
+        ``unclaimed`` (nobody) — the project decides what each means to it (#2340: the
+        last two used to be one ``False``, and a ping monitor blamed another project
+        for a personal dialog nobody had claimed)."""
         async with self.transaction() as db:
-            async with db.execute("SELECT 1 FROM reply_owners r JOIN grants g ON "
-                                  "g.project_id=r.project_id AND g.account_id=r.account_id WHERE "
-                                  "r.project_id=? AND r.account_id=? AND r.dialog_id=? AND g.active=1",
-                                  (project, account, dialog)) as cur:
-                return await cur.fetchone() is not None
+            async with db.execute("SELECT project_id FROM reply_owners WHERE account_id=? AND dialog_id=?",
+                                  (account, dialog)) as cur:
+                row = await cur.fetchone()
+        if row is None:
+            return "unclaimed"
+        return "owner" if row[0] == project else "other"
