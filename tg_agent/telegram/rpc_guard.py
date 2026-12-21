@@ -196,10 +196,14 @@ def describe_rpc_failure(exc: BaseException) -> str:
         deadline = f"; retry in {max(0, int(exc.retry_after_sec))}s"
     elif isinstance(exc, TelegramRateLimitedError):
         # A server flood the backend translated (#2271) carries source="telegram":
-        # the wait is Telegram's answer, not this process's guard refusing.
+        # the wait is Telegram's answer, not this process's guard refusing. The
+        # source is read off the refusal itself when the fields came from the
+        # cause recursion — the direct CLI path renders the refusal outside any
+        # rpc_operation context, and its FloodWaitError cause yields empty
+        # fields (#2271 review); same fallback as the rpc line below.
         reason = (
             "Telegram FloodWait"
-            if fields.get("source") == "telegram"
+            if (fields.get("source") or getattr(exc, "source", None)) == "telegram"
             else "refused by the local flood guard"
         )
         deadline = f"; retry in {max(0, int(exc.retry_after_sec))}s"
