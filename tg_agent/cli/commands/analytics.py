@@ -3,13 +3,13 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
-from datetime import datetime, timezone
 
 import typer
 
 from tg_agent.cli import runtime
 from tg_agent.cli.commands.common import (
     _NEG_ID_POSITIONAL,
+    MAX_ANALYTICS_DAYS,
     MAX_CLI_LIMIT,
     AnalyticsGenre,
     AnalyticsUseful,
@@ -30,13 +30,6 @@ from tg_agent.filters.authority import (
 from tg_agent.filters.criteria import USEFULNESS_SAMPLE_SIZE
 from tg_agent.filters.usefulness import TIER_ORDER, score_channel
 from tg_agent.utils.errors import error_text
-
-#: The longest ``--days`` window a report counts back from today (#2351).
-#: ``analytics daily`` walks one row per day back from today and ``analytics
-#: authority`` cuts its window out of the dates, and a ``datetime`` has no day
-#: before 0001-01-01: a longer window overflowed the arithmetic in a traceback.
-#: The reach grows by a day each day; it is read once, as the commands are declared.
-MAX_ANALYTICS_DAYS = (datetime.now(timezone.utc) - datetime(1, 1, 1, tzinfo=timezone.utc)).days
 
 # --------------------------------------------------------------------------- #
 # Per-action impls (epic #959, Wave 4 — issue #1124)
@@ -861,7 +854,7 @@ def analytics_trending_topics(
 def analytics_trending_channels(
     ctx: typer.Context,
     days: int = typer.Option(7, "--days", min=1, help="Number of days (default: 7)"),
-    limit: int = typer.Option(20, "--limit", min=1),
+    limit: int = typer.Option(20, "--limit", min=1, max=MAX_CLI_LIMIT),
 ) -> None:
     """Top channels by activity."""
     apply_startup(ctx)

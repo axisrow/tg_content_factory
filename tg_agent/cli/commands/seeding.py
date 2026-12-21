@@ -34,6 +34,8 @@ from telethon_floodgate import HandledFloodWaitError, run_with_flood_wait
 from tg_agent.cli import runtime
 from tg_agent.cli.commands.common import (
     _NEG_ID_POSITIONAL,
+    MAX_ANALYTICS_DAYS,
+    MAX_CLI_LIMIT,
     apply_startup,
     caller_path,
     cli_error,
@@ -902,7 +904,7 @@ def stats_command(
         help="Chat id: bare (1234567890) or Telegram-marked (-1001234567890); "
         "with --live a stored channel's pk names that channel (#2359)",
     ),
-    days: int = typer.Option(14, "--days", min=1, help="Window over collected messages"),
+    days: int = typer.Option(14, "--days", min=1, max=MAX_ANALYTICS_DAYS, help="Window over collected messages"),
     live: bool = typer.Option(
         False, "--live", help="Read the last messages straight from Telegram (chat need not be registered)"
     ),
@@ -925,7 +927,7 @@ def samples_command(
         help="Chat id: bare (1234567890) or Telegram-marked (-1001234567890); "
         "with --live a stored channel's pk names that channel (#2359)",
     ),
-    days: int = typer.Option(14, "--days", min=1, help="Window over collected messages"),
+    days: int = typer.Option(14, "--days", min=1, max=MAX_ANALYTICS_DAYS, help="Window over collected messages"),
     windows: int = typer.Option(4, "--windows", min=0, help="How many most recent conversation windows"),
     window_size: int = typer.Option(20, "--window", min=1, help="Max messages shown per window"),
     senders: int = typer.Option(4, "--senders", min=0, help="Top senders whose voices to show"),
@@ -977,7 +979,7 @@ def validate_command(
         "--chat",
         help="Chat id, bare (1234567890) or Telegram-marked (-1001234567890): its stats validate the timing",
     ),
-    days: int = typer.Option(14, "--days", min=1, help="Window over collected messages"),
+    days: int = typer.Option(14, "--days", min=1, max=MAX_ANALYTICS_DAYS, help="Window over collected messages"),
     start_at: str | None = typer.Option(
         None,
         "--start-at",
@@ -1025,7 +1027,7 @@ def add_command(
     ctx: typer.Context,
     scenario_path: str = typer.Argument(..., metavar="scenario.json"),
     thread_id: int = typer.Option(..., "--thread", help="Seeding thread id from `seeding thread-create`"),
-    days: int = typer.Option(14, "--days", min=1, help="Stats window for scenario validation"),
+    days: int = typer.Option(14, "--days", min=1, max=MAX_ANALYTICS_DAYS, help="Stats window for scenario validation"),
     start_at: str = typer.Option(
         ...,
         "--start-at",
@@ -1050,7 +1052,7 @@ def add_command(
 def list_command(
     ctx: typer.Context,
     status: str | None = typer.Option(None, "--status", help="Filter by thread status"),
-    limit: int = typer.Option(50, "--limit", min=1, help="Max rows"),
+    limit: int = typer.Option(50, "--limit", min=1, max=MAX_CLI_LIMIT, help="Max rows"),
 ) -> None:
     """List seeding threads with sent/total progress (fresh first)."""
     apply_startup(ctx)
@@ -1086,7 +1088,7 @@ def approve_command(
 def schedule_command(
     ctx: typer.Context,
     thread_id: int = typer.Argument(..., metavar="thread-id"),
-    days: int = typer.Option(14, "--days", min=1, help="Stats window for the quiet-hours rail"),
+    days: int = typer.Option(14, "--days", min=1, max=MAX_ANALYTICS_DAYS, help="Stats window for the quiet-hours rail"),
 ) -> None:
     """Safety rails + put the approved scenario on the schedule (enqueues SEED_DUE)."""
     apply_startup(ctx)

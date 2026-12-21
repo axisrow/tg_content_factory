@@ -272,8 +272,8 @@ def search(
         "required for --mode=channel, where a stored channel's pk names that channel (#2359); "
         "refused with the other modes and with --purge-cache/--index-now (#2374)",
     ),
-    min_length: int | None = typer.Option(None, "--min-length", help="Min message length"),
-    max_length: int | None = typer.Option(None, "--max-length", min=1, help="Max message length"),
+    min_length: int | None = typer.Option(None, "--min-length", max=MAX_CLI_LIMIT, help="Min message length"),
+    max_length: int | None = typer.Option(None, "--max-length", min=1, max=MAX_CLI_LIMIT, help="Max message length"),
     fts: bool = typer.Option(False, "--fts", help="Use FTS5 boolean syntax"),
     all_channels: bool = typer.Option(
         False, "--all", help="Search all channels including filtered ones"

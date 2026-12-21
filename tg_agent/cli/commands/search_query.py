@@ -22,6 +22,7 @@ from pydantic import ValidationError
 from tg_agent.cli import runtime
 from tg_agent.cli.commands.common import (
     _NEG_ID_POSITIONAL,
+    MAX_CLI_LIMIT,
     apply_startup,
     cli_error,
     enqueue_scheduler_reconcile,
@@ -395,7 +396,7 @@ def search_query_get(
 def search_query_add(
     ctx: typer.Context,
     query: str = typer.Argument(..., help="FTS5 search query text"),
-    interval: int = typer.Option(60, "--interval", min=1, help="Run interval in minutes"),
+    interval: int = typer.Option(60, "--interval", min=1, max=MAX_CLI_LIMIT, help="Run interval in minutes"),
     regex: bool = typer.Option(False, "--regex", help="Use regex matching"),
     fts: bool = typer.Option(False, "--fts", help="Use FTS5 boolean syntax (no quoting)"),
     notify: bool = typer.Option(False, "--notify", help="Notify on collect"),
@@ -405,7 +406,9 @@ def search_query_add(
     exclude_patterns: str = typer.Option(
         "", "--exclude-patterns", help="Exclude patterns, one per line (use \\n)"
     ),
-    max_length: int | None = typer.Option(None, "--max-length", min=1, help="Max message text length"),
+    max_length: int | None = typer.Option(
+        None, "--max-length", min=1, max=MAX_CLI_LIMIT, help="Max message text length"
+    ),
     chats: str = typer.Option("", "--chats", help="Chat filter: IDs, usernames or t.me links"),
 ) -> None:
     """Add search query."""
@@ -434,7 +437,7 @@ def search_query_edit(
     ctx: typer.Context,
     query_id: int = typer.Argument(..., metavar="id", help="Search query id"),
     query: str | None = typer.Option(None, "--query", help="New query text"),
-    interval: int | None = typer.Option(None, "--interval", min=1, help="New interval in minutes"),
+    interval: int | None = typer.Option(None, "--interval", min=1, max=MAX_CLI_LIMIT, help="New interval in minutes"),
     regex: bool | None = typer.Option(None, "--regex/--no-regex", help="Toggle regex matching"),
     fts: bool | None = typer.Option(None, "--fts/--no-fts", help="Toggle FTS5 syntax"),
     notify: bool | None = typer.Option(None, "--notify/--no-notify", help="Toggle notify on collect"),
@@ -444,7 +447,9 @@ def search_query_edit(
     exclude_patterns: str | None = typer.Option(
         None, "--exclude-patterns", help="Exclude patterns (use \\n)"
     ),
-    max_length: int | None = typer.Option(None, "--max-length", min=1, help="Max message text length"),
+    max_length: int | None = typer.Option(
+        None, "--max-length", min=1, max=MAX_CLI_LIMIT, help="Max message text length"
+    ),
     clear_max_length: bool = typer.Option(
         False, "--no-max-length", help="Clear the max-length limit"
     ),

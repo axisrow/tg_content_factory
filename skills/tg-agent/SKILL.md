@@ -100,11 +100,13 @@ not repeated here. Many commands support `--format json` for parseable output. C
 take 1 or more: `--limit 0` / `--limit -1` (and `--days 0`, `--ab-variants 0`, `--max-tokens 0`;
 `--offset` starts at 0) is a usage
 error — exit 2, nothing on stdout (#2369) — never an empty or a cut answer (the exceptions are
-in [reference.md](reference.md)). The bounded count options of #2451 — `search`, `messages sent`,
-`dialogs sent-list` / `join-status`, `analytics calendar` / `trending-emojis`, `pipeline
-moderation-list`, `photo-loader items`, `image generated` — also have a ceiling: a `--limit`
-above 9223372036854775806 (`trending-emojis --days` — past the analytics window maximum) is the
-same usage error.
+in [reference.md](reference.md)). The bounded count options of #2451 and #2455 — `search`,
+`messages sent`, `dialogs sent-list` / `join-status`, `analytics calendar` / `trending-emojis` /
+`trending-channels`, `pipeline moderation-list` / `runs` / `queue` / `run` / `generate-stream`,
+`dm drafts` / `journal` / `archive list`, `seeding list`, `translate`, `filter analyze`,
+`search-query` intervals and length caps, `photo-loader` items and auto-upload intervals,
+`image generated` — have a ceiling: a count above 9223372036854775806 (a `--days` window or
+`pipeline --since-value` — past the analytics window maximum) is the same usage error.
 
 Task → group (details in [reference.md](reference.md)):
 

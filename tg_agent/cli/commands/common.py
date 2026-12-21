@@ -576,6 +576,17 @@ _Count = TypeVar("_Count", int, None)
 #: is read — exactly the ceiling ``messages read --limit`` already declares.
 MAX_CLI_LIMIT = 2**63 - 2
 
+#: The longest ``--days`` window a CLI option counts back from today (#2351,
+#: #2455). ``analytics daily`` walks one row per day back from today and
+#: ``analytics authority`` cuts its window out of the dates, and a ``datetime``
+#: has no day before 0001-01-01: a longer window overflowed the arithmetic in a
+#: traceback. Every other ``--days`` (and the unit-bearing ``pipeline
+#: --since-value``) whose window feeds the same ``timedelta``/``datetime``
+#: arithmetic rides this constant — it sits below the ``timedelta`` day
+#: magnitude (999999999) as well, so the subtraction always stays in range.
+#: The reach grows by a day each day; it is read once, as the commands are declared.
+MAX_ANALYTICS_DAYS = (datetime.now(timezone.utc) - datetime(1, 1, 1, tzinfo=timezone.utc)).days
+
 
 def positive_count(value: _Count, option: str) -> _Count:
     """A count below 1 is a usage error on every entry point (#2369): exit 2, as ``min=1`` on the option.

@@ -17,6 +17,7 @@ import typer
 
 from tg_agent.cli import runtime
 from tg_agent.cli.commands.common import (
+    MAX_CLI_LIMIT,
     apply_startup,
     cli_error,
     run_async,
@@ -512,6 +513,7 @@ def filter_analyze(
     sample_size: int = typer.Option(
         DEFAULT_QUICK_SAMPLE_SIZE,
         "--sample-size",
+        max=MAX_CLI_LIMIT,
         help=(
             f"Messages/channel to sample in --quick mode "
             f"(default: {DEFAULT_QUICK_SAMPLE_SIZE}; ignored without --quick)"
