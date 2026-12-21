@@ -55,6 +55,23 @@ class PipelineTargetRef:
     dialog_id: int
 
 
+def _import_ab_num_variants(payload: dict[str, Any]) -> int:
+    """The file's A/B variant count, or the default 1 when the key is absent.
+
+    The import refuses what the CLI paths refuse (#2447) instead of the old
+    ``… or 1``, which stored a 1 for a file's ``ab_num_variants: 0`` (#2463);
+    a value that is no number is the same named refusal, not a bare ``ValueError``.
+    """
+    raw = payload.get("ab_num_variants", 1)
+    try:
+        variants = int(raw)
+    except (TypeError, ValueError):
+        raise PipelineValidationError(f"ab_num_variants must be an integer, got {raw!r}.") from None
+    if variants < 1:
+        raise PipelineValidationError("ab_num_variants must be at least 1 — число A/B-вариантов не меньше 1.")
+    return variants
+
+
 def _coerce_target_ref(ref: Any) -> PipelineTargetRef | None:
     """Normalise one exported target ref into a ``PipelineTargetRef``.
 
@@ -712,7 +729,11 @@ class PipelineService:
             # written with quoted flags switched its pipeline on (#2045).
             is_active=is_affirmative(payload.get("is_active", False)),
             account_phone=payload.get("account_phone"),
-            ab_num_variants=int(payload.get("ab_num_variants", 1) or 1),
+            # A file's below-1 count is refused, not replaced by 1 (#2463): the
+            # CLI paths refuse it (#2447), and `… or 1` here silently stored a
+            # 0 the file never asked for. A value that is no number is the same
+            # named refusal, not a bare ValueError.
+            ab_num_variants=_import_ab_num_variants(payload),
             ab_auto_select=is_affirmative(payload.get("ab_auto_select", False)),
         )
         self._inject_runtime_refs(pipeline_json, source_ids, target_refs)

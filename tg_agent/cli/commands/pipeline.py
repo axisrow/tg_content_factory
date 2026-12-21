@@ -108,10 +108,16 @@ async def _dispatch(args: requests.PipelineCommand) -> None:
         if args.limit is not None:
             positive_count(args.limit, "--limit")
     # A/B variants and the token budget are counts too (#2447): a 0 used to be
-    # replaced by one variant and by the default budget downstream.
-    if isinstance(args, (requests.PipelineAddCommand, requests.PipelineGenerateCommand)):
+    # replaced by one variant and by the default budget downstream. The edit
+    # interval and variant count, and the add interval, are counts of the same
+    # family (#2464): below 1 they used to fall to the service's
+    # PipelineValidationError — exit 1 — instead of this usage-error boundary.
+    if isinstance(args, (requests.PipelineAddCommand, requests.PipelineGenerateCommand, requests.PipelineEditCommand)):
         if args.ab_variants is not None:
             positive_count(args.ab_variants, "--ab-variants")
+    if isinstance(args, (requests.PipelineAddCommand, requests.PipelineEditCommand)):
+        if args.interval is not None:
+            positive_count(args.interval, "--interval")
     if isinstance(
         args,
         (requests.PipelineRunCommand, requests.PipelineGenerateCommand, requests.PipelineGenerateStreamCommand),
@@ -182,7 +188,7 @@ def pipeline_add(
     image_model: str | None = typer.Option(None, "--image-model"),
     publish_mode: PublishMode = typer.Option(PublishMode.moderated, "--publish-mode"),
     generation_backend: GenerationBackend = typer.Option(GenerationBackend.chain, "--generation-backend"),
-    interval: int = typer.Option(60, "--interval", max=MAX_INTERVAL_MINUTES),
+    interval: int = typer.Option(60, "--interval", min=1, max=MAX_INTERVAL_MINUTES),
     inactive: bool = typer.Option(False, "--inactive"),
     ab_variants: int = typer.Option(1, "--ab-variants", min=1, max=MAX_CLI_LIMIT),
     ab_auto_select: bool = typer.Option(False, "--ab-auto-select"),
@@ -250,11 +256,11 @@ def pipeline_edit(
     image_model: str | None = typer.Option(None, "--image-model"),
     publish_mode: PublishMode | None = typer.Option(None, "--publish-mode"),
     generation_backend: GenerationBackend | None = typer.Option(None, "--generation-backend"),
-    interval: int | None = typer.Option(None, "--interval", max=MAX_INTERVAL_MINUTES),
+    interval: int | None = typer.Option(None, "--interval", min=1, max=MAX_INTERVAL_MINUTES),
     active: bool | None = typer.Option(
         None, "--active/--inactive", help="Set active (--active) or inactive (--inactive)"
     ),
-    ab_variants: int | None = typer.Option(None, "--ab-variants", max=MAX_CLI_LIMIT),
+    ab_variants: int | None = typer.Option(None, "--ab-variants", min=1, max=MAX_CLI_LIMIT),
     ab_auto_select: bool | None = typer.Option(None, "--ab-auto-select/--no-ab-auto-select"),
 ) -> None:
     """Edit a pipeline."""

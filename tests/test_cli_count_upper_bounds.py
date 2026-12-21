@@ -88,12 +88,11 @@ from tg_agent.cli.typer_commands import search
         (pipeline_queue, "limit", MAX_CLI_LIMIT, 1),
         (pipeline_run, "limit", MAX_CLI_LIMIT, 1),
         (pipeline_generate_stream, "limit", MAX_CLI_LIMIT, 1),
-        # --2455: interval/ab-variants keep their #2445 service floor; the option
-        # carries only the upper bound the consumer needs.
-        (pipeline_add, "interval", MAX_INTERVAL_MINUTES, None),
-        (pipeline_edit, "interval", MAX_INTERVAL_MINUTES, None),
+        # --2455 upper bounds; the #2447/#2464 floor (min=1) rides the option too.
+        (pipeline_add, "interval", MAX_INTERVAL_MINUTES, 1),
+        (pipeline_edit, "interval", MAX_INTERVAL_MINUTES, 1),
         (pipeline_add, "ab_variants", MAX_CLI_LIMIT, 1),
-        (pipeline_edit, "ab_variants", MAX_CLI_LIMIT, None),
+        (pipeline_edit, "ab_variants", MAX_CLI_LIMIT, 1),
         (pipeline_generate, "ab_variants", MAX_CLI_LIMIT, 1),
         # --2455: the since window feeds datetime arithmetic (dry-run-count confirmed).
         (pipeline_add, "since_value", MAX_ANALYTICS_DAYS, None),

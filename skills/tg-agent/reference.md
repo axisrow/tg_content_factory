@@ -1854,11 +1854,18 @@ without an LLM node needs no provider.
 messages a `fetch_messages` or `retrieve_context` node reads — the option
 replaces the node's own `limit` for this run — and the 8 a chain pipeline
 retrieves; without it the pipeline's own limits stand (a deep-agents backend
-reads no context and takes none). `--ab-variants` (`pipeline add`, `pipeline
-generate`) and `--max-tokens` (`pipeline run`, `generate`, `generate-stream`)
-are counts like `--limit`: below 1 they are a usage error (exit 2) before
-anything is written or run — never a 0 quietly replaced by one variant or by
-the default budget (#2447).
+reads no context and takes none). `--max-tokens` / `--temperature` of
+`pipeline run` and `pipeline generate` reach graph pipelines too (#2462):
+they are the defaults of an `llm_generate` / `llm_refine` / `agent_loop` node
+that sets none of its own, and a node config that sets one keeps it. On a
+chain pipeline they are the generation call's budget as before.
+`--ab-variants` (`pipeline add`, `pipeline generate`, `pipeline edit`),
+`--max-tokens` (`pipeline run`, `generate`, `generate-stream`) and
+`--interval` (`pipeline add`, `pipeline edit`) are counts like `--limit`:
+below 1 they are a usage error (exit 2) before anything is written or run —
+never a 0 quietly replaced by one variant or by the default budget (#2447,
+#2464), and `pipeline import` refuses a file whose `ab_num_variants` is below
+1 or no number, naming the field (#2463).
 
 `pipeline approve | reject | bulk-approve | bulk-reject` are operator decisions
 (`moderation_origin='human'`, journaled in `decisions`): automation never overrides

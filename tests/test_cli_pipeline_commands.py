@@ -1571,6 +1571,36 @@ class TestPipelineImportRW:
         _pipeline_cli_run(db_path, cli_init_patch, _pipeline_ns("list"))
         assert "Good" in capsys.readouterr().out
 
+    def test_import_refuses_a_non_positive_ab_num_variants(self, tmp_path, cli_init_patch, capsys):
+        """#2463: a file's `ab_num_variants: 0` was stored as 1 — the `… or 1`
+        of import_json, the silent-replacement class of #2447 on the file path.
+        The import refuses it naming the field, and stores nothing."""
+        db_path = _empty_db_path(tmp_path, "pipeline_import_variants.db")
+
+        payload_path = tmp_path / "pipeline.json"
+        payload_path.write_text(
+            json.dumps(
+                {
+                    "name": "ZeroVariants",
+                    "prompt_template": "from file",
+                    "ab_num_variants": 0,
+                    "source_ids": [],
+                    "target_refs": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        with pytest.raises(typer.Exit) as excinfo:
+            _pipeline_cli_run(
+                db_path, cli_init_patch, _pipeline_ns("import", file=str(payload_path), name=None)
+            )
+        captured = capsys.readouterr()
+        assert excinfo.value.exit_code == 1
+        assert "ab_num_variants" in captured.err
+        assert "Imported pipeline" not in captured.out
+        assert _count_pipelines(db_path) == 0
+
     def test_failed_import_leaves_nothing_and_the_retry_leaves_one_pipeline(
         self, tmp_path, cli_init_patch, capsys
     ):

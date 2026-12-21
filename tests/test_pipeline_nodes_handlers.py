@@ -217,6 +217,124 @@ async def test_llm_generate_source_parts_format():
     assert "[Title] body (id:99 date:2024-06-01T12:00:00+00:00)" in captured["prompt"]
 
 
+# ── The run's --max-tokens/--temperature reach the LLM nodes (#2462) ──────────
+#
+# `pipeline run`/`generate` carry --max-tokens/--temperature; on a graph
+# pipeline the LLM nodes used to read their own config and the options changed
+# nothing. The run's values are the defaults of a silent node; a node config
+# that sets its own wins — the CLI values are always present (both options have
+# command defaults), so the reverse precedence would silently retune every
+# graph whose nodes carry explicit budgets.
+
+
+def _capturing_provider():
+    captured = {}
+
+    async def provider(prompt, model="", max_tokens=512, temperature=0.7):
+        captured["max_tokens"] = max_tokens
+        captured["temperature"] = temperature
+        return "ok"
+
+    return provider, captured
+
+
+@pytest.mark.anyio
+async def test_llm_generate_silent_node_takes_the_run_budget():
+    provider, captured = _capturing_provider()
+    ctx = NodeContext()
+    ctx.set_global("context_messages", [])
+
+    await LlmGenerateHandler().execute(
+        {"prompt_template": "{source_messages}"},
+        ctx,
+        {"provider_callable": provider, "max_tokens": 321, "temperature": 0.25},
+    )
+
+    assert captured == {"max_tokens": 321, "temperature": 0.25}
+
+
+@pytest.mark.anyio
+async def test_llm_generate_zero_temperature_from_the_run_is_honored():
+    provider, captured = _capturing_provider()
+    ctx = NodeContext()
+    ctx.set_global("context_messages", [])
+
+    await LlmGenerateHandler().execute(
+        {"prompt_template": "{source_messages}"},
+        ctx,
+        {"provider_callable": provider, "max_tokens": 256, "temperature": 0.0},
+    )
+
+    assert captured == {"max_tokens": 256, "temperature": 0.0}
+
+
+@pytest.mark.anyio
+async def test_llm_generate_explicit_node_config_beats_the_run_budget():
+    provider, captured = _capturing_provider()
+    ctx = NodeContext()
+    ctx.set_global("context_messages", [])
+
+    await LlmGenerateHandler().execute(
+        {"prompt_template": "{source_messages}", "max_tokens": 77, "temperature": 0.9},
+        ctx,
+        {"provider_callable": provider, "max_tokens": 321, "temperature": 0.25},
+    )
+
+    assert captured == {"max_tokens": 77, "temperature": 0.9}
+
+
+@pytest.mark.anyio
+async def test_llm_generate_without_run_values_keeps_the_handler_defaults():
+    provider, captured = _capturing_provider()
+    ctx = NodeContext()
+    ctx.set_global("context_messages", [])
+
+    await LlmGenerateHandler().execute({"prompt_template": "{source_messages}"}, ctx, {"provider_callable": provider})
+
+    assert captured == {"max_tokens": 2000, "temperature": 0.7}
+
+
+@pytest.mark.anyio
+async def test_llm_refine_silent_node_takes_the_run_budget_and_config_beats_it():
+    provider, captured = _capturing_provider()
+    ctx = NodeContext()
+    ctx.set_global("generated_text", "draft")
+
+    await LlmRefineHandler().execute({"prompt": "Rewrite: {text}"}, ctx, {"provider_callable": provider})
+    assert captured == {"max_tokens": 1000, "temperature": 0.7}
+
+    await LlmRefineHandler().execute(
+        {"prompt": "Rewrite: {text}", "max_tokens": 55},
+        ctx,
+        {"provider_callable": provider, "max_tokens": 321, "temperature": 0.25},
+    )
+    assert captured == {"max_tokens": 55, "temperature": 0.25}
+
+    await LlmRefineHandler().execute(
+        {"prompt": "Rewrite: {text}"},
+        ctx,
+        {"provider_callable": provider, "max_tokens": 321, "temperature": 0.25},
+    )
+    assert captured == {"max_tokens": 321, "temperature": 0.25}
+
+
+@pytest.mark.anyio
+async def test_agent_loop_silent_node_takes_the_run_budget_and_config_beats_it():
+    provider, captured = _capturing_provider()
+    ctx = NodeContext()
+    ctx.set_global("context_messages", [])
+
+    await AgentLoopHandler().execute({}, ctx, {"provider_callable": provider, "agent_tools": {}})
+    assert captured == {"max_tokens": 2000, "temperature": 0.7}
+
+    await AgentLoopHandler().execute(
+        {"temperature": 0.1},
+        ctx,
+        {"provider_callable": provider, "agent_tools": {}, "max_tokens": 321, "temperature": 0.25},
+    )
+    assert captured == {"max_tokens": 321, "temperature": 0.1}
+
+
 # ── LlmRefineHandler ──────────────────────────────────────────────────────────
 
 
