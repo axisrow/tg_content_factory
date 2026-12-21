@@ -1960,6 +1960,154 @@ def test_cli_local_search_needs_no_embeddings_provider(tmp_path, monkeypatch, ca
     assert json.loads(captured.out)["error"] is None
 
 
+# ---------------------------------------------------------------------------
+# ``--channel-id`` is never taken and dropped (#2374)
+#
+# The issue's own steps through ``main()``: two channels carry the word, and a
+# search pinned to one of them answers with that channel's posts alone — in
+# every mode that reads a channel. The modes and the side tasks that read none
+# refuse the option before the store is opened.
+# ---------------------------------------------------------------------------
+
+_NEIGHBOUR_CHANNEL = 1900000108
+#: The marked ``-100<bare>`` spelling of the pinned channel.
+_MARKED_CHANNEL = -(_PURGE_CHANNEL + 1000000000000)
+
+
+async def _seed_two_channels(db_path: str) -> None:
+    """The issue's store: the pinned channel and a neighbour, two posts carrying the word each."""
+    db = Database(db_path, session_encryption_secret=_CLI_SECRET)
+    await db.initialize()
+    try:
+        for channel_id, title in ((_PURGE_CHANNEL, "Pinned Channel"), (_NEIGHBOUR_CHANNEL, "Neighbour Channel")):
+            await db.add_channel(Channel(channel_id=channel_id, title=title))
+            await db.repos.messages.insert_messages_batch([
+                Message(
+                    channel_id=channel_id,
+                    message_id=msg_id,
+                    text=f"{_PURGE_WORD} post {msg_id} of {title}",
+                    date=datetime(2026, 10, 1, 12, tzinfo=timezone.utc),
+                )
+                for msg_id in (1, 2)
+            ])
+    finally:
+        await db.close()
+
+
+class _FixedEmbeddings:
+    """A built client that answers every text with the same unit vector: the ranking is flat,
+    so the channel filter alone decides which posts an answer carries."""
+
+    async def aembed_query(self, query: str) -> list[float]:
+        return [1.0, 0.0]
+
+    async def aembed_documents(self, texts: list[str]) -> list[list[float]]:
+        return [[1.0, 0.0] for _ in texts]
+
+
+def _fixed_embeddings():
+    return patch.object(EmbeddingService, "_get_embeddings", AsyncMock(return_value=_FixedEmbeddings()))
+
+
+def _answered_channels(db_path: str, config: AppConfig, capsys, *argv: str) -> list[int]:
+    """The channels one keyword search answers with, sorted — hit by hit."""
+    code = _run_search_command(db_path, config, _PURGE_WORD, "--format", "json", *argv)
+    captured = capsys.readouterr()
+    assert code == 0, captured.err
+    assert captured.err == ""
+    return sorted(hit["channel_id"] for hit in json.loads(captured.out)["messages"])
+
+
+@pytest.mark.parametrize("mode", ["local", "semantic", "hybrid"])
+@pytest.mark.parametrize("channel_id", [_PURGE_CHANNEL, _MARKED_CHANNEL], ids=["bare", "marked"])
+def test_cli_search_channel_id_keeps_the_answer_to_that_channel(mode, channel_id, tmp_path, capsys):
+    """#2374: the default mode took ``--channel-id`` and answered with every channel's posts
+    that carried the word — three of five hits were the neighbour's — and semantic and hybrid
+    took the option the same way. Each answers with the pinned channel alone, in either
+    spelling of its id; the same search without the option still spans both channels (the
+    control), so the pinned answer is the filter's doing and not the store's."""
+    db_path = str(tmp_path / "cli.db")
+    asyncio.run(_seed_two_channels(db_path))
+    config = _cli_config(tmp_path)
+
+    with _fixed_embeddings():
+        if mode != "local":
+            code = _run_search_command(db_path, config, "--index-now")
+            captured = capsys.readouterr()
+            assert code == 0, captured.err
+            assert "Indexed 4 messages" in captured.out
+
+        pinned = _answered_channels(db_path, config, capsys, "--mode", mode, "--channel-id", str(channel_id))
+        control = _answered_channels(db_path, config, capsys, "--mode", mode)
+
+    assert pinned == [_PURGE_CHANNEL, _PURGE_CHANNEL]
+    assert control == [_PURGE_CHANNEL, _PURGE_CHANNEL, _NEIGHBOUR_CHANNEL, _NEIGHBOUR_CHANNEL]
+
+
+@pytest.mark.parametrize("mode", ["telegram", "my_chats"])
+def test_cli_search_refuses_channel_id_on_a_mode_that_reads_none(mode, tmp_path, telethon_cli_spy, capsys):
+    """``--mode telegram`` searches all of Telegram and ``my_chats`` the account's own dialogs —
+    neither is scoped by a channel, and both took ``--channel-id`` and dropped it: the Premium
+    search spent its daily quota on an answer of every channel's posts. Refused like a date
+    window the mode has none (#2240): exit 1, the reason on stderr, nothing on stdout, and no
+    client is built — no request leaves."""
+    db_path = str(tmp_path / "cli.db")
+    client = _authorized_store(db_path, telethon_cli_spy)
+
+    code = _run_search_command(
+        db_path,
+        _cli_config(tmp_path),
+        _PURGE_WORD,
+        "--mode",
+        mode,
+        "--channel-id",
+        str(_PURGE_CHANNEL),
+        "--format",
+        "json",
+    )
+
+    captured = capsys.readouterr()
+    assert code == 1
+    assert captured.out == ""
+    assert "--channel-id is only supported with modes:" in captured.err
+    assert f"(got '{mode}')." in captured.err
+    assert telethon_cli_spy.created == []
+    assert client.iter_messages.call_count == 0
+
+
+@pytest.mark.parametrize(
+    ("flag", "ran"),
+    [("--purge-cache", "Purged 1 cached message(s)"), ("--index-now", "Indexed 2 messages")],
+)
+def test_cli_search_refuses_channel_id_on_a_side_task(flag, ran, tmp_path, capsys):
+    """``--purge-cache`` and ``--index-now`` are no search: they take no channel. With
+    ``--channel-id`` each ran over the whole store all the same. Refused before the store is
+    opened — nothing purged, nothing indexed; without the option each runs and reports its
+    effect (the control)."""
+    db_path = str(tmp_path / "cli.db")
+    asyncio.run(
+        _seed_search_store(db_path, collected=[_collected(1)], tagged=_PURGE_WORD, tagged_messages=[_collected(2)])
+    )
+    query = (_PURGE_WORD,) if flag == "--purge-cache" else ()
+    marks = asyncio.run(_stored_marks(db_path))
+
+    with _fixed_embeddings():  # a provider stands, so --index-now has every reason to run
+        code = _run_search_command(db_path, _cli_config(tmp_path), *query, flag, "--channel-id", str(_PURGE_CHANNEL))
+
+        captured = capsys.readouterr()
+        assert code == 1
+        assert captured.out == ""
+        assert f"--channel-id is not read with {flag}" in captured.err
+        assert asyncio.run(_stored_marks(db_path)) == marks  # nothing purged
+        assert asyncio.run(_embeddings_stored(db_path)) == 0  # nothing indexed
+
+        # The control: without the option the task runs and reports its effect.
+        code = _run_search_command(db_path, _cli_config(tmp_path), *query, flag)
+        captured = capsys.readouterr()
+        assert code == 0, captured.err
+        assert ran in captured.out
+
+
 @pytest.mark.anyio
 async def test_search_in_channel_returns_results(db, real_pool_harness_factory):
     mock_msg = _make_resolved_message(chat_id=200456, chat_title="Target Channel")

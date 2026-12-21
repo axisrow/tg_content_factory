@@ -237,6 +237,30 @@ def test_search_channel_id_reaches_semantic_and_hybrid_engines(mode):
     assert called.await_args.kwargs["channel_id"] == CHANNEL
 
 
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        pytest.param({"mode": "tg"}, id="tg-alias"),
+        pytest.param({"mode": "telegram"}, id="telegram"),
+        pytest.param({"mode": "my_chats"}, id="my_chats"),
+        pytest.param({"purge_cache": True}, id="purge-cache"),
+        pytest.param({"index_now": True}, id="index-now"),
+    ],
+)
+def test_search_channel_id_is_refused_before_the_store_opens(overrides):
+    """#2374: a mode or a side task that reads no channel took --channel-id and dropped it —
+    the Premium search spent its quota on every channel's posts. On the argparse entry as on
+    the Typer one: refused before the store is opened (the ``tg`` alias included)."""
+    from tg_agent.cli.commands.search import run
+
+    init_db = AsyncMock(side_effect=AssertionError("the store was opened"))
+    with patch("tg_agent.cli.commands.search.runtime.init_db", init_db), pytest.raises(typer.Exit) as excinfo:
+        run(_ns(query="test", channel_id=CHANNEL, **overrides))
+
+    assert excinfo.value.exit_code == 1
+    init_db.assert_not_awaited()
+
+
 # ---------------------------------------------------------------------------
 # issue #2345: --format csv has no envelope for `has_more`, so a cut says so on stderr
 # ---------------------------------------------------------------------------

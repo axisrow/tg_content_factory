@@ -80,10 +80,18 @@ python -m tg_agent.main collect sample CHANNEL_ID [--limit N]
 ## search
 
 ```bash
-python -m tg_agent.main search "query" ["query2" ...] [--limit N] [--mode MODE] [--date-from YYYY-MM-DD] [--date-to YYYY-MM-DD] [--format text|json|csv]
+python -m tg_agent.main search "query" ["query2" ...] [--limit N] [--mode MODE] [--channel-id ID] [--date-from YYYY-MM-DD] [--date-to YYYY-MM-DD] [--format text|json|csv]
 ```
 
 Modes (`--mode`): `local` (default), `semantic`, `hybrid`, `telegram`, `my_chats`, `channel`.
+
+`--channel-id` scopes `local`/`semantic`/`hybrid` to one stored channel — the
+answer never carries other channels' posts — and names the channel of
+`--mode channel`; the id is taken bare (`1234567890`) or marked
+(`-1001234567890`), the same channel either way. The option is never dropped
+in silence: with `telegram` or `my_chats`, or with `--purge-cache`/`--index-now`,
+the command exits 1 with the reason on stderr before the store is opened
+(#2374) — a live search of one channel is `--mode channel --channel-id ID`.
 
 `--date-from`/`--date-to` work on `local`/`semantic`/`hybrid` (SQL window) and
 `telegram`; `my_chats`/`channel` reject them. On `telegram` the window is a

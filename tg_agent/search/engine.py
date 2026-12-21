@@ -15,6 +15,10 @@ from tg_agent.utils.datetime import normalize_utc, parse_date_bound, parse_datet
 #: Search modes backed by the local SQLite store — the only modes that accept
 #: ``date_from``/``date_to`` windows (no Telegram round-trip).
 DB_SEARCH_MODES = frozenset({"local", "semantic", "hybrid"})
+#: The modes that read ``channel_id``: the DB modes and the live search of one
+#: channel. ``telegram`` searches all of Telegram and ``my_chats`` the account's
+#: own dialogs — a scope no channel narrows (#2374).
+CHANNEL_SCOPED_SEARCH_MODES = DB_SEARCH_MODES | {"channel"}
 #: Search modes that need a live ClientPool (Telegram round-trip). ``telegram``
 #: also accepts date bounds since #1750 — as a client-side window filter, not
 #: server-side bounds (the premium search RPC has no date parameters).

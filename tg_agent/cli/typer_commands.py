@@ -269,7 +269,8 @@ def search(
         None,
         "--channel-id",
         help="Channel ID (bare or -100… marked): scopes local/semantic/hybrid to one stored channel; "
-        "required for --mode=channel, where a stored channel's pk names that channel (#2359)",
+        "required for --mode=channel, where a stored channel's pk names that channel (#2359); "
+        "refused with the other modes and with --purge-cache/--index-now (#2374)",
     ),
     min_length: int | None = typer.Option(None, "--min-length", help="Min message length"),
     max_length: int | None = typer.Option(None, "--max-length", min=1, help="Max message length"),
