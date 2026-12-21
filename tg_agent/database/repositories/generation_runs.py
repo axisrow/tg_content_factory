@@ -10,7 +10,6 @@ locked-хелперы Database (execute_write/transaction).
 from __future__ import annotations
 
 import logging
-import os
 from typing import TYPE_CHECKING
 
 import aiosqlite
@@ -19,6 +18,7 @@ from tg_agent.database.pool import ReadConnection
 from tg_agent.models import GenerationRun
 from tg_agent.utils.datetime import parse_datetime
 from tg_agent.utils.json import safe_json_dumps, safe_json_loads
+from tg_agent.utils.process_claim import claim_holder, current_holder, holder_judgeable
 from tg_agent.utils.process_identity import holder_alive, process_start_identity
 
 if TYPE_CHECKING:
@@ -47,14 +47,6 @@ _CLAIMED_FROM_STATUSES = ("approved", "published")
 # gone is released. The publish loop renews updated_at before each target, and
 # ten minutes is well above the 120-second Telegram send timeout.
 PUBLISH_CLAIM_LEASE_SECONDS = 600
-
-
-def _publish_holder_alive(metadata: object) -> bool:
-    """Whether a claimed run's ``$.publish_claim`` names a process running now."""
-    claim = metadata.get("publish_claim") if isinstance(metadata, dict) else None
-    if not isinstance(claim, dict):
-        return False
-    return holder_alive(claim.get("pid"), claim.get("start_identity"))
 
 
 def _publish_claimed_from(metadata: object) -> str:
@@ -276,17 +268,13 @@ class GenerationRunsRepository:
         assert self._database is not None, (
             "GenerationRunsRepository.claim_for_publish requires a Database reference"
         )
-        try:
-            start_identity = process_start_identity(os.getpid())
-        except OSError:
-            # A host without a way to read the identity (no `ps` executable,
-            # non-Linux without one — #2344 review) still claims: the holder is
-            # written without a verifiable identity, and the sweep keeps such
-            # a claim for manual reconciliation instead of judging it dead.
-            start_identity = None
+        # The reader is passed from this module's globals so a test can pin the
+        # no-`ps` host here; a host it fails on still claims, identity-less
+        # (#2344 review) — see ``process_claim.current_holder``.
+        pid, start_identity = current_holder(reader=process_start_identity)
         holder = safe_json_dumps(
             {
-                "pid": os.getpid(),
+                "pid": pid,
                 "start_identity": start_identity,
                 "previous_status": expected_status,
             },
@@ -699,17 +687,17 @@ class GenerationRunsRepository:
         gone = []
         for row in await cur.fetchall():
             metadata = safe_json_loads(row["metadata"])
-            claim = metadata.get("publish_claim") if isinstance(metadata, dict) else None
-            if not isinstance(claim, dict):
+            holder = claim_holder(metadata.get("publish_claim") if isinstance(metadata, dict) else None)
+            if holder is None:
                 continue  # no holder on record: kept, named by --publishing (#2344, #1383)
-            if not claim.get("pid") or not claim.get("start_identity"):
+            if not holder_judgeable(holder):
                 # A holder this rule cannot judge (#2344 review): the identity
                 # read failed at claim time (a host without `ps`), and liveness
                 # has no answer — a live pid with no recorded identity would
                 # read as dead and release a running publisher's claim. Kept
                 # for manual reconciliation, named by --publishing.
                 continue
-            if not _publish_holder_alive(metadata):
+            if not holder_alive(*holder):
                 gone.append(row["id"])
         if not gone:
             return 0

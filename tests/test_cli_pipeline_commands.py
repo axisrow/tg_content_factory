@@ -1296,6 +1296,31 @@ class TestPipelineModerationListPublishing:
         assert f"run id={run_id} pipeline={pid} publishing since" in out
         assert "claim has no recorded holder" in out
 
+    def test_names_a_claim_whose_holder_cannot_be_judged(self, tmp_path, cli_init_patch, capsys):
+        """A holder without a verifiable pair — the identity read failed at claim
+        time — is not a lease the sweep can judge: it is kept and named, never
+        released by age (#2344 review)."""
+        db_path = _empty_db_path(tmp_path, "pipeline_publishing_unjudgeable.db")
+        pid = _seed_minimal_pipeline(db_path)
+        run_id = _seed_generation_run(db_path, pid)
+        _claim_run_for_publish(db_path, run_id)
+        db = _open_db(db_path)
+        try:
+            asyncio.run(db.repos.generation_runs.set_metadata(
+                run_id,
+                {"publish_claim": {"pid": os.getpid(), "start_identity": None, "previous_status": "approved"}},
+            ))
+        finally:
+            _close_db(db)
+
+        _pipeline_cli_run(
+            db_path, cli_init_patch, _pipeline_ns("moderation-list", pipeline_id=None, limit=20, publishing=True)
+        )
+
+        out = capsys.readouterr().out
+        assert f"run id={run_id} pipeline={pid} publishing since" in out
+        assert "claim holder cannot be judged (no verifiable identity)" in out
+
     def test_after_the_release_the_run_reads_in_the_moderation_queue_again(self, tmp_path, cli_init_patch, capsys):
         """The post-sweep output, pinned: the released claim is in no `--publishing`
         list and back in the moderation queue, its send quarantined as unconfirmed."""
