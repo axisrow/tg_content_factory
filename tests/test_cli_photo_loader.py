@@ -866,12 +866,15 @@ def _seed_project_account(db: Database, phone: str = "+79000000001") -> None:
     asyncio.run(db.add_account(Account(phone=phone, session_string="sess")))
 
 
-def test_auto_create_refuses_a_second_job_for_the_same_folder(tmp_path, cli_init_patch, capsys):
+@pytest.mark.parametrize("spelling", ["trailing-slash", "case"])
+def test_auto_create_refuses_a_second_job_for_the_same_folder(tmp_path, cli_init_patch, capsys, spelling):
     """#2367: the setup command run again on the folder of a job of the same
     account and target added a second job — `Created auto job #2`, exit 0 —
     `run-due --dry-run` listed the folder's file once per job, and the run
     posted it once per job. The second job is refused: exit 1, the reason on
-    stderr, and the plan lists the file once. The real service and store."""
+    stderr, and the plan lists the file once — with a trailing slash, and with
+    the folder typed in another case (one directory on a macOS volume, which
+    armed the second job the same way). The real service and store."""
     folder = tmp_path / "shots"
     folder.mkdir()
     (folder / "photo.png").write_bytes(b"\x89PNG")
@@ -912,8 +915,11 @@ def test_auto_create_refuses_a_second_job_for_the_same_folder(tmp_path, cli_init
             )
 
         assert create(str(folder), 5) == 0
-        # The re-run: another interval, and the folder spelled with a trailing slash.
-        second = create(f"{folder}/", 60)
+        # The re-run: another interval, and the folder spelled another way.
+        again = folder.with_name(folder.name.upper()) if spelling == "case" else Path(f"{folder}/")
+        if not again.is_dir():  # `SHOTS` is `shots` only where the filesystem does not tell them apart
+            pytest.skip("the filesystem here tells SHOTS from shots: two folders, not one")
+        second = create(str(again), 60)
         run(_ns(photo_loader_action="run-due", item_id=None, dry_run=True))
 
     captured = capsys.readouterr()
