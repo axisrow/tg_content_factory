@@ -9,6 +9,7 @@ import secrets
 import sqlite3
 from contextlib import closing
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 import yaml
@@ -144,6 +145,7 @@ async def enable_project(
     if root == Path.cwd():
         raise ValueError("Project directory must differ from the gateway store")
     credentials = Path(existing.token_file) if existing else Path.cwd() / "data" / "gateway-project.json"
+    identity: dict[str, Any]
     if await asyncio.to_thread(credentials.exists):
         identity = json.loads(await asyncio.to_thread(credentials.read_text, encoding="utf-8"))
     else:
@@ -171,10 +173,13 @@ async def enable_project(
         for index, phone in enumerate(dict.fromkeys(phones)):
             if phone in source and source[phone].session_string:
                 raw = source[phone].session_string
-                secret = config.security.session_encryption_key or None
-                if raw.startswith("enc:") and not secret:
-                    raise ValueError("Original SESSION_ENCRYPTION_KEY is required to import this account")
-                plaintext = SessionCipher(secret).decrypt(raw) if raw.startswith("enc:") else raw
+                if raw.startswith("enc:"):
+                    secret = config.security.session_encryption_key
+                    if not secret:
+                        raise ValueError("Original SESSION_ENCRYPTION_KEY is required to import this account")
+                    plaintext = SessionCipher(secret).decrypt(raw)
+                else:
+                    plaintext = raw
                 await asyncio.to_thread(check_session_owner, plaintext, root)
                 await administrator.call("accounts.import", {"phone": phone,
                     "session": source[phone].session_string,
@@ -227,6 +232,10 @@ async def migrate_project(config_path: str, destination: Path, phones: list[str]
     from tg_agent.config import GLOBAL_DB_NAME, read_global_store_marker
 
     destination = await asyncio.to_thread(destination.absolute)
+    # #2454: the destination is written before it is opened — the journal and the
+    # source snapshot first, then the copy — so open_connection's own check came
+    # only after both were on disk. The rule runs here, ahead of them.
+    check_database_path(str(destination))
     marker = global_marker_path()
     binding = read_binding(marker)
     if binding is not None:
@@ -243,6 +252,7 @@ async def migrate_project(config_path: str, destination: Path, phones: list[str]
     if pid is not None and is_expected_server_process(pid):
         raise ValueError(f"Legacy session owner PID {pid} is active; stop it from its owning project first")
     journal_path = Path.cwd() / "data" / "gateway-migration.json"
+    journal: dict[str, Any]
     if await asyncio.to_thread(journal_path.exists):
         journal = json.loads(await asyncio.to_thread(journal_path.read_text, encoding="utf-8"))
         if journal["source"] != str(source) or journal["destination"] != str(destination):
