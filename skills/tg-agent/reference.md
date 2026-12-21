@@ -415,6 +415,8 @@ messages sent [--phone PHONE] [--chat CHAT_ID] [--source SRC] [--date-from DATE]
               [--date-to DATE] [--limit N] [--format text|json|csv]
 search "query" ["query2" ...] [--limit N] [--mode MODE] [--channel-id ID] [--date-from DATE]
        [--date-to DATE] [--format text|json|csv]
+mentions report "keyword" [--channel ID|@USER] [--date-from DATE] [--date-to DATE]
+       [--exclude-deleted] [--fts] [--all] [--context N] [--limit N] [--format text|json|md]
 search-query list | get | add | edit | delete | toggle | run | stats
 ```
 
@@ -578,6 +580,36 @@ search-query list | get | add | edit | delete | toggle | run | stats
   Client reports = one call: filter by `--phone`/`--chat` (`--chat` takes a
   channel id in either form — bare or marked `-100…`, #1926)/`--date-from`/
   `--date-to`, `--format csv` for spreadsheets. No Telegram requests.
+- **`mentions report "keyword"` — the client mention report (#2151):** one
+  call over the collected corpus — "what does Telegram say about <brand>"
+  without a manual SQL pass, and without the premium global search (it sees
+  broadcast channels only; the organic chatter lives in groups and only the
+  local store holds it). Local store only, no Telegram requests. Every
+  mention carries `date`, the chat (`@username`/title), the message id and
+  its **t.me link** — `t.me/<user>/<topic>/<msg>` for a forum message, the
+  General topic (1) linked like a plain message; a chat without a username
+  has no public address and prints `url: null` (its ids are the address),
+  and the channel id sits beside every row. The context (`--context N`,
+  default 2) is the ±N lines around the first line carrying the keyword. The
+  aggregates (`channels` in JSON, the Сводка table in md) count the mentions
+  of the report per chat. Deletions the sessions observed mark the row
+  (`deleted_at`; `deleted=` in text, `(удалено)` in md) — the journal keeps
+  7 days, so older deletions are not on record; `--exclude-deleted` drops
+  them from the report and the counts. Matching is a case-insensitive
+  literal substring (the one rule with the notification matcher, #2047 —
+  correct for Cyrillic); `--fts` switches to the FTS5 index with raw boolean
+  syntax (refused with the reason when the query is not valid FTS5, and
+  refused without an index — never a silent fall back to the other
+  semantics). Filtered channels stay out unless `--all`, as in `search`.
+  Formats: `text` (default), `json` (the machine envelope: `query`, `mode`,
+  `total`, `has_more`, `channels` counts, `mentions` rows with `id` = the
+  Telegram message id (#2320), `row_id`, `url`, `snippet`, `text`,
+  `deleted_at`), `md` — the client document (заголовок, период, сводка по
+  чатам, список упоминаний со ссылками), Russian by design: it goes to the
+  client as is. A page cut at `--limit` (default 1000) warns on stderr like
+  every store page; a refused request (no query, an unknown `--channel`,
+  broken FTS syntax) exits 1 with the reason on stderr and nothing on
+  stdout; a report over nothing is exit 0 with the (empty) document.
 - **Join limit and journal (#2154):** every join — `dialogs join`, the queued
   `dialogs.join`, the `join_channel` tools — goes through one funnel. At most
   **2 joins in 24 h** per account: the third is refused before any Telegram

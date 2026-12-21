@@ -89,6 +89,13 @@ class MessagesRepository(MessageEmbeddingsMixin, MessageSearchMixin, MessageAnal
         self._database = database
         self._strict_writes = False
 
+    @property
+    def fts_available(self) -> bool:
+        """Whether the FTS5 index is usable — the public read for callers that
+        must refuse an FTS-shaped request instead of silently changing
+        semantics (``mentions report --fts``, #2151)."""
+        return self._fts_available
+
     async def insert_message(self, msg: Message) -> bool:
         """Вставить одно сообщение (дубликат по ключу обновляет изменяемые поля); вернуть ``True``, если строка новая.
 
