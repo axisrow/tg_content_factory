@@ -405,6 +405,23 @@ def _marked_id(entity: Any) -> int | None:
     return marked if type(marked) is int else None
 
 
+def _chat_id_from_updates(updates: Any) -> int | None:
+    """The joined chat's marked id out of an invite answer's ``updates`` (#2448).
+
+    The answer to ``messages.importChatInvite`` often names the chat only by the
+    peer of the service message about the join — ``chats`` left empty — and an id
+    nobody dug out left every invite join without its watch window. Best effort
+    like :func:`_marked_id`: a peer nothing at hand describes is skipped, and a
+    user id is no chat — the join landed in a group, never a dialog.
+    """
+    for update in getattr(updates, "updates", None) or []:
+        peer = getattr(getattr(update, "message", None), "peer_id", None)
+        marked = _marked_id(peer) if peer is not None else None
+        if marked is not None and marked < 0:
+            return marked
+    return None
+
+
 def _asks_standing(entity: Any) -> bool:
     """Whether ``channels.getParticipant`` serves the chat ``entity``: channels and supergroups
     alone (#2154). A basic group, a user and Saved Messages have no standing to ask — an edit
@@ -2150,6 +2167,11 @@ class TelegramActionService:
                             updates = await import_chat_invite(invite_hash)
                             chats = getattr(updates, "chats", None) or []
                             chat_id = _marked_id(chats[0]) if chats else None
+                            if chat_id is None:
+                                # The live answer names the joined chat only by the service
+                                # message's peer in ``updates`` (#2448): dug out here, or
+                                # the watch window of a private group would never open.
+                                chat_id = _chat_id_from_updates(updates)
                         else:
                             target = self._normalize_public_join_target(target)
                             entity = await self._resolve_entity(client, phone=acquired_phone, identifier=target)

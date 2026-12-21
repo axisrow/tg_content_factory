@@ -20,7 +20,7 @@ import pytest
 from telethon import errors, types
 from telethon.errors import InviteRequestSentError
 from telethon.tl.functions.channels import GetParticipantRequest
-from telethon.tl.types import PeerChannel
+from telethon.tl.types import PeerChannel, PeerUser
 from telethon.tl.types.channels import ChannelParticipant
 from telethon_floodgate import TelegramRateLimitGate
 from typer.testing import CliRunner
@@ -79,11 +79,12 @@ def _person(user_id: int, first_name: str = "Ann") -> SimpleNamespace:
     return SimpleNamespace(id=user_id, bot=False, username=None, first_name=first_name, last_name=None)
 
 
-def _message(message_id: int, text: str = "", *, sender=None, buttons=False, mentioned=False) -> SimpleNamespace:
+def _message(message_id: int, text: str = "", *, sender=None, buttons=False, mentioned=False,
+             chat: int = CLUB) -> SimpleNamespace:
     """A chat message as ``events.NewMessage`` hands it over: the author's entity, the
     mention flag, the inline keyboard."""
     return SimpleNamespace(
-        chat_id=_mark(CLUB),
+        chat_id=_mark(chat),
         chat=SimpleNamespace(title="Club"),
         message=SimpleNamespace(
             out=False, id=message_id, text=text, action=None, date=NOW, sender=sender,
@@ -95,11 +96,11 @@ def _message(message_id: int, text: str = "", *, sender=None, buttons=False, men
     )
 
 
-def _challenge(message_id: int = 501) -> SimpleNamespace:
+def _challenge(message_id: int = 501, *, chat: int = CLUB) -> SimpleNamespace:
     """What an anti-bot posts at a newcomer: the name mention and the button in one message."""
     return _message(
         message_id, "Ann, press the button to confirm you are not a bot",
-        sender=_bot(KEEPER, "keeper_bot"), buttons=True, mentioned=True,
+        sender=_bot(KEEPER, "keeper_bot"), buttons=True, mentioned=True, chat=chat,
     )
 
 
@@ -133,11 +134,14 @@ class _Transport:
     the chat — a participant record, or an exception to raise."""
 
     def __init__(self, standing: Any = None, *, answers: dict | None = None, outcome: BaseException | None = None,
-                 joined_chats: tuple = (CLUB,)):
+                 joined_chats: tuple = (CLUB,), invite_updates: tuple = ()):
         self.standing = standing or types.ChannelParticipantSelf(user_id=ME, inviter_id=ME, date=NOW)
         self.answers = answers or {}
         self.outcome = outcome
         self.joined_chats = joined_chats
+        #: The live invite answer (#2448): ``chats`` empty, the joined chat named by the
+        #: peer of the service message about the join in ``updates``.
+        self.invite_updates = invite_updates
         self.status_requests: list[tuple[int, Any]] = []
 
     async def get_input_entity(self, identifier):
@@ -155,6 +159,14 @@ class _Transport:
     async def import_chat_invite(self, invite):
         if self.outcome is not None:
             raise self.outcome
+        if self.invite_updates:
+            return SimpleNamespace(
+                chats=[],
+                updates=[
+                    SimpleNamespace(message=SimpleNamespace(peer_id=peer))
+                    for peer in self.invite_updates
+                ],
+            )
         return SimpleNamespace(chats=[PeerChannel(chat) for chat in self.joined_chats])
 
     async def get_participant(self, entity, participant=None):
@@ -1153,6 +1165,25 @@ def test_an_invite_join_watches_the_chat_the_answer_names(cli_env):
     assert result.exit_code == 0, result.output
     assert _last_line(result).startswith("challenge from @keeper_bot after 0.")
     assert [row["event"] for row in _journaled(cli_env)] == ["joined", "challenge"]
+
+
+def test_an_invite_join_whose_answer_names_the_chat_only_in_updates_watches_it(cli_env):
+    """(#2448) The live invite answer leaves ``chats`` empty and names the joined chat
+    by the service message's peer in ``updates``: the id is dug out, the window runs,
+    and the journal rows name the pair. A user's peer in the same answer is no chat —
+    skipped."""
+    transport = _Transport(invite_updates=(PeerUser(ME), PeerChannel(CLOSED)))
+
+    result, _ = _run(
+        cli_env, transport, "https://t.me/+AAAAExampleHash", "--phone", PHONE, "--yes",
+        "--watch", "0.3", script=((0.0, _challenge(chat=CLOSED)),),
+    )
+
+    assert result.exit_code == 0, result.output
+    assert _last_line(result).startswith("challenge from @keeper_bot after 0.")
+    rows = _journaled(cli_env)
+    assert [row["event"] for row in rows] == ["joined", "challenge"]
+    assert rows[0]["chat_id"] == _mark(CLOSED)
 
 
 # --------------------------------------------------------------------------- #
