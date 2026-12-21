@@ -544,6 +544,19 @@ CREATE INDEX IF NOT EXISTS idx_dialog_cache_phone
     ON dialog_cache(phone);
 
 
+-- The saved boundary of an interrupted full dialog sweep (#2272): a blocking
+-- flood ends the sweep partial and the CLI advises rerunning it; the rerun is
+-- a new process, and this row is where it continues from. One row per phone,
+-- cleared when the sweep completes (replace_dialogs) or the cache is cleared.
+CREATE TABLE IF NOT EXISTS dialog_sweeps (
+    phone TEXT PRIMARY KEY,
+    offset_id INTEGER NOT NULL DEFAULT 0,
+    offset_date TEXT,
+    offset_peer TEXT,
+    updated_at TEXT NOT NULL
+);
+
+
 CREATE TABLE IF NOT EXISTS content_pipelines (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,

@@ -504,6 +504,26 @@ async def test_a_nested_resolve_flood_keeps_its_rpc_attribution_across_the_relay
                    "rpc", None) == "SendMessageRequest"
 
 
+def test_an_auth_flood_refusal_keeps_rpc_and_telegram_source_across_the_relay():
+    """#2271: the shared-gateway diagnostic keeps the RPC and the Telegram
+    source of the auth probe's server wait, so the client-side receipt names
+    Telegram's wait; a local refusal carries neither and stays local."""
+    refusal = TelegramRateLimitedError(PHONE, "auth", 17.0)
+    cast(Any, refusal).rpc = "GetStateRequest"
+    cast(Any, refusal).source = "telegram"
+    rebuilt = relay.rebuild_error(relay.error_payload(refusal))
+    assert isinstance(rebuilt, TelegramRateLimitedError)
+    assert getattr(rebuilt, "rpc", None) == "GetStateRequest"
+    assert getattr(rebuilt, "source", None) == "telegram"
+
+    bare = TelegramRateLimitedError(PHONE, "auth", 17.0)
+    payload = relay.error_payload(bare)
+    assert "rpc" not in payload
+    assert "source" not in payload
+    assert getattr(relay.rebuild_error(payload), "rpc", None) is None
+    assert getattr(relay.rebuild_error(payload), "source", None) is None
+
+
 def test_entity_rows_read_sqlite_sessions_with_text_phones(tmp_path):
     session = SQLiteSession(str(tmp_path / "owner"))
     try:
