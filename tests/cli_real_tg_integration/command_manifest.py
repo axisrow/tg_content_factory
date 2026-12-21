@@ -190,6 +190,10 @@ CLI_REAL_TG_MANUAL_OR_EXCLUDED_COMMANDS: dict[tuple[str, ...], str] = {
     ),
     ("dm", "journal", "list"): "list-only local incoming_dms journal view — DB-only read (#1580)",
     ("dm", "archive", "list"): "list-only local dm_messages archive view — DB-only read (#1580)",
+    ("mentions", "report"): (
+        "local-store keyword mention report with t.me links; DB-only, no "
+        "Telegram, covered by offline CLI tests (#2151)"
+    ),
     ("messages", "wait"): (
         "two modes: --message-id = deletion verdict over the local "
         "observed_deletions store (DB-only poll, no Telegram requests, "
