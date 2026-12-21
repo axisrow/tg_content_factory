@@ -18,6 +18,7 @@ import typer
 
 from tg_agent.cli import runtime, worker_handoff
 from tg_agent.cli.commands.common import (
+    MAX_ANALYTICS_DAYS,
     apply_startup,
     cli_error,
     require_account_phone,
@@ -298,7 +299,7 @@ def ping_create(
     dialog_id: int | None = typer.Option(None, "--dialog-id", help="DM dialog id (user id)"),
     username: str | None = typer.Option(None, "--username", help="Resolve dialog by @username"),
     text: str = typer.Option(..., "--text", help="Friendly ping text"),
-    days: int = typer.Option(30, "--days", min=1, help="Base silence threshold in days"),
+    days: int = typer.Option(30, "--days", min=1, max=MAX_ANALYTICS_DAYS, help="Base silence threshold in days"),
     title: str | None = typer.Option(None, "--title", help="Dialog title label (optional)"),
 ) -> None:
     """Start monitoring a dormant 1:1 dialog."""
@@ -331,7 +332,7 @@ def ping_update(
     ctx: typer.Context,
     monitor_id: int = typer.Argument(..., metavar="id"),
     text: str | None = typer.Option(None, "--text", help="New ping text"),
-    days: int | None = typer.Option(None, "--days", min=1, help="New base threshold in days"),
+    days: int | None = typer.Option(None, "--days", min=1, max=MAX_ANALYTICS_DAYS, help="New base threshold in days"),
     active: bool = typer.Option(False, "--active", help="Enable monitor"),
     inactive: bool = typer.Option(False, "--inactive", help="Pause monitor"),
 ) -> None:

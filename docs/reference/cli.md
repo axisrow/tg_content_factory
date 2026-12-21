@@ -392,7 +392,20 @@ python -m tg_agent.main analytics trending-emojis [--days N] [--limit N]
 
 The calendar and trending-emojis count options are bounded — `--limit` up to 9223372036854775806
 and `trending-emojis --days` up to the analytics window maximum; a value past its bound is a
-usage error, exit 2, before the report runs (#2451).
+usage error, exit 2, before the report runs (#2451). The rest of the CLI carries bounds where a
+huge value overflows a store binding or the date arithmetic (#2455): the `--limit`/`--offset`
+page options of `dm drafts|journal|archive list`, `seeding list`, `pipeline runs|queue`,
+`pipeline run|generate-stream`, `translate run|detect --batch-size`, `filter analyze
+--sample-size`, `--ab-variants` of `pipeline add|edit|generate`,
+`search --min-length|--max-length`, `search-query add|edit --max-length`; the `--interval` of
+`pipeline add|edit`, `search-query add|edit` and `photo-loader auto-create|auto-update` is
+bounded where its consumer (`now + timedelta(minutes=N)`: the scheduler trigger, the
+photo-due check) overflows past year 9999; every `--days` window
+that feeds the date arithmetic (`seeding stats|samples|validate|add|schedule`, `ping
+create|update`) and `pipeline add|dry-run-count --since-value` rides the analytics window
+maximum. Options whose huge value overflows nothing (`analytics top|usefulness|authority
+--limit` and the SQL-date-modifier `--days`) stay unbounded; `export json|csv|rss --limit`
+clamps to 10000 and says so.
 
 ## provider
 

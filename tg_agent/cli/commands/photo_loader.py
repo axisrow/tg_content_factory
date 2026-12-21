@@ -27,6 +27,7 @@ from pydantic import ValidationError
 from tg_agent.cli import runtime
 from tg_agent.cli.commands.common import (
     MAX_CLI_LIMIT,
+    MAX_INTERVAL_MINUTES,
     PhotoMode,
     apply_startup,
     caller_path,
@@ -904,7 +905,7 @@ def photo_loader_auto_create(
     phone: str = typer.Option(..., "--phone", help="Account phone"),
     target: str = typer.Option(..., "--target", help="Dialog id"),
     folder: str = typer.Option(..., "--folder", help="Folder path"),
-    interval: int = typer.Option(..., "--interval", help="Interval in minutes"),
+    interval: int = typer.Option(..., "--interval", max=MAX_INTERVAL_MINUTES, help="Interval in minutes"),
     mode: PhotoMode = typer.Option(PhotoMode.album, "--mode"),
     caption: str | None = typer.Option(None, "--caption", help="Caption"),
 ) -> None:
@@ -936,7 +937,7 @@ def photo_loader_auto_update(
     ctx: typer.Context,
     job_id: int = typer.Argument(..., metavar="id", help="Job id"),
     folder: str | None = typer.Option(None, "--folder", help="Folder path"),
-    interval: int | None = typer.Option(None, "--interval", help="Interval in minutes"),
+    interval: int | None = typer.Option(None, "--interval", max=MAX_INTERVAL_MINUTES, help="Interval in minutes"),
     mode: PhotoMode | None = typer.Option(None, "--mode"),
     caption: str | None = typer.Option(None, "--caption", help="Caption"),
     active: bool = typer.Option(False, "--active", help="Enable job"),

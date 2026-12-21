@@ -683,7 +683,32 @@ search-query list | get | add | edit | delete | toggle | run | stats
   moderation-list`, `photo-loader items`, `image generated` — carries the same
   ceiling, `9223372036854775806`: the largest page the store answers, since the
   value feeds `LIMIT limit + 1` arithmetic, and `--days` of `analytics
-  trending-emojis` shares the daily/authority window bound. `export json|csv|rss -o FILE`
+  trending-emojis` shares the daily/authority window bound. The #2455 sweep
+  bounds the remaining count options the same way, each where a huge value
+  provably overflows a store binding: the `--limit` of `dm drafts list`,
+  `dm journal list`, `dm archive list`, `seeding list`, `pipeline runs`,
+  `pipeline queue`, `pipeline run`, `pipeline generate-stream`,
+  `translate run`, the `--offset` of `dm journal list`,
+  `--batch-size` of `translate detect`, `--sample-size` of `filter analyze`,
+  `--ab-variants` of `pipeline add`/`edit`/`generate`,
+  `--min-length`/`--max-length` of `search` and `--max-length` of
+  `search-query add`/`edit`. A minute interval whose consumer builds
+  `now + timedelta(minutes=N)` — `--interval` of `pipeline add`/`edit` and
+  `search-query add`/`edit` (the scheduler's `IntervalTrigger`) and of
+  `photo-loader auto-create`/`auto-update` (`_is_due`) — has a tighter
+  ceiling: past it the interval overflows the consumer past year 9999, not
+  the store. A `--days` window that feeds the date arithmetic —
+  `--days` of `seeding stats`, `samples`, `validate`, `add` and `schedule`, of
+  `ping create` and `ping update`, and the `--since-value` of `pipeline add`
+  and `pipeline dry-run-count` (any unit) — shares the analytics window bound.
+  Options whose huge value overflows nothing stay unbounded: `analytics
+  top|channel-rating|usefulness|authority|trending-topics --limit` slice the
+  fetched rows in Python, `analytics trending-topics|trending-channels|
+  velocity|channel --days` and `search-query stats --days` go into SQL date
+  modifiers, `export json|csv|rss --limit` and `export telegram --limit` clamp
+  to 10000 and say so, `settings reactions --min-interval` clamps to 1–300,
+  `messages read --reaction-users-limit` clamps to 100.
+  `export json|csv|rss -o FILE`
   names a missing or unwritable directory (`Error: cannot write FILE: …`,
   exit 1, nothing written); `pipeline import` and `pipeline add --json-file`
   name a file that is missing, not valid JSON or not an object, and
