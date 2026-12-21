@@ -471,6 +471,56 @@ async def test_strict_scorer_refuses_a_non_json_answer(mock_db):
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    "answer",
+    [
+        '{"relevance": 0.9, "language_quality": 0.9, "informativeness": 0.9, "structure": 0.9, "issues": []}',
+        '{"overall": null, "relevance": 0.9}',
+        '{"overall": true, "relevance": 0.9}',
+    ],
+    ids=["missing", "null", "bool"],
+)
+async def test_strict_scorer_refuses_a_json_answer_without_a_usable_overall(mock_db, answer):
+    """#2443: the judge answered valid JSON, but not a score — no usable
+    ``overall``. The ``.get(0.5)`` default used to fabricate a 0.5 the strict
+    auto-select recorded as the winner's quality, and an error-only object
+    outranked a variant with a genuine lower score."""
+
+    async def _no_overall(prompt: str = "", **kwargs):
+        return answer
+
+    registry = _judge_registry()
+    registry.register_provider("offline", _no_overall)
+    service = QualityScoringService(mock_db, provider_service=registry, strict=True)
+
+    with pytest.raises(ValueError) as excinfo:
+        await service.score_content("text")
+
+    message = str(excinfo.value)
+    assert "no overall score" in message
+    assert answer[:40] in message  # the answer's head names what came instead
+
+
+@pytest.mark.anyio
+@pytest.mark.mutmut_skip
+async def test_lenient_scorer_keeps_the_default_for_a_json_answer_without_overall(mock_db):
+    """Control: the quality gate's scorer takes its 0.5 default for a JSON answer
+    without an overall — its contract did not move."""
+    import json
+
+    async def _no_overall(prompt: str = "", **kwargs):
+        return json.dumps({"relevance": 0.9, "issues": []})
+
+    registry = _judge_registry()
+    registry.register_provider("offline", _no_overall)
+    lenient = QualityScoringService(mock_db, provider_service=registry)
+
+    score = await lenient.score_content("text")
+
+    assert score.overall == 0.5
+
+
+@pytest.mark.anyio
 async def test_lenient_scorer_keeps_the_defaults_on_the_failure_paths(mock_db):
     """Control: the quality gate's scorer answers the default on a failed call and
     on a non-JSON answer — its contract did not move."""

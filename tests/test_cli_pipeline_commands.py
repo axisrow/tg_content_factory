@@ -2733,3 +2733,48 @@ class TestPipelineVariantsCommands:
         captured = capsys.readouterr()
         assert captured.out == f"Auto-selected variant 1 for run id={run_id}\n"
         assert _read_run_selection(db_path, run_id) == ("OTHER TEXT BETA", 1, 0.91)
+
+    def test_auto_select_refuses_a_judge_json_without_an_overall_score(self, tmp_path, cli_init_patch, capsys):
+        """#2443: the judge answered valid JSON without `overall` for ALPHA and a
+        genuine 0.4 rubric for BETA. The fabricated 0.5 used to win the comparison,
+        be recorded as ALPHA's quality and print `Auto-selected variant 0`, exit 0;
+        now the strict scorer refuses — one line on stderr, exit 1, nothing on
+        stdout, the row untouched."""
+        db_path = _empty_db_path(tmp_path, "pipeline_auto_select_no_overall.db")
+        pid = _seed_minimal_pipeline(db_path)
+        run_id = _seed_run_with_variants(db_path, pid, ["ALPHA", "BETA"])
+
+        from tg_agent.services.provider_service import RuntimeProviderRegistry
+
+        async def _judge(prompt: str = "", **kwargs):
+            content = prompt.split("Контент для оценки:\n", 1)[-1]
+            if content == "ALPHA":
+                return json.dumps({"error": "provider rate limited"})
+            return json.dumps(
+                {
+                    "relevance": 0.4,
+                    "language_quality": 0.4,
+                    "informativeness": 0.4,
+                    "structure": 0.4,
+                    "overall": 0.4,
+                    "issues": [],
+                }
+            )
+
+        registry = RuntimeProviderRegistry(env={})
+        registry.register_provider("offline", _judge)
+
+        with (
+            patch(
+                "tg_agent.services.provider_service.build_provider_service",
+                AsyncMock(return_value=registry),
+            ),
+            pytest.raises(typer.Exit) as excinfo,
+        ):
+            _pipeline_cli_run(db_path, cli_init_patch, _ns(pipeline_action="auto-select", run_id=run_id))
+        captured = capsys.readouterr()
+
+        assert excinfo.value.exit_code == 1
+        assert "no overall score" in captured.err
+        assert captured.out == ""
+        assert _read_run_selection(db_path, run_id) == ("ALPHA", None, None)

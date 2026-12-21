@@ -92,8 +92,10 @@ class QualityScoringService:
 
         Raises:
             ValueError: a strict scorer has no provider behind *model* — none is
-                registered, or the name is not (the #2292 refusal). The default
-                score answers a lenient scorer alone (#2366).
+                registered, or the name is not (the #2292 refusal) — or its
+                answer is not a usable score: not JSON, or JSON without an
+                ``overall`` (#2443). The default score answers a lenient scorer
+                alone (#2366).
         """
         _default_score = QualityScore(
             relevance=0.5,
@@ -157,12 +159,34 @@ class QualityScoringService:
                     f"({response_text[:120]!r})",
                 )
 
+            overall = data.get("overall")
+            if isinstance(overall, bool) or not isinstance(overall, (int, float)):
+                # A JSON answer without a usable overall score is not a score
+                # either (#2443): the .get() 0.5 default fabricated a score the
+                # strict auto-select recorded as the winner's quality — an
+                # error-only object outranked a variant with a genuine lower
+                # score. The strict scorer refuses with the reason; the lenient
+                # one takes its default, as on every other failed scoring.
+                untouched = QualityScore(
+                    relevance=0.5,
+                    language_quality=0.5,
+                    informativeness=0.5,
+                    structure=0.5,
+                    overall=0.5,
+                    issues=[],
+                )
+                return self._failed_score(
+                    untouched,
+                    "quality scoring: the provider's JSON answer has no overall score "
+                    f"({response_text[:120]!r})",
+                )
+
             return QualityScore(
                 relevance=data.get("relevance", 0.5),
                 language_quality=data.get("language_quality", 0.5),
                 informativeness=data.get("informativeness", 0.5),
                 structure=data.get("structure", 0.5),
-                overall=data.get("overall", 0.5),
+                overall=overall,
                 issues=data.get("issues", []),
             )
 
@@ -186,9 +210,10 @@ class QualityScoringService:
 
         The strict scorer's answer is persisted (the A/B auto-select): a score
         nobody scored — the transport's failure, the provider's refusal, an
-        answer that is not a JSON score — must not land in the run as variant 0's
-        0.5 across the axes. The refusal carries the reason; the lenient scorer
-        (the generation's quality gate) takes the default, as it always did.
+        answer that is not a JSON score, a JSON answer without an ``overall``
+        (#2443) — must not land in the run as variant 0's 0.5 across the axes.
+        The refusal carries the reason; the lenient scorer (the generation's
+        quality gate) takes the default, as it always did.
         """
         if self._strict:
             raise ValueError(reason)
