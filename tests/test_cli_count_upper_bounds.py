@@ -218,9 +218,15 @@ def test_max_interval_minutes_builds_an_interval_trigger_in_the_farthest_zone(
     """
     if not hasattr(time, "tzset"):
         pytest.skip("no tzset on this platform")
+    zone_before = time.tzname
     monkeypatch.setenv("TZ", "Pacific/Kiritimati")  # UTC+14 — the farthest offset
     time.tzset()
     try:
         IntervalTrigger(minutes=MAX_INTERVAL_MINUTES)
     finally:
+        # Undo BEFORE tzset: monkeypatch's own undo runs in teardown, after this
+        # finally — a tzset() over the still-patched TZ re-reads it and keeps
+        # this pytest worker in UTC+14 for every later test (round-3 review).
+        monkeypatch.undo()
         time.tzset()
+        assert time.tzname == zone_before
