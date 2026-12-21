@@ -34,14 +34,16 @@ dependencies = [
     "telethon-floodgate>=0.1.12,<0.2",
     # Native client preparation must run before connect/authentication RPCs.
     "tg-shared==0.2.1",
-    # The one client factory (#2285). Pinned to the exact merged commit of
-    # telethon-cli #14 — it carries #9 (Floodgate on every create_client client)
-    # and the public commands `chats add-member` / `chats export-invite` that
-    # `dialogs add-member` / `dialogs export-invite` ask the registry for (#2301)
-    # — until it is released: no tag or PyPI version carries it yet. The
-    # [floodgate] extra is the protected build — the CLI refuses to build a
-    # client without the gate.
-    "telethon-cli[floodgate] @ git+https://github.com/axisrow/telethon-cli@0c40135aa6f37881ec8ada808df3d7c00bedc2f1",
+    # The one client factory (#2285). Exact PyPI pin: pre-1.0 releases carry no
+    # patch-compat promise and installs run on pip (uv.lock gates CI only), so a
+    # range would silently drift the one client factory on the next upgrade.
+    # 0.1.3 is the release of the merged commit of telethon-cli #14 (0c40135a) —
+    # it carries #9 (Floodgate on every create_client client) and the public
+    # commands `chats add-member` / `chats export-invite` that `dialogs
+    # add-member` / `dialogs export-invite` ask the registry for (#2301). A bump
+    # is a deliberate one-line PR verified in a fresh venv. The [floodgate] extra
+    # is the protected build — the CLI refuses to build a client without the gate.
+    "telethon-cli[floodgate]==0.1.3",
     # Telethon's SOCKS/HTTP proxy path (TG_PROXY) needs python-socks with the
     # asyncio extra; without it Telethon silently ignores `proxy=` (warns only).
     "python-socks[asyncio]>=2.0",
