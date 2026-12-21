@@ -404,6 +404,51 @@ async def test_auto_select_best_with_a_registered_provider_selects_by_score(db):
 
 
 @pytest.mark.anyio
+async def test_auto_select_best_refuses_a_judge_json_without_an_overall_score(db):
+    """#2443: a registered judge that answers an error-only JSON object for one
+    variant used to score it 0.5 — the fabricated default outranked the other
+    variant's genuine 0.4 and was recorded as the winner's quality. The strict
+    scorer refuses; nothing is selected and no score is written."""
+    import json
+
+    from tg_agent.services.provider_service import RuntimeProviderRegistry
+    from tg_agent.services.quality_scoring_service import QualityScoringService
+
+    async def _judge(prompt: str = "", **kwargs):
+        content = prompt.split("Контент для оценки:\n", 1)[-1]
+        if content == "ALPHA":
+            return json.dumps({"error": "provider rate limited"})
+        return json.dumps(
+            {
+                "relevance": 0.4,
+                "language_quality": 0.4,
+                "informativeness": 0.4,
+                "structure": 0.4,
+                "overall": 0.4,
+                "issues": [],
+            }
+        )
+
+    registry = RuntimeProviderRegistry(env={})
+    registry.register_provider("offline", _judge)
+    repo = db.repos.generation_runs
+    service = ABTestingService(db, provider_service=registry)
+    run_id = await repo.create_run(42, "prompt")
+    await repo.save_result(run_id, "ALPHA")
+    await service.save_variants(run_id, ["ALPHA", "BETA"])
+
+    with pytest.raises(ValueError, match="no overall score"):
+        await service.auto_select_best(
+            run_id,
+            scoring_service=QualityScoringService(db, provider_service=registry, strict=True),
+        )
+
+    run = await repo.get(run_id)
+    assert run is not None
+    assert (run.generated_text, run.selected_variant, run.quality_score) == ("ALPHA", None, None)
+
+
+@pytest.mark.anyio
 async def test_ab_testing_service_auto_select_without_scoring_picks_longest(db):
     """Auto-select without scoring picks longest text."""
     repo = db.repos.generation_runs
