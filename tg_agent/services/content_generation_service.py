@@ -523,6 +523,11 @@ class ContentGenerationService:
             # The run's context size: a `fetch_messages` / `retrieve_context`
             # node takes it in place of its own `limit` (#2445).
             "limit": limit,
+            # The run's token budget and sampling temperature (#2462): the
+            # default of an `llm_generate` / `llm_refine` / `agent_loop` node
+            # that sets none of its own — a node config that sets one keeps it.
+            "max_tokens": max_tokens,
+            "temperature": temperature,
             "generation_query": scope.query,
             "channel_id": scope.channel_id,
             "account_phone": pipeline.account_phone,

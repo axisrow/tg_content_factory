@@ -704,6 +704,41 @@ async def test_import_json_honours_explicit_ab_fields(svc):
 
 
 @pytest.mark.anyio
+async def test_import_json_refuses_a_non_positive_ab_num_variants(svc):
+    """#2463: a file's `ab_num_variants: 0` was stored as 1 — `… or 1` on the
+    file-content path. The import refuses it like the CLI paths do, naming the
+    field, and stores nothing."""
+    count_before = len(await svc.get_with_relations())
+    for value in (0, -1):
+        with pytest.raises(PipelineValidationError, match="ab_num_variants"):
+            await svc.import_json(
+                {
+                    "name": "ZeroVariants",
+                    "prompt_template": "Summarize {source_messages}",
+                    "ab_num_variants": value,
+                    "source_ids": [],
+                    "target_refs": [],
+                }
+            )
+    assert len(await svc.get_with_relations()) == count_before
+
+
+@pytest.mark.anyio
+async def test_import_json_refuses_an_ab_num_variants_that_is_no_number(svc):
+    """A value the store cannot read as a count is a named refusal, not a traceback."""
+    with pytest.raises(PipelineValidationError, match="ab_num_variants"):
+        await svc.import_json(
+            {
+                "name": "GarbageVariants",
+                "prompt_template": "Summarize {source_messages}",
+                "ab_num_variants": "two",
+                "source_ids": [],
+                "target_refs": [],
+            }
+        )
+
+
+@pytest.mark.anyio
 async def test_import_json_from_string(svc, pipeline_id):
     """Import a pipeline from a JSON string."""
     export = await svc.export_json(pipeline_id)

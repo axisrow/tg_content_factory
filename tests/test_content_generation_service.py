@@ -565,6 +565,64 @@ async def test_run_graph_copies_node_errors_from_executor(monkeypatch):
     assert out["node_errors"] == executor_result["node_errors"]
 
 
+async def test_run_graph_hands_the_run_budget_to_the_llm_nodes(monkeypatch):
+    """#2462: the run's --max-tokens/--temperature ride the graph services —
+    the defaults of an llm_generate/llm_refine/agent_loop node that sets none
+    of its own (a node config that sets one keeps it; pinned in
+    test_pipeline_nodes_handlers). They used to reach no provider at all."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    from tg_agent.models import ContentPipeline, PipelineGraph, PipelineNode, PipelineNodeType
+    from tg_agent.services.content_generation_service import ContentGenerationService
+
+    pipeline = ContentPipeline(
+        id=1,
+        name="X",
+        prompt_template="",
+        pipeline_json=PipelineGraph(
+            nodes=[PipelineNode(id="llm", type=PipelineNodeType.LLM_GENERATE, name="llm", config={})],
+            edges=[],
+        ),
+    )
+
+    class _FakeExecutor:
+        def __init__(self):
+            self.services = None
+
+        async def execute(self, p, g, services):
+            self.services = services
+            return {"generated_text": "", "citations": [], "publish_mode": None,
+                    "action_counts": {}, "result_kind": "processed_messages",
+                    "result_count": 0, "node_errors": []}
+
+    executor = _FakeExecutor()
+    monkeypatch.setattr("tg_agent.services.pipeline_executor.PipelineExecutor", lambda: executor)
+
+    async def _fake_scope(pipeline, list_sources):
+        s = MagicMock()
+        s.query = ""
+        s.channel_id = None
+        return s
+
+    monkeypatch.setattr("tg_agent.services.pipeline_service.resolve_retrieval_scope", _fake_scope)
+
+    db = MagicMock()
+    db.repos = MagicMock()
+    db.repos.content_pipelines = MagicMock()
+    db.repos.content_pipelines.list_sources = AsyncMock(return_value=[])
+    db.get_setting = AsyncMock(return_value="")
+
+    svc = ContentGenerationService(db, MagicMock(), config=MagicMock())
+
+    async def _noop_provider(model):
+        return None
+
+    svc._get_provider_callable = _noop_provider  # type: ignore[attr-defined]
+
+    await svc._run_graph(pipeline, None, 321, 0.25)
+    assert (executor.services["max_tokens"], executor.services["temperature"]) == (321, 0.25)
+
+
 async def test_run_graph_reuses_orphan_image_for_retry_run(monkeypatch):
     """Graph path double-billing guard (#1117, #mutation slice 4): a non-dry run
     with run_id + pipeline.id must look up the orphaned paid image and hand it

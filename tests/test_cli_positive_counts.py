@@ -84,6 +84,12 @@ COUNT_OPTIONS = [
     (["pipeline", "add", "P", "--json-file", "graph.json"], "--ab-variants", ("0", "-1")),
     (["pipeline", "add", "P", "--node", "source"], "--ab-variants", ("0", "-1")),
     (["pipeline", "generate", "1"], "--ab-variants", ("0", "-1")),
+    # The edit interval and variant count are counts too (#2464): below 1 they
+    # used to fall to the service's PipelineValidationError (exit 1) instead of
+    # this boundary — and `add --interval 0` with them.
+    (["pipeline", "edit", "1"], "--ab-variants", ("0", "-1")),
+    (["pipeline", "edit", "1"], "--interval", ("0", "-1")),
+    (["pipeline", "add", "P", "--prompt-template", "t"], "--interval", ("0", "-1")),
     (["pipeline", "run", "1"], "--max-tokens", ("0", "-1")),
     (["pipeline", "generate", "1"], "--max-tokens", ("0", "-1")),
     (["pipeline", "generate-stream", "1"], "--max-tokens", ("0", "-1")),
@@ -509,6 +515,11 @@ ADAPTERS = [
     ("pipeline", {"pipeline_action": "run", "id": 1, "max_tokens": 0}),
     ("pipeline", {"pipeline_action": "generate", "id": 1, "max_tokens": -1}),
     ("pipeline", {"pipeline_action": "generate-stream", "id": 1, "max_tokens": 0}),
+    # `pipeline edit` refused below-1 counts at the service (exit 1), `add
+    # --interval 0` with them (#2464): the boundary asks first.
+    ("pipeline", {"pipeline_action": "edit", "id": 1, "ab_variants": 0}),
+    ("pipeline", {"pipeline_action": "edit", "id": 1, "interval": 0}),
+    ("pipeline", {"pipeline_action": "add", "name": "P", "interval": 0}),
 ]
 
 
