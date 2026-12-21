@@ -69,15 +69,18 @@ else:
             os.close(handle)
 
 
-def _guard_destinations(staged: list[tuple[Path, Path]], directory: Path) -> None:
+def _guard_destinations(targets: Iterable[Path], directory: Path) -> None:
     """Refuse a set whose landing is blocked — before anything is renamed (#2197).
 
     Every target must be absent or a regular file, and every parent between it
-    and *directory* must be a directory (or absent). A directory sitting where
-    a file must land raises here, so the old files are never touched; the
+    and *directory* must be a directory (or absent) that resolves inside
+    *directory* — a parent symlinked outside the tree would carry the rename
+    with it and overwrite a file there (#2216). A directory sitting where a
+    file must land raises here, so the old files are never touched; the
     blocker itself is left alone.
     """
-    for _, target in staged:
+    root = directory.resolve()
+    for target in targets:
         if target.exists() and not target.is_file():
             raise IsADirectoryError(
                 errno.EISDIR, f"cannot publish {target.name}: a directory is in the way", str(target)
@@ -85,9 +88,17 @@ def _guard_destinations(staged: list[tuple[Path, Path]], directory: Path) -> Non
         for parent in target.parents:
             if parent == directory:
                 break
-            if parent.exists() and not parent.is_dir():
+            if not parent.exists():
+                continue
+            if not parent.is_dir():
                 raise NotADirectoryError(
                     errno.ENOTDIR, f"cannot publish under {parent}: not a directory", str(parent)
+                )
+            if not parent.resolve().is_relative_to(root):
+                raise PermissionError(
+                    errno.EPERM,
+                    f"cannot publish under {parent}: it resolves outside {directory}",
+                    str(parent),
                 )
 
 
@@ -162,6 +173,10 @@ def _finish_interrupted(directory: Path) -> None:
             (Path(source) if source else None, Path(target), Path(aside) if aside else None)
             for source, target, aside in triplets
         ]
+        # The plan was guarded when it was journaled; a destination parent
+        # symlinked outside since then must refuse the recovery too (#2216) —
+        # every move it names would follow that link.
+        _guard_destinations([target for _, target, _ in plan], directory)
         if journal.name.endswith(_ROLLBACK_SUFFIX):
             _put_back(plan)
         else:
@@ -228,7 +243,7 @@ def commit_files(
     """
     with _one_publisher(directory) if len(staged) > 1 or stale is not None else nullcontext():
         _finish_interrupted(directory)
-        _guard_destinations(staged, directory)
+        _guard_destinations([target for _, target in staged], directory)
         written = [target.name for _, target in staged if target.parent == directory]
         removed: list[tuple[None, Path, Path]] = []
         if stale is not None:
