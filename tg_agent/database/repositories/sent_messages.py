@@ -10,7 +10,7 @@ registry stays a pure accounting of sends.
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Sequence
 
 from tg_agent.database.pool import ReadConnection
 from tg_agent.database.repositories.message_analytics import MessageAnalyticsMixin
@@ -24,9 +24,28 @@ if TYPE_CHECKING:
 #: stays as it is.
 _INSERT_SQL = (
     "INSERT OR IGNORE INTO sent_messages"
-    "(phone, chat_id, message_id, chat_type, recipient, text, source, ref, sent_at)"
-    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    "(phone, chat_id, message_id, chat_type, recipient, text, media_type, source, ref, sent_at)"
+    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
 )
+
+
+def _per_row_media(
+    message_ids: list[int], media_type: Sequence[str | None] | None
+) -> list[str | None]:
+    """The media class of each sent message (#2470), aligned with the ids.
+
+    ``None`` records NULL for every row — a text send, or a boundary whose
+    answer held no message objects. A sequence must name one class per id:
+    a mismatch is a caller bug and refuses the write.
+    """
+    if media_type is None:
+        return [None] * len(message_ids)
+    classes = list(media_type)
+    if len(classes) != len(message_ids):
+        raise ValueError(
+            f"media_type names {len(classes)} class(es) for {len(message_ids)} message id(s)"
+        )
+    return classes
 
 
 def _where_account_and_chat(phone: str, chat_id: int | None) -> tuple[str, list[object]]:
@@ -59,6 +78,7 @@ class SentMessagesRepository:
         source: str,
         recipient: str | None = None,
         text: str | None = None,
+        media_type: Sequence[str | None] | None = None,
         ref: str | None = None,
         sent_at: datetime | None = None,
     ) -> int:
@@ -68,7 +88,9 @@ class SentMessagesRepository:
         ``-100…`` form for channels/supergroups, NULL for DMs and small
         groups — so the report join needs no normalization. One
         ``executemany_write`` per batch (one lock + one commit), mirroring
-        ``ObservedDeletionsRepository.record_many``.
+        ``ObservedDeletionsRepository.record_many``. ``media_type`` names one
+        class per id in the store's vocabulary (#2470) — ``None`` for a text
+        send.
         """
         if not message_ids:
             return 0
@@ -76,9 +98,10 @@ class SentMessagesRepository:
             "SentMessagesRepository.record_many requires a Database reference"
         )
         stamp = utc_isoformat(sent_at or datetime.now(timezone.utc))
+        media = _per_row_media(message_ids, media_type)
         seq = [
-            (phone, chat_id, message_id, chat_type, recipient, text, source, ref, stamp)
-            for message_id in message_ids
+            (phone, chat_id, message_id, chat_type, recipient, text, media_kind, source, ref, stamp)
+            for message_id, media_kind in zip(message_ids, media, strict=True)
         ]
         cur = await self._database.executemany_write(_INSERT_SQL, seq)
         return cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
@@ -94,6 +117,7 @@ class SentMessagesRepository:
         source: str,
         recipient: str | None = None,
         text: str | None = None,
+        media_type: Sequence[str | None] | None = None,
         sent_at: datetime | None = None,
     ) -> str | None:
         """Record ``message_ids`` for ``ref``, or say whose they already are
@@ -117,9 +141,10 @@ class SentMessagesRepository:
         marks = ", ".join("?" * len(ids))
         scope, scoped = _where_account_and_chat(phone, chat_id)
         stamp = utc_isoformat(sent_at or datetime.now(timezone.utc))
+        media = _per_row_media(ids, media_type)
         seq = [
-            (phone, chat_id, message_id, chat_type, recipient, text, source, ref, stamp)
-            for message_id in ids
+            (phone, chat_id, message_id, chat_type, recipient, text, media_kind, source, ref, stamp)
+            for message_id, media_kind in zip(ids, media, strict=True)
         ]
         async with self._database.transaction() as conn:
             cur = await conn.execute(
@@ -171,7 +196,8 @@ class SentMessagesRepository:
             " sm.text, sm.source, sm.ref, sm.sent_at,"
             " (SELECT MIN(od.deleted_at) FROM observed_deletions od"
             "  WHERE od.message_id = sm.message_id AND od.chat_id IS sm.chat_id"
-            "  AND (od.chat_id IS NOT NULL OR od.phone = sm.phone)) AS deleted_at"
+            "  AND (od.chat_id IS NOT NULL OR od.phone = sm.phone)) AS deleted_at,"
+            " sm.media_type"
             " FROM sent_messages sm"
             " WHERE 1=1"
         )

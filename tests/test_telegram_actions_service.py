@@ -887,6 +887,39 @@ async def test_forward_messages_records_one_row_per_forwarded_id(db):
 
 
 @pytest.mark.anyio
+async def test_forward_messages_names_each_delivered_message_media_class(db):
+    """#2470: the registry keeps the media class of each forwarded message,
+    read off the message at the boundary — a mixed forward is one row per
+    message, each what it is."""
+    from telethon import types
+
+    peer = types.PeerChannel(channel_id=558)
+    stamp = datetime.now(timezone.utc)
+    photo = types.MessageMediaPhoto(
+        photo=types.Photo(id=1, access_hash=1, file_reference=b"", date=stamp, sizes=[], dc_id=1)
+    )
+    client = AsyncMock()
+    client.get_entity = AsyncMock(return_value=peer)
+    client.get_input_entity = AsyncMock(return_value=peer)
+    client.forward_messages = AsyncMock(
+        return_value=[
+            SimpleNamespace(id=1, media=photo),
+            SimpleNamespace(id=2, media=None),
+        ]
+    )
+    pool = _pool_with_client(client)
+
+    await TelegramActionService(pool, db=db).forward_messages(
+        phone="+1", from_chat="@src", to_chat="@dst", message_ids=[10, 20], source="dialogs_forward"
+    )
+
+    rows = await db.execute_fetchall(
+        "SELECT message_id, media_type FROM sent_messages ORDER BY message_id"
+    )
+    assert [tuple(row) for row in rows] == [(1, "photo"), (2, None)]
+
+
+@pytest.mark.anyio
 async def test_forward_messages_counts_the_confirmed_messages():
     """#1974: `count` is what Telegram confirmed, as `message_ids` is — not what was asked for."""
     client = AsyncMock()

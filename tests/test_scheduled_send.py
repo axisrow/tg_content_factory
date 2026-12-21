@@ -180,7 +180,10 @@ class _Telegram:
         base = self._next_scheduled(count) if queued else 901
         stamp = datetime.fromtimestamp(date if queued else now, tz=timezone.utc)
         messages = [
-            types.Message(id=base + offset, peer_id=_CHANNEL, message="", date=stamp) for offset in range(count)
+            # A photo schedule's answer carries the photo — the registry reads
+            # the class off it (#2470).
+            types.Message(id=base + offset, peer_id=_CHANNEL, message="", date=stamp, media=_photo(stamp))
+            for offset in range(count)
         ]
         updates: list[Any] = (
             [types.UpdateNewScheduledMessage(message=message) for message in messages]
@@ -509,6 +512,12 @@ async def _registry_rows(db) -> list[tuple]:
     return [(row["message_id"], row["source"], row["ref"]) for row in rows]
 
 
+async def _registry_media(db) -> list[tuple]:
+    """The sent-messages registry as ``(message_id, media_type)`` rows (#2470)."""
+    rows = await db.execute_fetchall("SELECT message_id, media_type FROM sent_messages ORDER BY message_id")
+    return [(row["message_id"], row["media_type"]) for row in rows]
+
+
 def _images(tmp_path, count: int) -> list[str]:
     paths = [tmp_path / f"{index}.jpg" for index in range(count)]
     for path in paths:
@@ -634,6 +643,8 @@ async def test_a_photo_telegram_published_at_once_is_recorded_as_delivered(
     assert item.error is not None and "message ids [901] are live" in item.error
     assert (await service.list_batches())[0].status is PhotoBatchStatus.COMPLETED
     assert await _registry(db) == [901]
+    # The published messages rode the error: the registry names the photo (#2470).
+    assert await _registry_media(db) == [(901, "photo")]
     assert item.id is not None
     with patch.object(service._publish, "unschedule", new_callable=AsyncMock) as unschedule:
         assert await service.cancel_item(item.id) is False
@@ -794,6 +805,8 @@ async def test_a_scheduled_photo_is_completed_once_the_chat_holds_it(
     assert row.completed_at == item.schedule_at + timedelta(seconds=30 + 4)
     assert batch.status is PhotoBatchStatus.COMPLETED
     assert await _registry_rows(db) == [(1001, "photo_publish", f"photo_item:{item.id}")]
+    # The claim takes the post it read: the row names its media class too (#2470).
+    assert await _registry_media(db) == [(1001, "photo")]
     # The registry row carries the post's own date, not the read's (#2377).
     stamps = await db.execute_fetchall("SELECT sent_at FROM sent_messages")
     assert [row["sent_at"] for row in stamps] == [item.schedule_at.isoformat()]

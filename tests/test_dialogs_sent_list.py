@@ -34,6 +34,7 @@ PHONE, OTHER = "+7001", "+7999"
 FIELDS = (
     "message_id", "chat_id", "chat_type", "username", "title", "topic_id", "url",
     "phone", "source", "ref", "recipient", "sent_at", "deleted_at", "text", "text_truncated",
+    "media_type",
 )
 
 
@@ -221,6 +222,8 @@ def test_json_is_one_stable_schema(cli_env):
         "deleted_at": None,
         "text": "Thanks, that cleared it up!",
         "text_truncated": False,
+        # The media class captured at the send boundary (#2470); None = text.
+        "media_type": None,
     }
 
 

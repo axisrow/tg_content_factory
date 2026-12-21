@@ -19,6 +19,7 @@ from tg_agent.telegram.backends import ScheduledDeletion, SchedulePublishedImmed
 from tg_agent.telegram.client_pool import ClientPool
 from tg_agent.telegram.utils import chat_id_and_type
 from tg_agent.utils.datetime import normalize_utc
+from tg_shared.media import get_media_type
 
 if TYPE_CHECKING:
     from tg_agent.database.facade import Database
@@ -283,6 +284,9 @@ class PhotoPublishService:
                         recipient=target_dialog_id,
                         message_ids=exc.message_ids,
                         text=caption,
+                        # The raise site held the published messages (#2470); a
+                        # re-wrap that names the ids alone records no class.
+                        media_type=[get_media_type(m) for m in exc.messages] if exc.messages else None,
                         source="photo_publish",
                         ref=ref,
                     )
@@ -317,6 +321,7 @@ class PhotoPublishService:
                             recipient=target_dialog_id,
                             message_ids=group_ids,
                             text=caption,
+                            media_type=[get_media_type(msg) for msg in sent],
                             source="photo_publish",
                             ref=ref,
                         )
@@ -344,6 +349,7 @@ class PhotoPublishService:
                         recipient=target_dialog_id,
                         message_ids=[msg_id],
                         text=caption,
+                        media_type=[get_media_type(sent)],
                         source="photo_publish",
                         ref=ref,
                     )
@@ -448,6 +454,9 @@ class PhotoPublishService:
             contested_owner: str | None = None
             if ids and self._db is not None:
                 chat_id, chat_type = chat_id_and_type(entity)
+                sent_by_id = {
+                    int(m.id): m for m in messages if getattr(m, "id", None) is not None
+                }
                 contested_owner = await self._db.repos.sent_messages.claim_for_ref(
                     acquired_phone,
                     chat_id,
@@ -460,6 +469,10 @@ class PhotoPublishService:
                     # The post went out at its time; the row says so, not when
                     # the read found it (#2377).
                     sent_at=_post_date(messages, ids[0]),
+                    # The matched messages are in hand — each names its class (#2470).
+                    media_type=[
+                        get_media_type(sent_by_id[i]) if i in sent_by_id else None for i in ids
+                    ],
                 )
                 if contested_owner is not None:
                     # The post the chat holds at the time is recorded for another

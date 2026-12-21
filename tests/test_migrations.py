@@ -162,6 +162,18 @@ async def test_run_migrations_adds_missing_columns_and_indexes(tmp_path):
                 pipeline_id INTEGER,
                 status TEXT NOT NULL DEFAULT 'pending'
             );
+            CREATE TABLE sent_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                phone TEXT NOT NULL,
+                chat_id INTEGER,
+                message_id INTEGER NOT NULL,
+                chat_type TEXT NOT NULL,
+                recipient TEXT,
+                text TEXT,
+                source TEXT NOT NULL,
+                ref TEXT,
+                sent_at TEXT NOT NULL
+            );
         """)
         await conn.execute(
             "INSERT INTO messages (channel_id, message_id, date) VALUES (-1001, 1, '2025-01-01')"
@@ -197,6 +209,8 @@ async def test_run_migrations_adds_missing_columns_and_indexes(tmp_path):
         assert {"image_url", "moderation_status", "quality_score", "variants"} <= await _columns(
             conn, "generation_runs"
         )
+        # #2470: the registry carries the media class captured at the send boundary.
+        assert {"media_type"} <= await _columns(conn, "sent_messages")
 
         cur = await conn.execute(
             "SELECT name FROM sqlite_master WHERE type='index' AND name = ?",
