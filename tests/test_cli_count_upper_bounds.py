@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import inspect
+import time
 
 import pytest
+from apscheduler.triggers.interval import IntervalTrigger
 from typer.testing import CliRunner
 
 from tg_agent.cli.commands.analytics import (
@@ -203,3 +205,22 @@ SCHEDULER_BREAKING_MINUTES = str(10**12)
 def test_cli_refuses_huge_count_values_with_exit_2(argv: list[str]):
     result = CliRunner().invoke(app, argv)
     assert result.exit_code == 2
+
+
+def test_max_interval_minutes_builds_an_interval_trigger_in_the_farthest_zone(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """The constant's own consumer constructs at UTC+14 (round-2 review).
+
+    ``IntervalTrigger`` adds the interval to ``datetime.now`` in the process's
+    local zone, so a ceiling computed against UTC must carry headroom for the
+    zone offset; ``MAX_INTERVAL_MINUTES`` reserves two days.
+    """
+    if not hasattr(time, "tzset"):
+        pytest.skip("no tzset on this platform")
+    monkeypatch.setenv("TZ", "Pacific/Kiritimati")  # UTC+14 — the farthest offset
+    time.tzset()
+    try:
+        IntervalTrigger(minutes=MAX_INTERVAL_MINUTES)
+    finally:
+        time.tzset()
