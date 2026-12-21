@@ -13,7 +13,7 @@ from tg_agent.cli.commands.analytics import (
     analytics_trending_channels,
     analytics_trending_emojis,
 )
-from tg_agent.cli.commands.common import MAX_CLI_LIMIT
+from tg_agent.cli.commands.common import MAX_CLI_LIMIT, MAX_INTERVAL_MINUTES
 from tg_agent.cli.commands.dialogs import dialogs_join_status, dialogs_sent_list
 from tg_agent.cli.commands.dm import archive_list, drafts_list, journal_list
 from tg_agent.cli.commands.filter import filter_analyze
@@ -87,9 +87,9 @@ from tg_agent.cli.typer_commands import search
         (pipeline_run, "limit", MAX_CLI_LIMIT, 1),
         (pipeline_generate_stream, "limit", MAX_CLI_LIMIT, 1),
         # --2455: interval/ab-variants keep their #2445 service floor; the option
-        # carries only the upper bound the store binding needs.
-        (pipeline_add, "interval", MAX_CLI_LIMIT, None),
-        (pipeline_edit, "interval", MAX_CLI_LIMIT, None),
+        # carries only the upper bound the consumer needs.
+        (pipeline_add, "interval", MAX_INTERVAL_MINUTES, None),
+        (pipeline_edit, "interval", MAX_INTERVAL_MINUTES, None),
         (pipeline_add, "ab_variants", MAX_CLI_LIMIT, 1),
         (pipeline_edit, "ab_variants", MAX_CLI_LIMIT, None),
         (pipeline_generate, "ab_variants", MAX_CLI_LIMIT, 1),
@@ -98,15 +98,15 @@ from tg_agent.cli.typer_commands import search
         (pipeline_dry_run_count, "since_value", MAX_ANALYTICS_DAYS, None),
         # --2455: store reads and backfills with LIMIT bindings.
         (seeding_list, "limit", MAX_CLI_LIMIT, 1),
-        (search_query_add, "interval", MAX_CLI_LIMIT, 1),
+        (search_query_add, "interval", MAX_INTERVAL_MINUTES, 1),
         (search_query_add, "max_length", MAX_CLI_LIMIT, 1),
-        (search_query_edit, "interval", MAX_CLI_LIMIT, 1),
+        (search_query_edit, "interval", MAX_INTERVAL_MINUTES, 1),
         (search_query_edit, "max_length", MAX_CLI_LIMIT, 1),
         (translate_detect, "batch_size", MAX_CLI_LIMIT, 1),
         (translate_run, "limit", MAX_CLI_LIMIT, 1),
         (filter_analyze, "sample_size", MAX_CLI_LIMIT, None),
-        (photo_loader_auto_create, "interval", MAX_CLI_LIMIT, None),
-        (photo_loader_auto_update, "interval", MAX_CLI_LIMIT, None),
+        (photo_loader_auto_create, "interval", MAX_INTERVAL_MINUTES, None),
+        (photo_loader_auto_update, "interval", MAX_INTERVAL_MINUTES, None),
         # --2455: days windows that feed timedelta/datetime arithmetic.
         (seeding_stats, "days", MAX_ANALYTICS_DAYS, 1),
         (seeding_samples, "days", MAX_ANALYTICS_DAYS, 1),
@@ -127,6 +127,11 @@ def test_cli_count_options_declare_upper_bound(
 
 #: One past ``MAX_CLI_LIMIT`` — the first value the option refuses.
 HUGE = str(2**63 - 1)
+
+#: Inside the store ceiling but past the scheduler's ``IntervalTrigger``: a
+#: pipeline/search-query/photo interval this long puts ``now + timedelta``
+#: past year 9999, which overflows the consumer, not the store (review round 1).
+SCHEDULER_BREAKING_MINUTES = str(10**12)
 
 
 @pytest.mark.parametrize(
@@ -156,6 +161,11 @@ HUGE = str(2**63 - 1)
         ["pipeline", "generate-stream", "1", "--limit", HUGE],
         ["pipeline", "add", "p", "--interval", HUGE],
         ["pipeline", "edit", "1", "--interval", HUGE],
+        # Below the store ceiling but past the scheduler's IntervalTrigger:
+        # now + timedelta(minutes=N) would land past year 9999 (review round 1).
+        ["pipeline", "add", "p", "--interval", SCHEDULER_BREAKING_MINUTES],
+        ["search-query", "add", "probe", "--interval", SCHEDULER_BREAKING_MINUTES],
+        ["photo-loader", "auto-update", "1", "--interval", SCHEDULER_BREAKING_MINUTES],
         ["pipeline", "add", "p", "--ab-variants", HUGE],
         ["pipeline", "edit", "1", "--ab-variants", HUGE],
         ["pipeline", "generate", "1", "--ab-variants", HUGE],

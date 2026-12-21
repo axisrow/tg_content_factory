@@ -587,6 +587,17 @@ MAX_CLI_LIMIT = 2**63 - 2
 #: The reach grows by a day each day; it is read once, as the commands are declared.
 MAX_ANALYTICS_DAYS = (datetime.now(timezone.utc) - datetime(1, 1, 1, tzinfo=timezone.utc)).days
 
+#: The longest ``--interval`` (minutes) a CLI option accepts (#2455, round-1
+#: review): the consumers build ``now + timedelta(minutes=N)`` — the scheduler's
+#: ``IntervalTrigger`` for pipeline and search-query jobs
+#: (``tg_agent/scheduler/service.py``) and ``PhotoAutoUploadService._is_due`` —
+#: so a longer interval overflows the consumer past year 9999, not the store
+#: binding. The bound is what actually breaks (#2417); it is read once, as the
+#: options are declared, like ``MAX_ANALYTICS_DAYS``.
+MAX_INTERVAL_MINUTES = (
+    datetime(9999, 12, 31, 23, 59, 59, tzinfo=timezone.utc) - datetime.now(timezone.utc)
+).total_seconds() // 60
+
 
 def positive_count(value: _Count, option: str) -> _Count:
     """A count below 1 is a usage error on every entry point (#2369): exit 2, as ``min=1`` on the option.

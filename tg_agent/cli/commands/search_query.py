@@ -23,6 +23,7 @@ from tg_agent.cli import runtime
 from tg_agent.cli.commands.common import (
     _NEG_ID_POSITIONAL,
     MAX_CLI_LIMIT,
+    MAX_INTERVAL_MINUTES,
     apply_startup,
     cli_error,
     enqueue_scheduler_reconcile,
@@ -396,7 +397,7 @@ def search_query_get(
 def search_query_add(
     ctx: typer.Context,
     query: str = typer.Argument(..., help="FTS5 search query text"),
-    interval: int = typer.Option(60, "--interval", min=1, max=MAX_CLI_LIMIT, help="Run interval in minutes"),
+    interval: int = typer.Option(60, "--interval", min=1, max=MAX_INTERVAL_MINUTES, help="Run interval in minutes"),
     regex: bool = typer.Option(False, "--regex", help="Use regex matching"),
     fts: bool = typer.Option(False, "--fts", help="Use FTS5 boolean syntax (no quoting)"),
     notify: bool = typer.Option(False, "--notify", help="Notify on collect"),
@@ -437,7 +438,9 @@ def search_query_edit(
     ctx: typer.Context,
     query_id: int = typer.Argument(..., metavar="id", help="Search query id"),
     query: str | None = typer.Option(None, "--query", help="New query text"),
-    interval: int | None = typer.Option(None, "--interval", min=1, max=MAX_CLI_LIMIT, help="New interval in minutes"),
+    interval: int | None = typer.Option(
+        None, "--interval", min=1, max=MAX_INTERVAL_MINUTES, help="New interval in minutes"
+    ),
     regex: bool | None = typer.Option(None, "--regex/--no-regex", help="Toggle regex matching"),
     fts: bool | None = typer.Option(None, "--fts/--no-fts", help="Toggle FTS5 syntax"),
     notify: bool | None = typer.Option(None, "--notify/--no-notify", help="Toggle notify on collect"),

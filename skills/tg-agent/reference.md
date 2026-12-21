@@ -690,10 +690,14 @@ search-query list | get | add | edit | delete | toggle | run | stats
   `pipeline queue`, `pipeline run`, `pipeline generate-stream`,
   `translate run`, the `--offset` of `dm journal list`,
   `--batch-size` of `translate detect`, `--sample-size` of `filter analyze`,
-  `--interval` of `pipeline add`/`edit`, `photo-loader auto-create`/`auto-update`
-  and `search-query add`/`edit`, `--ab-variants` of `pipeline add`/`edit`/`generate`,
+  `--ab-variants` of `pipeline add`/`edit`/`generate`,
   `--min-length`/`--max-length` of `search` and `--max-length` of
-  `search-query add`/`edit`. A `--days` window that feeds the date arithmetic —
+  `search-query add`/`edit`. A minute interval whose consumer builds
+  `now + timedelta(minutes=N)` — `--interval` of `pipeline add`/`edit` and
+  `search-query add`/`edit` (the scheduler's `IntervalTrigger`) and of
+  `photo-loader auto-create`/`auto-update` (`_is_due`) — has a tighter
+  ceiling: past it the interval overflows the consumer past year 9999, not
+  the store. A `--days` window that feeds the date arithmetic —
   `--days` of `seeding stats`, `samples`, `validate`, `add` and `schedule`, of
   `ping create` and `ping update`, and the `--since-value` of `pipeline add`
   and `pipeline dry-run-count` (any unit) — shares the analytics window bound.

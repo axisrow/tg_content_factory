@@ -11,6 +11,7 @@ from tg_agent.cli import runtime
 from tg_agent.cli.commands.common import (
     MAX_ANALYTICS_DAYS,
     MAX_CLI_LIMIT,
+    MAX_INTERVAL_MINUTES,
     GenerationBackend,
     GenerationRunStatus,
     PublishMode,
@@ -181,7 +182,7 @@ def pipeline_add(
     image_model: str | None = typer.Option(None, "--image-model"),
     publish_mode: PublishMode = typer.Option(PublishMode.moderated, "--publish-mode"),
     generation_backend: GenerationBackend = typer.Option(GenerationBackend.chain, "--generation-backend"),
-    interval: int = typer.Option(60, "--interval", max=MAX_CLI_LIMIT),
+    interval: int = typer.Option(60, "--interval", max=MAX_INTERVAL_MINUTES),
     inactive: bool = typer.Option(False, "--inactive"),
     ab_variants: int = typer.Option(1, "--ab-variants", min=1, max=MAX_CLI_LIMIT),
     ab_auto_select: bool = typer.Option(False, "--ab-auto-select"),
@@ -249,7 +250,7 @@ def pipeline_edit(
     image_model: str | None = typer.Option(None, "--image-model"),
     publish_mode: PublishMode | None = typer.Option(None, "--publish-mode"),
     generation_backend: GenerationBackend | None = typer.Option(None, "--generation-backend"),
-    interval: int | None = typer.Option(None, "--interval", max=MAX_CLI_LIMIT),
+    interval: int | None = typer.Option(None, "--interval", max=MAX_INTERVAL_MINUTES),
     active: bool | None = typer.Option(
         None, "--active/--inactive", help="Set active (--active) or inactive (--inactive)"
     ),

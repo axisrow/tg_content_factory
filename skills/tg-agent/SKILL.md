@@ -106,7 +106,8 @@ in [reference.md](reference.md)). The bounded count options of #2451 and #2455 �
 `dm drafts` / `journal` / `archive list`, `seeding list`, `translate`, `filter analyze`,
 `search-query` intervals and length caps, `photo-loader` items and auto-upload intervals,
 `image generated` — have a ceiling: a count above 9223372036854775806 (a `--days` window or
-`pipeline --since-value` — past the analytics window maximum) is the same usage error.
+`pipeline --since-value` — past the analytics window maximum; a `--interval` — past the
+scheduler's tighter ceiling, where `now + timedelta` leaves year 9999) is the same usage error.
 
 Task → group (details in [reference.md](reference.md)):
 

@@ -396,9 +396,11 @@ usage error, exit 2, before the report runs (#2451). The rest of the CLI carries
 huge value overflows a store binding or the date arithmetic (#2455): the `--limit`/`--offset`
 page options of `dm drafts|journal|archive list`, `seeding list`, `pipeline runs|queue`,
 `pipeline run|generate-stream`, `translate run|detect --batch-size`, `filter analyze
---sample-size`, the `--interval` of `pipeline add|edit`, `search-query add|edit` and
-`photo-loader auto-create|auto-update`, `--ab-variants` of `pipeline add|edit|generate`,
-`search --min-length|--max-length`, `search-query add|edit --max-length`; every `--days` window
+--sample-size`, `--ab-variants` of `pipeline add|edit|generate`,
+`search --min-length|--max-length`, `search-query add|edit --max-length`; the `--interval` of
+`pipeline add|edit`, `search-query add|edit` and `photo-loader auto-create|auto-update` is
+bounded where its consumer (`now + timedelta(minutes=N)`: the scheduler trigger, the
+photo-due check) overflows past year 9999; every `--days` window
 that feeds the date arithmetic (`seeding stats|samples|validate|add|schedule`, `ping
 create|update`) and `pipeline add|dry-run-count --since-value` rides the analytics window
 maximum. Options whose huge value overflows nothing (`analytics top|usefulness|authority
