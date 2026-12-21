@@ -413,6 +413,14 @@ async def test_send_now_separate_marks_each_file_via_callback(real_pool_harness_
 TELETHON_ALBUM_GROUP = 10
 
 
+def _sent_photo_media() -> types.MessageMediaPhoto:
+    """A photo the send answer carries — the registry reads the class off it (#2470)."""
+    stamp = datetime.now(timezone.utc)
+    return types.MessageMediaPhoto(
+        photo=types.Photo(id=1, access_hash=1, file_reference=b"", date=stamp, sizes=[], dc_id=1)
+    )
+
+
 def _telethon_like_album_transport(state: dict):
     """A ``send_file`` stand-in with Telethon's album behaviour.
 
@@ -431,7 +439,10 @@ def _telethon_like_album_transport(state: dict):
                 raise PermissionError(errno.EACCES, "Permission denied", state["unreadable"])
             state["groups"].append((group, kwargs.get("caption")))
             base = 1000 + 10 * len(state["groups"])
-            sent.extend(SimpleNamespace(id=base + offset) for offset in range(len(group)))
+            sent.extend(
+                SimpleNamespace(id=base + offset, media=_sent_photo_media())
+                for offset in range(len(group))
+            )
         return sent
 
     return _send_file
@@ -498,8 +509,13 @@ async def test_album_keeps_the_ids_of_the_group_that_went_out(db, tmp_path, real
     assert item.telegram_message_ids == list(range(1010, 1020))
     assert item.error is not None
     assert "partial send failure" in item.error and "11.png" in item.error
-    rows = await db.execute_fetchall("SELECT message_id FROM sent_messages ORDER BY message_id")
-    assert [row["message_id"] for row in rows] == list(range(1010, 1020))
+    rows = await db.execute_fetchall(
+        "SELECT message_id, media_type FROM sent_messages ORDER BY message_id"
+    )
+    # Every delivered photo names its class at the boundary (#2470).
+    assert [(row["message_id"], row["media_type"]) for row in rows] == [
+        (message_id, "photo") for message_id in range(1010, 1020)
+    ]
 
 
 @pytest.mark.anyio

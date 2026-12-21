@@ -82,6 +82,62 @@ def test_json_output_is_a_list_of_dicts(cli_env, cli_db, capsys):
     assert rows[0]["phone"] == "+7001"
 
 
+# --------------------------------------------------------------------------- #
+# #2470: a registry row names the media class it sent — captured at the send
+# boundary, the same key and vocabulary as `messages read` / `search` (#2361).
+# --------------------------------------------------------------------------- #
+
+
+def test_a_photo_send_is_a_photo_in_the_json_report(cli_env, cli_db, capsys):
+    """A photo send through a registering path is recorded with its media class
+    at the boundary — the registry outlives the collected copy (#2470)."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+
+    from telethon import types
+
+    from tg_agent.services.telegram_actions import TelegramActionService
+
+    stamp = datetime.now(timezone.utc)
+    photo = types.MessageMediaPhoto(
+        photo=types.Photo(id=1, access_hash=1, file_reference=b"", date=stamp, sizes=[], dc_id=1)
+    )
+    client = AsyncMock()
+    peer = types.PeerChannel(channel_id=123)
+    client.get_entity = AsyncMock(return_value=peer)
+    client.get_input_entity = AsyncMock(return_value=peer)
+    client.forward_messages = AsyncMock(
+        return_value=[SimpleNamespace(id=41, media=photo)]
+    )
+    pool = MagicMock()
+    pool.get_native_client_by_phone = AsyncMock(return_value=(client, "+7001"))
+    pool.get_available_client = AsyncMock(return_value=(client, "+7001"))
+    pool.release_client = AsyncMock()
+
+    asyncio.run(
+        TelegramActionService(pool, db=cli_db).forward_messages(
+            phone="+7001", from_chat="@src", to_chat="@dst", message_ids=[9],
+            source="dialogs_forward",
+        )
+    )
+
+    _sent(output_format="json")
+
+    rows = json.loads(_row(capsys))
+    assert rows[0]["media_type"] == "photo"
+
+
+def test_a_text_send_is_none_in_the_json_report(cli_env, cli_db, capsys):
+    """A send without media carries None — a text post and a photo post are
+    told apart by the same key (#2470)."""
+    _seed(cli_db, "+7002", None, 7, chat_type="dm", source="dm_draft")
+
+    _sent(output_format="json")
+
+    rows = json.loads(_row(capsys))
+    assert rows[0]["media_type"] is None
+
+
 def test_a_bare_channel_id_matches_a_marked_registry_row(cli_env, cli_db, capsys):
     """#1926: the bare id `messages read` prints must find the -100… store row."""
     _seed(cli_db, "+7001", -1001900000107, 41)

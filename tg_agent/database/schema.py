@@ -881,6 +881,7 @@ CREATE TABLE IF NOT EXISTS sent_messages (
     chat_type TEXT NOT NULL,
     recipient TEXT,
     text TEXT,
+    media_type TEXT,
     source TEXT NOT NULL,
     ref TEXT,
     sent_at TEXT NOT NULL

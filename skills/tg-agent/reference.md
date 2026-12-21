@@ -569,6 +569,12 @@ search-query list | get | add | edit | delete | toggle | run | stats
   listed under the channel's discussion group — the chat its message id
   belongs to — as `type=comment`, with `to=` the channel and `comment_on=` the
   post it answers (#1946).
+  The JSON rows carry `media_type` as the last key — the media class captured
+  at the send boundary (`photo`, `video`, `document` …, #2470), `null` for a
+  text post; the same key and vocabulary as `messages read`/`search` (#2361).
+  The class is the registry's own fact: it is read off the delivered message
+  when the send is recorded, so it answers for posts the collected copy of
+  which is gone.
   Client reports = one call: filter by `--phone`/`--chat` (`--chat` takes a
   channel id in either form — bare or marked `-100…`, #1926)/`--date-from`/
   `--date-to`, `--format csv` for spreadsheets. No Telegram requests.
@@ -1434,8 +1440,9 @@ is the sent-messages registry (`messages sent`) laid out for client reports, wit
 account, feature, the t.me link and the first 100 characters of the text. `--format json` is
 a list of one stable shape: `message_id`, `chat_id`, `chat_type`, `username`, `title`,
 `topic_id`, `url`, `phone`, `source`, `ref`, `recipient`, `sent_at`, `deleted_at`, `text`
-(the first 100 characters, as the table shows them) and `text_truncated` — `true` when the
-preview cut the text, which is what the table's trailing `…` marks (#2345).
+(the first 100 characters, as the table shows them), `text_truncated` — `true` when the
+preview cut the text, which is what the table's trailing `…` marks (#2345) — and `media_type`
+last, the class captured at the send boundary (#2470), `null` for a text post.
 `url` is `t.me/<username>/<message_id>` for a channel post, `t.me/<username>/<topic>/<message_id>`
 for a forum message and `t.me/<username>/<post>/<comment_id>` for a comment; it is `null`
 for a chat without a public username and for DM rows — their ids are the address (the

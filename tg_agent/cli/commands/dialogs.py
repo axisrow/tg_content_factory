@@ -1621,6 +1621,9 @@ def _sent_list_item(row: dict) -> dict:
         "text": text[:_SENT_TEXT_PREVIEW],
         # The preview is cut at _SENT_TEXT_PREVIEW: said, as the table's `…` says it (#2345).
         "text_truncated": len(text) > _SENT_TEXT_PREVIEW,
+        # The media class captured at the send boundary (#2470) — the same key
+        # and vocabulary as every other store-side JSON output (#2361).
+        "media_type": row.get("media_type"),
     }
 
 

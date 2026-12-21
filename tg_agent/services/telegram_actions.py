@@ -66,6 +66,7 @@ from tg_agent.utils.datetime import parse_required_datetime
 from tg_agent.utils.errors import error_text
 from tg_agent.utils.introspection import explicit_pool_method
 from tg_agent.utils.sanitize import sanitize_user_content
+from tg_shared.media import get_media_type
 
 logger = logging.getLogger(__name__)
 
@@ -1358,7 +1359,8 @@ class TelegramActionService:
             forwarded = await client.forward_messages(to_entity, messages, from_entity)
             if not isinstance(forwarded, (list, tuple)):
                 forwarded = [forwarded] if forwarded is not None else []
-            forwarded_ids = tuple(int(m.id) for m in forwarded if m is not None and hasattr(m, "id"))
+            delivered = [m for m in forwarded if m is not None and hasattr(m, "id")]
+            forwarded_ids = tuple(int(m.id) for m in delivered)
             # The row follows the delivered message (#1946): a caller that skips
             # the resolve may hand a bare dialog id (the pipeline forward node),
             # which the store would class as a DM.
@@ -1373,6 +1375,9 @@ class TelegramActionService:
                 recipient=to_chat,
                 message_ids=list(forwarded_ids),
                 text=None,
+                # Each forwarded message names its own class (#2470) — a mixed
+                # forward is one row per message, each what it is.
+                media_type=[get_media_type(m) for m in delivered],
                 source=source,
                 ref=ref,
             )

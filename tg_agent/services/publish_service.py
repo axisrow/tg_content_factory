@@ -16,6 +16,7 @@ from tg_agent.telegram.backends import adapt_transport_session
 from tg_agent.telegram.relay import RelayDeliveryUnconfirmedError
 from tg_agent.telegram.rpc_guard import describe_rpc_failure
 from tg_agent.utils.errors import error_text
+from tg_shared.media import get_media_type
 
 logger = logging.getLogger(__name__)
 
@@ -376,17 +377,19 @@ class PublishService:
 
         Accounting only: a failed write logs and moves on — the publish
         result stays the primary fact. ``publish_files`` may deliver one
-        message or an album list; each id gets its own row.
+        message or an album list; each id gets its own row, named by the
+        media class read off it (#2470).
         """
         messages = msg if isinstance(msg, (list, tuple)) else [msg]
-        message_ids = [item.id for item in messages if getattr(item, "id", None) is not None]
+        delivered = [item for item in messages if getattr(item, "id", None) is not None]
         await record_send(
             self._db,
             phone=acquired_phone or "",
             entity=entity,
             recipient=recipient,
-            message_ids=message_ids,
+            message_ids=[item.id for item in delivered],
             text=text,
+            media_type=[get_media_type(item) for item in delivered],
             source="pipeline_publish",
             ref=str(ref) if ref is not None else None,
         )

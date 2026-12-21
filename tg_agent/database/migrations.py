@@ -143,6 +143,13 @@ SCHEMA_REPAIR_COLUMNS: Mapping[str, ColumnSpec] = {
     "dm_reply_drafts": {
         "attempt_version": "attempt_version INTEGER NOT NULL DEFAULT 0",
     },
+    # The media class captured at the send boundary (#2470): the registry is
+    # the accounting of what was sent, so it names the class itself and never
+    # joins the collected copy — which purges may have removed. NULL = a text
+    # send, or a boundary the answer held no message objects for.
+    "sent_messages": {
+        "media_type": "media_type TEXT",
+    },
     # Nullable on purpose: ADD COLUMN ... NOT NULL is rejected on the existing
     # 6.8M-row table. Existing rows are filled by _backfill_message_reactions_date.
     "message_reactions": {

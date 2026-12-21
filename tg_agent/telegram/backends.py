@@ -5,7 +5,7 @@ import inspect
 import logging
 import time
 from abc import ABC, abstractmethod
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from types import ModuleType, SimpleNamespace
@@ -359,9 +359,19 @@ class ScheduleLeadTooShortError(ValueError):
 class SchedulePublishedImmediatelyError(RuntimeError):
     """Telegram published a scheduled send at once: the ids are of live messages, not of a schedule."""
 
-    def __init__(self, message_ids: list[int], *, item_id: int | None = None) -> None:
+    def __init__(
+        self,
+        message_ids: list[int],
+        *,
+        item_id: int | None = None,
+        messages: Sequence[Any] | None = None,
+    ) -> None:
         self.message_ids = list(message_ids)
         self.item_id = item_id
+        # The published messages themselves, when the raise site held them (#2470) —
+        # the registry reads the media class off them. A re-wrap that names the ids
+        # alone (photo_task_service) carries none.
+        self.messages = list(messages) if messages is not None else []
         record = f" (photo item #{item_id})" if item_id is not None else ""
         super().__init__(
             f"Telegram published {len(message_ids)} message(s) at once instead of scheduling them: "
@@ -393,8 +403,8 @@ def require_schedule_lead(schedule_date: Any) -> None:
         raise ScheduleLeadTooShortError(left)
 
 
-def published_at_once(result: Any) -> list[int]:
-    """Ids of the messages in ``result`` that Telegram published instead of scheduling.
+def messages_published_at_once(result: Any) -> list[Any]:
+    """The messages in ``result`` that Telegram published instead of scheduling.
 
     A schedule is answered with ``updateNewScheduledMessage``; a message published
     at once with the normal ``updateNewMessage`` / ``updateNewChannelMessage``.
@@ -402,7 +412,12 @@ def published_at_once(result: Any) -> list[int]:
     updates: list[Any] = list(getattr(result, "updates", ()))
     if isinstance(result, UpdateShort):
         updates.append(result.update)
-    return [update.message.id for update in updates if isinstance(update, _PUBLISHED_UPDATES)]
+    return [update.message for update in updates if isinstance(update, _PUBLISHED_UPDATES)]
+
+
+def published_at_once(result: Any) -> list[int]:
+    """Ids of the messages in ``result`` that Telegram published instead of scheduling."""
+    return [message.id for message in messages_published_at_once(result)]
 
 
 # A cancel is confirmed by the clock as well as by the answer (#2076).
@@ -456,9 +471,13 @@ class _ScheduleDispatch:
             await self._before_send()
         if creating and request.schedule_date:
             result = await self._client(request)
-            published = published_at_once(result)
+            published = messages_published_at_once(result)
             if published:
-                raise SchedulePublishedImmediatelyError(published)
+                # The messages ride the error: the registry reads the media
+                # class off them where they are in hand (#2470).
+                raise SchedulePublishedImmediatelyError(
+                    [message.id for message in published], messages=published
+                )
             return result
         return await self._client(request)
 

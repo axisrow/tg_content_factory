@@ -150,6 +150,66 @@ async def test_list_filters_by_phone_source_chat_and_period(db):
     assert [row["message_id"] for row in await sm.list()] == [3, 2, 1]
 
 
+# ── the media class is captured at the send boundary (#2470) ─────────────────
+
+
+@pytest.mark.anyio
+async def test_record_many_names_one_class_per_id(db):
+    sm = db.repos.sent_messages
+
+    # One class for the whole batch (an album of photos)…
+    await sm.record_many(
+        "+7001", -100200, [61, 62], chat_type="channel", source="photo_publish",
+        media_type=["photo", "photo"],
+    )
+    # …and one per id (a mixed forward).
+    await sm.record_many(
+        "+7001", -100200, [63, 64], chat_type="channel", source="dialogs_forward",
+        media_type=["photo", None],
+    )
+    rows = await db.execute_fetchall(
+        "SELECT message_id, media_type FROM sent_messages ORDER BY message_id"
+    )
+    assert [tuple(row) for row in rows] == [
+        (61, "photo"),
+        (62, "photo"),
+        (63, "photo"),
+        (64, None),
+    ]
+    # The report reads the classes off the rows.
+    listed = {row["message_id"]: row["media_type"] for row in await sm.list()}
+    assert listed == {61: "photo", 62: "photo", 63: "photo", 64: None}
+
+
+@pytest.mark.anyio
+async def test_a_media_count_that_names_no_class_per_id_refuses_the_write(db):
+    sm = db.repos.sent_messages
+
+    with pytest.raises(ValueError, match="1 class"):
+        await sm.record_many(
+            "+7001", -100200, [65, 66], chat_type="channel", source="photo_publish",
+            media_type=["photo"],
+        )
+    rows = await db.execute_fetchall("SELECT message_id FROM sent_messages")
+    assert rows == []
+
+
+@pytest.mark.anyio
+async def test_a_claim_writes_the_media_class_of_the_post_it_takes(db):
+    """The claim of a scheduled photo records the post whole: ref and the media
+    class land with the row it takes (#2470)."""
+    sm = db.repos.sent_messages
+    claim = dict(chat_type="channel", source="photo_publish")
+
+    assert await sm.claim_for_ref(
+        "+7001", -100200, [71], ref="photo_item:7", **claim, media_type=["photo"]
+    ) is None
+    rows = await db.execute_fetchall(
+        "SELECT message_id, ref, media_type FROM sent_messages"
+    )
+    assert [tuple(row) for row in rows] == [(71, "photo_item:7", "photo")]
+
+
 # ── claim_for_ref: whose a post is, read and recorded together (#2330 review) ──
 
 
