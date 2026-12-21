@@ -2232,9 +2232,17 @@ class TelethonCliBackend(TelegramBackend):
             # The saved-session probe's FloodWait propagates from the strict
             # funnel (#2238) — a wait with a deadline, not a broken session.
             # The pool defers with the retry deadline instead of a dead-session verdict.
+            # The wait is Telegram's answer (#2271): the refusal carries the RPC
+            # it named and the telegram source, so the receipt names the server's
+            # wait, never a local flood-guard refusal.
             if client is not None:
                 await _disconnect_client_safely(client, phone=account.phone)
-            raise TelegramRateLimitedError(account.phone, "auth", float(exc.seconds)) from exc
+            refusal = TelegramRateLimitedError(account.phone, "auth", float(exc.seconds))
+            request = getattr(exc, "request", None)
+            if request is not None:
+                cast(Any, refusal).rpc = type(request).__name__
+            cast(Any, refusal).source = "telegram"
+            raise refusal from exc
         except Exception:
             if client is not None:
                 await _disconnect_client_safely(client, phone=account.phone)

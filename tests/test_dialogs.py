@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
+import json
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -79,6 +80,9 @@ def _bind_dialog_cache_methods(pool):
     # #1359 added the resumable-sweep collaborators; bind them for the same
     # reason as above, or the sweep silently runs against mocks.
     pool._flush_dialog_chunk = ClientPool._flush_dialog_chunk.__get__(pool, ClientPool)
+    # #2272: the cross-process resume boundary rides the same bind-or-mock trap.
+    pool._load_sweep_resume = ClientPool._load_sweep_resume.__get__(pool, ClientPool)
+    pool._store_sweep_boundary = ClientPool._store_sweep_boundary.__get__(pool, ClientPool)
     pool._dialog_refresh_tasks = {}
 
 
@@ -2063,6 +2067,109 @@ async def test_sweep_keeps_progress_on_blocking_flood(db):
     assert mock_client.iter_dialogs.call_count == 1
     cached = await db.repos.dialog_cache.list_dialogs("+1234567890")
     assert [row["channel_id"] for row in cached] == [-1001]
+
+    # The boundary the interrupted pass stopped at is saved for the next
+    # process (#2272).
+    boundary = await db.repos.dialog_cache.get_sweep_cursor("+1234567890")
+    assert boundary is not None
+    assert boundary["offset_id"] == 11
+
+
+async def test_blocking_flood_boundary_resumes_in_a_new_process(db):
+    """#2272: the rerun the CLI advises after a blocking flood is a NEW process,
+    and its sweep continues from the saved boundary instead of re-reading every
+    page the interrupted pass already saved. The completed snapshot keeps the
+    head rows, and the spent boundary is retired."""
+    from telethon_floodgate import FloodWaitInfo, HandledFloodWaitError
+
+    from tg_agent.telegram.client_pool import ClientPool
+
+    head = _make_channel_dialog(-1001, title="Head", message_id=11)
+    tail = _make_channel_dialog(-1002, title="Tail", message_id=22)
+
+    async def _floods():
+        yield head
+        raise HandledFloodWaitError(
+            FloodWaitInfo(
+                operation="get_dialogs_for_phone",
+                phone="+1234567890",
+                wait_seconds=3600,
+                next_available_at_utc=datetime(2026, 1, 1, tzinfo=timezone.utc),
+                detail="blocking",
+            )
+        )
+
+    pool = _sweep_pool(db)
+    mock_client = MagicMock()
+    mock_client.iter_dialogs.side_effect = [_floods()]
+    pool.get_client_by_phone = AsyncMock(return_value=(mock_client, "+1234567890"))
+    result = await ClientPool._fetch_dialogs_for_phone(
+        pool, "+1234567890", True, "full", "full"
+    )
+    assert result.partial is True
+
+    # The rerun: a fresh pool over the same database, like a new CLI process.
+    pool2 = _sweep_pool(db)
+    mock_client2 = MagicMock()
+    pages: list[dict] = []
+
+    def _tail_page(**kwargs):
+        pages.append(kwargs)
+        return _dialog_stream([tail])
+
+    mock_client2.iter_dialogs = MagicMock(side_effect=_tail_page)
+    pool2.get_client_by_phone = AsyncMock(return_value=(mock_client2, "+1234567890"))
+    result2 = await ClientPool._fetch_dialogs_for_phone(
+        pool2, "+1234567890", True, "full", "full"
+    )
+
+    # Decisive: the rerun did not start at offset 0 -- it resumed from the
+    # boundary, so page one was never requested again.
+    assert pages and pages[0].get("offset_peer") is not None
+    assert result2.partial is False
+    # The completed snapshot preserves the head the first pass persisted.
+    cached = await db.repos.dialog_cache.list_dialogs("+1234567890")
+    assert [row["channel_id"] for row in cached] == [-1001, -1002]
+    # The boundary is spent: a completed sweep leaves no resume state.
+    assert await db.repos.dialog_cache.get_sweep_cursor("+1234567890") is None
+
+
+async def test_stale_sweep_boundary_is_discarded_not_resumed(db):
+    """A boundary older than the resume TTL is spent: the sweep restarts at the
+    top, because dialogs joined since the interrupted pass sit ahead of the
+    boundary and resuming would silently skip them."""
+    from tg_agent.telegram.client_pool import ClientPool
+
+    stale_peer = {"cls": "InputPeerChannel", "channel_id": 1001, "access_hash": 0}
+    await db.repos.dialog_cache.save_sweep_cursor(
+        "+1234567890",
+        {
+            "offset_id": 11,
+            "offset_date": datetime(2026, 1, 1, tzinfo=timezone.utc).isoformat(),
+            "offset_peer": json.dumps(stale_peer),
+            "updated_at": (
+                datetime.now(timezone.utc) - timedelta(days=3)
+            ).isoformat(),
+        },
+    )
+
+    pool = _sweep_pool(db)
+    mock_client = MagicMock()
+    pages: list[dict] = []
+
+    def _page(**kwargs):
+        pages.append(kwargs)
+        return _dialog_stream([_make_channel_dialog(-1003, message_id=33)])
+
+    mock_client.iter_dialogs = MagicMock(side_effect=_page)
+    pool.get_client_by_phone = AsyncMock(return_value=(mock_client, "+1234567890"))
+    result = await ClientPool._fetch_dialogs_for_phone(
+        pool, "+1234567890", True, "full", "full"
+    )
+
+    # Decisive: the stale boundary was not fed to the iterator.
+    assert pages and pages[0].get("offset_peer") is None
+    assert result.partial is False
 
 
 async def test_sweep_stops_when_a_resumed_pass_adds_nothing(db):

@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from tg_agent.telegram.client_pool import ClientPool
-    from tg_agent.telegram.pool_dialogs import DialogFetchStats
+    from tg_agent.telegram.pool_dialogs import DialogFetchStats, _DialogCursor
 
 logger = logging.getLogger("tg_agent.telegram.pool_dialogs")
 
@@ -24,6 +24,9 @@ class DialogSnapshotWriter:
         self.chunk_size = chunk_size
         self.items: list[dict] = []
         self.pending: list[dict] = []
+        # Where the sweep stopped (#2272): set by the sweep after its last
+        # pass, saved as the cross-process resume boundary when it ends partial.
+        self.cursor: "_DialogCursor | None" = None
 
     async def record(self, item: dict) -> None:
         """Record one reached dialog, flushing full-mode chunks as they fill."""

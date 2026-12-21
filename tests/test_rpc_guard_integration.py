@@ -563,6 +563,21 @@ async def test_describe_rpc_failure_formats_curated_lines_only():
     assert "secret" not in plain
 
 
+def test_a_server_auth_flood_is_not_reported_as_a_local_guard_refusal():
+    """#2271: the backend's translation of the saved-session probe's server
+    FloodWait keeps the Telegram source and the RPC, so the receipt names
+    Telegram's wait — never a local flood-guard refusal. A refusal without the
+    telegram source keeps the local wording."""
+    server = TelegramRateLimitedError(PHONE, "auth", 17.0)
+    cast(Any, server).rpc = "GetStateRequest"
+    cast(Any, server).source = "telegram"
+    assert describe_rpc_failure(server) == (
+        "Telegram FloodWait, rpc=GetStateRequest; retry in 17s"
+    )
+    local = TelegramRateLimitedError(PHONE, "auth", 17.0)
+    assert "refused by the local flood guard" in describe_rpc_failure(local)
+
+
 @pytest.mark.asyncio
 async def test_two_clients_share_resolve_budget_and_warm_cache_is_free():
     pool = make_pool(resolve_cap=1)
