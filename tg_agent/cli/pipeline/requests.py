@@ -96,7 +96,9 @@ class PipelineRunCommand(PipelineCommand):
     id: int
     preview: bool = False
     publish: bool = False
-    limit: int = 8
+    # How many source messages the run reads as its context (#2445); None — the
+    # option not given — leaves the pipeline's own limits.
+    limit: int | None = None
     max_tokens: int = 256
     temperature: float = 0.0
 

@@ -173,8 +173,8 @@ python -m tg_agent.main pipeline add NAME --prompt-template TEXT --source CHANNE
 python -m tg_agent.main pipeline edit ID [--name TEXT] [--prompt-template TEXT]
 python -m tg_agent.main pipeline delete ID
 python -m tg_agent.main pipeline toggle ID
-python -m tg_agent.main pipeline run ID [--preview | --publish]
-python -m tg_agent.main pipeline generate ID [--model MODEL] [--preview]
+python -m tg_agent.main pipeline run ID [--limit N] [--max-tokens N] [--preview | --publish]
+python -m tg_agent.main pipeline generate ID [--model MODEL] [--ab-variants N] [--max-tokens N] [--preview]
 python -m tg_agent.main pipeline runs ID [--limit N] [--status pending|running|completed|failed]
 python -m tg_agent.main pipeline run-show RUN_ID
 python -m tg_agent.main pipeline queue ID [--limit N]
@@ -190,6 +190,12 @@ python -m tg_agent.main pipeline filter set ID [--message-kind KIND ...] [--serv
 python -m tg_agent.main pipeline filter show ID
 python -m tg_agent.main pipeline filter clear ID
 ```
+
+`pipeline run --limit N` is how many source messages the run reads as its context (#2445): it replaces the
+`limit` of every `fetch_messages` / `retrieve_context` node of the graph and the 8 a chain pipeline
+retrieves; without it the pipeline's own limits stand. The count options of the group — `--limit`,
+`--ab-variants`, `--max-tokens` — take 1 or more: 0 or a negative value is a usage error (exit 2, nothing
+written or run), never a 0 replaced by one variant or by the default budget (#2447).
 
 ## image
 

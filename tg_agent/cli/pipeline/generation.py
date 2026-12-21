@@ -90,6 +90,7 @@ async def _pipeline_run(
             model=pipeline.llm_model,
             max_tokens=args.max_tokens,
             temperature=args.temperature,
+            limit=args.limit,
         )
         responses.render_pipeline_run_result(args, run_obj)
     except Exception as exc:

@@ -96,6 +96,7 @@ class ContentGenerationService:
         temperature: float = 0.7,
         dry_run: bool = False,
         since_hours: float = 24.0,
+        limit: int | None = None,
     ) -> GenerationRun:
         """Generate content for a pipeline and return the generation run.
 
@@ -111,6 +112,12 @@ class ContentGenerationService:
 
         If dry_run=True: skips image generation and draft notifications; marks
         metadata with dry_run=True so callers can distinguish test runs.
+
+        ``limit`` is how many source messages the generation reads as its
+        context (#2445): the chain path retrieves it in place of its own 8, and
+        a graph's ``fetch_messages`` / ``retrieve_context`` nodes take it in
+        place of their ``limit`` for this run. ``None`` — the option not given —
+        leaves each path its own; the deep-agents backend reads no context.
         """
         run_id = await self._create_running_run(pipeline)
         try:
@@ -122,6 +129,7 @@ class ContentGenerationService:
                 temperature=temperature,
                 dry_run=dry_run,
                 since_hours=since_hours,
+                limit=limit,
             )
         except Exception as exc:
             await self._mark_generation_failed(run_id, pipeline, exc)
@@ -148,6 +156,7 @@ class ContentGenerationService:
         temperature: float,
         dry_run: bool,
         since_hours: float,
+        limit: int | None,
     ) -> GenerationRun:
         result = await self._run_generation(
             pipeline=pipeline,
@@ -157,6 +166,7 @@ class ContentGenerationService:
             since_hours=since_hours,
             run_id=run_id,
             dry_run=dry_run,
+            limit=limit,
         )
         generated_text, effective_publish_mode, metadata = self._prepare_generation_result(
             result,
@@ -439,18 +449,19 @@ class ContentGenerationService:
         since_hours: float = 24.0,
         run_id: int | None = None,
         dry_run: bool = False,
+        limit: int | None = None,
     ) -> dict[str, Any]:
         """Execute the generation backend."""
         if pipeline.pipeline_json is not None:
             return await self._run_graph(
                 pipeline, model, max_tokens, temperature, since_hours,
-                run_id=run_id, dry_run=dry_run,
+                run_id=run_id, dry_run=dry_run, limit=limit,
             )
 
         if pipeline.generation_backend == PipelineGenerationBackend.DEEP_AGENTS:
             return await self._run_deep_agents(pipeline, model, max_tokens, temperature)
 
-        return await self._run_rag(pipeline, model, max_tokens, temperature)
+        return await self._run_rag(pipeline, model, max_tokens, temperature, limit=limit)
 
     async def _run_graph(
         self,
@@ -461,6 +472,7 @@ class ContentGenerationService:
         since_hours: float = 24.0,
         run_id: int | None = None,
         dry_run: bool = False,
+        limit: int | None = None,
     ) -> dict[str, Any]:
         """Execute the pipeline using the node-based DAG executor."""
         from tg_agent.services.pipeline_executor import PipelineExecutor
@@ -508,6 +520,9 @@ class ContentGenerationService:
             "default_image_model": pipeline.image_model or default_image_model,
             "db": self._db,
             "since_hours": since_hours,
+            # The run's context size: a `fetch_messages` / `retrieve_context`
+            # node takes it in place of its own `limit` (#2445).
+            "limit": limit,
             "generation_query": scope.query,
             "channel_id": scope.channel_id,
             "account_phone": pipeline.account_phone,
@@ -556,6 +571,7 @@ class ContentGenerationService:
         model: str | None,
         max_tokens: int,
         temperature: float,
+        limit: int | None = None,
     ) -> dict[str, Any]:
         """Run RAG-based generation using GenerationService."""
         from tg_agent.services.pipeline_service import resolve_retrieval_scope
@@ -577,6 +593,8 @@ class ContentGenerationService:
             max_tokens=max_tokens,
             temperature=temperature,
             channel_id=scope.channel_id,
+            # The retrieval's own default when the run names none (#2445).
+            limit=limit or 8,
         )
 
     async def _run_deep_agents(
