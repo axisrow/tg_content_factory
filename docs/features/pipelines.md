@@ -24,6 +24,11 @@ python -m tg_agent.main pipeline list
 python -m tg_agent.main pipeline show 1
 ```
 
+Имя пайплайна уникально (#2477): второй `pipeline add`/`import`/`from-template` с
+именем, которое уже держит другой пайплайн, отказывает до записи —
+`Error: Pipeline id=N already uses the name '…': pick another name, or edit id=N.`,
+exit 1; `pipeline edit --name` на чужое имя отказывает так же, возврат своего имени — нет.
+
 ## Генерация контента
 
 ```bash

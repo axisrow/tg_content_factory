@@ -349,7 +349,9 @@ class TestDelete:
         service = _make_service(bundle=bundle, queue=queue)
         await service.delete(3)
 
-        queue.cancel_task.assert_awaited_once_with(10, note="Канал удалён пользователем.")
+        queue.cancel_task.assert_awaited_once_with(
+            10, note="Канал удалён пользователем.", expect_generation=0
+        )
         bundle.delete_channel.assert_awaited_once_with(3)
 
     async def test_no_queue_does_not_raise(self):

@@ -63,7 +63,7 @@ from pathlib import Path
 
 from tg_agent.models import DialogMessage
 from tg_agent.parsers import bare_channel_id, marked_channel_id
-from tg_agent.utils.files import replace_files
+from tg_agent.utils.files import update_published_file
 
 logger = logging.getLogger(__name__)
 
@@ -289,22 +289,44 @@ def _is_exported(entries: dict, dialog_key: str, topic_key: str | None, asked: _
     stored = _entry_scope(entry)
     if stored is None:
         return False
-    exported = entry.get("messages_exported")
+    exported = entry.get("messages_exported") if isinstance(entry, dict) else None
     return _covers(stored, asked, exported if type(exported) is int else 0)
 
 
-async def _persist_export(path: Path, result: dict) -> None:
-    """Write the export file whole or not at all.
+async def _persist_export(path: Path, result: dict, touched: list[tuple[str, str, str | None]]) -> None:
+    """Apply the run's confirmed locations onto the file's current state.
 
     Called after every processed chat, so a crash/Ctrl-C/failing page mid-run
     keeps everything exported before the failure — the resume promise holds
-    for interrupted runs, not only completed ones. The payload is written
-    next to the file and renamed into place: a write the disk refuses leaves
-    the checkpoint before it as it was (#2073).
+    for interrupted runs, not only completed ones. The write is read-merge-
+    write (#2478): only the locations this run confirmed itself (``touched``)
+    are applied, and everything else the file holds stays. The whole
+    read-merge-write holds the publisher lock, in one thread call, so a
+    neighbour persist into the same file waits and merges from what this one
+    committed — its entries are never dropped by a stale copy (#2481 review).
+    A write the disk refuses leaves the checkpoint before it as it was
+    (#2073).
     """
-    path.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(result, indent=2, ensure_ascii=False)
-    await asyncio.to_thread(replace_files, path.parent, [(path.name, payload)])
+
+    def _merge(current: str | None) -> str:
+        try:
+            merged = json.loads(current) if current else {}
+        except json.JSONDecodeError:
+            logger.warning("Could not read prior export at %s — starting fresh", path)
+            merged = {}
+        if not isinstance(merged, dict):
+            merged = {}
+        for scope_name, dialog_key, topic_key in touched:
+            own = result.get(scope_name, {}).get(dialog_key)
+            if own is None:
+                continue
+            if topic_key is None:
+                merged.setdefault(scope_name, {})[dialog_key] = own
+            else:
+                merged.setdefault(scope_name, {}).setdefault(dialog_key, {})[topic_key] = own[topic_key]
+        return json.dumps(merged, indent=2, ensure_ascii=False)
+
+    await asyncio.to_thread(update_published_file, path.parent, path.name, _merge)
 
 
 async def export_chat_history(
@@ -350,6 +372,10 @@ async def export_chat_history(
     asked = _ReadScope(limit=limit, cutoff=cutoff)
 
     stats = {"processed": 0, "skipped": 0, "empty": 0, "messages": 0}
+    # The locations this run confirmed itself — the only entries its persist
+    # applies, so a neighbour export's confirmed state is never overwritten
+    # by this run's stale copy (#2478).
+    touched: list[tuple[str, str, str | None]] = []
     for identifier in chat_identifiers:
         identifier = identifier.strip()
         if not identifier:
@@ -392,11 +418,12 @@ async def export_chat_history(
             scope[numeric_id] = entry
         else:
             scope.setdefault(numeric_id, {})[topic_key] = {**entry, "topic_id": topic_id}
+        touched.append(("chats" if topic_id is None else "topics", numeric_id, topic_key))
         # A location that kept nothing is an empty result, not an export (#2346).
         stats["processed" if records else "empty"] += 1
         stats["messages"] += len(records)
         # Persist after every chat: an interrupted run keeps its finished chats.
-        await _persist_export(out, result)
+        await _persist_export(out, result, touched)
 
     return ChatHistoryExportReport(
         output_path=str(out),

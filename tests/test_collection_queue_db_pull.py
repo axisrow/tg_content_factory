@@ -27,6 +27,7 @@ from tests.helpers import wait_until
 from tg_agent.collection_queue import GATE_RATE_LIMIT_RETRY_BUFFER_SEC, CollectionQueue
 from tg_agent.database import Database
 from tg_agent.models import Channel, CollectionTaskStatus, StatsAllTaskPayload
+from tg_agent.services.channel_service import ChannelService
 from tg_agent.telegram import relay
 from tg_agent.telegram.collector import (
     CollectionStreamIdleError,
@@ -37,6 +38,7 @@ from tg_agent.telegram.collector import (
 if TYPE_CHECKING:
     from tg_agent.database.bundles import ChannelBundle
     from tg_agent.models import CollectionTask
+    from tg_agent.telegram.client_pool import ClientPool
     from tg_agent.telegram.collector import Collector
 
 
@@ -1203,6 +1205,7 @@ async def test_a_row_replaced_between_the_pulls_two_reads_is_left_to_the_next_ti
                     channel_b.channel_id, "t2", channel_username=None, payload=None
                 )
                 assert reused == task_id  # SQLite handed the drained rowid to the new task
+                assert reused is not None
                 drained.append(reused)
             return rows
 
@@ -1224,6 +1227,232 @@ async def test_a_row_replaced_between_the_pulls_two_reads_is_left_to_the_next_ti
         if queue is not None:
             if bundle is not None:
                 queue._channels = bundle
+            await queue.shutdown()
+        await db.close()
+
+
+class _AroundTaskRead:
+    """The queue's channel bundle with its per-id task read wrapped; the rest delegates.
+
+    The cancel-path twin of `_Around` (#2449): the pre-dispatch guard decides on the
+    row it reads here, and a drain that lands right after that read must not turn the
+    guard's cancel write against the task that took the reused id.
+    """
+
+    def __init__(self, inner: "ChannelBundle", after_read) -> None:
+        self._inner, self._after_read = inner, after_read
+
+    def __getattr__(self, name: str):
+        return getattr(self._inner, name)
+
+    async def get_collection_task(self, task_id: int):
+        task = await self._inner.get_collection_task(task_id)
+        await self._after_read()
+        return task
+
+
+class _AroundDelete:
+    """The queue's channel bundle with its `delete_channel` write wrapped; the rest delegates.
+
+    The `ChannelService.delete` site of the #2476 review round: the drain lands
+    right after the real delete, before the service's cancel loop runs.
+    """
+
+    def __init__(self, inner: "ChannelBundle", after_delete) -> None:
+        self._inner, self._after_delete = inner, after_delete
+
+    def __getattr__(self, name: str):
+        return getattr(self._inner, name)
+
+    async def delete_channel(self, pk: int):
+        await self._inner.delete_channel(pk)
+        await self._after_delete(pk)
+
+
+@pytest.mark.anyio
+async def test_an_orphan_cancel_of_a_replaced_row_cancels_nothing(tmp_path):
+    """The cancel tail of the #2449 family: the pull lists PENDING task A whose
+    channel is gone, and between that list read and the pull's orphan cancel the
+    drain deletes A and a new task B takes its id. The orphan cancel used to flip
+    the row behind the bare id — B, whose channel is healthy — and B never ran.
+    The cancel is bound to the generation the pull decided on: the replacement
+    stays PENDING and runs on the next tick.
+    """
+    db = Database(str(tmp_path / "queue.db"))
+    await db.initialize()
+    queue: CollectionQueue | None = None
+    bundle: ChannelBundle | None = None
+    try:
+        await _seed_channel(db, -1001)
+        await _seed_channel(db, -1002)
+        channels = await db.get_channels(active_only=True)
+        channel_a, channel_b = channels[0], channels[1]
+        collector = _FakeCollector()
+        queue = _make_queue(collector, db)
+        task_id = await _create_pending_task(db, channel_a.channel_id)
+        assert task_id is not None
+        pk_a = channel_a.id
+        assert pk_a is not None
+        # The pull's orphan branch needs A's channel gone: `get_by_channel_id` answers None.
+        await db.repos.channels.delete_channel(pk_a)
+        assert await db.repos.channels.get_channel_by_channel_id(channel_a.channel_id) is None
+
+        bundle = queue._channels
+        drained: list[int] = []
+
+        async def _pending_then_drain_and_replace():
+            rows = await bundle.get_pending_channel_tasks()
+            if rows and not drained:
+                await db.repos.tasks.delete_pending_channel_tasks()
+                reused = await db.repos.tasks.create_collection_task_if_not_active(
+                    channel_b.channel_id, "t2", channel_username=None, payload=None
+                )
+                assert reused == task_id  # SQLite handed the drained rowid to the new task
+                assert reused is not None
+                drained.append(reused)
+            return rows
+
+        queue._channels = _Around(bundle, _pending_then_drain_and_replace)  # type: ignore[assignment]
+
+        # Tick one: the pull listed task A, the drain replaced it, the orphan branch fired.
+        await queue._ingest_pending_tasks()
+        task = await db.get_collection_task(task_id)
+        assert task is not None
+        assert task.channel_id == channel_b.channel_id  # the id now names the replacement
+        assert task.status == CollectionTaskStatus.PENDING  # the orphan cancel must not flip it
+        assert collector.calls == []
+
+        # The replacement runs on the next tick, untouched.
+        await queue._ingest_pending_tasks()
+        await asyncio.wait_for(queue._queue.join(), timeout=5)
+        assert collector.calls == [channel_b.channel_id]
+        task = await db.get_collection_task(task_id)
+        assert task is not None
+        assert (task.channel_id, task.status) == (channel_b.channel_id, CollectionTaskStatus.COMPLETED)
+    finally:
+        if queue is not None:
+            if bundle is not None:
+                queue._channels = bundle
+            await queue.shutdown()
+        await db.close()
+
+
+@pytest.mark.parametrize("state", ["deleted", "filtered", "inactive"])
+@pytest.mark.anyio
+async def test_a_pre_dispatch_cancel_of_a_replaced_row_cancels_nothing(tmp_path, state):
+    """The cancel tail of the #2449 family, at the pre-dispatch guard: the guard
+    read task A and passed its identity checks, then the drain deleted A and a new
+    task B took its id before the guard's cancel write (channel deleted, filtered
+    or inactive before collection). The write hit the bare id — B, whose channel
+    is healthy — and cancelled it with A's reason. The cancel is bound to the
+    generation the guard decided on: the replacement stays PENDING and runs.
+    """
+    db = Database(str(tmp_path / "queue.db"))
+    await db.initialize()
+    queue: CollectionQueue | None = None
+    bundle: ChannelBundle | None = None
+    try:
+        await _seed_channel(db, -1001)
+        await _seed_channel(db, -1002)
+        channels = await db.get_channels(active_only=True)
+        channel_a, channel_b = channels[0], channels[1]
+        collector = _FakeCollector()
+        queue = _make_queue(collector, db)
+        task_id = await _create_pending_task(db, channel_a.channel_id)
+        assert task_id is not None
+        first = await db.get_collection_task(task_id)
+        assert first is not None
+        pk_a = channel_a.id
+        assert pk_a is not None
+        if state == "deleted":
+            await db.repos.channels.delete_channel(pk_a)
+        elif state == "filtered":
+            await db.repos.channels.set_channel_filtered(pk_a, True)
+        else:
+            await db.repos.channels.set_channel_active(pk_a, False)
+
+        bundle = queue._channels
+        drained: list[int] = []
+
+        async def _read_then_drain_and_replace():
+            if not drained:
+                await db.repos.tasks.delete_pending_channel_tasks()
+                reused = await db.repos.tasks.create_collection_task_if_not_active(
+                    channel_b.channel_id, "t2", channel_username=None, payload=None
+                )
+                assert reused == task_id  # SQLite handed the drained rowid to the new task
+                assert reused is not None
+                drained.append(reused)
+
+        queue._channels = _AroundTaskRead(bundle, _read_then_drain_and_replace)  # type: ignore[assignment]
+
+        # The worker's dequeue of the item, then the guard's read — the drain lands
+        # right after it, before the guard's channel read and cancel write.
+        queue._queue.put_nowait((task_id, channel_a, False, False, first.generation))
+        item = queue._queue.get_nowait()
+        assert item[0] == task_id
+        validated = await queue._validate_task_pre_dispatch(task_id, channel_a, False, False, first.generation)
+        assert validated is None  # the item itself is over either way
+        task = await db.get_collection_task(task_id)
+        assert task is not None
+        assert task.channel_id == channel_b.channel_id  # the id now names the replacement
+        assert task.status == CollectionTaskStatus.PENDING  # the guard's cancel must not flip it
+        assert collector.calls == []
+    finally:
+        if queue is not None:
+            if bundle is not None:
+                queue._channels = bundle
+            await queue.shutdown()
+        await db.close()
+
+
+@pytest.mark.anyio
+async def test_a_channel_delete_cancel_of_a_replaced_row_cancels_nothing(tmp_path):
+    """The same class at `ChannelService.delete` (#2476 review): it reads the
+    channel's active tasks, awaits the `delete_channel` write, then cancels each
+    task by bare id. A drain landing in that window — widened by the delete —
+    hands the id to a replacement for another channel, and the flip used to
+    cancel that one with «Канал удалён пользователем.». The cancel is bound to
+    the generation the task read answered: the replacement stays PENDING.
+    """
+    db = Database(str(tmp_path / "queue.db"))
+    await db.initialize()
+    queue: CollectionQueue | None = None
+    try:
+        await _seed_channel(db, -1001)
+        await _seed_channel(db, -1002)
+        channels = await db.get_channels(active_only=True)
+        channel_a, channel_b = channels[0], channels[1]
+        collector = _FakeCollector()
+        queue = _make_queue(collector, db)
+        task_id = await _create_pending_task(db, channel_a.channel_id)
+        assert task_id is not None
+        pk_a = channel_a.id
+        assert pk_a is not None
+        service = ChannelService(db, cast("ClientPool", None), queue)
+        bundle = service._channels
+        replaced: list[int] = []
+
+        async def _delete_then_drain_and_replace(pk: int):
+            await bundle.delete_channel(pk)
+            if not replaced:
+                await db.repos.tasks.delete_pending_channel_tasks()
+                reused = await db.repos.tasks.create_collection_task_if_not_active(
+                    channel_b.channel_id, "t2", channel_username=None, payload=None
+                )
+                assert reused == task_id  # SQLite handed the drained rowid to the new task
+                assert reused is not None
+                replaced.append(reused)
+
+        service._channels = _AroundDelete(bundle, _delete_then_drain_and_replace)  # type: ignore[assignment]
+        await service.delete(pk_a)
+        task = await db.get_collection_task(task_id)
+        assert task is not None
+        assert task.channel_id == channel_b.channel_id  # the id now names the replacement
+        assert task.status == CollectionTaskStatus.PENDING  # the delete's cancel must not flip it
+        assert collector.calls == []
+    finally:
+        if queue is not None:
             await queue.shutdown()
         await db.close()
 

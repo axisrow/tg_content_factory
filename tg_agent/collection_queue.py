@@ -315,12 +315,16 @@ class CollectionQueue:
         self._ensure_worker()
         return task_id
 
-    async def cancel_task(self, task_id: int, note: str | None = None) -> bool:
+    async def cancel_task(
+        self, task_id: int, note: str | None = None, *, expect_generation: int | None = None
+    ) -> bool:
         cancel_event = self._active_task_ids.get(task_id)
         if cancel_event is not None:
             cancel_event.set()
         self._retry_pass.pop(task_id, None)
-        return await self._channels.cancel_collection_task(task_id, note=note)
+        return await self._channels.cancel_collection_task(
+            task_id, note=note, expect_generation=expect_generation
+        )
 
     async def clear_pending_tasks(self, task_ids: Sequence[int] | None = None) -> int:
         """Delete the PENDING channel-collect rows and forget them in memory.
@@ -1001,9 +1005,13 @@ class CollectionQueue:
         if channel.id is not None:
             fresh_channel = await self._channels.get_by_pk(channel.id)
             if fresh_channel is None:
+                # The cancel is bound to the row the identity read above answered
+                # (#2476): a drain that landed between the two reads hands the id
+                # to another task, and a bare-id cancel would flip that one.
                 await self._channels.cancel_collection_task(
                     task_id,
                     note="Канал удалён до начала сбора.",
+                    expect_generation=task.generation,
                 )
                 logger.info(
                     "Task %d skipped: channel %d was deleted before collection",
@@ -1018,6 +1026,7 @@ class CollectionQueue:
             await self._channels.cancel_collection_task(
                 task_id,
                 note="Канал отфильтрован до начала сбора.",
+                expect_generation=task.generation,
             )
             logger.info(
                 "Task %d skipped: channel %d is filtered",
@@ -1034,6 +1043,7 @@ class CollectionQueue:
             await self._channels.cancel_collection_task(
                 task_id,
                 note="Канал деактивирован до начала сбора.",
+                expect_generation=task.generation,
             )
             logger.info(
                 "Task %d skipped: channel %d is inactive",
@@ -1756,12 +1766,26 @@ class CollectionQueue:
                 continue
             channel = await self._channels.get_by_channel_id(task.channel_id)
             if channel is None:
-                await self._channels.cancel_collection_task(task.id)
-                logger.warning(
-                    "Cancelled orphaned task %d: channel %d not found",
-                    task.id,
-                    task.channel_id,
+                # The cancel is bound to the row the pending-list read answered
+                # (#2476): a drain that landed since hands the id to another task,
+                # and a bare-id cancel would flip that one — the replacement
+                # stays PENDING for the next tick.
+                cancelled = await self._channels.cancel_collection_task(
+                    task.id, expect_generation=task.generation
                 )
+                if cancelled:
+                    logger.warning(
+                        "Cancelled orphaned task %d: channel %d not found",
+                        task.id,
+                        task.channel_id,
+                    )
+                else:
+                    logger.info(
+                        "Task %d skipped: the orphan cancel wrote nothing — the row "
+                        "was replaced (drained, id reused) or went terminal between "
+                        "the pull's reads",
+                        task.id,
+                    )
                 continue
             # The known-id check above ran before this await; a worker may have
             # finished the task inside the window (terminal status + dropped

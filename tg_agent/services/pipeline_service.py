@@ -188,6 +188,17 @@ class PipelineService:
             bundle = PipelineBundle.from_database(bundle)
         self._bundle = bundle
 
+    async def _refuse_taken_name(self, name: str, *, exclude_id: int | None = None) -> None:
+        """One name is one pipeline: a second row of one name cannot be told apart
+        from it (#2477, the case PR 2385 excluded). A list read before the write;
+        no unique index — two racing adds can both pass, the #2367 twin-check ceiling."""
+        for row in await self._bundle.get_all(active_only=False):
+            if row.id != exclude_id and row.name == name:
+                raise PipelineValidationError(
+                    f"Pipeline id={row.id} already uses the name '{name}': "
+                    f"pick another name, or edit id={row.id}."
+                )
+
     @staticmethod
     def _hydrate_runtime_refs(
         pipeline: ContentPipeline,
@@ -245,6 +256,7 @@ class PipelineService:
         ab_num_variants: int = 1,
         ab_auto_select: bool = False,
     ) -> int:
+        await self._refuse_taken_name(name)
         pipeline = await self._build_pipeline(
             name=name,
             prompt_template=prompt_template,
@@ -289,6 +301,9 @@ class PipelineService:
         Returns ``False`` when there is no pipeline with this id.
         """
         existing = await self.get(pipeline_id)
+        # A rename onto a name another row holds is the #2477 twin; the row's own
+        # name passing back (what the CLI edit does when --name is left out) stays fine.
+        await self._refuse_taken_name(name, exclude_id=pipeline_id)
         # The arguments patch the stored row: one left out is not a change and keeps the
         # stored value. Each of these used to default to a reset value, so a caller
         # without an option for the field wrote that value back — a rename cleared the
@@ -697,6 +712,7 @@ class PipelineService:
         else:
             payload = data
         name = name_override or payload.get("name", "Imported pipeline")
+        await self._refuse_taken_name(name)
         prompt_template = payload.get("prompt_template", "")
         source_ids = [int(x) for x in payload.get("source_ids", [])]
         target_refs_raw = payload.get("target_refs", [])
@@ -785,6 +801,7 @@ class PipelineService:
         tpl = await self._bundle.pipeline_templates.get_by_id(template_id)
         if tpl is None:
             raise PipelineValidationError(f"Шаблон id={template_id} не найден.")
+        await self._refuse_taken_name(name)
 
         graph = tpl.template_json
         overrides = overrides or {}

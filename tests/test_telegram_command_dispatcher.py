@@ -560,7 +560,7 @@ async def test_collection_cancel_task_sets_cancel_event_of_running_task():
     r = await d._handle_collection_cancel_task({"task_id": 7})
     assert r == {"cancelled": True}
     assert cancel_event.is_set()
-    channels.cancel_collection_task.assert_awaited_once_with(7, note=None)
+    channels.cancel_collection_task.assert_awaited_once_with(7, note=None, expect_generation=None)
 
 
 async def test_collection_cancel_task_without_queue_flips_db():

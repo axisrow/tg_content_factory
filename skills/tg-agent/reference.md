@@ -1981,6 +1981,11 @@ must be readable JSON holding an object (the export for the first, the graph for
 the second): one that is missing, not valid JSON or an array is refused naming
 the file — `Error: … cannot be read: …` / `is not valid JSON: …` / `must hold a
 JSON object, not a list` — exit 1, and no pipeline is written (#2351).
+One name is one pipeline (#2477): every add path (`add`, `--json-file`, `--node`,
+`from-template`, `import`) refuses a name another pipeline already holds —
+`Error: Pipeline id=N already uses the name 'dup': pick another name, or edit
+id=N.` — exit 1, nothing written; a `pipeline edit --name` rename onto a taken
+name is refused the same way, and passing a row its own name back stays fine.
 `pipeline export` carries the account chosen for the pipeline (`account_phone`) and
 `pipeline import` restores it (#2032). `pipeline refinement-steps ID` reads the
 steps as one JSON document — `[]` for a pipeline without steps (#2348); `--set`

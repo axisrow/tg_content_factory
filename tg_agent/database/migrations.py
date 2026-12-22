@@ -127,6 +127,12 @@ SCHEMA_REPAIR_COLUMNS: Mapping[str, ColumnSpec] = {
         # shares the generation a queued item carried, and the claim is bound to
         # it atomically.
         "generation": "generation INTEGER NOT NULL DEFAULT 0",
+        # The holder pair (#2478): the process a RUNNING claim belongs to, so
+        # the startup reset frees only dead holders' rows (#2125's rule for
+        # photo items). Overwritten at the next claim; only RUNNING rows are
+        # judged.
+        "claim_pid": "claim_pid INTEGER",
+        "claim_start_identity": "claim_start_identity TEXT",
     },
     "telegram_commands": {
         "run_after": "run_after TEXT",

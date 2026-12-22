@@ -1361,12 +1361,16 @@ class Database:
         )
         return await self._tasks.reset_orphaned_running_tasks()
 
-    async def cancel_collection_task(self, task_id: int, note: str | None = None) -> bool:
+    async def cancel_collection_task(
+        self, task_id: int, note: str | None = None, *, expect_generation: int | None = None
+    ) -> bool:
         self._require()
         assert self._tasks is not None, (
             "Database.cancel_collection_task requires initialized CollectionTasksRepository"
         )
-        return await self._tasks.cancel_collection_task(task_id, note=note)
+        return await self._tasks.cancel_collection_task(
+            task_id, note=note, expect_generation=expect_generation
+        )
 
     async def log_search(self, phone: str, query: str, results_count: int) -> None:
         self._require()
