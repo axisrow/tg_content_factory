@@ -1404,15 +1404,26 @@ class CollectionTasksRepository:
         return self._to_task(row)
 
     async def cancel_collection_task(
-        self, task_id: int, note: str | None = None, *, conn: aiosqlite.Connection | None = None
+        self,
+        task_id: int,
+        note: str | None = None,
+        *,
+        conn: aiosqlite.Connection | None = None,
+        expect_generation: int | None = None,
     ) -> bool:
         """Отменить активную (pending/running) задачу; вернуть ``True``, если что-то отменили.
 
         Терминальные задачи не трогаются (WHERE по статусу), поэтому ``False``
-        означает «нечего было отменять». ``conn`` — запись внутри открытой
-        транзакции вызывающего (``scheduler task-cancel`` отменяет SEED_DUE и
-        возвращает её реплики в approved одним блоком, #2357); без него —
-        автокоммитный ``execute_write``.
+        означает «нечего было отменять». ``expect_generation`` связывает отмену
+        со строкой, о которой вызвавший решил по своему чтению (#2476): каждый
+        insert берёт ``MAX(generation)+1`` и удаление номер не выдаёт снова,
+        поэтому строка, вставшая на переиспользованный rowid между чтением и
+        записью, отвечает другому generation — отмена проходит мимо неё, а не
+        переворачивает чужую задачу. Зеркало guard'а клейма
+        (``generation=`` в :meth:`update_collection_task`, #2349). ``conn`` —
+        запись внутри открытой транзакции вызывающего (``scheduler task-cancel``
+        отменяет SEED_DUE и возвращает её реплики в approved одним блоком,
+        #2357); без него — автокоммитный ``execute_write``.
         """
         assert self._database is not None, (
             "CollectionTasksRepository.cancel_collection_task requires a Database reference"
@@ -1426,6 +1437,9 @@ class CollectionTasksRepository:
         params.append(task_id)
         params.extend([CollectionTaskStatus.PENDING.value, CollectionTaskStatus.RUNNING.value])
         sql = f"UPDATE collection_tasks SET {', '.join(sets)} WHERE id = ? AND status IN (?, ?)"
+        if expect_generation is not None:
+            sql += " AND generation = ?"
+            params.append(expect_generation)
         if conn is not None:
             cur = await conn.execute(sql, tuple(params))
         else:

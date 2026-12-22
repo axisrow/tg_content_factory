@@ -280,7 +280,12 @@ async def task_cancel_impl(config_path: str, *, task_id: int) -> None:
             cli_error(f"Task {task_id} not found or already completed.")
         released = kept = in_flight = 0
         async with db.transaction() as conn:
-            ok = await db.repos.tasks.cancel_collection_task(task_id, conn=conn)
+            # Bound to the row the read above answered (#2476): a drain that
+            # lands between the read and the flip hands the id to another task,
+            # and the flip must not cancel that one.
+            ok = await db.repos.tasks.cancel_collection_task(
+                task_id, conn=conn, expect_generation=task.generation
+            )
             if ok and task.task_type is CollectionTaskType.SEED_DUE:
                 repo = db.repos.seeding
                 released = await repo.release_scheduled_without_task(conn=conn)

@@ -170,10 +170,16 @@ class CollectionService:
         if task is None:
             return False
 
+        # The flip is bound to the row the read above answered (#2476): a drain
+        # that lands between the read and the write hands the id to another task.
         if self._queue is not None and task.task_type == CollectionTaskType.CHANNEL_COLLECT:
-            return await self._queue.cancel_task(task_id, note=note)
+            return await self._queue.cancel_task(
+                task_id, note=note, expect_generation=task.generation
+            )
 
-        cancelled = await self._channels.cancel_collection_task(task_id, note=note)
+        cancelled = await self._channels.cancel_collection_task(
+            task_id, note=note, expect_generation=task.generation
+        )
         if cancelled and task.task_type == CollectionTaskType.STATS_ALL:
             # Stats-only stop signal — must not abort unrelated in-flight channel
             # collection that shares the collector (audit #835/6).
