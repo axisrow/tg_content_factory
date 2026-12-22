@@ -1781,8 +1781,9 @@ class CollectionQueue:
                     )
                 else:
                     logger.info(
-                        "Task %d skipped: its row was replaced between the pull's "
-                        "reads (drained, id reused); nothing cancelled",
+                        "Task %d skipped: the orphan cancel wrote nothing — the row "
+                        "was replaced (drained, id reused) or went terminal between "
+                        "the pull's reads",
                         task.id,
                     )
                 continue
