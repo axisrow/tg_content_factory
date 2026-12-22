@@ -599,9 +599,13 @@ class ChannelBundle(_ChannelOps, _CollectionTaskCreateOps, _CollectionTaskReadOp
         """Вернуть в PENDING осиротевшие RUNNING-задачи (воркер упал); вернуть число затронутых."""
         return await self.tasks.reset_orphaned_running_tasks()
 
-    async def cancel_collection_task(self, task_id: int, note: str | None = None) -> bool:
+    async def cancel_collection_task(
+        self, task_id: int, note: str | None = None, *, expect_generation: int | None = None
+    ) -> bool:
         """Отменить задачу сбора; True, если отмена применена."""
-        return await self.tasks.cancel_collection_task(task_id, note=note)
+        return await self.tasks.cancel_collection_task(
+            task_id, note=note, expect_generation=expect_generation
+        )
 
 
 @dataclass(frozen=True)
