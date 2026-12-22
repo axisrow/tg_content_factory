@@ -131,7 +131,14 @@ CREATE TABLE IF NOT EXISTS collection_tasks (
     idempotency_key TEXT,
     claimed_by TEXT,
     claimed_at TEXT,
-    generation INTEGER NOT NULL DEFAULT 0
+    generation INTEGER NOT NULL DEFAULT 0,
+    -- The holder pair (#2478): the process a RUNNING claim belongs to — the
+    -- queue's worker or a one-shot `channel collect` — so the startup reset
+    -- frees only dead holders' rows (#2125's rule for photo items). Cleared
+    -- by nothing: it is overwritten at the next claim, and only RUNNING rows
+    -- are ever judged.
+    claim_pid INTEGER,
+    claim_start_identity TEXT
 );
 
 -- The generation counter (#2349 review): one row, advanced by

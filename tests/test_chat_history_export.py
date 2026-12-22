@@ -12,6 +12,7 @@ or not at all (#2073).
 from __future__ import annotations
 
 import json
+import sys
 from datetime import datetime, timezone
 
 import pytest
@@ -974,3 +975,141 @@ async def test_export_resume_reads_again_an_entry_that_does_not_say_its_scope(tm
     assert data["chats"]["2000000002"] == kept
     entry = data["chats"][str(_FORUM)]
     assert (_ids(entry), entry["limit"], entry["offset_date"]) == ([30], None, None)
+
+
+# ---------------------------------------------------------------------------
+# The confirmed state is shared: a persist keeps what the file holds now (#2478)
+# ---------------------------------------------------------------------------
+
+
+class _NeighbourConfirms(FakeActions):
+    """Another export running into the same output file: while our run reads
+    one of its chats, the neighbour confirms a location of its own — its
+    persist lands between our two persists."""
+
+    def __init__(self, store, *, neighbour_entry, **kwargs):
+        super().__init__(store, **kwargs)
+        self._neighbour_entry = neighbour_entry
+        self.neighbour_wrote = 0
+
+    async def read_history(self, *, phone, chat_id, limit=50, offset_id=0, topic_id=None):
+        result = await super().read_history(
+            phone=phone, chat_id=chat_id, limit=limit, offset_id=offset_id, topic_id=topic_id
+        )
+        if self.out_path is not None and chat_id in self._on_chats:
+            data = {}
+            if self.out_path.exists():
+                data = json.loads(self.out_path.read_text(encoding="utf-8"))
+            scope, key, entry = self._neighbour_entry
+            data.setdefault(scope, {})[key] = entry
+            self.out_path.write_text(json.dumps(data), encoding="utf-8")
+            self.neighbour_wrote += 1
+        return result
+
+    out_path = None
+    _on_chats: set[str] = set()
+
+
+async def test_a_neighbour_s_confirmed_entries_survive_our_persist(tmp_path):
+    """Two exports into one output file: our persist applies our own
+    locations onto the file's current state — the stale copy the run loaded
+    at its start no longer overwrites what a neighbour confirmed since
+    (#2478). Our entry keeps the scope it was read with."""
+    out = tmp_path / "history.json"
+    neighbour = {
+        "chat_id": 2009,
+        "chat_title": "neighbour",
+        "messages_exported": 1,
+        "messages": [{"id": 1, "dialog_id": 2009}],
+        "limit": None,
+        "offset_date": None,
+    }
+    actions = _NeighbourConfirms(
+        {1001: [_msg(3, dialog_id=1001), _msg(2, dialog_id=1001), _msg(1, dialog_id=1001)],
+         1002: [_msg(1, dialog_id=1002)]},
+        neighbour_entry=("chats", "2009", neighbour),
+    )
+    actions.resolve = {"chat-1001": 1001, "chat-1002": 1002}
+    actions._on_chats = {"chat-1002"}
+    actions.out_path = out
+
+    report = await export_chat_history(
+        actions, phone="+7000", chat_identifiers=["chat-1001", "chat-1002"], output_path=out
+    )
+
+    assert (report.chats_processed, report.messages_exported) == (2, 4)
+    assert actions.neighbour_wrote == 1
+    data = json.loads(out.read_text(encoding="utf-8"))
+    assert set(data["chats"]) == {"1001", "1002", "2009"}  # the neighbour's entry survived
+    assert data["chats"]["2009"] == neighbour
+    assert (data["chats"]["1002"]["limit"], data["chats"]["1002"]["offset_date"]) == (None, None)
+    assert [m["id"] for m in data["chats"]["1002"]["messages"]] == [1]
+
+
+async def test_our_persist_keeps_the_other_scope_s_map(tmp_path):
+    """A neighbour's topic entries live in ``topics``; a chat run that loaded
+    the file before they landed keeps them — the whole-map write would have
+    dropped a scope our run never touched."""
+    out = tmp_path / "history.json"
+    neighbour_topic = {
+        "chat_id": 2009, "topic_id": 7, "chat_title": "neighbour",
+        "messages_exported": 1, "messages": [{"id": 4, "dialog_id": 2009}],
+    }
+    actions = _NeighbourConfirms(
+        {1001: [_msg(1, dialog_id=1001)]},
+        neighbour_entry=("topics", "2009", {"7": neighbour_topic}),
+    )
+    actions.resolve = {"chat-1001": 1001}
+    actions._on_chats = {"chat-1001"}
+    actions.out_path = out
+
+    await export_chat_history(
+        actions, phone="+7000", chat_identifiers=["chat-1001"], output_path=out
+    )
+
+    data = json.loads(out.read_text(encoding="utf-8"))
+    assert data["topics"]["2009"]["7"] == neighbour_topic
+    assert set(data["chats"]) == {"1001"}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="no directory flock on Windows: publishes are not serialized")
+async def test_overlapping_persists_serialize_on_the_publisher_lock(tmp_path):
+    """Two overlapping persists cannot both merge from the same old text: the
+    whole read-merge-write holds the publisher lock (#2481 review), so the
+    second one reads what the first committed — an entry the first wrote is
+    never dropped by the second's stale copy."""
+    import asyncio
+    import threading
+
+    from tg_agent.utils.files import update_published_file
+
+    out = tmp_path / "history.json"
+    release = threading.Event()
+    slow_in = threading.Event()
+    seen: list[str | None] = []
+
+    def slow_merge(text: str | None) -> str:
+        slow_in.set()
+        release.wait(10)  # holds the lock while the neighbour queues up
+        data = json.loads(text) if text else {}
+        data.setdefault("chats", {})["slow"] = {}
+        return json.dumps(data, indent=2, ensure_ascii=False)
+
+    def fast_merge(text: str | None) -> str:
+        seen.append(text)
+        data = json.loads(text) if text else {}
+        data.setdefault("chats", {})["fast"] = {}
+        return json.dumps(data, indent=2, ensure_ascii=False)
+
+    slow = asyncio.create_task(asyncio.to_thread(update_published_file, tmp_path, "history.json", slow_merge))
+    async with asyncio.timeout(10):
+        await asyncio.to_thread(slow_in.wait, 10)  # the slow merge is inside the lock
+    fast = asyncio.create_task(asyncio.to_thread(update_published_file, tmp_path, "history.json", fast_merge))
+    release.set()
+    await asyncio.gather(slow, fast)
+
+    assert seen and seen[0] is not None  # the fast merge ran after the slow one held the lock
+    merged_seen = json.loads(seen[0])
+    assert "slow" in merged_seen["chats"]  # the fast persist read what the slow one committed
+    data = json.loads(out.read_text(encoding="utf-8"))
+    assert set(data["chats"]) == {"slow", "fast"}  # and both entries are in the file
