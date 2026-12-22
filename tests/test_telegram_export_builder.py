@@ -934,6 +934,22 @@ def test_the_next_publisher_into_the_directory_finishes_the_set_a_dead_one_left(
     assert not any(path.is_file() for path in staging.rglob("*"))
 
 
+def test_a_one_file_publish_into_the_directory_finishes_the_set_a_dead_one_left(tmp_path):
+    """A publish of one file into the export directory — the resume file of
+    ``dialogs export-history`` lands by a one-file commit (#2346) — finishes
+    the set a dead publisher left, too (#2212): the interrupted export is
+    whole under its own names, its backups and journal are gone, and the
+    consumer's file stands beside it. A partial archive does not outlive the
+    next write into the directory, whichever size that write is."""
+    _commit_interrupted(tmp_path, "landing")
+    assert _in_place(tmp_path) == [MANIFEST_JSON_NAME]  # where the death caught the commit
+
+    assert replace_files(tmp_path, [("resume.json", '{"chats": {}}')]) == ["resume.json"]
+
+    assert _published(tmp_path) == {**_REPLACEMENT, "resume.json": b'{"chats": {}}'}
+    assert not any(path.is_file() for path in tmp_path.rglob("*.old"))
+
+
 @pytest.mark.parametrize("dies_after", ["journal", "aside"])
 def test_a_dead_publisher_that_was_removing_a_stale_page_is_finished_with_its_set(tmp_path, dies_after):
     """#2212 for a page of the earlier set, which the journal names without a
