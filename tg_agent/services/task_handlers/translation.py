@@ -1,12 +1,21 @@
 from __future__ import annotations
 
 import logging
+from datetime import datetime, timedelta, timezone
 
 from tg_agent.models import CollectionTask, CollectionTaskStatus, CollectionTaskType, TranslateBatchTaskPayload
 from tg_agent.services.task_handlers.base import TaskHandlerContext
 from tg_agent.utils.errors import error_text
 
 logger = logging.getLogger(__name__)
+
+# A provider that refuses the whole batch (a 429, a network failure) holds the
+# chain, not the per-row cursor mechanics (#2079): the cursor stays put, the
+# task comes back after this delay, and the messages are not re-submitted in
+# overlapping batches while the provider is refusing.
+TRANSLATE_REFUSAL_RETRY_SEC = 60.0
+# Refusals before the task fails for an operator instead of retrying forever.
+TRANSLATE_MAX_CONSECUTIVE_REFUSALS = 10
 
 
 class TranslationTaskHandler:
@@ -38,7 +47,11 @@ class TranslationTaskHandler:
 
         try:
             from tg_agent.services.provider_service import build_provider_service
-            from tg_agent.services.translation_service import TranslationService
+            from tg_agent.services.translation_service import (
+                EMPTY_TRANSLATION_ANSWER,
+                UNPARSED_TRANSLATION_ANSWER,
+                TranslationService,
+            )
 
             provider_name = await ctx.db.get_setting("translation_provider")
             model = await ctx.db.get_setting("translation_model")
@@ -77,6 +90,21 @@ class TranslationTaskHandler:
                 return
 
             results = await svc.translate_batch(msgs, target_lang, provider_name=provider_name, model=model)
+
+            # A provider call that raised — a 429, a timeout, a network failure —
+            # refused the WHOLE batch (#2079): unlike #835/12/#866 (one bad row
+            # and the cursor stepping past it), stepping the cursor here made the
+            # worker re-submit every message in a shifted window until the tail
+            # ran out, marking every task completed with zero translations and
+            # nothing resuming after the provider recovered. The provider that
+            # ANSWERED badly (empty, unparsed) is the per-row mechanics' case.
+            if not results and svc.last_error not in (
+                None,
+                EMPTY_TRANSLATION_ANSWER,
+                UNPARSED_TRANSLATION_ANSWER,
+            ):
+                await self._defer_provider_refusal(ctx, task, payload, svc.last_error)
+                return
 
             for msg_id, translated in results:
                 await ctx.db.repos.messages.update_translation(msg_id, target_lang, translated)
@@ -156,3 +184,39 @@ class TranslationTaskHandler:
                 CollectionTaskStatus.FAILED,
                 error=error_text(exc),
             )
+
+    async def _defer_provider_refusal(
+        self,
+        ctx: TaskHandlerContext,
+        task: CollectionTask,
+        payload: TranslateBatchTaskPayload,
+        reason: str,
+    ) -> None:
+        """Hold the unfinished batch over a provider refusal (#2079).
+
+        The cursor does not move and no follow-up is created — the same task
+        comes back from PENDING after the delay and re-reads the same window.
+        After the refusal budget is spent the task fails for an operator; a
+        manual requeue (or auto-on-collect) starts a fresh chain.
+        """
+        assert task.id is not None
+        refusals = payload.refusal_count + 1
+        if refusals >= TRANSLATE_MAX_CONSECUTIVE_REFUSALS:
+            await ctx.tasks.update_collection_task(
+                task.id,
+                CollectionTaskStatus.FAILED,
+                error=(
+                    f"Translation provider refused {refusals} consecutive batches; "
+                    f"last refusal: {reason}"
+                )[:500],
+            )
+            return
+        await ctx.tasks.reschedule_collection_task(
+            task.id,
+            run_after=datetime.now(timezone.utc) + timedelta(seconds=TRANSLATE_REFUSAL_RETRY_SEC),
+            payload=payload.model_copy(update={"refusal_count": refusals}),
+            note=(
+                f"Provider refused the batch; retry {refusals}/"
+                f"{TRANSLATE_MAX_CONSECUTIVE_REFUSALS - 1} in {TRANSLATE_REFUSAL_RETRY_SEC:.0f}s: {reason}"
+            )[:500],
+        )

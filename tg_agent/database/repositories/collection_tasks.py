@@ -556,7 +556,7 @@ class CollectionTasksRepository:
         run_after: datetime,
         note: str | None = None,
         messages_collected: int | None = None,
-        payload: dict[str, Any] | None = None,
+        payload: dict[str, Any] | TranslateBatchTaskPayload | None = None,
     ) -> None:
         """Вернуть задачу в PENDING с новым ``run_after`` (отложить и сбросить отметки выполнения).
 
