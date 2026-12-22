@@ -4755,10 +4755,14 @@ wheels = [
 
 [[package]]
 name = "telethon-cli"
-version = "0.1.2"
-source = { git = "https://github.com/axisrow/telethon-cli?rev=0c40135aa6f37881ec8ada808df3d7c00bedc2f1#0c40135aa6f37881ec8ada808df3d7c00bedc2f1" }
+version = "0.1.3"
+source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "telethon" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/e3/18/2b9ecc56e318b1ba995e430e5855035b555b1d7046c5c3254a38f307de99/telethon_cli-0.1.3.tar.gz", hash = "sha256:18d529bfab48f77e8580b2a1a3de94d98b5568b266d22ab5db695f5364f6a3d9", size = 218539, upload-time = "2026-12-16T11:18:30.32Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/81/14/af5e6ce408a7e6709d8e498132e1fb9c8c751d111cd8119e76a0b9ecb2ed/telethon_cli-0.1.3-py3-none-any.whl", hash = "sha256:8250d6200e88dbec4f32c25d22b94602ce9b71243060b0e49834a09deba5ed28", size = 88352, upload-time = "2026-12-16T11:18:26.725Z" },
 ]
 
 [package.optional-dependencies]
@@ -4941,7 +4945,7 @@ requires-dist = [
     { name = "scikit-learn", specifier = ">=1.8.0" },
     { name = "setuptools", marker = "extra == 'dev'", specifier = ">=77.0" },
     { name = "telethon", specifier = ">=1.46" },
-    { name = "telethon-cli", extras = ["floodgate"], git = "https://github.com/axisrow/telethon-cli?rev=0c40135aa6f37881ec8ada808df3d7c00bedc2f1" },
+    { name = "telethon-cli", extras = ["floodgate"], specifier = "==0.1.3" },
     { name = "telethon-floodgate", specifier = ">=0.1.12,<0.2" },
     { name = "tenacity", specifier = ">=9.1.4" },
     { name = "tg-messenger", specifier = ">=0.1.0" },
