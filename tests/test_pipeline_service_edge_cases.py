@@ -745,7 +745,9 @@ async def test_import_json_from_string(svc, pipeline_id):
     assert export is not None
     json_str = json.dumps(export)
 
-    new_id = await svc.import_json(json_str)
+    # One name is one pipeline (#2477): the payload's name would collide with the
+    # exported row, so the round-trip imports under its own.
+    new_id = await svc.import_json(json_str, name_override="StringImport")
     assert new_id > 0
 
 
@@ -2190,3 +2192,67 @@ async def test_add_accepts_interval_of_exactly_one_minute(svc, db):
     )
     p = await svc.get(pid)
     assert p.generate_interval_minutes == 1
+
+
+# ---------------------------------------------------------------------------
+# One name is one pipeline (the duplicate-name case PR 2385 excluded)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_add_refuses_a_taken_name(svc, pipeline_id):
+    """A second pipeline of a name one row already holds cannot be told apart
+    from it: the add is refused, naming the pipeline that holds the name, and
+    stores nothing."""
+    with pytest.raises(PipelineValidationError, match=f"id={pipeline_id}") as excinfo:
+        await svc.add(
+            name="TestPipeline",
+            prompt_template="Summarize {source_messages}",
+            source_channel_ids=[1001],
+            target_refs=[PipelineTargetRef(phone="+100", dialog_id=77)],
+        )
+    assert "TestPipeline" in str(excinfo.value)
+    assert len(await svc.list_pipelines()) == 1
+
+
+@pytest.mark.anyio
+async def test_import_json_refuses_a_taken_name(svc, pipeline_id):
+    """The --json-file/import path refuses the name another pipeline holds."""
+    with pytest.raises(PipelineValidationError, match=f"id={pipeline_id}"):
+        await svc.import_json({"name": "TestPipeline", "prompt_template": "."})
+    assert len(await svc.list_pipelines()) == 1
+
+
+@pytest.mark.anyio
+async def test_update_refuses_a_rename_onto_a_taken_name(svc, pipeline_id):
+    """Renaming one pipeline onto another's name creates the same twin — the
+    update is refused and both rows keep their names."""
+    pid2 = await svc.add(
+        name="Second",
+        prompt_template="Summarize {source_messages}",
+        source_channel_ids=[1001],
+        target_refs=[PipelineTargetRef(phone="+100", dialog_id=77)],
+    )
+    with pytest.raises(PipelineValidationError, match="Second"):
+        await svc.update(
+            pipeline_id,
+            name="Second",
+            prompt_template="Summarize {source_messages}",
+            source_channel_ids=[1001],
+            target_refs=[PipelineTargetRef(phone="+100", dialog_id=77)],
+        )
+    assert (await svc.get(pipeline_id)).name == "TestPipeline"
+    assert (await svc.get(pid2)).name == "Second"
+
+
+@pytest.mark.anyio
+async def test_update_keeps_its_own_name(svc, pipeline_id):
+    """A metadata edit passing the row's own name back is not a duplicate."""
+    assert await svc.update(
+        pipeline_id,
+        name="TestPipeline",
+        prompt_template="Changed {source_messages}",
+        source_channel_ids=[1001],
+        target_refs=[PipelineTargetRef(phone="+100", dialog_id=77)],
+    )
+    assert (await svc.get(pipeline_id)).prompt_template.startswith("Changed")
