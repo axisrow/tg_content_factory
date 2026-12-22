@@ -123,7 +123,12 @@ class LocalSearch:
                 max_length=max_length,
                 include_filtered=include_filtered,
             )
-            return SearchResult(messages=messages, total=total, query=query)
+            return SearchResult(
+                messages=messages,
+                total=total,
+                has_more=offset + len(messages) < total,
+                query=query,
+            )
 
         # Fallback: numpy cosine similarity
         if not self._search.numpy_available:
@@ -147,7 +152,11 @@ class LocalSearch:
                 return SearchResult(messages=[], total=0, query=query)
         parsed_from = _parse_date_bound(date_from) if date_from else None
         parsed_to = _parse_date_bound(date_to) if date_to else None
-        if parsed_to is not None and len(date_to or "") == 10:  # date-only "to" is inclusive
+        date_only_to = False
+        if parsed_to is not None and len(date_to or "") == 10:
+            # A date-only "to" is inclusive (its whole day): one exclusive
+            # next-day bound, as the SQL paths build it (_normalize_date_to).
+            date_only_to = True
             parsed_to += timedelta(days=1)
         # Over-fetch to allow for post-filtering
         fetch_k = min(index.size, max((limit + offset) * 4, 200))
@@ -159,8 +168,14 @@ class LocalSearch:
                 continue
             if parsed_from is not None and msg.date is not None and _as_aware(msg.date) < parsed_from:
                 continue
-            if parsed_to is not None and msg.date is not None and _as_aware(msg.date) >= parsed_to:
-                continue
+            if parsed_to is not None and msg.date is not None:
+                msg_date = _as_aware(msg.date)
+                # A datetime "to" includes the message at its exact instant
+                # (#2030) — past-the-instant drops, on-the-instant stays, the
+                # one rule _window_is_empty states for every consumer.
+                past_to = (msg_date >= parsed_to) if date_only_to else (msg_date > parsed_to)
+                if past_to:
+                    continue
             text_len = len(msg.text) if msg.text else 0
             if min_length is not None and text_len < min_length:
                 continue
@@ -169,7 +184,12 @@ class LocalSearch:
             filtered.append(msg)
         total = len(filtered)
         messages = filtered[offset : offset + limit]
-        return SearchResult(messages=messages, total=total, query=query)
+        return SearchResult(
+            messages=messages,
+            total=total,
+            has_more=offset + len(messages) < total,
+            query=query,
+        )
 
     async def _channel_candidate_ids(self, channel_id: int) -> set[int]:
         cur = await self._search.messages._db.execute(
@@ -206,4 +226,9 @@ class LocalSearch:
             max_length=max_length,
             include_filtered=include_filtered,
         )
-        return SearchResult(messages=messages, total=total, query=query)
+        return SearchResult(
+            messages=messages,
+            total=total,
+            has_more=offset + len(messages) < total,
+            query=query,
+        )
