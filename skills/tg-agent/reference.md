@@ -1164,9 +1164,11 @@ search-query list | get | add | edit | delete | toggle | run | stats
   within one channel only: a search that spans channels keys a hit by `row_id`,
   or by `channel_id` with `id` — the row primary key used to make `id` unique
   there. The JSON
-  envelope carries `has_more` — every DB mode sets it by one rule: True only
-  when the computed `total` exceeds the returned page (`semantic`/`hybrid`
-  included, #2028); a CSV page that `--limit` cut says so with one
+  envelope carries `has_more` — `semantic`/`hybrid` set it True only when the
+  computed `total` exceeds the returned page (#2028); `local` sets it from the
+  limit+1 probe while its `total` is the lower bound `offset` + page size
+  (#766) — decide a `local` page by `has_more`, not by comparing `total` with
+  the page. A CSV page that `--limit` cut says so with one
   stderr line instead (`Warning: truncated at --limit N: …`, #2345).
   `media_type` is the last field/column — the media class (`photo`, `video`,
   `document` …), `null` / an empty cell for a text post (#2361); a Premium-search
