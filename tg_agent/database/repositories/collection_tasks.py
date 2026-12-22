@@ -37,6 +37,8 @@ from tg_agent.models import (
 from tg_agent.runtime import wake
 from tg_agent.utils.datetime import parse_datetime
 from tg_agent.utils.json import safe_json_dumps, safe_json_loads_dict
+from tg_agent.utils.process_claim import current_holder, dead_holders
+from tg_agent.utils.process_identity import process_start_identity
 
 _ALLOWED_PAYLOAD_FILTER_KEYS = frozenset({"sq_id", "pipeline_id"})
 
@@ -202,6 +204,12 @@ class CollectionTasksRepository:
             ),
             generation=(
                 int(row["generation"]) if "generation" in row.keys() else 0
+            ),
+            claim_pid=(
+                int(row["claim_pid"]) if "claim_pid" in row.keys() and row["claim_pid"] is not None else None
+            ),
+            claim_start_identity=(
+                row["claim_start_identity"] if "claim_start_identity" in row.keys() else None
             ),
         )
 
@@ -489,7 +497,9 @@ class CollectionTasksRepository:
         ``generation`` binds the claim to the row the item was queued for
         (#2349 review): every insert takes MAX(generation)+1, so a task created
         on the reused id answers a different generation and the claim writes
-        nothing.
+        nothing. A RUNNING write records this process as the claim's holder
+        (#2478) — the pair the startup reset judges; non-RUNNING writes leave
+        the pair as it is, the next claim overwrites it.
         """
         assert self._database is not None, (
             "CollectionTasksRepository.update_collection_task requires a Database reference"
@@ -505,6 +515,13 @@ class CollectionTasksRepository:
             # rather than "stuck since NULL" before its first batch flushes.
             sets.append("last_progress_at = ?")
             params.append(now)
+            # The claim names its holder (#2478): the pair the startup reset
+            # judges, so a live holder's RUNNING row survives (#2125's rule).
+            pid, identity = current_holder(reader=process_start_identity)
+            sets.append("claim_pid = ?")
+            params.append(pid)
+            sets.append("claim_start_identity = ?")
+            params.append(identity)
         terminal = (CollectionTaskStatus.COMPLETED.value, CollectionTaskStatus.FAILED.value)
         if status_value in terminal:
             sets.append("completed_at = ?")
@@ -997,35 +1014,64 @@ class CollectionTasksRepository:
         return cur.rowcount or 0
 
     async def reset_orphaned_running_tasks(self) -> int:
-        """Reset orphaned RUNNING channel tasks to PENDING status.
+        """Free the RUNNING channel-collect claims whose holder is gone.
 
-        Called on startup to recover from ungraceful shutdowns where RUNNING
-        tasks were not properly completed or failed.
+        Called on startup to recover from ungraceful shutdowns. The claim is
+        the holder pair (#2478): a row whose holder no process running now
+        vouches for is freed, and so is a row that names no holder — a legacy
+        row from before the pair was written. A live holder's RUNNING row —
+        a one-shot ``channel collect`` running in a CLI process next to the
+        worker's start — keeps its claim, and the queue collects nothing for
+        it (#2125's rule for photo items). ``fail_running_collection_tasks_on_startup``
+        is the operator's manual variant and stays unconditional by decision.
 
-        The count starts over (#2017): a worker that died inside a pass left the
-        messages it flushed stored, but the channel's cursor moves only when a
-        pass ends, so the next pass reads them again — what the dead pass
-        counted is no base for it. A task with a saved place (#2055) keeps the
-        count that place covers: its next pass reads on from there and counts
-        only what sits above it, so the posts below the place — what the
-        task's ended passes saved — stay the base.
+        A freed row records the pass's third outcome — unknown: the pass that
+        held the row ended with no verdict, and neither completed nor failed
+        is claimed for it. The count starts over (#2017): a worker that died
+        inside a pass left the messages it flushed stored, but the channel's
+        cursor moves only when a pass ends, so the next pass reads them again
+        — what the dead pass counted is no base for it. A task with a saved
+        place (#2055) keeps the count that place covers: its next pass reads
+        on from there and counts only what sits above it, so the posts below
+        the place — what the task's ended passes saved — stay the base.
         """
         assert self._database is not None, (
             "CollectionTasksRepository.reset_orphaned_running_tasks requires a Database reference"
         )
-        cur = await self._database.execute_write(
-            "UPDATE collection_tasks "
-            "SET status = ?, started_at = NULL, completed_at = NULL, error = NULL, "
-            + _PLACE_COVERED_COUNT_SQL
-            + " ELSE 0 END "
+        cur = await self._database.execute(
+            "SELECT DISTINCT claim_pid, claim_start_identity FROM collection_tasks "
             "WHERE task_type = ? AND status = ?",
             (
-                CollectionTaskStatus.PENDING.value,
                 CollectionTaskType.CHANNEL_COLLECT.value,
                 CollectionTaskStatus.RUNNING.value,
             ),
         )
-        return cur.rowcount or 0
+        gone = dead_holders([(row[0], row[1]) for row in await cur.fetchall()])
+        if not gone:
+            return 0
+        note = (
+            "Recovered on startup at "
+            f"{datetime.now(tz=timezone.utc).isoformat()}: pass ended unknown (holder gone)"
+        )
+        freed = 0
+        for pid, identity in gone:
+            cur = await self._database.execute_write(
+                "UPDATE collection_tasks "
+                "SET status = ?, started_at = NULL, completed_at = NULL, error = NULL, note = ?, "
+                + _PLACE_COVERED_COUNT_SQL
+                + " ELSE 0 END "
+                "WHERE task_type = ? AND status = ? AND claim_pid IS ? AND claim_start_identity IS ?",
+                (
+                    CollectionTaskStatus.PENDING.value,
+                    note,
+                    CollectionTaskType.CHANNEL_COLLECT.value,
+                    CollectionTaskStatus.RUNNING.value,
+                    pid,
+                    identity,
+                ),
+            )
+            freed += cur.rowcount or 0
+        return freed
 
     @wake.notifies(wake.TASKS)
     async def create_generic_task(
