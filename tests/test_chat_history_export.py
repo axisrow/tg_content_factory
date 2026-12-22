@@ -12,6 +12,7 @@ or not at all (#2073).
 from __future__ import annotations
 
 import json
+import sys
 from datetime import datetime, timezone
 
 import pytest
@@ -995,7 +996,7 @@ class _NeighbourConfirms(FakeActions):
         result = await super().read_history(
             phone=phone, chat_id=chat_id, limit=limit, offset_id=offset_id, topic_id=topic_id
         )
-        if chat_id in self._on_chats:
+        if self.out_path is not None and chat_id in self._on_chats:
             data = {}
             if self.out_path.exists():
                 data = json.loads(self.out_path.read_text(encoding="utf-8"))
@@ -1069,3 +1070,46 @@ async def test_our_persist_keeps_the_other_scope_s_map(tmp_path):
     data = json.loads(out.read_text(encoding="utf-8"))
     assert data["topics"]["2009"]["7"] == neighbour_topic
     assert set(data["chats"]) == {"1001"}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="no directory flock on Windows: publishes are not serialized")
+async def test_overlapping_persists_serialize_on_the_publisher_lock(tmp_path):
+    """Two overlapping persists cannot both merge from the same old text: the
+    whole read-merge-write holds the publisher lock (#2481 review), so the
+    second one reads what the first committed — an entry the first wrote is
+    never dropped by the second's stale copy."""
+    import asyncio
+    import threading
+
+    from tg_agent.utils.files import update_published_file
+
+    out = tmp_path / "history.json"
+    release = threading.Event()
+    slow_in = threading.Event()
+    seen: list[str | None] = []
+
+    def slow_merge(text: str | None) -> str:
+        slow_in.set()
+        release.wait(10)  # holds the lock while the neighbour queues up
+        data = json.loads(text) if text else {}
+        data.setdefault("chats", {})["slow"] = {}
+        return json.dumps(data, indent=2, ensure_ascii=False)
+
+    def fast_merge(text: str | None) -> str:
+        seen.append(text)
+        data = json.loads(text) if text else {}
+        data.setdefault("chats", {})["fast"] = {}
+        return json.dumps(data, indent=2, ensure_ascii=False)
+
+    slow = asyncio.create_task(asyncio.to_thread(update_published_file, tmp_path, "history.json", slow_merge))
+    async with asyncio.timeout(10):
+        await asyncio.to_thread(slow_in.wait, 10)  # the slow merge is inside the lock
+    fast = asyncio.create_task(asyncio.to_thread(update_published_file, tmp_path, "history.json", fast_merge))
+    release.set()
+    await asyncio.gather(slow, fast)
+
+    assert seen and seen[0] is not None  # the fast merge ran after the slow one held the lock
+    merged_seen = json.loads(seen[0])
+    assert "slow" in merged_seen["chats"]  # the fast persist read what the slow one committed
+    data = json.loads(out.read_text(encoding="utf-8"))
+    assert set(data["chats"]) == {"slow", "fast"}  # and both entries are in the file

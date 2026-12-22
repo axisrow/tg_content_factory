@@ -63,7 +63,7 @@ from pathlib import Path
 
 from tg_agent.models import DialogMessage
 from tg_agent.parsers import bare_channel_id, marked_channel_id
-from tg_agent.utils.files import replace_files
+from tg_agent.utils.files import update_published_file
 
 logger = logging.getLogger(__name__)
 
@@ -299,26 +299,34 @@ async def _persist_export(path: Path, result: dict, touched: list[tuple[str, str
     Called after every processed chat, so a crash/Ctrl-C/failing page mid-run
     keeps everything exported before the failure — the resume promise holds
     for interrupted runs, not only completed ones. The write is read-merge-
-    write (#2478): another export running into the same file may have
-    confirmed its locations since this run loaded them, so only the locations
-    this run confirmed itself (``touched``) are applied, and everything else
-    the file holds now stays — a slow run no longer drops a fast run's entries
-    with its stale copy. The payload is written next to the file and renamed
-    into place: a write the disk refuses leaves the checkpoint before it as
-    it was (#2073).
+    write (#2478): only the locations this run confirmed itself (``touched``)
+    are applied, and everything else the file holds stays. The whole
+    read-merge-write holds the publisher lock, in one thread call, so a
+    neighbour persist into the same file waits and merges from what this one
+    committed — its entries are never dropped by a stale copy (#2481 review).
+    A write the disk refuses leaves the checkpoint before it as it was
+    (#2073).
     """
-    merged = _load_prior_export(path)
-    for scope_name, dialog_key, topic_key in touched:
-        own = result.get(scope_name, {}).get(dialog_key)
-        if own is None:
-            continue
-        if topic_key is None:
-            merged.setdefault(scope_name, {})[dialog_key] = own
-        else:
-            merged.setdefault(scope_name, {}).setdefault(dialog_key, {})[topic_key] = own[topic_key]
-    path.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(merged, indent=2, ensure_ascii=False)
-    await asyncio.to_thread(replace_files, path.parent, [(path.name, payload)])
+
+    def _merge(current: str | None) -> str:
+        try:
+            merged = json.loads(current) if current else {}
+        except json.JSONDecodeError:
+            logger.warning("Could not read prior export at %s — starting fresh", path)
+            merged = {}
+        if not isinstance(merged, dict):
+            merged = {}
+        for scope_name, dialog_key, topic_key in touched:
+            own = result.get(scope_name, {}).get(dialog_key)
+            if own is None:
+                continue
+            if topic_key is None:
+                merged.setdefault(scope_name, {})[dialog_key] = own
+            else:
+                merged.setdefault(scope_name, {}).setdefault(dialog_key, {})[topic_key] = own[topic_key]
+        return json.dumps(merged, indent=2, ensure_ascii=False)
+
+    await asyncio.to_thread(update_published_file, path.parent, path.name, _merge)
 
 
 async def export_chat_history(
