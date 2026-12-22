@@ -2035,6 +2035,19 @@ class TelegramTransportSession:
 
         return await self.invoke_request(GetBroadcastStatsRequest(channel=entity))
 
+    async def get_message_stats(self, entity: Any, msg_id: int) -> Any:
+        """One post's statistics (#2453): ``stats.getMessageStats`` — admin-only, read-only."""
+        from telethon.tl.functions.stats import GetMessageStatsRequest
+
+        return await self.invoke_request(GetMessageStatsRequest(channel=entity, msg_id=int(msg_id)))
+
+    async def load_async_graph(self, token: str) -> Any:
+        """A statistics graph Telegram has not drawn yet (#2453): ``stats.loadAsyncGraph`` —
+        read-only, takes the token alone, no entity."""
+        from telethon.tl.functions.stats import LoadAsyncGraphRequest
+
+        return await self.invoke_request(LoadAsyncGraphRequest(token=str(token)))
+
     async def fetch_forum_topics(self, entity: Any, *, limit: int = 100) -> Any:
         from telethon.tl.functions.messages import GetForumTopicsRequest
 

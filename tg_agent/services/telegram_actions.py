@@ -486,6 +486,22 @@ class BroadcastStatsResult:
 
 
 @dataclass(frozen=True)
+class MessageStatsResult:
+    """One post's statistics (#2453), as ``stats.getMessageStats`` answered it."""
+
+    phone: str
+    stats: Any
+
+
+@dataclass(frozen=True)
+class AsyncGraphResult:
+    """A statistics graph loaded by its async token (#2453)."""
+
+    phone: str
+    graph: Any
+
+
+@dataclass(frozen=True)
 class ExportInviteResult:
     phone: str
     # The link Telegram exported — a new one on every call (#2301).
@@ -1555,6 +1571,26 @@ class TelegramActionService:
             entity = await self._resolve_entity(client, phone=acquired_phone, identifier=chat_id)
             stats = await client.get_broadcast_stats(entity)
             return BroadcastStatsResult(phone=acquired_phone, stats=stats)
+
+    async def get_message_stats(
+        self,
+        *,
+        phone: str,
+        chat_id: Any,
+        message_id: int,
+    ) -> MessageStatsResult:
+        """One post's statistics (#2453) — admin-only, read-only, one request."""
+        async with self._client(phone=phone, native=True) as (client, acquired_phone):
+            entity = await self._resolve_entity(client, phone=acquired_phone, identifier=chat_id)
+            stats = await client.get_message_stats(entity, message_id)
+            return MessageStatsResult(phone=acquired_phone, stats=stats)
+
+    async def load_async_graph(self, *, phone: str, token: str) -> AsyncGraphResult:
+        """A graph Telegram has not drawn yet (#2453): one ``stats.loadAsyncGraph`` for the
+        token — read-only, no entity resolved."""
+        async with self._client(phone=phone, native=True) as (client, acquired_phone):
+            graph = await client.load_async_graph(token)
+            return AsyncGraphResult(phone=acquired_phone, graph=graph)
 
     async def _member_standing(self, client: Any, entity: Any, user: Any) -> MemberStanding | None:
         """The standing of ``user`` in the chat ``entity`` by the one ``channels.getParticipant``
