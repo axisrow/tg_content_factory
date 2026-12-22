@@ -357,6 +357,37 @@ async def test_candidates_come_from_the_window_and_the_lookback(db):
     ]
 
 
+async def test_a_window_spelled_in_another_zone_reads_the_same_posts(db):
+    """#1666: the store holds aware-UTC ``m.date`` stamps and the window comparison is
+    lexicographic — bounds spelled in the report's zone are normalized to UTC at the
+    store boundary, or a non-UTC --timezone silently mis-windows the candidate set
+    (the review finding on the raw ``.isoformat()``)."""
+    from datetime import timezone as dt_timezone
+
+    channel_id = 1900000109
+    await _seed_channel(db, channel_id=channel_id, username="t2453_public")
+    await db.insert_messages_batch(
+        [
+            # 2026-01-02T00:30+09 == 2026-01-01T15:30Z: one hour inside the
+            # Tokyo window [2026-01-02T00:00+09, 2026-01-03T00:00+09).
+            _post(channel_id, 301, datetime(2026, 1, 1, 15, 30, tzinfo=UTC)),
+            # 2026-01-02T20:00Z == 2026-01-03T05:00+09: five hours past its end.
+            _post(channel_id, 302, datetime(2026, 1, 2, 20, tzinfo=UTC)),
+        ]
+    )
+
+    tokyo = dt_timezone(timedelta(hours=9))
+    candidates = await candidates_from_store(
+        db,
+        channel_id=channel_id,
+        window_start=datetime(2026, 1, 2, tzinfo=tokyo),  # == 2026-01-01T15:00Z
+        window_end=datetime(2026, 1, 3, tzinfo=tokyo),  # == 2026-01-02T15:00Z
+        lookback=timedelta(0),
+    )
+
+    assert [candidate.message_id for candidate in candidates] == [301]
+
+
 async def test_the_candidate_limit_takes_the_newest(db):
     channel_id = 1900000108
     await _seed_channel(db, channel_id=channel_id, username=None)
