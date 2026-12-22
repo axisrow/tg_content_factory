@@ -79,6 +79,11 @@ _RPC_OPERATION_TAGS: dict[str, str] = {
     "GetAllDraftsRequest": "rpc_default",
     # One channel's statistics: dialogs broadcast-stats (#2342), a meta read.
     "GetBroadcastStatsRequest": "rpc_default",
+    # One post's statistics and an async stats graph by its token (#2453) —
+    # the view-source export's reads, same meta-read shape as the channel
+    # stats above: read-only, one request, at the tag that read takes.
+    "GetMessageStatsRequest": "rpc_default",
+    "LoadAsyncGraphRequest": "rpc_default",
     # Writes to what a chat shows of itself (#2342): dialogs draft-save, and
     # dialogs unpin-message without --message-id (Telethon's wrapper sends
     # messages.unpinAllMessages for it). The budget of their registered siblings
@@ -91,7 +96,15 @@ _RPC_OPERATION_TAGS: dict[str, str] = {
 #: Read RPCs the installed floodgate does not list as read-only (``rpc_gate._READ_ONLY_NAMES``).
 #: Their FloodWait is scoped to the family by this guard alone — never the account-wide
 #: pause. Drop a name here once a floodgate release lists it (premium search: #2101).
-_UNLISTED_READ_RPCS = PREMIUM_SEARCH_RPCS | {"GetParticipantRequest", "GetBroadcastStatsRequest"}
+_UNLISTED_READ_RPCS = PREMIUM_SEARCH_RPCS | {
+    "GetParticipantRequest",
+    "GetBroadcastStatsRequest",
+    # The view-source export's stats reads (#2453): a FloodWait on one post's
+    # statistics or an async graph pauses the stats family alone — the account
+    # stays writable, like the channel stats read beside it.
+    "GetMessageStatsRequest",
+    "LoadAsyncGraphRequest",
+}
 
 #: The policy every owned guard runs: floodgate's table plus the gap rows.
 GAP_RPC_POLICY = RpcDispatchPolicy(operations={**_RPC_OPERATION_TAGS, **DEFAULT_RPC_OPERATIONS})
