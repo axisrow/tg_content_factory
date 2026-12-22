@@ -6,6 +6,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import NoReturn
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import typer
 from telethon_floodgate import (
@@ -18,6 +19,7 @@ from telethon_floodgate import (
 from tg_agent.cli import runtime, worker_handoff
 from tg_agent.cli.commands.common import (
     _NEG_ID_POSITIONAL,
+    MAX_ANALYTICS_DAYS,
     CollectStoppedError,
     apply_startup,
     caller_path,
@@ -50,7 +52,13 @@ from tg_agent.services.collection_service import (
     terminal_defer_days,
 )
 from tg_agent.services.join_watch import follow_join_request
+from tg_agent.services.telegram_actions import TelegramActionService
 from tg_agent.services.telegram_command_service import TelegramCommandService
+from tg_agent.services.view_source_stats import (
+    MAX_MESSAGE_STATS_POSTS,
+    ViewSourceStatsService,
+    candidates_from_store,
+)
 from tg_agent.telegram.backends import adapt_transport_session
 from tg_agent.telegram.block_state import blocked_accounts_suffix
 from tg_agent.telegram.collector import (
@@ -65,6 +73,7 @@ from tg_agent.telegram.collector import (
 from tg_agent.telegram.collector_resolve import TRANSIENT_REVIEW_REASONS
 from tg_agent.telegram.collector_types import ChannelCollectionTerminalError
 from tg_agent.telegram.pool_dialogs import probe_card_refusal, probe_peer_id, probe_peer_refusal
+from tg_agent.utils.datetime import parse_date_bound
 from tg_agent.utils.errors import error_text
 from tg_agent.utils.json import safe_json_dumps
 
@@ -1644,6 +1653,106 @@ async def probe_impl(
         await db.close()
 
 
+def _window_bound(value: str, zone: ZoneInfo, option: str) -> datetime:
+    """One ``--date-from``/``--date-to`` edge of ``channel view-sources`` (#2453):
+    a ``YYYY-MM-DD`` reads as that day's midnight in ``zone``, a naive ISO datetime
+    as the zone's own time, an aware one as given — the spike is spelled in the
+    zone the report prints. Anything else is a usage error, before anything opens."""
+    try:
+        day = parse_date_bound(value)
+        return datetime(day.year, day.month, day.day, tzinfo=zone)
+    except ValueError:
+        pass
+    try:
+        moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        raise typer.BadParameter(
+            f"invalid window bound {value!r}: expected YYYY-MM-DD or an ISO datetime",
+            param_hint=option,
+        ) from None
+    if moment.tzinfo is None:
+        return moment.replace(tzinfo=zone)
+    return moment
+
+
+async def view_sources_impl(
+    config_path: str,
+    *,
+    identifier: str,
+    date_from: str,
+    date_to: str,
+    timezone_name: str,
+    lookback_hours: int,
+    limit: int,
+    phone: str | None,
+) -> None:
+    """``channel view-sources`` — the on-demand, read-only view-source export (#2453).
+
+    One ``stats.getBroadcastStats`` for the channel's per-source view series and one
+    ``stats.getMessageStats`` per candidate post (the store's posts of
+    ``[window - lookback, window)``, newest first), ranked by the views each observably
+    gained in the window. The report is JSON on stdout: a gain nobody vouches for is
+    ``insufficient`` with a reason there, never a zero — the envelope is the answer,
+    including an empty one. A refused request (a bad zone, an empty window, no account)
+    is one stderr line with exit 1 and nothing on stdout.
+    """
+    limit = positive_count(limit, "--limit")
+    try:
+        zone = ZoneInfo(timezone_name)
+    except ZoneInfoNotFoundError:
+        cli_error(f"Unknown --timezone: {timezone_name} — expected an IANA zone name.")
+    window_start = _window_bound(date_from, zone, "--date-from")
+    window_end = _window_bound(date_to, zone, "--date-to")
+    if window_end <= window_start:
+        cli_error(f"--date-to must be after --date-from (got {date_from} … {date_to}).")
+
+    config, db = await runtime.init_db(config_path)
+    pool = None
+    try:
+        # A number naming a stored channel row — its pk, or its channel id in either
+        # spelling — is that channel (#2359): the row's own id is what both the store
+        # candidates read (#2358: the SQL sees the row's spelling) and the live stats
+        # request address; a name resolves live as given.
+        stored = resolve_channel(await db.get_channels(), identifier)
+        chat_id = stored.channel_id if stored is not None else identifier
+        _, pool = await runtime.init_pool(config, db, phones=[phone] if phone else None)
+        if not pool.clients:
+            cli_error(runtime.NO_ACCOUNTS_HINT)
+        if phone is None:
+            phone = await resolve_default_phone(db, connected=set(pool.clients))
+        if phone is None:
+            cli_error(runtime.NO_ACCOUNTS_HINT)
+        candidates = []
+        if stored is not None:
+            candidates = await candidates_from_store(
+                db,
+                channel_id=stored.channel_id,
+                window_start=window_start,
+                window_end=window_end,
+                lookback=timedelta(hours=lookback_hours),
+                limit=limit,
+            )
+        report = await ViewSourceStatsService(TelegramActionService(pool)).collect_report(
+            phone=phone,
+            chat_id=chat_id,
+            window_start=window_start,
+            window_end=window_end,
+            timezone=timezone_name,
+            posts=candidates,
+        )
+        print(safe_json_dumps(report, indent=2))
+    except typer.Exit:
+        raise
+    except (HandledFloodWaitError, TelegramRateLimitedError) as exc:
+        cli_error(probe_card_refusal(exc))
+    except Exception as exc:
+        cli_error(f"Error collecting view sources: {error_text(exc)}")
+    finally:
+        if pool:
+            await pool.disconnect_all()
+        await db.close()
+
+
 _HANDOFF_POLL_INTERVAL_SEC = 2.0
 _HANDOFF_WAIT_TIMEOUT_SEC = 900.0
 _TERMINAL_TASK_STATUSES = (
@@ -2154,6 +2263,58 @@ def channel_refresh_card(
     apply_startup(ctx)
     run_async(
         refresh_card_impl(ctx.obj.config, all_channels=all_channels, identifier=identifier)
+    )
+
+
+@channel_app.command("view-sources", context_settings=_NEG_ID_POSITIONAL)
+def channel_view_sources(
+    ctx: typer.Context,
+    identifier: str = typer.Argument(..., help="Channel pk, channel_id, or @username"),
+    date_from: str = typer.Option(
+        ..., "--date-from", help="Window start: YYYY-MM-DD or ISO datetime, in --timezone"
+    ),
+    date_to: str = typer.Option(
+        ..., "--date-to", help="Window end, exclusive: YYYY-MM-DD or ISO datetime, in --timezone"
+    ),
+    timezone_name: str = typer.Option(
+        "UTC", "--timezone", help="IANA zone the window is spelled in and the report prints"
+    ),
+    lookback_hours: int = typer.Option(
+        24,
+        "--lookback-hours",
+        min=0,
+        max=MAX_ANALYTICS_DAYS * 24,
+        help="Candidate lookback before the window start, in hours",
+    ),
+    limit: int = typer.Option(
+        MAX_MESSAGE_STATS_POSTS,
+        "--limit",
+        min=1,
+        max=MAX_MESSAGE_STATS_POSTS,
+        help="Candidate posts to fetch stats for (newest first)",
+    ),
+    phone: str | None = typer.Option(
+        None, "--phone", help="Account to read the stats with (an admin of the channel)"
+    ),
+) -> None:
+    """Export the channel's traffic sources and per-post view trends (#2453).
+
+    Read-only live stats under an admin account: channel source series
+    (Newsfeed, Search, …) apart from the candidate posts, each ranked by the
+    views it observably gained in the window. JSON on stdout.
+    """
+    apply_startup(ctx)
+    run_async(
+        view_sources_impl(
+            ctx.obj.config,
+            identifier=identifier,
+            date_from=date_from,
+            date_to=date_to,
+            timezone_name=timezone_name,
+            lookback_hours=lookback_hours,
+            limit=limit,
+            phone=phone,
+        )
     )
 
 

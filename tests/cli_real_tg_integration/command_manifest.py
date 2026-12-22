@@ -28,6 +28,7 @@ CLI_REAL_TG_COMMAND_CASES_BY_CATEGORY: dict[str, set[tuple[str, ...]]] = {
         ("channel", "stats"),
         ("channel", "tag", "get"),
         ("channel", "tag", "list"),
+        ("channel", "view-sources"),
         ("collect", "sample"),
         ("debug", "errors"),
         ("debug", "logs"),

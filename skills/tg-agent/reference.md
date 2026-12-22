@@ -327,6 +327,27 @@ filter analyze | apply | reset | precheck | suspects | toggle | flag | purge | p
   The worker's `accounts_status` snapshot carries the blocks per phone in
   `blocked_reads`. A read that stalls under a block is still one of the three
   idle passes: the task ends `failed` with the reason of the last one (#2015).
+- `channel view-sources <id|@username> --date-from DT --date-to DT [--timezone TZ] [--lookback-hours N]
+  [--limit N] [--phone P]` — the on-demand, read-only view-source export (#2453): one
+  `stats.getBroadcastStats` for the channel's per-source view series (Newsfeed, Search, …,
+  unknown labels preserved) and one `stats.getMessageStats` per candidate post, under an
+  already-authorized admin account (`--phone` picks it; without it the default account is
+  asked). Candidates are the tracked channel's own posts of
+  `[window - lookback, window)` (default lookback 24h, newest `--limit` 50 first); an
+  untracked channel still answers — with empty posts. The window is spelled in `--timezone`
+  (default UTC; a date reads as that zone's midnight, a naive datetime as the zone's own
+  time). The report is JSON on stdout: `channel_sources` and `posts` kept apart — the post
+  API exposes no per-source breakdown, so nothing is attributed; posts are ranked by the
+  views each observably gained in the window against the equally long baseline before it.
+  A gain no graph vouches for is `insufficient` with a reason (`graph_unavailable`,
+  `graph_partial` — an async chart Telegram has not drawn yet is loaded once by its token,
+  `granularity_too_coarse`, `window_not_on_time_bins`) — never a zero, never interpolated;
+  reaction timing (before/during/after the spike) is read off a time-resolved series alone,
+  an aggregate count alone is `unknown`; forwards and reaction totals ride from the store.
+  `conclusion` is `ranked_candidates` or `insufficient_evidence` — both are exit 0. A
+  refusal (a bad zone, an empty window, no connected account, a flood wait with its
+  deadline) is one stderr line with exit 1 and nothing on stdout. Read-only: no writes,
+  no polling, no view counters touched.
 - `channel stats` — queue stats collection: one channel by identifier; `--all` refreshes
   channels whose stats are missing **or older than** `stats_all_skip_fresh_hours` (24h),
   oldest first, capped per run at `stats_all_max_channels_per_run` (10; `--max-channels N`
