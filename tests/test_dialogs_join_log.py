@@ -227,6 +227,34 @@ async def test_rows_that_name_no_chat_are_pairs_of_their_own(db):
     ]
 
 
+async def test_a_request_an_approval_names_is_no_longer_a_pair_waiting(db):
+    """(#2165) A request an approval names (``approves_request``) is settled wherever the
+    approval was journaled — a request by an invite link names no chat to group into, so
+    without this it would read as waiting for an admin for ever. The pairs that still
+    wait, and every other event, are listed as before."""
+    request_id = await db.repos.join_log.record(
+        phone=PHONE, chat_id=None, event="requested", at=T1, target="https://t.me/+AAAAExampleHash"
+    )
+    waiting_id = await db.repos.join_log.record(
+        phone=PHONE, chat_id=None, event="requested", at=T2, target="https://t.me/+BBBBExampleHash"
+    )
+    await _record(db, PHONE, CLUB, "joined", T3, target="https://t.me/+AAAAExampleHash", approves_request=request_id)
+
+    rows = await db.repos.join_log.latest_per_chat()
+    assert [(row["chat_id"], row["event"]) for row in rows] == [
+        (_mark(CLUB), "joined"), (None, "requested"),
+    ]
+    assert rows[-1]["id"] == waiting_id
+    waiting = await db.repos.join_log.latest_per_chat(events=("requested",))
+    assert [row["id"] for row in waiting] == [waiting_id]
+    # An account's own join of the chat after a declined request is a join like any
+    # other: its row names no request and settles nothing.
+    await _record(db, OTHER, None, "requested", T2)
+    await _record(db, OTHER, NEWS, "joined", T3)
+    own = await db.repos.join_log.latest_per_chat(phone=OTHER)
+    assert [(row["chat_id"], row["event"]) for row in own] == [(_mark(NEWS), "joined"), (None, "requested")]
+
+
 async def test_the_latest_event_of_a_pair_is_its_status(db):
     await _record(db, PHONE, CLUB, "joined", _ago(hours=2))
     await _record(db, PHONE, CLUB, "challenge", _ago(hours=1), bot_username="@keeper_bot", delay_sec=2)
