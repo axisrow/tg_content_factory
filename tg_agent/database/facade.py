@@ -7,11 +7,14 @@ import sqlite3
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from contextlib import asynccontextmanager
 from datetime import datetime
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import aiosqlite
 from tenacity import AsyncRetrying, RetryCallState, RetryError, retry_if_exception, stop_after_attempt
 from tenacity.wait import wait_chain, wait_fixed
+
+if TYPE_CHECKING:
+    from tg_agent.models import TranslateBatchTaskPayload
 
 from tg_agent.database.bundles import DatabaseRepositories
 from tg_agent.database.connection import ConnectionTuning, DBConnection
@@ -1214,7 +1217,7 @@ class Database:
         run_after: datetime,
         note: str | None = None,
         messages_collected: int | None = None,
-        payload: dict[str, Any] | None = None,
+        payload: dict[str, Any] | TranslateBatchTaskPayload | None = None,
     ) -> None:
         self._require()
         assert self._tasks is not None, (
