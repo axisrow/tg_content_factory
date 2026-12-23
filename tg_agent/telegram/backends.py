@@ -149,6 +149,9 @@ _GATE_OPERATION_CATEGORIES: dict[str, str] = {
     "telegram_get_participants": "default",
     # One member's standing in a chat (#2154): the participants read's own bucket.
     "telegram_get_participant": "default",
+    # One invite link re-checked for its chat (#2165): the join request
+    # follower's read — the standing read's own shape, one link, no entity.
+    "telegram_check_chat_invite": "default",
     "telegram_stream_participants": "default",
     "telegram_get_admin_log": "default",
     "telegram_stream_admin_log": "default",
@@ -2072,6 +2075,20 @@ class TelegramTransportSession:
 
         return await self.invoke_request(
             GetForumTopicsByIDRequest(peer=entity, topics=[int(topic_id)])
+        )
+
+    async def check_chat_invite(self, invite_hash: str) -> Any:
+        """A read-only lookup of an invite link (#2165): ``messages.checkChatInvite`` —
+        what the link names now, and the chat it stood for once the account is in it
+        (``ChatInviteAlready`` carries the chat). The hash alone: no entity, no join —
+        the request follower asks the link a join request was sent through, and never
+        presses one. Whatever the link refuses raises, for the caller to report.
+        """
+        from telethon.tl.functions.messages import CheckChatInviteRequest
+
+        return await self._run(
+            "telegram_check_chat_invite",
+            self._client(CheckChatInviteRequest(hash=str(invite_hash))),
         )
 
 

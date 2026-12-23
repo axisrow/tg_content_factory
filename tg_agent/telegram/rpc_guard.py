@@ -62,6 +62,10 @@ _RPC_OPERATION_TAGS: dict[str, str] = {
     # asked for. A one-shot meta read of the GetParticipantRequest kind: one
     # topic instead of a page, at the registered tag that read takes.
     "GetForumTopicsByIDRequest": "rpc_default",
+    # One invite link re-checked for its chat (#2165) — the join request
+    # follower's read. The same one-shot meta read: one link, no entity, at the
+    # tag GetParticipantRequest takes.
+    "CheckChatInviteRequest": "rpc_default",
     # A member added to a basic group and an invite link exported (#2301) — membership writes
     # floodgate has no row for; ``InviteToChannelRequest``, the same add on a supergroup or a
     # channel, is their registered sibling at ``rpc_admin_action``. telethon-cli prices the two
@@ -104,6 +108,9 @@ _UNLISTED_READ_RPCS = PREMIUM_SEARCH_RPCS | {
     # stays writable, like the channel stats read beside it.
     "GetMessageStatsRequest",
     "LoadAsyncGraphRequest",
+    # The join request follower's link read (#2165): a FloodWait on one link's
+    # lookup pauses that lookup alone, like the standing read beside it.
+    "CheckChatInviteRequest",
 }
 
 #: The policy every owned guard runs: floodgate's table plus the gap rows.

@@ -687,11 +687,15 @@ search-query list | get | add | edit | delete | toggle | run | stats
   member); local store, no Telegram calls. `--refresh` re-checks every chat an
   account is in or asked to join by its @username or id (one request per chat),
   journals what changed — a lifted restriction is `clean` again, an approved
-  request `joined` — and prints the table; a basic group and a request sent
-  through an invite link (its row names no chat) are left alone, a request still
-  waiting is left to the queue. A pair it could not check (its account is not
-  connected), or whose row the database refused, goes to stderr and the exit
-  code is **1**.
+  request `joined` — and prints the table; a basic group is left alone, and a
+  request still waiting is left to the queue. A request sent through an invite
+  link (its row names no chat) is followed through the link itself (#2165):
+  a read-only `messages.checkChatInvite` names the chat once the account is
+  in it, and the standing — never the link's answer alone — journals `joined`;
+  while the request still waits, or the link is dead (that one is said), the
+  pair keeps its row. A settled request no longer shows as waiting. A pair the
+  refresh could not check (its account is not connected), or whose row the
+  database refused, goes to stderr and the exit code is **1**.
 - **An acknowledged join with a record the database refused (#2173):** when the
   journal row or the dialog cache clear is not saved, `dialogs join` keeps its
   own line on stdout (`Joined/subscribed …` / `Join request sent …` — the join

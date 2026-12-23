@@ -1479,6 +1479,14 @@ class TelegramActionService:
                 return LEFT
             return membership_of(answer.participant)
 
+    async def check_chat_invite(self, *, phone: str, invite_hash: str) -> Any:
+        """What an invite link names now (#2165): ``messages.checkChatInvite`` — a
+        read-only lookup for the join request follower (#2154), never a join. The answer
+        carries the chat once the account is in it; anything else is still a wait.
+        Whatever the link refuses raises, for the caller to report."""
+        async with self._client(phone=phone, native=True) as (client, acquired_phone):
+            return await client.check_chat_invite(invite_hash)
+
     async def read_history(
         self,
         *,

@@ -151,19 +151,22 @@ class JoinLogRepository:
         ``events`` keeps only the pairs whose status is one of them.
 
         A row that names no chat (a request by an invite link) is a pair of its own:
-        its key is the row id behind a text prefix, which no chat id can equal.
+        its key is the row id behind a text prefix, which no chat id can equal. A
+        request an approval names (``approves_request``) is settled — the latest event
+        of that request's pair is the approval, wherever it was journaled — and no
+        longer reads as a pair waiting for an admin for ever (#2165).
         """
-        where = ""
-        args: tuple = (phone, phone)
+        where = " WHERE NOT EXISTS (SELECT 1 FROM join_log a WHERE a.approves_request = j.id)"
+        args: list = []
         if events:
-            where = f" AND j.event IN ({', '.join('?' for _ in events)})"
+            where += f" AND j.event IN ({', '.join('?' for _ in events)})"
             args += tuple(events)
         cur = await self._db.execute(
             "SELECT j.* FROM join_log j JOIN ("
             " SELECT phone, COALESCE(chat_id, 'row:' || id) AS chat, MAX(id) AS id FROM join_log"
             " WHERE (? IS NULL OR phone = ?) GROUP BY phone, chat"
             f") last ON last.id = j.id{where} ORDER BY j.at DESC, j.id DESC LIMIT ?",
-            (*args, limit),
+            (phone, phone, *args, limit),
         )
         return [dict(row) for row in await cur.fetchall()]
 
