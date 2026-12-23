@@ -327,6 +327,27 @@ filter analyze | apply | reset | precheck | suspects | toggle | flag | purge | p
   The worker's `accounts_status` snapshot carries the blocks per phone in
   `blocked_reads`. A read that stalls under a block is still one of the three
   idle passes: the task ends `failed` with the reason of the last one (#2015).
+- `channel view-sources <id|@username> --date-from DT --date-to DT [--timezone TZ] [--lookback-hours N]
+  [--limit N] [--phone P]` — the on-demand, read-only view-source export (#2453): one
+  `stats.getBroadcastStats` for the channel's per-source view series (Newsfeed, Search, …,
+  unknown labels preserved) and one `stats.getMessageStats` per candidate post, under an
+  already-authorized admin account (`--phone` picks it; without it the default account is
+  asked). Candidates are the tracked channel's own posts of
+  `[window - lookback, window)` (default lookback 24h, newest `--limit` 50 first); an
+  untracked channel still answers — with empty posts. The window is spelled in `--timezone`
+  (default UTC; a date reads as that zone's midnight, a naive datetime as the zone's own
+  time). The report is JSON on stdout: `channel_sources` and `posts` kept apart — the post
+  API exposes no per-source breakdown, so nothing is attributed; posts are ranked by the
+  views each observably gained in the window against the equally long baseline before it.
+  A gain no graph vouches for is `insufficient` with a reason (`graph_unavailable`,
+  `graph_partial` — an async chart Telegram has not drawn yet is loaded once by its token,
+  `granularity_too_coarse`, `window_not_on_time_bins`) — never a zero, never interpolated;
+  reaction timing (before/during/after the spike) is read off a time-resolved series alone,
+  an aggregate count alone is `unknown`; forwards and reaction totals ride from the store.
+  `conclusion` is `ranked_candidates` or `insufficient_evidence` — both are exit 0. A
+  refusal (a bad zone, an empty window, no connected account, a flood wait with its
+  deadline) is one stderr line with exit 1 and nothing on stdout. Read-only: no writes,
+  no polling, no view counters touched.
 - `channel stats` — queue stats collection: one channel by identifier; `--all` refreshes
   channels whose stats are missing **or older than** `stats_all_skip_fresh_hours` (24h),
   oldest first, capped per run at `stats_all_max_channels_per_run` (10; `--max-channels N`
@@ -666,11 +687,15 @@ search-query list | get | add | edit | delete | toggle | run | stats
   member); local store, no Telegram calls. `--refresh` re-checks every chat an
   account is in or asked to join by its @username or id (one request per chat),
   journals what changed — a lifted restriction is `clean` again, an approved
-  request `joined` — and prints the table; a basic group and a request sent
-  through an invite link (its row names no chat) are left alone, a request still
-  waiting is left to the queue. A pair it could not check (its account is not
-  connected), or whose row the database refused, goes to stderr and the exit
-  code is **1**.
+  request `joined` — and prints the table; a basic group is left alone, and a
+  request still waiting is left to the queue. A request sent through an invite
+  link (its row names no chat) is followed through the link itself (#2165):
+  a read-only `messages.checkChatInvite` names the chat once the account is
+  in it, and the standing — never the link's answer alone — journals `joined`;
+  while the request still waits, or the link is dead (that one is said), the
+  pair keeps its row. A settled request no longer shows as waiting. A pair the
+  refresh could not check (its account is not connected), or whose row the
+  database refused, goes to stderr and the exit code is **1**.
 - **An acknowledged join with a record the database refused (#2173):** when the
   journal row or the dialog cache clear is not saved, `dialogs join` keeps its
   own line on stdout (`Joined/subscribed …` / `Join request sent …` — the join
@@ -1142,7 +1167,9 @@ search-query list | get | add | edit | delete | toggle | run | stats
   back as a fact ("No messages found.", `"total": 0`, exit 0), which a program
   swapping the two arguments read as an empty project. The same day, a day and
   the next, and `--date-from` later on a day than a whole-day `--date-to` are
-  real windows and stay accepted (a date-only `--date-to` covers its whole day).
+  real windows and stay accepted (a date-only `--date-to` covers its whole day;
+  a datetime `--date-to` includes the message at its exact instant — every DB
+  mode alike, semantic's NumPy fallback included, #2030).
   This is one rule for every command taking the pair: `search`, `messages read`,
   `messages sent`, `dialogs sent-list`, `analytics top|content-types|hourly`,
   `export telegram`;
@@ -1162,7 +1189,11 @@ search-query list | get | add | edit | delete | toggle | run | stats
   within one channel only: a search that spans channels keys a hit by `row_id`,
   or by `channel_id` with `id` — the row primary key used to make `id` unique
   there. The JSON
-  envelope carries `has_more`; a CSV page that `--limit` cut says so with one
+  envelope carries `has_more` — `semantic`/`hybrid` set it True only when the
+  computed `total` exceeds the returned page (#2028); `local` sets it from the
+  limit+1 probe while its `total` is the lower bound `offset` + page size
+  (#766) — decide a `local` page by `has_more`, not by comparing `total` with
+  the page. A CSV page that `--limit` cut says so with one
   stderr line instead (`Warning: truncated at --limit N: …`, #2345).
   `media_type` is the last field/column — the media class (`photo`, `video`,
   `document` …), `null` / an empty cell for a text post (#2361); a Premium-search
@@ -1981,6 +2012,11 @@ must be readable JSON holding an object (the export for the first, the graph for
 the second): one that is missing, not valid JSON or an array is refused naming
 the file — `Error: … cannot be read: …` / `is not valid JSON: …` / `must hold a
 JSON object, not a list` — exit 1, and no pipeline is written (#2351).
+One name is one pipeline (#2477): every add path (`add`, `--json-file`, `--node`,
+`from-template`, `import`) refuses a name another pipeline already holds —
+`Error: Pipeline id=N already uses the name 'dup': pick another name, or edit
+id=N.` — exit 1, nothing written; a `pipeline edit --name` rename onto a taken
+name is refused the same way, and passing a row its own name back stays fine.
 `pipeline export` carries the account chosen for the pipeline (`account_phone`) and
 `pipeline import` restores it (#2032). `pipeline refinement-steps ID` reads the
 steps as one JSON document — `[]` for a pipeline without steps (#2348); `--set`

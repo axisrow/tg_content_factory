@@ -1168,3 +1168,97 @@ class TestNotifierTelegramRefusal:
                 assert await notifier.notify("over the Bot API") is True
 
         assert session.post.call_count == 1
+
+
+class TestNotifierCooldownSurvivesRestart:
+    """A remembered wait outlives the process that learned it (#2103).
+
+    Two processes, one settings store: the first collects a Bot API 429 and
+    persists the window; the second — the restarted worker — must not send
+    into the still-open window.
+    """
+
+    @staticmethod
+    def _settings_bundle(get_setting_return=None) -> tuple[MagicMock, list]:
+        bundle = MagicMock(spec=NotificationBundle)
+        bundle.get_bot = AsyncMock(return_value=_offline_bot())
+        bundle.get_setting = AsyncMock(return_value=get_setting_return)
+        bundle.set_setting = AsyncMock()
+        return bundle
+
+    @pytest.mark.anyio
+    async def test_a_429_window_is_persisted_for_the_next_process(self):
+        bundle = self._settings_bundle()
+        notifier = Notifier(MagicMock(), 123, bundle)
+        notifier._cached_me_id = 123
+        session = _bot_api_session([_RATE_LIMITED_5S])
+
+        with patch("tg_agent.telegram.notifier.aiohttp.ClientSession", return_value=session):
+            assert await notifier.notify("refused") is False
+
+        bundle.set_setting.assert_awaited_once()
+        key, value = bundle.set_setting.await_args.args
+        assert key == "notification_bot_api_retry_until"
+        deadline = datetime.fromisoformat(value)
+        assert deadline.tzinfo is not None
+        remaining = deadline.timestamp() - datetime.now(timezone.utc).timestamp()
+        assert 4.0 < remaining <= 5.0
+
+    @pytest.mark.anyio
+    async def test_a_restarted_worker_does_not_send_into_a_persisted_window(self):
+        # Process 1: the 429 names 300s and the wait is written to settings.
+        first = self._settings_bundle()
+        n1 = Notifier(MagicMock(), 123, first)
+        n1._cached_me_id = 123
+        session1 = _bot_api_session([{**_RATE_LIMITED_5S, "parameters": {"retry_after": 300}}])
+        with patch("tg_agent.telegram.notifier.aiohttp.ClientSession", return_value=session1):
+            assert await n1.notify("refused") is False
+        key, stored = first.set_setting.await_args.args
+
+        # Process 2 (the restart): the same settings store answers the deadline.
+        second = self._settings_bundle()
+        second.get_setting = AsyncMock(side_effect=lambda k: stored if k == key else None)
+        n2 = Notifier(MagicMock(), 123, second)
+        n2._cached_me_id = 123
+        session2 = _bot_api_session([_DELIVERED])
+
+        with patch("tg_agent.telegram.notifier.aiohttp.ClientSession", return_value=session2):
+            assert await n2.notify("still inside the window") is False
+            assert session2.post.call_count == 0
+
+        assert n2.retry_after_sec > 290.0
+
+    @pytest.mark.anyio
+    async def test_an_expired_persisted_wait_sends_at_once(self):
+        stale = (datetime.now(timezone.utc) - timedelta(seconds=30)).isoformat()
+        bundle = self._settings_bundle()
+        bundle.get_setting = AsyncMock(return_value=stale)
+        notifier = Notifier(MagicMock(), 123, bundle)
+        notifier._cached_me_id = 123
+        session = _bot_api_session([_DELIVERED])
+
+        with patch("tg_agent.telegram.notifier.aiohttp.ClientSession", return_value=session):
+            assert await notifier.notify("window is over") is True
+
+        assert session.post.call_count == 1
+
+    @pytest.mark.anyio
+    async def test_a_telegram_refusal_wait_is_persisted_too(self, mock_target_service):
+        bundle = self._settings_bundle()
+        notifier = _cold_notifier(mock_target_service, _flood_wait(300))
+        notifier._notification_bundle = bundle
+
+        assert await notifier.notify("refused") is False
+
+        bundle.set_setting.assert_awaited_once()
+        key, value = bundle.set_setting.await_args.args
+        assert key == "notification_telegram_paused_until"
+        remaining = datetime.fromisoformat(value).timestamp() - datetime.now(timezone.utc).timestamp()
+        assert 299.0 < remaining <= 300.0
+
+    @pytest.mark.anyio
+    async def test_without_a_bundle_nothing_is_persisted(self):
+        notifier = Notifier(MagicMock(), 123, None)
+
+        assert await notifier.notify("x") is False  # no client configured — plain failure
+        assert notifier._persisted_waits_loaded is True

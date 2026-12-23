@@ -331,6 +331,33 @@ def replace_files(
             temporary.unlink(missing_ok=True)
 
 
+def update_published_file(
+    directory: Path,
+    name: str,
+    merge: Callable[[str | None], str],
+) -> None:
+    """Read *directory/name*, merge it, and write it back under one publisher hold.
+
+    The whole read-merge-write sits inside the same ``_one_publisher`` hold
+    (#2092), so two writers merging into the same file cannot both read the
+    same old text: the second waits and reads what the first committed — a
+    load outside the lock leaves a window where the later stale copy drops
+    the first writer's entry for good (#2481 review). ``merge`` receives the
+    file's current text (``None`` when the file does not exist) and returns
+    the next text; the write is :func:`replace_files` — staged, one atomic
+    rename for a single file, dead publishers' journals finished first. On
+    Windows there is no directory ``flock``: the hold is empty, as everywhere
+    the lock exists at all. The flock poll sleeps in the caller's thread —
+    an async caller wraps the whole call in one ``asyncio.to_thread`` so the
+    event loop never waits on it.
+    """
+    directory.mkdir(parents=True, exist_ok=True)
+    with _one_publisher(directory):
+        current = directory / name
+        text = current.read_text(encoding="utf-8") if current.exists() else None
+        replace_files(directory, [(name, merge(text))])
+
+
 def publish_tree(
     staging: Path,
     target: Path,

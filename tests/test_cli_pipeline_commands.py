@@ -905,6 +905,28 @@ class TestPipelineAddRW:
         assert "Added pipeline" in out and "happy" in out
 
 
+    def test_add_refuses_a_duplicate_name(self, tmp_path, cli_init_patch, capsys):
+        """`pipeline add --name dup` twice (the case PR 2385 excluded): the second
+        add is refused with the id of the pipeline that holds the name, and the
+        store keeps one row — a second pipeline of one name cannot be told apart."""
+        db_path = _empty_db_path(tmp_path, "pipeline_add_dup_name.db")
+        add = _pipeline_ns(
+            "add",
+            name="dup",
+            node_specs=["source", "publish"],
+            source=None,
+            target=None,
+            prompt_template=None,
+        )
+        _pipeline_cli_run(db_path, cli_init_patch, add)
+
+        with pytest.raises(typer.Exit) as excinfo:
+            _pipeline_cli_run(db_path, cli_init_patch, add)
+        assert excinfo.value.exit_code == 1
+        assert "id=1" in capsys.readouterr().err
+        assert _count_pipelines(db_path) == 1
+
+
 class TestPipelineEditRW:
     def test_edit_renames_pipeline(self, tmp_path, cli_init_patch, capsys):
         db_path = _empty_db_path(tmp_path, "pipeline_edit.db")

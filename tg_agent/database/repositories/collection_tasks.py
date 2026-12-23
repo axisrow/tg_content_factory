@@ -37,6 +37,8 @@ from tg_agent.models import (
 from tg_agent.runtime import wake
 from tg_agent.utils.datetime import parse_datetime
 from tg_agent.utils.json import safe_json_dumps, safe_json_loads_dict
+from tg_agent.utils.process_claim import current_holder, dead_holders
+from tg_agent.utils.process_identity import process_start_identity
 
 _ALLOWED_PAYLOAD_FILTER_KEYS = frozenset({"sq_id", "pipeline_id"})
 
@@ -202,6 +204,12 @@ class CollectionTasksRepository:
             ),
             generation=(
                 int(row["generation"]) if "generation" in row.keys() else 0
+            ),
+            claim_pid=(
+                int(row["claim_pid"]) if "claim_pid" in row.keys() and row["claim_pid"] is not None else None
+            ),
+            claim_start_identity=(
+                row["claim_start_identity"] if "claim_start_identity" in row.keys() else None
             ),
         )
 
@@ -489,7 +497,9 @@ class CollectionTasksRepository:
         ``generation`` binds the claim to the row the item was queued for
         (#2349 review): every insert takes MAX(generation)+1, so a task created
         on the reused id answers a different generation and the claim writes
-        nothing.
+        nothing. A RUNNING write records this process as the claim's holder
+        (#2478) — the pair the startup reset judges; non-RUNNING writes leave
+        the pair as it is, the next claim overwrites it.
         """
         assert self._database is not None, (
             "CollectionTasksRepository.update_collection_task requires a Database reference"
@@ -505,6 +515,13 @@ class CollectionTasksRepository:
             # rather than "stuck since NULL" before its first batch flushes.
             sets.append("last_progress_at = ?")
             params.append(now)
+            # The claim names its holder (#2478): the pair the startup reset
+            # judges, so a live holder's RUNNING row survives (#2125's rule).
+            pid, identity = current_holder(reader=process_start_identity)
+            sets.append("claim_pid = ?")
+            params.append(pid)
+            sets.append("claim_start_identity = ?")
+            params.append(identity)
         terminal = (CollectionTaskStatus.COMPLETED.value, CollectionTaskStatus.FAILED.value)
         if status_value in terminal:
             sets.append("completed_at = ?")
@@ -556,7 +573,7 @@ class CollectionTasksRepository:
         run_after: datetime,
         note: str | None = None,
         messages_collected: int | None = None,
-        payload: dict[str, Any] | None = None,
+        payload: dict[str, Any] | TranslateBatchTaskPayload | None = None,
     ) -> None:
         """Вернуть задачу в PENDING с новым ``run_after`` (отложить и сбросить отметки выполнения).
 
@@ -997,35 +1014,64 @@ class CollectionTasksRepository:
         return cur.rowcount or 0
 
     async def reset_orphaned_running_tasks(self) -> int:
-        """Reset orphaned RUNNING channel tasks to PENDING status.
+        """Free the RUNNING channel-collect claims whose holder is gone.
 
-        Called on startup to recover from ungraceful shutdowns where RUNNING
-        tasks were not properly completed or failed.
+        Called on startup to recover from ungraceful shutdowns. The claim is
+        the holder pair (#2478): a row whose holder no process running now
+        vouches for is freed, and so is a row that names no holder — a legacy
+        row from before the pair was written. A live holder's RUNNING row —
+        a one-shot ``channel collect`` running in a CLI process next to the
+        worker's start — keeps its claim, and the queue collects nothing for
+        it (#2125's rule for photo items). ``fail_running_collection_tasks_on_startup``
+        is the operator's manual variant and stays unconditional by decision.
 
-        The count starts over (#2017): a worker that died inside a pass left the
-        messages it flushed stored, but the channel's cursor moves only when a
-        pass ends, so the next pass reads them again — what the dead pass
-        counted is no base for it. A task with a saved place (#2055) keeps the
-        count that place covers: its next pass reads on from there and counts
-        only what sits above it, so the posts below the place — what the
-        task's ended passes saved — stay the base.
+        A freed row records the pass's third outcome — unknown: the pass that
+        held the row ended with no verdict, and neither completed nor failed
+        is claimed for it. The count starts over (#2017): a worker that died
+        inside a pass left the messages it flushed stored, but the channel's
+        cursor moves only when a pass ends, so the next pass reads them again
+        — what the dead pass counted is no base for it. A task with a saved
+        place (#2055) keeps the count that place covers: its next pass reads
+        on from there and counts only what sits above it, so the posts below
+        the place — what the task's ended passes saved — stay the base.
         """
         assert self._database is not None, (
             "CollectionTasksRepository.reset_orphaned_running_tasks requires a Database reference"
         )
-        cur = await self._database.execute_write(
-            "UPDATE collection_tasks "
-            "SET status = ?, started_at = NULL, completed_at = NULL, error = NULL, "
-            + _PLACE_COVERED_COUNT_SQL
-            + " ELSE 0 END "
+        cur = await self._database.execute(
+            "SELECT DISTINCT claim_pid, claim_start_identity FROM collection_tasks "
             "WHERE task_type = ? AND status = ?",
             (
-                CollectionTaskStatus.PENDING.value,
                 CollectionTaskType.CHANNEL_COLLECT.value,
                 CollectionTaskStatus.RUNNING.value,
             ),
         )
-        return cur.rowcount or 0
+        gone = dead_holders([(row[0], row[1]) for row in await cur.fetchall()])
+        if not gone:
+            return 0
+        note = (
+            "Recovered on startup at "
+            f"{datetime.now(tz=timezone.utc).isoformat()}: pass ended unknown (holder gone)"
+        )
+        freed = 0
+        for pid, identity in gone:
+            cur = await self._database.execute_write(
+                "UPDATE collection_tasks "
+                "SET status = ?, started_at = NULL, completed_at = NULL, error = NULL, note = ?, "
+                + _PLACE_COVERED_COUNT_SQL
+                + " ELSE 0 END "
+                "WHERE task_type = ? AND status = ? AND claim_pid IS ? AND claim_start_identity IS ?",
+                (
+                    CollectionTaskStatus.PENDING.value,
+                    note,
+                    CollectionTaskType.CHANNEL_COLLECT.value,
+                    CollectionTaskStatus.RUNNING.value,
+                    pid,
+                    identity,
+                ),
+            )
+            freed += cur.rowcount or 0
+        return freed
 
     @wake.notifies(wake.TASKS)
     async def create_generic_task(
@@ -1404,15 +1450,26 @@ class CollectionTasksRepository:
         return self._to_task(row)
 
     async def cancel_collection_task(
-        self, task_id: int, note: str | None = None, *, conn: aiosqlite.Connection | None = None
+        self,
+        task_id: int,
+        note: str | None = None,
+        *,
+        conn: aiosqlite.Connection | None = None,
+        expect_generation: int | None = None,
     ) -> bool:
         """Отменить активную (pending/running) задачу; вернуть ``True``, если что-то отменили.
 
         Терминальные задачи не трогаются (WHERE по статусу), поэтому ``False``
-        означает «нечего было отменять». ``conn`` — запись внутри открытой
-        транзакции вызывающего (``scheduler task-cancel`` отменяет SEED_DUE и
-        возвращает её реплики в approved одним блоком, #2357); без него —
-        автокоммитный ``execute_write``.
+        означает «нечего было отменять». ``expect_generation`` связывает отмену
+        со строкой, о которой вызвавший решил по своему чтению (#2476): каждый
+        insert берёт ``MAX(generation)+1`` и удаление номер не выдаёт снова,
+        поэтому строка, вставшая на переиспользованный rowid между чтением и
+        записью, отвечает другому generation — отмена проходит мимо неё, а не
+        переворачивает чужую задачу. Зеркало guard'а клейма
+        (``generation=`` в :meth:`update_collection_task`, #2349). ``conn`` —
+        запись внутри открытой транзакции вызывающего (``scheduler task-cancel``
+        отменяет SEED_DUE и возвращает её реплики в approved одним блоком,
+        #2357); без него — автокоммитный ``execute_write``.
         """
         assert self._database is not None, (
             "CollectionTasksRepository.cancel_collection_task requires a Database reference"
@@ -1426,6 +1483,9 @@ class CollectionTasksRepository:
         params.append(task_id)
         params.extend([CollectionTaskStatus.PENDING.value, CollectionTaskStatus.RUNNING.value])
         sql = f"UPDATE collection_tasks SET {', '.join(sets)} WHERE id = ? AND status IN (?, ?)"
+        if expect_generation is not None:
+            sql += " AND generation = ?"
+            params.append(expect_generation)
         if conn is not None:
             cur = await conn.execute(sql, tuple(params))
         else:

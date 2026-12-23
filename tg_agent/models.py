@@ -647,6 +647,9 @@ class TranslateBatchTaskPayload(BaseModel):
     source_filter: list[str] = []
     batch_size: int = 20
     last_processed_id: int = 0
+    # How many times in a row the provider refused the whole batch (#2079);
+    # reset to 0 by every follow-up created after a successful batch.
+    refusal_count: int = 0
 
 
 class ExportTaskPayload(BaseModel):
@@ -719,6 +722,11 @@ class CollectionTask(BaseModel):
     # never shares the generation the queued item carried — the claim is bound
     # to it atomically.
     generation: int = 0
+    # The holder pair of a RUNNING claim (#2478): the process that took it —
+    # the queue's worker or a one-shot `channel collect` — judged by the
+    # startup reset so a live holder's row survives (#2125's rule).
+    claim_pid: int | None = None
+    claim_start_identity: str | None = None
 
 
 class ChannelStats(BaseModel):

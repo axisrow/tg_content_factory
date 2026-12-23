@@ -64,6 +64,9 @@ _TERMINAL = (
 )
 _SETTLE_SEC = 10.0
 _ACCOUNT = "+7000"
+# A start identity no process running now vouches for — the dead holder a
+# recovery reads after a crash (#2125's stamp, #2478's claim).
+_RECOVER_STAMP = "Sat Jan  1 00:00:00 2000"
 # A full-length phone: its masked form in a note is the one the repo renders.
 _PAUSED_PHONE = "+70000000001"
 _PAUSED = "family: history, phone +70...0001"
@@ -657,9 +660,15 @@ async def test_an_orphaned_continued_task_keeps_the_count_of_its_saved_place(tmp
         first = None
 
         # The next worker picked the task up and died inside its continued
-        # pass: the row was RUNNING with a count a dead pass wrote.
+        # pass: the row was RUNNING with a count a dead pass wrote. The dead
+        # holder is on the row (#2478) — an identity no running process
+        # vouches for, what a recovery reads after a crash.
         await db.repos.tasks.update_collection_task(task_id, CollectionTaskStatus.RUNNING)
         await db.repos.tasks.update_collection_task_progress(task_id, 120)
+        await db.execute_write(
+            "UPDATE collection_tasks SET claim_start_identity = ? WHERE status = ?",
+            (_RECOVER_STAMP, CollectionTaskStatus.RUNNING.value),
+        )
         assert await db.repos.tasks.reset_orphaned_running_tasks() == 1
         orphan = await db.get_collection_task(task_id)
         assert orphan is not None
@@ -1172,6 +1181,12 @@ async def test_a_pass_the_worker_died_inside_is_counted_once(tmp_path):
         task_id = await db.create_collection_task(-100213, "Interrupted")
         await db.update_collection_task(task_id, CollectionTaskStatus.RUNNING)
         await db.update_collection_task_progress(task_id, 500)  # what the dead pass flushed
+        # The holder that died inside the pass is on the row (#2478): an
+        # identity no running process vouches for.
+        await db.execute_write(
+            "UPDATE collection_tasks SET claim_start_identity = ? WHERE status = ?",
+            (_RECOVER_STAMP, CollectionTaskStatus.RUNNING.value),
+        )
 
         # The worker starts: the orphaned task goes back to the queue.
         assert await db.repos.tasks.reset_orphaned_running_tasks() == 1

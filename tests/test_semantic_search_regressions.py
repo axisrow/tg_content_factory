@@ -68,6 +68,12 @@ async def test_semantic_search_honors_include_filtered(db, semantic_search, incl
         # Non-UTC offset: 13:00+03:00 == 10:00 UTC, so noon is after the bound.
         # A string comparison of the normalized forms would drop the message.
         pytest.param({"date_from": "2026-10-14T13:00:00+03:00"}, ["Noon"], id="tz-offset-from"),
+        # A datetime --date-to is inclusive at its exact instant (#2030) — the
+        # message ON the bound stays, as the SQL paths (_normalize_date_to,
+        # _window_is_empty) and the local mode already keep it.
+        pytest.param({"date_to": "2026-10-14T12:00:00+00:00"}, ["Noon"], id="at-to-inclusive"),
+        pytest.param({"date_to": "2026-10-14T07:00:00-05:00"}, ["Noon"], id="tz-offset-at-to-inclusive"),
+        pytest.param({"date_to": "2026-10-14T11:59:59+00:00"}, [], id="just-past-to-excluded"),
     ],
 )
 async def test_semantic_search_compares_datetime_bounds_chronologically(db, semantic_search, bounds, expected):
@@ -76,6 +82,36 @@ async def test_semantic_search_compares_datetime_bounds_chronologically(db, sema
     result = await semantic_search.search_semantic("Query", **bounds)
 
     assert [message.text for message in result.messages] == expected
+
+
+async def test_semantic_search_has_more_when_total_exceeds_page(db, semantic_search):
+    # #2028: a page cut at --limit is reported like the local mode does —
+    # has_more stays False only when the computed total is on the page.
+    messages = [
+        Message(channel_id=100, message_id=i + 1, text=f"Hit {i}", date=MESSAGE_DATE) for i in range(3)
+    ]
+    await _index_messages(db, messages, [[1.0, 0.0]] * 3)
+
+    page = await semantic_search.search_semantic("Query", limit=1)
+
+    assert page.total == 3
+    assert len(page.messages) == 1
+    assert page.has_more is True
+    assert (await semantic_search.search_semantic("Query", limit=3)).has_more is False
+
+
+async def test_hybrid_search_has_more_when_total_exceeds_page(db, semantic_search):
+    messages = [
+        Message(channel_id=100, message_id=i + 1, text=f"Hit {i}", date=MESSAGE_DATE) for i in range(3)
+    ]
+    await _index_messages(db, messages, [[1.0, 0.0]] * 3)
+
+    page = await semantic_search.search_hybrid("Hit", limit=1)
+
+    assert page.total == 3
+    assert len(page.messages) == 1
+    assert page.has_more is True
+    assert (await semantic_search.search_hybrid("Hit", limit=3)).has_more is False
 
 
 async def test_embedding_pages_preserve_scope_and_ranked_batch_skips_deleted(db, semantic_search):

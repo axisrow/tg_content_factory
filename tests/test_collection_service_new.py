@@ -230,7 +230,7 @@ async def test_cancel_task_with_live_queue_delegates():
     svc = CollectionService(channels, collector, collection_queue=queue)
     result = await svc.cancel_task(77, note="manual stop")
     assert result is True
-    queue.cancel_task.assert_awaited_once_with(77, note="manual stop")
+    queue.cancel_task.assert_awaited_once_with(77, note="manual stop", expect_generation=0)
     channels.cancel_collection_task.assert_not_called()
 
 
@@ -253,7 +253,7 @@ async def test_cancel_task_without_queue_falls_back_to_db():
     svc = CollectionService(channels, collector, collection_queue=None)
     result = await svc.cancel_task(77)
     assert result is True
-    channels.cancel_collection_task.assert_awaited_once_with(77, note=None)
+    channels.cancel_collection_task.assert_awaited_once_with(77, note=None, expect_generation=0)
 
 
 @pytest.mark.anyio
@@ -278,7 +278,7 @@ async def test_cancel_task_stats_all_bypasses_queue_and_cancels_collector():
     result = await svc.cancel_task(88, note="stop stats")
 
     assert result is True
-    channels.cancel_collection_task.assert_awaited_once_with(88, note="stop stats")
+    channels.cancel_collection_task.assert_awaited_once_with(88, note="stop stats", expect_generation=0)
     # Stats-only stop signal — must NOT use the global collector.cancel() which
     # also aborts channel collection (audit #835/6).
     collector.cancel_stats.assert_awaited_once()
