@@ -172,6 +172,20 @@ _DELIVERY_TEXT = {
 }
 
 
+def named_wait_sec(exc: BaseException) -> float:
+    """The wait a Telegram refusal named, in seconds; ``0.0`` when it named none.
+
+    The one extractor of the refusal's own wait (#2060/#2061/#2057): the
+    notifier's Telegram leg and the publish path read it to hold off until the
+    refusal ends instead of walking into it again.
+    """
+    if isinstance(exc, HandledFloodWaitError):
+        return float(exc.info.wait_seconds)
+    if isinstance(exc, TelegramRateLimitedError):
+        return float(exc.retry_after_sec)
+    return 0.0
+
+
 def describe_rpc_failure(exc: BaseException) -> str:
     """One curated receipt line for a throttled or flood-refused RPC (#1828).
 
