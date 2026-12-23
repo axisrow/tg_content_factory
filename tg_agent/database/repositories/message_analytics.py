@@ -8,7 +8,9 @@ from typing import TYPE_CHECKING
 
 from tg_agent.models import Message
 from tg_agent.utils.datetime import (
+    normalize_utc,
     parse_date_bound,
+    parse_datetime,
     parse_datetime_bound,
 )
 
@@ -209,6 +211,49 @@ class MessageAnalyticsMixin:
         )
         rows = await cur.fetchall()
         return [dict(r) for r in rows]
+
+    async def list_candidate_posts(
+        self: "MessagesRepository",
+        channel_id: int,
+        *,
+        since: datetime,
+        until: datetime,
+        limit: int,
+    ) -> list[dict]:
+        """Posts of one channel published in ``[since, until)``, newest ``limit`` first —
+        the bounded candidate set of a per-source view export (#2453). Carries the
+        aggregates the store already holds (forwards, summed reaction counts); the
+        t.me link is built by the caller, which knows the channel's username.
+        String comparison of ISO stamps against the store's aware-UTC ``m.date``
+        values — the bounds are normalized to UTC here (#1666), whatever zone the
+        caller spelled the window in, or the lexicographic comparison silently
+        mis-windows the set."""
+        cur = await self._db.execute(
+            """SELECT m.channel_id, m.message_id, m.date, m.forwards,
+                      COALESCE(SUM(mr.count), 0) AS reactions_total,
+                      c.username AS username
+               FROM messages AS m
+               LEFT JOIN message_reactions AS mr
+                   ON mr.channel_id = m.channel_id AND mr.message_id = m.message_id
+               LEFT JOIN channels AS c ON m.channel_id = c.channel_id
+               WHERE m.channel_id = ? AND m.date >= ? AND m.date < ?
+               GROUP BY m.id
+               ORDER BY m.date DESC, m.message_id DESC
+               LIMIT ?""",
+            (channel_id, normalize_utc(since).isoformat(), normalize_utc(until).isoformat(), int(limit)),
+        )
+        rows = await cur.fetchall()
+        return [
+            {
+                "channel_id": row["channel_id"],
+                "message_id": row["message_id"],
+                "date": parse_datetime(row["date"]),
+                "forwards": row["forwards"],
+                "reactions_total": row["reactions_total"],
+                "username": row["username"],
+            }
+            for row in rows
+        ]
 
     async def fetch_authority_posts(self: "MessagesRepository", days: int = 30) -> list[dict]:
         """Сырьё рейтинга авторитета (#1748): посты окна сбора одним срезом.

@@ -51,6 +51,10 @@ RELAYED = {
     ("commands/channel.py", "add_bulk_impl"),
     ("commands/channel.py", "list_for_import_impl"),
     ("commands/channel.py", "probe_impl"),
+    # channel view-sources (#2453): the on-demand stats export, one explicit
+    # read-only read in this process — next to a live daemon its pool runs on
+    # the owner's relay, like probe.
+    ("commands/channel.py", "view_sources_impl"),
     ("commands/collect.py", "collect_sample_impl"),
     ("commands/notification.py", "_build"),
     ("commands/dialogs.py", "_dispatch"),

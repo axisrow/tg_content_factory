@@ -7,6 +7,7 @@ import asyncio
 import json
 from datetime import datetime, timezone
 from types import SimpleNamespace
+from typing import ClassVar
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -17,6 +18,7 @@ from tests.helpers import cli_add_channel as _add_channel
 from tests.helpers import cli_ns as _ns
 from tg_agent.cli.commands.channel import _handle_tag, run, tag_add_impl, tag_get_impl, tag_set_impl
 from tg_agent.database import Database
+from tg_agent.models import Message
 
 
 @pytest.mark.anyio
@@ -1124,3 +1126,264 @@ async def test_channel_probe_json_answers_the_resolved_channel_id(identifier, ch
     assert document["identifier"] == identifier
     assert document["channel_id"] == channel_id
     assert document["participants_count"] == 321
+
+
+# ---------------------------------------------------------------------------
+# channel view-sources (#2453) — the on-demand JSON export. The stored row's
+# own channel id is what both the store candidates and the live stats address
+# (#2359/#2358); the report is the JSON envelope on stdout, a refusal is one
+# stderr line with exit 1 and nothing on stdout.
+# ---------------------------------------------------------------------------
+
+
+def _view_source_pool(phone: str = "+79000000001") -> SimpleNamespace:
+    return SimpleNamespace(clients={phone: object()}, disconnect_all=AsyncMock())
+
+
+class _StubViewSourceService:
+    """The fetch-service double: records what the CLI handed it, answers a fixed report."""
+
+    instances: ClassVar[list] = []
+
+    def __init__(self, actions) -> None:
+        self.actions = actions
+        self.kwargs: dict | None = None
+        _StubViewSourceService.instances.append(self)
+
+    async def collect_report(self, **kwargs) -> dict:
+        self.kwargs = kwargs
+        return {"conclusion": "ranked_candidates", "posts": []}
+
+
+async def _seed_view_source_channel(db, *, channel_id: int, title: str) -> int:
+    """The channel row and the window posts, awaited — the tests already run in a loop."""
+    from tg_agent.models import Channel
+
+    pk = await db.add_channel(Channel(channel_id=channel_id, title=title))
+    await db.insert_messages_batch(
+        [
+            Message(
+                channel_id=channel_id,
+                message_id=101,
+                date=datetime(2025, 12, 31, 12, tzinfo=timezone.utc),
+                text="older than the lookback",
+            ),
+            Message(
+                channel_id=channel_id,
+                message_id=102,
+                date=datetime(2026, 1, 2, 5, tzinfo=timezone.utc),
+                text="in the lookback",
+            ),
+            Message(
+                channel_id=channel_id,
+                message_id=103,
+                date=datetime(2026, 1, 2, 12, tzinfo=timezone.utc),
+                text="in the window",
+            ),
+        ]
+    )
+    return pk
+
+
+async def _run_view_sources(cli_env_db, identifier: str, **overrides) -> SimpleNamespace:
+    from tg_agent.cli import runtime
+    from tg_agent.cli.commands import channel
+    from tg_agent.config import AppConfig
+
+    pool = overrides.pop("pool", None) or _view_source_pool()
+    phone = overrides.pop("phone", None)
+    date_from = overrides.pop("date_from", "2026-01-02")
+    date_to = overrides.pop("date_to", "2026-01-03")
+    timezone_name = overrides.pop("timezone_name", "UTC")
+    _StubViewSourceService.instances = []
+    db = MagicMock()
+    db.get_channels = AsyncMock(return_value=await cli_env_db.get_channels())
+    db.close = AsyncMock()
+
+    async def fake_init_db(_config_path):
+        return AppConfig(), cli_env_db
+
+    with patch.object(runtime, "init_db", fake_init_db), patch.object(
+        runtime, "init_pool", AsyncMock(return_value=(None, pool))
+    ), patch.object(channel, "ViewSourceStatsService", _StubViewSourceService):
+        await channel.view_sources_impl(
+            "unused.yaml",
+            identifier=identifier,
+            date_from=date_from,
+            date_to=date_to,
+            timezone_name=timezone_name,
+            lookback_hours=24,
+            limit=50,
+            phone=phone,
+            **overrides,
+        )
+    return pool
+
+
+@pytest.mark.anyio
+async def test_view_sources_with_a_pk_reads_that_row(cli_env, capsys):
+    """#2359/#2358: `channel view-sources <pk>` — the row's own channel id is what
+    the store candidates read and the live stats request names; the candidates are
+    the store's posts of [window - lookback, window), newest first, and the report
+    is the JSON envelope."""
+    channel_id = 1900000107
+    pk = await _seed_view_source_channel(cli_env, channel_id=channel_id, title="VsCh")
+
+    pool = await _run_view_sources(cli_env, str(pk))
+
+    service = _StubViewSourceService.instances[-1]
+    assert service.kwargs["chat_id"] == channel_id
+    assert [post.message_id for post in service.kwargs["posts"]] == [103, 102]
+    assert (service.kwargs["window_start"], service.kwargs["window_end"]) == (
+        datetime(2026, 1, 2, tzinfo=timezone.utc),
+        datetime(2026, 1, 3, tzinfo=timezone.utc),
+    )
+    pool.disconnect_all.assert_awaited_once()
+    document = json.loads(capsys.readouterr().out)
+    assert document["conclusion"] == "ranked_candidates"
+
+
+@pytest.mark.anyio
+async def test_view_sources_window_and_zone_read_as_one(cli_env, capsys):
+    """The window is spelled in --timezone: date edges read as that zone's midnight,
+    naive datetimes as the zone's own time — the report's window is the same instants."""
+    channel_id = 1900000108
+    await _seed_view_source_channel(cli_env, channel_id=channel_id, title="VsTz")
+
+    await _run_view_sources(
+        cli_env,
+        str(channel_id),
+        date_from="2026-01-02T10:00",
+        date_to="2026-01-02T16:00",
+        timezone_name="Asia/Tokyo",
+    )
+
+    service = _StubViewSourceService.instances[-1]
+    # 10:00 and 16:00 in +09:00 are 01:00Z and 07:00Z — one window, whatever it is spelled in.
+    assert (service.kwargs["window_start"], service.kwargs["window_end"]) == (
+        datetime(2026, 1, 2, 1, tzinfo=timezone.utc),
+        datetime(2026, 1, 2, 7, tzinfo=timezone.utc),
+    )
+    assert service.kwargs["timezone"] == "Asia/Tokyo"
+
+
+@pytest.mark.anyio
+async def test_view_sources_pins_the_requested_account(cli_env):
+    """#2237: a --phone read initializes only that account, and the stats are asked
+    under it — a wrong account's CHAT_ADMIN_REQUIRED would not be the command's answer."""
+    channel_id = 1900000109
+    await _seed_view_source_channel(cli_env, channel_id=channel_id, title="VsPhone")
+
+    pool = SimpleNamespace(clients={"+79000000007": object()}, disconnect_all=AsyncMock())
+
+    async def pinned_init_pool(_config, _db, *, phones=None):
+        assert phones == ["+79000000007"]
+        return None, pool
+
+    from tg_agent.cli import runtime
+    from tg_agent.cli.commands import channel
+    from tg_agent.config import AppConfig
+
+    _StubViewSourceService.instances = []
+    with patch.object(runtime, "init_db", AsyncMock(return_value=(AppConfig(), cli_env))), \
+         patch.object(runtime, "init_pool", pinned_init_pool), \
+         patch.object(channel, "ViewSourceStatsService", _StubViewSourceService):
+        await channel.view_sources_impl(
+            "unused.yaml",
+            identifier=str(channel_id),
+            date_from="2026-01-02",
+            date_to="2026-01-03",
+            timezone_name="UTC",
+            lookback_hours=24,
+            limit=50,
+            phone="+79000000007",
+        )
+
+    service = _StubViewSourceService.instances[-1]
+    assert service.kwargs["phone"] == "+79000000007"
+
+
+@pytest.mark.anyio
+async def test_view_sources_refuses_before_anything_opens(cli_env, capsys):
+    """A bad zone or an empty window is a refusal before the store is opened —
+    one line on stderr, exit 1, nothing on stdout (#2351)."""
+    from tg_agent.cli import runtime
+    from tg_agent.cli.commands import channel
+
+    opened = []
+
+    async def refusing_init_db(_config_path):
+        opened.append("db")
+        raise AssertionError("the store must not open for a refused request")
+
+    with patch.object(runtime, "init_db", refusing_init_db):
+        with pytest.raises(typer.Exit):
+            await channel.view_sources_impl(
+                "unused.yaml",
+                identifier="@nosuch",
+                date_from="2026-01-02",
+                date_to="2026-01-03",
+                timezone_name="Mars/Olympus_Mons",
+                lookback_hours=24,
+                limit=50,
+                phone=None,
+            )
+        with pytest.raises(typer.Exit):
+            await channel.view_sources_impl(
+                "unused.yaml",
+                identifier="@nosuch",
+                date_from="2026-01-03",
+                date_to="2026-01-02",
+                timezone_name="UTC",
+                lookback_hours=24,
+                limit=50,
+                phone=None,
+            )
+        with pytest.raises(typer.BadParameter):
+            await channel.view_sources_impl(
+                "unused.yaml",
+                identifier="@nosuch",
+                date_from="not-a-date",
+                date_to="2026-01-03",
+                timezone_name="UTC",
+                lookback_hours=24,
+                limit=50,
+                phone=None,
+            )
+    assert opened == []
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "Mars/Olympus_Mons" in captured.err
+
+
+@pytest.mark.anyio
+async def test_view_sources_of_an_untracked_channel_asks_sources_alone(cli_env):
+    """A channel the store does not track has no candidates — the export asks the
+    channel sources and answers an empty posts list, not a refusal."""
+    _StubViewSourceService.instances = []
+    pool = _view_source_pool()
+    from tg_agent.cli import runtime
+    from tg_agent.cli.commands import channel
+    from tg_agent.config import AppConfig
+
+    db = MagicMock()
+    db.get_channels = AsyncMock(return_value=[])
+    db.close = AsyncMock()
+
+    with patch.object(runtime, "init_db", AsyncMock(return_value=(AppConfig(), cli_env))), \
+         patch.object(runtime, "init_pool", AsyncMock(return_value=(None, pool))), \
+         patch.object(channel, "ViewSourceStatsService", _StubViewSourceService):
+        await channel.view_sources_impl(
+            "unused.yaml",
+            identifier="@untracked2453",
+            date_from="2026-01-02",
+            date_to="2026-01-03",
+            timezone_name="UTC",
+            lookback_hours=24,
+            limit=50,
+            phone=None,
+        )
+
+    service = _StubViewSourceService.instances[-1]
+    assert service.kwargs["chat_id"] == "@untracked2453"
+    assert service.kwargs["posts"] == []
