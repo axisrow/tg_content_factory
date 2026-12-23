@@ -25,7 +25,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 
 from tg_agent.database.repositories.join_log import MEMBER_EVENTS, JoinLogRepository
-from tg_agent.parsers import bare_channel_id, marked_channel_id
+from tg_agent.parsers import bare_channel_id, marked_channel_id, normalize_identifier
 from tg_agent.services.telegram_actions import (
     LEFT,
     MEMBER,
@@ -36,7 +36,7 @@ from tg_agent.services.telegram_actions import (
 )
 from tg_agent.telegram import incoming_wait
 from tg_agent.telegram.incoming_wait import NormalizedIncoming
-from tg_agent.telegram.utils import is_channel_peer_id
+from tg_agent.telegram.utils import is_channel_peer_id, marked_peer_id
 from tg_agent.utils.errors import error_text
 from tg_agent.utils.sanitize import sanitize_user_content
 
@@ -344,18 +344,89 @@ async def follow_join_request(
     return "joined"
 
 
+def _invite_hash(target: Any) -> str | None:
+    """The invite hash a journal row's ``target`` carries, or ``None``: a request by an
+    invite link names no chat, and the link is the only way to its chat (#2165)."""
+    if not isinstance(target, str):
+        return None
+    value, kind = normalize_identifier(target.strip())
+    return value if kind == "invite" else None
+
+
+async def follow_invite_request(pool: Any, repo: JoinLogRepository, *, row: dict) -> str | None:
+    """What a join request sent through an invite link says now (#2165): the row names
+    no chat — the link it was asked by is the only way to its chat — so
+    ``messages.checkChatInvite`` asks the link read-only, and the chat it names is
+    confirmed by the standing before anything is journaled.
+
+    ``joined`` — naming the request it completes, so the limit does not count it again
+    — is what the account's being a member vouches for, never the link's answer alone
+    (Telegram may name the chat to an account whose request is still pending): a
+    standing that says out journals nothing, and the pair waits as before. The
+    requester is remembered as an account that can read the chat, and the standing's
+    own rows follow — a mute the anti-bot left is said by them, as an approval the
+    queue journals is. The approval row names the request (``approves_request``), so
+    the pair the request held alone — a request by an invite link has no chat to
+    group into — stops reading as a wait: :meth:`latest_per_chat` leaves a settled
+    request out. A link that refuses raises, for the caller to report; a chat the
+    link names that ``getParticipant`` does not serve (a basic group) is left alone.
+
+    Returns ``None`` when the pair was settled or still waits — nothing for the caller
+    to report — else the reason the sweep's problems or the refresh's unchecked list
+    names: what Telegram refused, or a row the database refused (#2173)."""
+    phone = row["phone"]
+    invite = _invite_hash(row.get("target"))
+    if invite is None:
+        return None  # nothing on the row names a chat: nothing to ask
+    if phone not in getattr(pool, "clients", {}):
+        return f"account {phone} is not connected — chat {row['target']} not checked"
+    service = TelegramActionService(pool)
+    answer = await service.check_chat_invite(phone=phone, invite_hash=invite)
+    chat = getattr(answer, "chat", None)
+    try:
+        marked = marked_peer_id(chat) if chat is not None else None
+    except Exception:
+        marked = None
+    if marked is None or not is_channel_peer_id(marked):
+        return None  # the request still waits — or the chat has no standing to ask
+    membership = await service.chat_membership(phone=phone, chat_id=marked)
+    if membership == LEFT:
+        return None
+    # No window here, as with an approval the queue noticed: the challenge — if any —
+    # came and went while the request waited. Only the standing is journaled.
+    refused = _refusal("joined", await _journal(
+        repo, phone=phone, chat_id=marked, target=row.get("target"), event="joined",
+        at=datetime.now(timezone.utc), approves_request=row["id"],
+    ))
+    await _remember_reader(pool, bare_channel_id(marked), phone)
+    refused += await _journal_standing(repo, phone=phone, chat_id=marked, membership=membership)
+    return "; ".join(refused) or None
+
+
 async def sweep_pending_requests(pool: Any, repo: JoinLogRepository) -> list[str]:
     """One pass over every join request still waiting for an admin (#2187). The
     collection queue asks :func:`follow_join_request` only inside a pass over the chat;
     the worker process runs this sweep with or without one, so an approval that lands
     between passes is journaled the same way — ``joined`` naming the request, the
     standing it answered, the requester remembered as an account that can read the
-    chat. A request by an invite link names no chat: nothing to ask. Returns what
-    could not be checked and why; a failure of one chat never stops the others."""
+    chat. A request by an invite link names no chat: :func:`follow_invite_request`
+    asks the link it was asked by. Returns what could not be checked and why; a
+    failure of one chat never stops the others."""
     problems: list[str] = []
     for row in await repo.latest_per_chat(limit=50, events=("requested",)):
         chat_id = row["chat_id"]
         if not is_channel_peer_id(chat_id):
+            if chat_id is None:
+                # A request by an invite link: the link it was asked by is its chat's
+                # only name (#2165). Nothing it says or refuses is a verdict on the
+                # request — a settled pair is, a wait and a refusal are said.
+                try:
+                    problem = await follow_invite_request(pool, repo, row=row)
+                except Exception as exc:
+                    problems.append(f"chat {row['target']}: {error_text(exc)}")
+                else:
+                    if problem is not None:
+                        problems.append(problem)
             continue
         if row["phone"] not in getattr(pool, "clients", {}):
             problems.append(f"account {row['phone']} is not connected — chat {chat_id} not checked")
@@ -382,14 +453,23 @@ async def refresh_join_status(
     keeps it: the human check is not ours to confirm. A request still waiting is
     left to the queue; one the queue never looked at — another account of the chat
     is a member — is journaled as the queue would have, ``joined`` with the request
-    it completes and the requester remembered. A row that names no chat (a request
-    by an invite link) and a basic group are left alone: the first has nothing that
-    could update it, the second no standing to ask.
+    it completes and the requester remembered. A request by an invite link is asked
+    through the link itself (:func:`follow_invite_request`, #2165). A row that names
+    no chat and no link, and a basic group, are left alone: the first has nothing
+    that could update it, the second no standing to ask.
     """
     unchecked: list[tuple[dict, str]] = []
     for row in await repo.latest_per_chat(phone=phone, limit=limit, events=(*MEMBER_EVENTS, "requested")):
         phone_of, chat_id = row["phone"], row["chat_id"]
         if not is_channel_peer_id(chat_id):
+            if chat_id is None:
+                try:
+                    problem = await follow_invite_request(pool, repo, row=row)
+                except Exception as exc:
+                    unchecked.append((row, error_text(exc)))
+                else:
+                    if problem is not None:
+                        unchecked.append((row, problem))
             continue
         if phone_of not in getattr(pool, "clients", {}):
             unchecked.append((row, "account not connected"))

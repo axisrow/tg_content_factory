@@ -647,6 +647,9 @@ class TranslateBatchTaskPayload(BaseModel):
     source_filter: list[str] = []
     batch_size: int = 20
     last_processed_id: int = 0
+    # How many times in a row the provider refused the whole batch (#2079);
+    # reset to 0 by every follow-up created after a successful batch.
+    refusal_count: int = 0
 
 
 class ExportTaskPayload(BaseModel):
