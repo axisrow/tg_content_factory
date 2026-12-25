@@ -1459,6 +1459,59 @@ def test_an_invite_join_whose_answer_names_the_chat_only_in_updates_watches_it(c
     assert rows[0]["chat_id"] == _mark(CLOSED)
 
 
+class _NestedUpdatesTransport(_Transport):
+    """The live invite answer of 2026-12-26 (#2448): ``updates`` holds another
+    Updates — the update list nested one shape deeper than the flat list."""
+
+    async def import_chat_invite(self, invite):
+        return SimpleNamespace(
+            chats=[],
+            updates=SimpleNamespace(updates=[
+                SimpleNamespace(message=SimpleNamespace(peer_id=PeerChannel(CLOSED))),
+            ]),
+        )
+
+
+class _UnwalkableUpdatesTransport(_Transport):
+    """An invite answer whose ``updates`` is no list at all — nothing walkable."""
+
+    async def import_chat_invite(self, invite):
+        return SimpleNamespace(chats=[], updates=42)
+
+
+def test_an_invite_answer_with_the_update_list_nested_deeper_names_the_chat(cli_env):
+    """The relayed answer carried the join's service message one shape deeper than the
+    flat list; digging it raised — a join Telegram had already answered was reported as
+    an error and its journal row was never written. The dig unwraps once and the join
+    keeps its window and its row."""
+    transport = _NestedUpdatesTransport()
+
+    result, _ = _run(
+        cli_env, transport, "https://t.me/+AAAAExampleHash", "--phone", PHONE, "--yes",
+        "--watch", "0.3", "--no-auto-press", script=((0.0, _challenge(chat=CLOSED)),),
+    )
+
+    assert result.exit_code == 0, result.output
+    assert _last_line(result).startswith("challenge from @keeper_bot after")
+    rows = _journaled(cli_env)
+    assert [row["event"] for row in rows] == ["joined", "challenge"]
+    assert rows[0]["chat_id"] == _mark(CLOSED)
+
+
+def test_an_unwalkable_invite_answer_costs_the_id_not_the_join(cli_env):
+    """(#2173) Telegram answered the join; an answer shape nothing can walk costs its
+    id — the join is still reported as happened (with the honest watch skip), never as
+    an error a caller would run again."""
+    transport = _UnwalkableUpdatesTransport()
+
+    result, _ = _run(cli_env, transport, "https://t.me/+AAAAExampleHash", "--phone", PHONE, "--yes", "--watch", "0.3")
+
+    assert result.exit_code == 0, result.output
+    assert "Watch skipped: the join's answer named no chat." in result.stdout
+    assert [row["event"] for row in _journaled(cli_env)] == ["joined"]
+    assert [row["chat_id"] for row in _journaled(cli_env)] == [None]
+
+
 # --------------------------------------------------------------------------- #
 # the sweep of pending requests (#2187)
 # --------------------------------------------------------------------------- #
