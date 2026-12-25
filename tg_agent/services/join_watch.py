@@ -507,7 +507,8 @@ async def _journal_refreshed(repo: JoinLogRepository, pool: Any, row: dict, memb
     An approved request gets what the queue writes: the row names the request it
     completes and carries what the join was asked by, and the requester is remembered
     as an account that can read the chat. A mute under a pending challenge keeps the
-    bot and the delay on its own row.
+    bot and the delay on its own row — and so does one under a pressed challenge
+    (#2297): the press's row keeps the bot, and the table keeps naming the check.
     """
     phone_of, chat_id = row["phone"], row["chat_id"]
     requested = row["event"] == "requested"
@@ -515,7 +516,7 @@ async def _journal_refreshed(repo: JoinLogRepository, pool: Any, row: dict, memb
         challenge = {"bot_username": row["bot_username"], "delay_sec": row["delay_sec"]}
         refused = await _journal(
             repo, phone=phone_of, chat_id=chat_id, event=event,
-            **(challenge if row["event"] == "challenge" else {}),
+            **(challenge if row["event"] in ("challenge", "pressed") else {}),
             **({"approves_request": row["id"], "target": row["target"]} if requested else {}),
         )
         if refused:

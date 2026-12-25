@@ -1572,6 +1572,25 @@ def test_a_pressed_pair_is_rechecked_and_closed_clean(cli_env):
     assert [row["event"] for row in _journaled(cli_env)] == ["challenge", "pressed", "clean"]
 
 
+def test_a_pressed_pair_the_chat_still_mutes_keeps_the_bot_on_its_restriction_row(cli_env):
+    """(#2297) A re-check that finds a pressed challenge still restricted journals the
+    restriction with the challenge's bot, as under an unpressed one: the table keeps
+    naming what needs the human check."""
+    transport = _Transport(_banned())
+
+    _seeded(
+        cli_env,
+        (PRESSED, "challenge", {"at": _at(8), "bot_username": "@keeper_bot", "delay_sec": 0.8, "message_id": 501}),
+        (PRESSED, "pressed", {"at": _at(9), "bot_username": "@keeper_bot", "message_id": 501}),
+    )
+    result, _ = _status(cli_env, "--refresh", "--format", "json", transport=transport)
+
+    assert result.exit_code == 0, result.output
+    rows = _journaled(cli_env)
+    assert [row["event"] for row in rows] == ["challenge", "pressed", "restricted"]
+    assert rows[-1]["bot_username"] == "@keeper_bot"
+
+
 def test_refresh_shows_member_restricted_or_out_per_chat(cli_env):
     transport = _Transport(answers={NEWS: _banned(), CLOSED: errors.UserNotParticipantError(None)})
     asyncio.run(cli_env.add_channel(Channel(channel_id=CLUB, title="Club", username="club")))
