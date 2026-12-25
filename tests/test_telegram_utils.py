@@ -143,11 +143,21 @@ _NAMED_ID_REQUESTS = [
         id="messages.deleteMessages",
     ),
     pytest.param(
+        lambda i: functions.channels.DeleteMessagesRequest(
+            channel=types.InputChannelEmpty(), id=[i]
+        ),
+        id="channels.deleteMessages",
+    ),
+    pytest.param(
         lambda i: types.InputReplyToMessage(reply_to_msg_id=i), id="inputReplyToMessage",
     ),
     pytest.param(
         lambda i: functions.messages.GetDiscussionMessageRequest(peer=types.InputPeerSelf(), msg_id=i),
         id="messages.getDiscussionMessage",
+    ),
+    pytest.param(
+        lambda i: functions.messages.TranscribeAudioRequest(peer=types.InputPeerSelf(), msg_id=i),
+        id="messages.transcribeAudio",
     ),
 ]
 

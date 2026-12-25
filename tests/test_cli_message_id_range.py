@@ -19,6 +19,7 @@ the boundary lands on a client double that refuses on the wire what the serializ
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import struct
 from types import SimpleNamespace
@@ -27,6 +28,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import typer
+from telethon import TelegramClient, errors, types
+from telethon.sessions import MemorySession
+from telethon.tl.functions.messages import UnpinAllMessagesRequest, UpdatePinnedMessageRequest
 from typer.models import ArgumentInfo
 from typer.testing import CliRunner
 
@@ -206,6 +210,38 @@ def test_pin_message_is_not_given_a_non_positive_id(bad_id):
     result, init_db, init_pool = _invoke(["dialogs", "pin-message", CHAT, str(bad_id), "--yes"])
 
     _assert_refused(result, init_db, init_pool, "MESSAGE_ID", bad_id)
+
+
+async def test_telethon_reads_a_non_positive_pin_as_unpin_all():
+    """Why the lower bound is checked — on Telethon's own code, not the issue's word: a
+    pin of an id that is not positive never names a message, it sends
+    `messages.unpinAllMessages` for the chat. Telethon's own client over a fake sender
+    that records what reaches it and answers nothing; nothing connects."""
+    client = TelegramClient(MemorySession(), 1, "offline", flood_sleep_threshold=0)
+    dispatched: list = []
+
+    def send(request, ordered=False):
+        dispatched.append(request)
+        future = asyncio.get_running_loop().create_future()
+        future.set_exception(errors.UsernameNotOccupiedError(request))
+        return future
+
+    client._sender.send = send
+    client.is_connected = MagicMock(return_value=True)
+    peer = types.InputPeerChannel(channel_id=1900000107, access_hash=1)  # synthetic, rule #1453
+
+    with pytest.raises(errors.RPCError):
+        await client.pin_message(peer, 0)
+    with pytest.raises(errors.RPCError):
+        await client.unpin_message(peer, -5)
+    with pytest.raises(errors.RPCError):
+        await client.pin_message(peer, 5)  # the control: a positive id is the pin itself
+
+    assert [type(request) for request in dispatched] == [
+        UnpinAllMessagesRequest, UnpinAllMessagesRequest, UpdatePinnedMessageRequest,
+    ]
+    assert dispatched[2].id == 5
+    assert all(request.peer is peer for request in dispatched)
 
 
 @pytest.mark.parametrize(("argv", "argument"), LIST_ID_COMMANDS)
