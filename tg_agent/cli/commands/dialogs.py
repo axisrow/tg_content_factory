@@ -7,7 +7,7 @@ import io
 import json
 import sys
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import datetime
 from enum import Enum
 
@@ -22,6 +22,7 @@ from tg_agent.cli.commands.common import (
     SentMessageSource,
     apply_startup,
     caller_path,
+    checked_message_id,
     cli_error,
     marked_id_misses_cached_peer,
     parse_bool,
@@ -97,7 +98,10 @@ async def _resolve_phone(db, pool, args) -> str | None:
 
 
 def _parse_message_ids(args) -> list[int]:
-    """Parse comma-separated ``args.message_ids`` into ints; a refusal exits 1."""
+    """Parse comma-separated ``args.message_ids`` into ints; a refusal exits 1.
+
+    ``_dispatch`` has parsed and range-checked the list already (#2496); this is the
+    handlers' own read of it, and what a direct caller's refusal comes from."""
     return requested_ids(args.message_ids, cast=positive_id, what="message ID")
 
 
@@ -1914,6 +1918,42 @@ _POOL_FREE_ACTIONS = frozenset({"queue", "cache-status", "sent-list", "join-stat
 # where the queue action is known): below 1 is a usage error on the argparse path as
 # well (#2369).
 _LIMIT_COUNT_ACTIONS = frozenset({"read", "participants", "export-history"})
+# Actions whose arguments name messages (#2496), and the ``args`` attributes carrying
+# the ids — each with the name a usage error gives it: a positional as Typer spells it,
+# an option with its dashes. ``message_ids`` is the token list of ``forward`` and
+# ``delete-message``; every token is checked. A new action that takes a message id joins
+# this table (``tests/test_cli_message_id_range.py`` holds it to the Typer signatures).
+_MESSAGE_ID_ARGS: dict[str, tuple[tuple[str, str], ...]] = {
+    "send": (("reply_to", "--reply-to"), ("comment_to", "--comment-to")),
+    "forward": (("message_ids", "MESSAGE_IDS"),),
+    "edit-message": (("message_id", "MESSAGE_ID"),),
+    "edit-message-media": (("message_id", "MESSAGE_ID"),),
+    "draft-save": (("reply_to", "--reply-to"),),
+    "delete-message": (("message_ids", "MESSAGE_IDS"),),
+    "react": (("message_id", "MESSAGE_ID"),),
+    "press": (("message_id", "MESSAGE_ID"),),
+    "pin-message": (("message_id", "MESSAGE_ID"),),
+    "unpin-message": (("message_id", "--message-id"),),
+    "download-media": (("message_id", "MESSAGE_ID"),),
+    "transcribe": (("message_id", "MESSAGE_ID"),),
+}
+
+
+def _refuse_unsendable_message_ids(args: argparse.Namespace) -> None:
+    """Every message id the action names is inside the range a request can carry (#2496).
+
+    Asked in ``_dispatch`` — the one body both entry points run — before the store and
+    the pool are opened: a refused id leases no client, sends nothing, prompts nobody.
+    ``message_ids`` is a token list; one that is no number is the ``requested_ids``
+    refusal as before, only earlier — the handlers parse the list again for themselves.
+    """
+    for name, option in _MESSAGE_ID_ARGS[args.dialogs_action]:
+        raw = getattr(args, name, None)
+        ids: Sequence[int | None] = (
+            requested_ids(raw, cast=positive_id, what="message ID") if isinstance(raw, list) else (raw,)
+        )
+        for message_id in ids:
+            checked_message_id(message_id, option)
 
 
 # action -> (handler, needs_channel_service_cls). Depth-2 `queue` dispatches on
@@ -1983,6 +2023,8 @@ async def _dispatch(
         # The Typer options refuse a count below 1 while parsing; a Namespace
         # reaches the body directly, so the body asks the same question (#2369).
         positive_count(args.limit, "--limit")
+    if args.dialogs_action in _MESSAGE_ID_ARGS:
+        _refuse_unsendable_message_ids(args)
     if args.dialogs_action == "edit-permissions":
         for field in _PERMISSION_BOOL_FIELDS:
             _parse_permission_bool(getattr(args, field, None), "--" + field.replace("_", "-"))

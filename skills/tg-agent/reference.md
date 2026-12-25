@@ -772,7 +772,14 @@ search-query list | get | add | edit | delete | toggle | run | stats
   is a usage error (exit 2) before the body runs: `--days` of `analytics daily`
   and `analytics authority` (1 up to as far back as a date goes —
   `--days 1000000000` overflowed the window arithmetic) and `--limit` of
-  `messages read` and `debug logs` (1 or more). The #2451 count family — the
+  `messages read` and `debug logs` (1 or more). **A message id a `dialogs` command names is
+  1 up to 2147483647 (#2496)** — the `MESSAGE_ID` of `press`, `react`, `edit-message`,
+  `edit-message-media`, `pin-message`, `download-media` and `transcribe`, the
+  `--message-id` of `unpin-message`, the `--reply-to`/`--comment-to` of `send`, the
+  `--reply-to` of `draft-save`, and every id of `forward` and `delete-message`: outside it
+  (`dialogs press <chat> 2147483648`, `pin-message <chat> 0`) is the same usage error,
+  naming the argument, the range and the id, before any client is taken; an in-range id
+  that names no message is still Telegram's refusal (`message not found`, exit 1). The #2451 count family — the
   `--limit` of `search`, `messages sent`, `dialogs sent-list` and
   `join-status`, `analytics calendar` and `trending-emojis`, `pipeline
   moderation-list`, `photo-loader items`, `image generated` — carries the same

@@ -285,6 +285,16 @@ python -m tg_agent.main dialogs create-channel --title TITLE [--about TEXT] [--u
 
 `dialogs` is the documented CLI command for Telegram dialogs management.
 
+Every `dialogs` action that names a message takes its id in `1…2147483647`: the `MESSAGE_ID`
+of `react`, `edit-message`, `edit-message-media`, `pin-message`, `press`, `download-media` and
+`transcribe`, the `MESSAGE_ID …` list of `forward` and `delete-message` (every id), the
+`--message-id` of `unpin-message`, the `--reply-to`/`--comment-to` of `send` and the
+`--reply-to` of `draft-save`. An id outside it is a usage error, exit 2, before any client is
+taken — the argument (`MESSAGE_ID`, `MESSAGE_IDS` or the option), the range and the id are
+named: Telegram carries a message id as a 32-bit integer, and `pin-message CHAT 0` would unpin
+every message of the chat (#2496). An in-range id that names no message is still Telegram's
+refusal.
+
 `dialogs edit-admin` promotes with every admin right by default. `--rights` grants an
 explicit set instead (`change_info, post_messages, edit_messages, delete_messages, ban_users,
 invite_users, pin_messages, add_admins, manage_call, anonymous`): every right not named is

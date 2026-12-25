@@ -108,6 +108,10 @@ in [reference.md](reference.md)). The bounded count options of #2451 and #2455 �
 `image generated` — have a ceiling: a count above 9223372036854775806 (a `--days` window or
 `pipeline --since-value` — past the analytics window maximum; a `--interval` — past the
 scheduler's tighter ceiling, where `now + timedelta` leaves year 9999) is the same usage error.
+A message id a `dialogs` command names (`MESSAGE_ID`, the `MESSAGE_IDS` list of
+`forward`/`delete-message`, `--message-id` of `unpin-message`, `--reply-to`, `--comment-to`) is 1 up
+to 2147483647: outside it is the same usage error, before any client is taken (#2496) — an
+in-range id that names no message is still Telegram's refusal.
 
 Task → group (details in [reference.md](reference.md)):
 
