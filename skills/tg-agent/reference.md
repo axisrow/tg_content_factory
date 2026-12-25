@@ -720,8 +720,11 @@ search-query list | get | add | edit | delete | toggle | run | stats
   the reason is on stderr). When a button was there but no inline callback
   button read like a check, **exit 1**: stderr names the offered buttons and
   the check still needs a human — run `dialogs press <chat> <message-id>
-  [--text T]` (asks unless `--yes`; `--text` is the substring to match, alone)
-  or tell the user to press it in the app. A press by hand of the waiting
+  [--text T]` (asks unless `--yes`; `--text` is the substring to match, alone),
+  the same press as the `press_callback_button` agent tool (`chat_id`,
+  `message_id`, an optional `text`, `confirm=true` — its answer names the
+  pressed button, or the offered ones when none matched), or tell the user to
+  press it in the app. A press by hand of the waiting
   challenge's own message is journaled the same way, so the label is
   recognized at the chat's next join; another button of the chat is pressed
   without a row. A button that **was** pressed but whose `pressed` row the

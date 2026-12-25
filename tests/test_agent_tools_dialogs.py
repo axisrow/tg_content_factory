@@ -19,6 +19,15 @@ from telethon.tl.types import (
 )
 
 from tests.agent_tools_helpers import _get_tool_handlers, _text
+from tests.test_telegram_actions_press import (
+    CLUB,
+    MARKED,
+    PHONE,
+    _inline_markup,
+    _journal,
+    _pressable_pool,
+    _PressableClient,
+)
 from tg_agent.services.join_watch import _JOIN_HEADROOM_SEC
 from tg_agent.telegram.dialog_removal import DialogRemoval
 
@@ -728,6 +737,124 @@ class TestDialogsToolJoinChannel:
         text = _text(result)
         assert "Лимит вступлений" in text and "--force" in text
         mock_client.join_channel.assert_not_awaited()
+
+
+class TestDialogsToolPressCallbackButton:
+    """(#2497) The agent's one-off press of an anti-bot's check button — `dialogs press`
+    for an agent session: the service's own press, with the store beside it."""
+
+    @staticmethod
+    def _pressable(message: Any) -> tuple[MagicMock, _PressableClient]:
+        """The service's pool over a client whose every read answers *message*; the
+        chat's marked id resolves to its peer."""
+        client = _PressableClient(message)
+        return _pressable_pool(client), client
+
+    @pytest.mark.anyio
+    async def test_no_pool(self, mock_db):
+        handlers = _get_tool_handlers(mock_db, client_pool=None)
+        result = await handlers["press_callback_button"]({"phone": PHONE, "chat_id": "@third", "message_id": 501})
+        assert "CLI-режиме" in _text(result)
+
+    @pytest.mark.anyio
+    async def test_requires_confirmation(self, mock_db):
+        pool, client = self._pressable(SimpleNamespace(reply_markup=_inline_markup(("Я не бот!", b"yes"))))
+        handlers = _get_tool_handlers(mock_db, client_pool=pool)
+        result = await handlers["press_callback_button"](
+            {"phone": PHONE, "chat_id": "@third", "message_id": 501}
+        )
+        assert "Подтвердите" in _text(result)
+        assert client.presses == []
+
+    @pytest.mark.anyio
+    async def test_missing_arguments_are_named(self, mock_db):
+        handlers = _get_tool_handlers(mock_db, client_pool=MagicMock())
+        without_chat = await handlers["press_callback_button"]({"phone": PHONE, "message_id": 501, "confirm": True})
+        assert "chat_id обязателен" in _text(without_chat)
+        without_message = await handlers["press_callback_button"](
+            {"phone": PHONE, "chat_id": "@third", "confirm": True}
+        )
+        assert "message_id" in _text(without_message) and "целым числом" in _text(without_message)
+
+    @pytest.mark.anyio
+    async def test_a_fractional_message_id_is_refused(self, mock_db):
+        """The reaction tool's guard (#736): a fractional id is not truncated onto another
+        message, whose button would be pressed instead."""
+        pool, client = self._pressable(SimpleNamespace(reply_markup=_inline_markup(("Я не бот!", b"yes"))))
+        handlers = _get_tool_handlers(mock_db, client_pool=pool)
+        result = await handlers["press_callback_button"](
+            {"phone": PHONE, "chat_id": "@third", "message_id": 501.7, "confirm": True}
+        )
+        assert "целым числом" in _text(result)
+        assert client.presses == []
+
+    @pytest.mark.anyio
+    async def test_a_miss_names_the_offered_buttons_and_presses_nothing(self, db):
+        pool, client = self._pressable(
+            SimpleNamespace(reply_markup=_inline_markup(("Правила", None), ("Подтвердить", b"ok")))
+        )
+        handlers = _get_tool_handlers(db, client_pool=pool)
+        result = await handlers["press_callback_button"](
+            {"phone": PHONE, "chat_id": "@third", "message_id": 501, "confirm": True}
+        )
+        text = _text(result)
+        assert "no callback button that looks like an anti-bot check" in text
+        assert "Правила" in text and "Подтвердить" in text
+        assert client.presses == []
+
+    @pytest.mark.anyio
+    async def test_the_press_is_the_service_s_over_the_store(self, db):
+        """The store rides along, as it does for `dialogs press`: a label this account
+        pressed in this chat before is a needle — the built-ins miss "Открой дверь" —
+        and the press of the waiting challenge's own message is journaled `pressed`
+        with the challenge's bot."""
+        for event, fields in (
+            ("joined", {}),
+            ("pressed", {"bot_username": "@keeper_bot", "message_id": 9, "text": "Открой дверь"}),
+            ("challenge", {"bot_username": "@keeper_bot", "message_id": 11}),
+        ):
+            await db.repos.join_log.record(phone=PHONE, chat_id=MARKED, event=event, **fields)
+        pool, client = self._pressable(SimpleNamespace(reply_markup=_inline_markup(("Открой дверь", b"door"))))
+        handlers = _get_tool_handlers(db, client_pool=pool)
+
+        result = await handlers["press_callback_button"](
+            {"phone": PHONE, "chat_id": str(MARKED), "message_id": 11, "confirm": True}
+        )
+
+        assert "Нажата кнопка 'Открой дверь' на сообщении #11" in _text(result)
+        assert client.presses == [(PeerChannel(CLUB), 11, b"door")]
+        rows = await _journal(db)
+        assert [row["event"] for row in rows] == ["joined", "pressed", "challenge", "pressed"]
+        assert (rows[-1]["chat_id"], rows[-1]["bot_username"], rows[-1]["message_id"], rows[-1]["text"]) == (
+            MARKED, "@keeper_bot", 11, "Открой дверь",
+        )
+
+    @pytest.mark.anyio
+    async def test_a_pressed_button_whose_row_the_database_refused_is_not_told_as_unpressed(self, db):
+        """#2173 for the tool's answer: the button was pressed — said so — and the record
+        that is missing is named. An answer that called the press lacking would have the
+        agent press again."""
+        for event, fields in (("joined", {}), ("challenge", {"bot_username": "@keeper_bot", "message_id": 11})):
+            await db.repos.join_log.record(phone=PHONE, chat_id=MARKED, event=event, **fields)
+        pool, client = self._pressable(SimpleNamespace(reply_markup=_inline_markup(("Я не бот!", b"yes"))))
+        record = db.repos.join_log.record
+
+        async def _refuse_pressed(**fields):
+            if fields["event"] == "pressed":
+                raise RuntimeError("disk full")
+            return await record(**fields)
+
+        with patch.object(db.repos.join_log, "record", side_effect=_refuse_pressed):
+            handlers = _get_tool_handlers(db, client_pool=pool)
+            result = await handlers["press_callback_button"](
+                {"phone": PHONE, "chat_id": str(MARKED), "message_id": 11, "confirm": True}
+            )
+
+        text = _text(result)
+        assert "Нажата кнопка 'Я не бот!' на сообщении #11" in text
+        assert client.presses == [(PeerChannel(CLUB), 11, b"yes")]
+        assert "was pressed" in text and "disk full" in text
+        assert "не нажата" not in text
 
 
 class TestDialogsToolGetForumTopics:

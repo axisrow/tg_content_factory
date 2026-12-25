@@ -213,6 +213,7 @@
 | `join_channel` | WRITE | Подписаться/вступить в канал или группу |
 | `join_chat` | WRITE | Alias: вступить в группу/чат |
 | `subscribe_channel` | WRITE | Alias: подписаться на канал |
+| `press_callback_button` | WRITE | Нажать inline callback-кнопку сообщения (`chat_id`, `message_id`, необязательный `text` — подстрока метки) — кнопка антибота по умолчанию: встроенные слова плюс метки, нажатые этим аккаунтом в этом чате раньше; промах называет предложенные кнопки; нажатие ждущего челленджа журналится `pressed` (#2497) |
 | `create_telegram_channel` | WRITE | Создать канал |
 | `get_forum_topics` | READ | Топики форума |
 | `clear_dialog_cache` | WRITE | Очистить кеш |
