@@ -432,7 +432,8 @@ def register(db, client_pool, embedding_service, **kwargs):
         "and ends with a 'Вердикт:' line (clean / challenge / restricted / kicked) — pass it to the user. "
         "A challenge's check button (an inline callback button that reads like one) is pressed from "
         "the account a few seconds after the challenge; the answer says what was pressed, or why "
-        "nothing was — then tell the user the check still needs a human.",
+        "nothing was. When nothing was pressed, tell the user the check still needs a human; when it "
+        "was, `dialogs join-status --refresh` confirms whether the chat lifted the check.",
         join_channel_schema,
     )
     async def join_channel(args):

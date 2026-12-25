@@ -1572,23 +1572,45 @@ def test_a_pressed_pair_is_rechecked_and_closed_clean(cli_env):
     assert [row["event"] for row in _journaled(cli_env)] == ["challenge", "pressed", "clean"]
 
 
-def test_a_pressed_pair_the_chat_still_mutes_keeps_the_bot_on_its_restriction_row(cli_env):
-    """(#2297) A re-check that finds a pressed challenge still restricted journals the
-    restriction with the challenge's bot, as under an unpressed one: the table keeps
-    naming what needs the human check."""
-    transport = _Transport(_banned())
-
+def _pressed_then_muted(cli_env) -> _Transport:
+    """A pair whose challenge was pressed and which a re-check then finds still muted:
+    the transport answers `restricted`, the pair stands in `challenge` → `pressed`."""
     _seeded(
         cli_env,
         (PRESSED, "challenge", {"at": _at(8), "bot_username": "@keeper_bot", "delay_sec": 0.8, "message_id": 501}),
         (PRESSED, "pressed", {"at": _at(9), "bot_username": "@keeper_bot", "message_id": 501}),
     )
+    return _Transport(_banned())
+
+
+def test_a_pressed_pair_the_chat_still_mutes_keeps_the_challenge_on_its_restriction_row(cli_env):
+    """(#2297) A re-check that finds a pressed challenge still restricted journals the
+    restriction with the challenge — its bot and its message, as under an unpressed one;
+    only the delay is not there to carry, a pressed row storing none."""
+    transport = _pressed_then_muted(cli_env)
+
     result, _ = _status(cli_env, "--refresh", "--format", "json", transport=transport)
 
     assert result.exit_code == 0, result.output
     rows = _journaled(cli_env)
     assert [row["event"] for row in rows] == ["challenge", "pressed", "restricted"]
-    assert rows[-1]["bot_username"] == "@keeper_bot"
+    assert (rows[-1]["bot_username"], rows[-1]["message_id"], rows[-1]["delay_sec"]) == ("@keeper_bot", 501, None)
+
+
+def test_the_join_status_table_names_a_pressed_pair_the_chat_still_mutes(cli_env):
+    """(#2297, review) The table prints that pair without failing — at the refresh that
+    wrote the row and at every later reading: a pressed row stores no delay, and the
+    line used to format the missing number and fail the whole command."""
+    transport = _pressed_then_muted(cli_env)
+    said = "restricted; challenge from @keeper_bot — needs a human check"
+
+    refreshed, _ = _status(cli_env, "--refresh", transport=transport)
+    assert refreshed.exit_code == 0, refreshed.output
+    assert said in next(row for row in refreshed.stdout.splitlines() if PHONE in row)
+
+    table, _ = _status(cli_env, transport=transport)
+    assert table.exit_code == 0, table.output
+    assert said in next(row for row in table.stdout.splitlines() if PHONE in row)
 
 
 def test_refresh_shows_member_restricted_or_out_per_chat(cli_env):

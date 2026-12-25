@@ -712,16 +712,19 @@ search-query list | get | add | edit | delete | toggle | run | stats
   challenge, so a join is answered in seconds, not at the end of the 50 s.
   `Auto-pressed '…' on the challenge's button.` comes on stdout before the
   verdict line (the tool's answer carries `Нажато автоматически: '…'.`), and the
-  journal gets `pressed` with the bot and the label. Nothing is pressed — and
-  the join ends on its verdict line as before, exit 0 — for a challenge with
-  no button to press: a bot's greeting that only mentions the newcomer, or an
-  account already kicked out. When a button was there but no inline callback
+  journal gets `pressed` with the bot and the label. Nothing is pressed for a
+  challenge the account cannot answer, and the join ends on its verdict line
+  with the exit code that verdict always had: a bot's greeting that only
+  mentions the newcomer has no button to press (exit 0), an account already
+  kicked out has no chat left to press it in (exit 1, as for any `kicked` —
+  the reason is on stderr). When a button was there but no inline callback
   button read like a check, **exit 1**: stderr names the offered buttons and
   the check still needs a human — run `dialogs press <chat> <message-id>
   [--text T]` (asks unless `--yes`; `--text` is the substring to match, alone)
-  or tell the user to press it in the app. A press by hand of a challenge that
-  still waits is journaled the same way, so the label is recognized at the
-  chat's next join. A button that **was** pressed but whose `pressed` row the
+  or tell the user to press it in the app. A press by hand of the waiting
+  challenge's own message is journaled the same way, so the label is
+  recognized at the chat's next join; another button of the chat is pressed
+  without a row. A button that **was** pressed but whose `pressed` row the
   database refused is said as pressed (stderr, exit 1) — do not press it again
   for the record. `dialogs press` exits 1 as well when no button matched (the
   offered ones named) or its journal row was not written.

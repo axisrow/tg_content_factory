@@ -210,6 +210,43 @@ async def test_a_manual_press_of_a_hanging_challenge_is_journaled(db):
 
 
 @pytest.mark.anyio
+async def test_a_press_of_another_message_while_a_challenge_waits_is_not_journaled(db):
+    """(#2297, review) The row says that the challenge's own button went out: while the
+    pair's challenge waits, another button of the chat — on another message — is
+    pressed without one, and teaches no label."""
+    await _hanging_challenge(db)  # the challenge on message 11
+    client = _PressableClient(SimpleNamespace(reply_markup=_inline_markup(("Меню", b"menu"))))
+
+    result = await TelegramActionService(_pressable_pool(client), db=db).press_callback_button(
+        phone=PHONE, chat_id=MARKED, message_id=12, text="меню",
+    )
+
+    assert (result.pressed_text, result.journal_error) == ("Меню", None)
+    assert [row["event"] for row in await _journal(db)] == ["joined", "challenge"]
+
+
+@pytest.mark.anyio
+async def test_a_press_of_the_challenge_under_a_restriction_is_journaled(db):
+    """The pair's status may be the `restricted` a re-check wrote over the challenge:
+    that row keeps the challenge's message, so the press of it is known for the
+    challenge's own."""
+    for event, fields in (
+        ("joined", {}),
+        ("challenge", {"bot_username": "@keeper_bot", "delay_sec": 2.0, "message_id": 11}),
+        ("restricted", {"bot_username": "@keeper_bot", "delay_sec": 2.0, "message_id": 11}),
+    ):
+        await db.repos.join_log.record(phone=PHONE, chat_id=MARKED, event=event, **fields)
+    client = _PressableClient(SimpleNamespace(reply_markup=_inline_markup(("Я не бот!", b"yes"))))
+
+    result = await TelegramActionService(_pressable_pool(client), db=db).press_callback_button(
+        phone=PHONE, chat_id=MARKED, message_id=11,
+    )
+
+    assert (result.pressed_text, result.journal_error) == ("Я не бот!", None)
+    assert [row["event"] for row in await _journal(db)] == ["joined", "challenge", "restricted", "pressed"]
+
+
+@pytest.mark.anyio
 async def test_a_press_no_challenge_waits_for_moves_no_pair(db):
     """The row says that a challenge's button went out: some other button of the chat —
     a bot's menu — is pressed without one, and so is one under a mute that is the

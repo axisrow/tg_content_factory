@@ -501,7 +501,9 @@ async def _press_needles(
 async def _waiting_challenge(repo: Any, phone: str, chat_id: int) -> dict | None:
     """The pair's status row while the chat's check still waits for its press — a
     `challenge`, or the `restricted` a re-check wrote under one (#2297) — else ``None``.
-    A read the store refuses reads as none: the press goes out, journaled as nothing."""
+    The row names the challenge's message, so a press is told apart from a press of some
+    other button of the chat. A read the store refuses reads as none: the press goes
+    out, journaled as nothing."""
     try:
         rows = await repo.latest_per_chat(phone=phone, events=("challenge", "restricted"))
     except Exception as exc:
@@ -1175,9 +1177,11 @@ class TelegramActionService:
         says why not.
 
         A press by hand is journaled as the automatic one is while the pair's
-        challenge waits for it: ``pressed`` with the challenge's bot, so a re-check
-        closes the pair ``clean`` and the row keeps the label. A row the database
-        refused comes back as ``journal_error`` — the press went out either way."""
+        challenge waits for it and the press is the challenge's own message:
+        ``pressed`` with the challenge's bot, so a re-check closes the pair ``clean``
+        and the row keeps the label. Another button of the chat — some bot's menu —
+        is pressed without a row. A row the database refused comes back as
+        ``journal_error`` — the press went out either way."""
         async with self._client(phone=phone, native=native) as (client, acquired_phone):
             entity = await self._resolve_entity(client, phone=acquired_phone, identifier=chat_id)
             marked = _marked_id(entity)
@@ -1190,7 +1194,7 @@ class TelegramActionService:
             return await self._press_callback_with_client(
                 client, acquired_phone, entity=entity, message_id=message_id, text=text,
                 chat_id=marked, bot_username=str(waiting["bot_username"]) if waiting is not None else None,
-                journal=waiting is not None,
+                journal=waiting is not None and waiting.get("message_id") == message_id,
             )
 
     async def _press_callback_with_client(

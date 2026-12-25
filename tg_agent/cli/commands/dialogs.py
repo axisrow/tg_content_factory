@@ -1751,16 +1751,23 @@ async def _dialogs_sent_list(args, db, pool) -> None:
     _print_sent_list(rows, args.output_format)
 
 
+def _after(delay_sec: float | None) -> str:
+    """`` after N s`` when the row keeps the challenge's delay: a restriction written over
+    a pressed challenge (#2297) carries the challenge's bot, not its delay — the delay
+    is the journal's nullable column, and a table never fails on a missing one."""
+    return f" after {delay_sec:g} s" if delay_sec is not None else ""
+
+
 def _join_event_detail(item: dict) -> str:
     """What a journal event asks of the operator; an event that asks nothing prints nothing."""
     if item["event"] == "requested":
         return "join request sent — waits for an admin's approval"
     if item["event"] == "challenge":
-        return f"from {item['bot_username']} after {item['delay_sec']:g} s — needs a human check"
+        return f"from {item['bot_username']}{_after(item['delay_sec'])} — needs a human check"
     if item["event"] == "restricted" and item["bot_username"]:
         # The restriction row of a challenged join carries the challenge (the pair's
         # status is its latest row): what needs the human check stays on the line.
-        return f"restricted; challenge from {item['bot_username']} after {item['delay_sec']:g} s — needs a human check"
+        return f"restricted; challenge from {item['bot_username']}{_after(item['delay_sec'])} — needs a human check"
     if item["event"] == "pressed":
         return f"challenge button pressed ({item['bot_username']}, message #{item['message_id']})"
     if item["event"] == "kicked":
