@@ -234,6 +234,7 @@
 | Закрепить | `dialogs pin-message` | `POST /dialogs/pin-message` | `pin_message` |
 | Открепить | `dialogs unpin-message` | `POST /dialogs/unpin-message` | `unpin_message` |
 | Реакция | `dialogs react` | `POST /dialogs/react` | `send_reaction`, `send_reactions` |
+| Нажать inline callback-кнопку (антибот по умолчанию) | `dialogs press` | — | `press_callback_button` |
 | Скачать медиа | `dialogs download-media` | `POST /dialogs/download-media` | `download_media` |
 | Отметить прочитанным | `dialogs mark-read` | `POST /dialogs/mark-read` | `mark_read` |
 | Список участников | `dialogs participants` | `GET /dialogs/participants` | `get_participants` |

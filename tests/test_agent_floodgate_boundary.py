@@ -450,6 +450,8 @@ def test_flood_category_registry_covers_the_hot_tools():
     assert TOOL_FLOOD_CATEGORIES["kick_participant"] == "admin_action"
     assert TOOL_FLOOD_CATEGORIES["create_telegram_channel"] == "channel_lifecycle"
     assert TOOL_FLOOD_CATEGORIES["join_channel"] == "channel_lifecycle"
+    # The press is a write of the `send` bucket (#2497), as the dispatch guard prices it.
+    assert TOOL_FLOOD_CATEGORIES["press_callback_button"] == "send"
     assert TOOL_FLOOD_CATEGORIES["send_photos_now"] == "send"
 
 
