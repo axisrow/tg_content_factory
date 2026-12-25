@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import struct
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from telethon.tl import functions, types
 from telethon.tl.types import Channel, Chat, ChatPhotoEmpty, User
 
 from tests.helpers import cached_dialog_lookup
 from tg_agent.parsers import bare_channel_id
-from tg_agent.telegram.utils import normalize_utc
+from tg_agent.telegram.utils import MESSAGE_ID_RANGE_END, normalize_utc
 
 
 @pytest.mark.anyio
@@ -93,6 +95,73 @@ def test_message_id_out_of_range_judges_the_top_of_the_wire_range(value, out_of_
     from tg_agent.telegram.utils import message_id_out_of_range
 
     assert message_id_out_of_range(value) is out_of_range
+
+
+#: Every request shape a `dialogs` command sends an id that names a message in, built
+#: with Telethon's own classes (#2496). A read by id reaches them as an ``InputMessageID``
+#: (Telethon's ``resolve`` turns each int into one).
+_NAMED_ID_REQUESTS = [
+    pytest.param(lambda i: types.InputMessageID(i), id="inputMessageID"),
+    pytest.param(
+        lambda i: functions.messages.GetMessagesRequest(id=[types.InputMessageID(i)]),
+        id="messages.getMessages",
+    ),
+    pytest.param(
+        lambda i: functions.channels.GetMessagesRequest(
+            channel=types.InputChannelEmpty(), id=[types.InputMessageID(i)]
+        ),
+        id="channels.getMessages",
+    ),
+    pytest.param(
+        lambda i: functions.messages.SendReactionRequest(peer=types.InputPeerSelf(), msg_id=i, reaction=[]),
+        id="messages.sendReaction",
+    ),
+    pytest.param(
+        lambda i: functions.messages.GetBotCallbackAnswerRequest(
+            peer=types.InputPeerSelf(), msg_id=i, data=b""
+        ),
+        id="messages.getBotCallbackAnswer",
+    ),
+    pytest.param(
+        lambda i: functions.messages.UpdatePinnedMessageRequest(
+            peer=types.InputPeerSelf(), id=i, silent=True, unpin=False
+        ),
+        id="messages.updatePinnedMessage",
+    ),
+    pytest.param(
+        lambda i: functions.messages.EditMessageRequest(peer=types.InputPeerSelf(), id=i, message="x"),
+        id="messages.editMessage",
+    ),
+    pytest.param(
+        lambda i: functions.messages.ForwardMessagesRequest(
+            from_peer=types.InputPeerSelf(), id=[i], to_peer=types.InputPeerSelf(), random_id=[1]
+        ),
+        id="messages.forwardMessages",
+    ),
+    pytest.param(
+        lambda i: functions.messages.DeleteMessagesRequest(id=[i], revoke=True),
+        id="messages.deleteMessages",
+    ),
+    pytest.param(
+        lambda i: types.InputReplyToMessage(reply_to_msg_id=i), id="inputReplyToMessage",
+    ),
+    pytest.param(
+        lambda i: functions.messages.GetDiscussionMessageRequest(peer=types.InputPeerSelf(), msg_id=i),
+        id="messages.getDiscussionMessage",
+    ),
+]
+
+
+@pytest.mark.parametrize("build", _NAMED_ID_REQUESTS)
+def test_an_id_that_names_a_message_is_carriable_up_to_the_range_end(build):
+    """#2496: an id that names a message goes out as it is, so the wire carries the top of
+    the range itself — only a forward cursor stops one below it (#2319: Telethon sends it
+    as ``min_id + 1``) — and the first id above it is the serializer's refusal. The range
+    the CLI checks an id against is this one."""
+    assert bytes(build(MESSAGE_ID_RANGE_END))
+
+    with pytest.raises(struct.error, match="'i' format requires"):
+        bytes(build(MESSAGE_ID_RANGE_END + 1))
 
 
 # ---------------------------------------------------------------------------
