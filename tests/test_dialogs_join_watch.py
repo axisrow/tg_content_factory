@@ -1285,9 +1285,11 @@ def test_an_invite_join_whose_answer_names_the_chat_only_in_updates_watches_it(c
     skipped."""
     transport = _Transport(invite_updates=(PeerUser(ME), PeerChannel(CLOSED)))
 
+    # --no-auto-press: the press is not this test's subject, and the plain double has
+    # no message to fetch — the auto-press's honest refusal would fail the command.
     result, _ = _run(
         cli_env, transport, "https://t.me/+AAAAExampleHash", "--phone", PHONE, "--yes",
-        "--watch", "0.3", script=((0.0, _challenge(chat=CLOSED)),),
+        "--watch", "0.3", "--no-auto-press", script=((0.0, _challenge(chat=CLOSED)),),
     )
 
     assert result.exit_code == 0, result.output
