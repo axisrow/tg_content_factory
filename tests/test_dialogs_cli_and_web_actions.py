@@ -1812,6 +1812,53 @@ class TestCliArchiveUnarchiveMarkRead:
         assert "no callback button matching" in err and "Подтвердить" in err
         client.press_callback_button.assert_not_awaited()
 
+    def test_press_of_a_challenge_whose_row_the_database_refused_keeps_its_line_and_exits_nonzero(
+        self, cli_db, capsys
+    ):
+        """(#2297) #2173 for the row of a manual press: the press went out — its line
+        stays on stdout — the record it could not keep is named on stderr, and the exit
+        code is not a clean one's; nothing says the press is missing."""
+        from telethon.tl.types import (
+            InlineButtonTypeCallback,
+            KeyboardInlineButton,
+            KeyboardInlineButtonRow,
+            ReplyInlineMarkup,
+        )
+
+        marked = int(f"-100{2000000001}")  # the journal stores a chat id marked
+        asyncio.run(cli_db.repos.join_log.record(phone=_PHONE, chat_id=marked, event="joined"))
+        asyncio.run(cli_db.repos.join_log.record(
+            phone=_PHONE, chat_id=marked, event="challenge", bot_username="@keeper_bot", message_id=501,
+        ))
+        pool, client = _mock_pool()
+        client.get_input_entity = AsyncMock(return_value=PeerChannel(2000000001))
+        markup = ReplyInlineMarkup(rows=[KeyboardInlineButtonRow(buttons=[
+            KeyboardInlineButton("Я не бот!", InlineButtonTypeCallback(b"yes")),
+        ])])
+
+        async def _iter_messages(entity, ids=None, **_kwargs):
+            yield SimpleNamespace(id=501, reply_markup=markup)
+
+        client.iter_messages = _iter_messages
+        client.press_callback_button = AsyncMock()
+        record = cli_db.repos.join_log.record
+
+        async def _refuse_pressed(**fields):
+            if fields["event"] == "pressed":
+                raise RuntimeError("disk full")
+            return await record(**fields)
+
+        with patch.object(cli_db.repos.join_log, "record", side_effect=_refuse_pressed):
+            with pytest.raises(typer.Exit) as exc_info:
+                _run_cli("press", pool, cli_db, {
+                    "phone": _PHONE, "chat_id": "@ch", "message_id": 501, "text": "не бот", "yes": True,
+                })
+        out, err = capsys.readouterr()
+        assert exc_info.value.exit_code == 1
+        assert "Pressed 'Я не бот!'" in out
+        assert "was pressed" in err and "disk full" in err
+        assert "not pressed automatically" not in err
+
 
 class TestCliTopics:
     """CLI dialogs topics."""

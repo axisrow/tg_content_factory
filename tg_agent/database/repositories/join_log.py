@@ -171,6 +171,20 @@ class JoinLogRepository:
         )
         return [dict(row) for row in await cur.fetchall()]
 
+    async def pressed_labels(self, phone: str, chat_id: int) -> list[str]:
+        """The labels the account pressed in the chat, newest first and once each
+        (#2297) — what a later press of the chat matches a challenge's button by.
+
+        Read by event, not by the pair's status: a pair a re-check closed ``clean``, or
+        one standing in a new challenge, keeps what it pressed.
+        """
+        cur = await self._db.execute(
+            "SELECT text FROM join_log WHERE phone = ? AND chat_id = ? AND event = 'pressed'"
+            " AND text IS NOT NULL ORDER BY id DESC",
+            (phone, chat_id),
+        )
+        return list(dict.fromkeys(row["text"] for row in await cur.fetchall()))
+
     async def latest_request(self, chat_id: int) -> dict | None:
         """The newest pair whose status is still a ``requested`` join of the chat (a marked
         ``-100…`` id) — the request the collection queue waits for (#2154) — or ``None``.

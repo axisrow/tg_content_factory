@@ -311,16 +311,25 @@ async def wait_burst(
 
 
 async def collect_window(
-    queue: asyncio.Queue, *, seconds: float
+    queue: asyncio.Queue, *, seconds: float, stop: Callable[[NormalizedIncoming], bool] | None = None
 ) -> list[tuple[datetime, NormalizedIncoming]]:
     """Every arrival until ``seconds`` pass, each with the moment it arrived.
 
     The join watch's collector (#2154): unlike :func:`wait_burst`, the first message
     does not end the wait — an anti-bot's challenge follows other messages into the
-    chat. Re-raises any exception a producer dropped into the queue.
+    chat. ``stop`` names the one arrival that does end it early (#2297): it is kept, as
+    the last one read, and what was queued behind it stays in the queue. Re-raises any
+    exception a producer dropped into the queue.
     """
     deadline = time.monotonic() + max(seconds, 0.0)
     arrivals: list[tuple[datetime, NormalizedIncoming]] = []
+
+    def _keep(item: Any) -> bool:
+        """One arrival joins the window; whether it is the one that ends it."""
+        record = _as_incoming(item)
+        arrivals.append((datetime.now(timezone.utc), record))
+        return stop is not None and stop(record)
+
     while (remaining := deadline - time.monotonic()) > 0:
         try:
             item = await asyncio.wait_for(queue.get(), timeout=remaining)
@@ -328,7 +337,8 @@ async def collect_window(
             break
         if isinstance(item, BaseException):
             raise item
-        arrivals.append((datetime.now(timezone.utc), _as_incoming(item)))
+        if _keep(item):
+            return arrivals
     # A late reading keeps what the window already received (#2288): under load the
     # deadline can pass before this collector's first turn, or the queued arrival's
     # wakeup can land behind the deadline's own callback in the same busy loop turn —
@@ -337,7 +347,8 @@ async def collect_window(
         item = queue.get_nowait()
         if isinstance(item, BaseException):
             raise item
-        arrivals.append((datetime.now(timezone.utc), _as_incoming(item)))
+        if _keep(item):
+            break
     return arrivals
 
 

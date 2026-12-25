@@ -651,8 +651,10 @@ search-query list | get | add | edit | delete | toggle | run | stats
   join`, the queued `dialogs.join`, the `join_channel` tools — runs the same
   check. Its subscription opens **before** the join request leaves, so an
   anti-bot that answers in the same second as the join is caught. `dialogs
-  join` then watches the chat for `--watch` seconds (default 50, `0` = off)
-  and asks for the account's standing there (one `channels.getParticipant`; a
+  join` then watches the chat for up to `--watch` seconds (default 50, `0` =
+  off) — the window ends at the chat's first challenge (#2297): after one the
+  verdict cannot be `clean` — and asks for the account's standing there (one
+  `channels.getParticipant`; a
   basic group has no standing to ask — there the window's verdict is the whole
   of it). The **last line is the
   verdict**, its first word the journal event of the pair: `clean — no
@@ -670,12 +672,13 @@ search-query list | get | add | edit | delete | toggle | run | stats
   to tell a bot's message (`tg-agent restart`), the standing was not checked
   (nothing is journaled as clean then), the account is already out, or the
   journal row of the verdict was not written (#2173).
-  Tell the user about a `challenge` or `restricted` line — the button is theirs
-  to press; the tool never presses it.
+  Tell the user about a `challenge` or `restricted` line, and whether its
+  button was pressed (the next item).
   The same verdict rides the other two paths: the queued `dialogs.join` ends
   `succeeded` with it as `detail=` (`dialogs queue status` prints it), and the
   `join_channel` tool's answer ends with a `Вердикт:` line — the tool call
-  holds for the 50 s of the window, so tell the user it takes about a minute. A
+  holds for up to the 50 s of the window, less once challenged, so tell the
+  user it takes about a minute. A
   join whose request outlasted the subscription's headroom (30 s) gets no
   verdict instead of a false clean: `Joined, but the watch window failed: the
   session owner stopped listening before the window ended` on stderr, exit
@@ -683,10 +686,12 @@ search-query list | get | add | edit | delete | toggle | run | stats
   later.
   `dialogs join-status [--phone P] [--limit N] [--format table|json]` reads the
   journal — the latest event of each account × chat pair (`requested`,
-  `joined`, `clean` = member, `challenge`, `restricted`, `kicked` = not a
+  `joined`, `clean` = member, `challenge`, `pressed` = the challenge's button
+  was pressed, `restricted`, `kicked` = not a
   member); local store, no Telegram calls. `--refresh` re-checks every chat an
   account is in or asked to join by its @username or id (one request per chat),
-  journals what changed — a lifted restriction is `clean` again, an approved
+  journals what changed — a lifted restriction is `clean` again, a pressed
+  challenge `clean` once the account is a member, an approved
   request `joined` — and prints the table; a basic group is left alone, and a
   request still waiting is left to the queue. A request sent through an invite
   link (its row names no chat) is followed through the link itself (#2165):
@@ -696,6 +701,30 @@ search-query list | get | add | edit | delete | toggle | run | stats
   pair keeps its row. A settled request no longer shows as waiting. A pair the
   refresh could not check (its account is not connected), or whose row the
   database refused, goes to stderr and the exit code is **1**.
+- **The challenge's button (#2297):** a join whose check ended in a challenge
+  presses the anti-bot's button from the account — every join path alike, on by
+  default (`dialogs join --no-auto-press`, the queue payload's `auto_press:
+  false`, leave it to a human). Only an **inline callback button** is pressed:
+  the first whose text contains a check word, case-insensitive (`не бот`,
+  `проверк`, `not a bot`, …), or a label this account pressed in this chat
+  before; a URL button and a reply keyboard are never pressed. The press goes
+  out 2–5 s after the challenge arrived — the watch window ends at the
+  challenge, so a join is answered in seconds, not at the end of the 50 s.
+  `Auto-pressed '…' on the challenge's button.` comes on stdout before the
+  verdict line (the tool's answer carries `Нажато автоматически: '…'.`), and the
+  journal gets `pressed` with the bot and the label. Nothing is pressed — and
+  the join ends on its verdict line as before, exit 0 — for a challenge with
+  no button to press: a bot's greeting that only mentions the newcomer, or an
+  account already kicked out. When a button was there but no inline callback
+  button read like a check, **exit 1**: stderr names the offered buttons and
+  the check still needs a human — run `dialogs press <chat> <message-id>
+  [--text T]` (asks unless `--yes`; `--text` is the substring to match, alone)
+  or tell the user to press it in the app. A press by hand of a challenge that
+  still waits is journaled the same way, so the label is recognized at the
+  chat's next join. A button that **was** pressed but whose `pressed` row the
+  database refused is said as pressed (stderr, exit 1) — do not press it again
+  for the record. `dialogs press` exits 1 as well when no button matched (the
+  offered ones named) or its journal row was not written.
 - **An acknowledged join with a record the database refused (#2173):** when the
   journal row or the dialog cache clear is not saved, `dialogs join` keeps its
   own line on stdout (`Joined/subscribed …` / `Join request sent …` — the join
@@ -1313,7 +1342,7 @@ search-query list | get | add | edit | delete | toggle | run | stats
 dialogs list | refresh | resolve | topics
 dialogs sent-list
 dialogs join-status [--refresh]
-dialogs read | export-history | send | forward | edit-message | edit-message-media | delete-message | react | pin-message | unpin-message
+dialogs read | export-history | send | forward | edit-message | edit-message-media | delete-message | react | press | pin-message | unpin-message
 dialogs draft-save | draft-list
 dialogs download-media | transcribe | mark-read | archive | unarchive
 dialogs participants | edit-admin | edit-permissions | kick

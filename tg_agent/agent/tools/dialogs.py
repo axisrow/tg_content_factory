@@ -409,8 +409,8 @@ def register(db, client_pool, embedding_service, **kwargs):
                 verdict += "".join(f"\n⚠️ {problem}" for problem in result.watch.problems)
                 if result.pressed_text is not None:
                     verdict += f"\nНажато автоматически: {result.pressed_text!r}."
-            if result.press_error is not None and result.pressed_text is None:
-                verdict += f"\n⚠️ Кнопку челленджа нажать не удалось: {result.press_error}."
+            # What the press did or could not is on the notes above (#2297): a press
+            # that did not happen, and a press whose record was not kept.
             if result.watch_error is not None:
                 verdict += f"\n⚠️ Окно слежения после вступления не удалось: {result.watch_error}."
             return _text_response(
@@ -428,10 +428,11 @@ def register(db, client_pool, embedding_service, **kwargs):
         "Join/subscribe to a Telegram channel or group from a connected account. "
         "Synonyms: subscribe_channel, join_chat, подписаться на канал, вступить в группу/чат. "
         "target accepts @username, t.me link, https://t.me link, private invite link, or tg://join link. "
-        "Ask user for confirmation first. The call then holds for a 50 s anti-bot watch and ends "
-        "with a 'Вердикт:' line (clean / challenge / restricted / kicked) — pass it to the user; "
-        "the challenge's matching button (text contains 'не бот') is pressed automatically, "
-        "and the verdict line stays the word of record.",
+        "Ask user for confirmation first. The call then holds for an anti-bot watch of up to 50 s "
+        "and ends with a 'Вердикт:' line (clean / challenge / restricted / kicked) — pass it to the user. "
+        "A challenge's check button (an inline callback button that reads like one) is pressed from "
+        "the account a few seconds after the challenge; the answer says what was pressed, or why "
+        "nothing was — then tell the user the check still needs a human.",
         join_channel_schema,
     )
     async def join_channel(args):

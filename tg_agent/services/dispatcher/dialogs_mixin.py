@@ -30,7 +30,7 @@ from tg_agent.services.dispatcher._constants import (
 )
 from tg_agent.services.dispatcher._errors import TelegramCommandRetryLaterError
 from tg_agent.services.step_journal import StepJournal, leaving
-from tg_agent.services.telegram_actions import TelegramActionService
+from tg_agent.services.telegram_actions import TelegramActionService, press_journal_note
 from tg_agent.settings_utils import parse_float_setting
 from tg_agent.telegram.reactions import normalize_outgoing_reaction_emoji
 from tg_agent.telegram.utils import normalize_utc
@@ -385,7 +385,10 @@ class DialogsCommandsMixin(_Base):
             # A miss is a refusal, not a success the queue would mark done: the
             # error already names the offered buttons.
             raise RuntimeError(result.error)
-        return {"phone": result.phone, "pressed_text": result.pressed_text or ""}
+        # The press went out, so the command succeeded; a `pressed` row the database
+        # refused is the row's detail (#2173), never a failed command to run again.
+        said = {"detail": press_journal_note(result.journal_error)} if result.journal_error is not None else {}
+        return {"phone": result.phone, "pressed_text": result.pressed_text or ""} | said
 
     async def _handle_dialogs_unpin_message(self, payload: dict[str, Any]) -> dict[str, Any]:
         message_id = payload.get("message_id")

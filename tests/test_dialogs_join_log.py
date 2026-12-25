@@ -270,6 +270,32 @@ async def test_the_latest_event_of_a_pair_is_its_status(db):
     assert [(row["chat_id"], row["event"]) for row in own] == [(_mark(CLUB), "challenge"), (_mark(NEWS), "joined")]
 
 
+async def test_the_labels_a_pair_pressed_are_read_whatever_its_status(db):
+    """(#2297) A later press of the chat matches by the pair's `pressed` rows — by event,
+    not by status: a pair a re-check closed `clean`, or one standing in a new challenge,
+    keeps what it pressed. Another chat's and another account's labels are not its own,
+    and a label pressed twice is one needle."""
+    for event, fields in (
+        ("joined", {}),
+        ("challenge", {"bot_username": "@keeper_bot", "message_id": 9}),
+        ("pressed", {"bot_username": "@keeper_bot", "message_id": 9, "text": "Открой дверь"}),
+        ("pressed", {"bot_username": "@keeper_bot", "message_id": 10, "text": "Открой дверь"}),
+        ("clean", {}),
+        ("challenge", {"bot_username": "@keeper_bot", "message_id": 11}),
+    ):
+        await _record(db, PHONE, CLUB, event, _ago(hours=1), **fields)
+    await _record(db, PHONE, NEWS, "pressed", _ago(hours=1), bot_username="@keeper_bot", message_id=3, text="Нажми")
+    await _record(
+        db, OTHER, NEWS, "pressed", _ago(hours=1), bot_username="@keeper_bot", message_id=4, text="Чужая метка"
+    )
+
+    repo = db.repos.join_log
+
+    assert await repo.pressed_labels(phone=PHONE, chat_id=_mark(CLUB)) == ["Открой дверь"]
+    assert await repo.pressed_labels(phone=PHONE, chat_id=_mark(NEWS)) == ["Нажми"]
+    assert await repo.pressed_labels(phone=OTHER, chat_id=_mark(CLUB)) == []
+
+
 async def test_a_tracked_chat_is_named_from_the_catalog(db):
     await db.add_channel(Channel(channel_id=CLUB, title="Club", username="club"))
     await _record(db, PHONE, CLUB, "joined", _ago(hours=1))

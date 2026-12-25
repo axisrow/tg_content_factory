@@ -51,6 +51,7 @@ from tg_agent.services.telegram_actions import (
     TelegramActionService,
     checked_invite_limits,
     enabled_admin_rights,
+    press_journal_note,
 )
 from tg_agent.services.telegram_command_service import TelegramCommandService
 from tg_agent.telegram.backends import CHANNEL_ADMIN_RIGHTS, UnsupportedBackendOperationError
@@ -840,7 +841,9 @@ async def _dialogs_press(args, db, pool) -> None:
     ):
         return
     try:
-        result = await TelegramActionService(pool).press_callback_button(
+        # The store is the press's own too (#2297): the labels the chat was pressed
+        # with before are read from it, and a press of a waiting challenge is journaled.
+        result = await TelegramActionService(pool, db=db).press_callback_button(
             phone=phone,
             chat_id=args.chat_id,
             message_id=args.message_id,
@@ -861,6 +864,10 @@ async def _dialogs_press(args, db, pool) -> None:
         f"Pressed {result.pressed_text!r} on message #{args.message_id} "
         f"in {args.chat_id} (account {result.phone})."
     )
+    # The press went out — its line stays — and the record it could not keep is said
+    # on stderr, as a join's is (#2173).
+    if result.journal_error is not None:
+        cli_error(press_journal_note(result.journal_error))
 
 
 async def _dialogs_pin_message(args, db, pool) -> None:
@@ -2131,14 +2138,16 @@ def dialogs_join(
     ),
     watch: float = typer.Option(
         DEFAULT_WATCH_SEC, "--watch", min=0,
-        help="Seconds to watch the chat after the join — an anti-bot's challenge, then the account's "
-             "standing in the chat; the verdict is the last line (0 = no watch)",
+        help="Seconds to watch the chat after the join for an anti-bot's challenge — the window ends "
+             "at the challenge, then the account's standing in the chat is asked; the verdict is "
+             "the last line (0 = no watch)",
     ),
     auto_press: bool = typer.Option(
         True, "--auto-press/--no-auto-press",
-        help="After a challenge verdict, press the inline callback button that looks like an "
-             "anti-bot check (auto-recognized, plus the label this chat was pressed with "
-             "before); --no-auto-press leaves the check to a human",
+        help="Press the challenge's inline callback button that looks like an anti-bot check, 2–5 s "
+             "after the challenge arrived (auto-recognized, plus the label this chat was pressed "
+             "with before); a challenge the press cannot answer is said on stderr, exit 1; "
+             "--no-auto-press leaves the check to a human",
     ),
 ) -> None:
     """Join/subscribe to a channel or group; the last line is the verdict of the post-join check."""
@@ -2408,7 +2417,13 @@ def dialogs_press(
     phone: str | None = typer.Option(None, "--phone", help="Account phone (default: primary account)"),
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt"),
 ) -> None:
-    """Press an inline callback button of a message (e.g. an anti-bot's check)."""
+    """Press an inline callback button of a message (e.g. an anti-bot's check).
+
+    A challenge that still waits for its press is journaled `pressed`, as the automatic
+    press of a join journals it: `dialogs join-status --refresh` then closes the pair
+    `clean`, and the pressed label is recognized at the chat's next join. Exit 1 when no
+    button matched (the offered buttons are named) or the journal row was not written.
+    """
     _run_dialogs(ctx, "press", chat_id=chat_id, message_id=message_id, text=text, phone=phone, yes=yes)
 
 

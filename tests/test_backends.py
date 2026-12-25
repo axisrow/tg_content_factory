@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from telethon import TelegramClient
 from telethon.crypto import AuthKey
-from telethon.errors import FloodWaitError, TypeNotFoundError, UnauthorizedError
+from telethon.errors import BotResponseTimeoutError, FloodWaitError, TypeNotFoundError, UnauthorizedError
 from telethon.sessions import StringSession
 from telethon.tl.functions.updates import GetStateRequest
 from telethon_cli import runtime as telethon_cli_runtime
@@ -173,6 +173,28 @@ async def test_send_reaction_rejects_unsupported_emoji_before_raw_api():
         await session.send_reaction("chat", 42, "✅")
 
     session.raw_client.invoke.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_press_callback_button_invokes_the_callback_query():
+    """(#2297) The press is one raw ``messages.getBotCallbackAnswer`` under the session's run."""
+    session = _session()
+
+    await session.press_callback_button("chat", 42, b"yes")
+
+    request = session.raw_client.invoke.await_args.args[0]
+    assert (request.peer, request.msg_id, request.data) == ("chat", 42, b"yes")
+
+
+@pytest.mark.anyio
+async def test_a_bot_that_keeps_silent_still_counts_the_press_as_delivered():
+    """Telethon's own ``MessageButton.click`` reads the timeout as delivered: the
+    callback query reached Telegram either way."""
+    session = _session(invoke_side_effect=BotResponseTimeoutError(None))
+
+    assert await session.press_callback_button("chat", 42, b"yes") is None
+
+    session.raw_client.invoke.assert_awaited_once()
 
 
 @pytest.mark.anyio

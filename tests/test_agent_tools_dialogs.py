@@ -557,12 +557,11 @@ class TestDialogsToolJoinChannel:
         assert "подписан/вступил" in text and "не удалось" not in text
         mock_client.join_channel.assert_awaited_once_with("entity")
 
-    @pytest.mark.anyio
-    @pytest.mark.parametrize("tool_name", JOIN_TOOL_NAMES)
-    async def test_the_watch_verdict_rides_the_answer(self, mock_db, tool_name, monkeypatch):
-        """(#2187) The tool runs the same watch as the CLI, for the module's default
-        window, and the anti-bot's challenge of that window is its verdict; the journal
-        keeps the join and the challenge — and the press that follows the verdict (#2297)."""
+    @staticmethod
+    def _pressable_join(mock_db, monkeypatch, *, record: AsyncMock | None = None) -> MagicMock:
+        """The join tool's doubles for a join that is challenged at once and whose
+        challenge message can be read back and pressed (#2297): the pool over them.
+        ``record`` is what the journal's write answers."""
         mock_db.get_accounts = AsyncMock(
             return_value=[SimpleNamespace(phone="+79001234567", is_primary=True)]
         )
@@ -590,7 +589,18 @@ class TestDialogsToolJoinChannel:
         mock_pool.get_native_client_by_phone = AsyncMock(return_value=(mock_client, "+79001234567"))
         mock_pool.release_client = AsyncMock()
         mock_pool.relay = _SessionOwner(_SessionOwner.challenge)
-        mock_db.repos.join_log = SimpleNamespace(joins_since=AsyncMock(return_value=[]), record=AsyncMock())
+        mock_db.repos.join_log = SimpleNamespace(
+            joins_since=AsyncMock(return_value=[]), record=record if record is not None else AsyncMock()
+        )
+        return mock_pool
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("tool_name", JOIN_TOOL_NAMES)
+    async def test_the_watch_verdict_rides_the_answer(self, mock_db, tool_name, monkeypatch):
+        """(#2187) The tool runs the same watch as the CLI, for the module's default
+        window, and the anti-bot's challenge of that window is its verdict; the journal
+        keeps the join and the challenge — and the press that follows the verdict (#2297)."""
+        mock_pool = self._pressable_join(mock_db, monkeypatch)
 
         handlers = _get_tool_handlers(mock_db, client_pool=mock_pool)
         # A second, not the 50 s a live call holds — but a whole second: a loaded CI
@@ -609,6 +619,33 @@ class TestDialogsToolJoinChannel:
         assert op == "wait.messages" and fields["first_wait_sec"] == _JOIN_HEADROOM_SEC + 1.0
         journal = mock_db.repos.join_log.record.await_args_list
         assert [call.kwargs["event"] for call in journal] == ["joined", "challenge", "pressed"]
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("tool_name", JOIN_TOOL_NAMES)
+    async def test_a_pressed_button_whose_row_was_refused_is_not_told_as_unpressed(
+        self, mock_db, tool_name, monkeypatch
+    ):
+        """(#2297, review) #2173 for the pressed row: the answer says the button was
+        pressed and names the record that is missing. An answer that called the press
+        lacking would have the agent press again."""
+
+        async def _refuse_pressed(**fields):
+            if fields["event"] == "pressed":
+                raise RuntimeError("disk full")
+
+        mock_pool = self._pressable_join(mock_db, monkeypatch, record=AsyncMock(side_effect=_refuse_pressed))
+        handlers = _get_tool_handlers(mock_db, client_pool=mock_pool)
+
+        with patch("tg_agent.agent.tools.dialogs.DEFAULT_WATCH_SEC", 1.0):
+            result = await handlers[tool_name](
+                {"phone": "+79001234567", "target": "@third", "confirm": True}
+            )
+
+        text = _text(result)
+        assert "Вердикт: challenge from @keeper_bot after" in text
+        assert "Нажато автоматически: 'Я не бот!'" in text
+        assert "was pressed" in text and "disk full" in text
+        assert "не удалось" not in text and "not pressed automatically" not in text
 
     @pytest.mark.anyio
     @pytest.mark.parametrize("tool_name", JOIN_TOOL_NAMES)
