@@ -254,13 +254,15 @@ async def evaluate_join_watch(
         membership, status_error = await _standing(pool, phone=phone, chat_id=chat_id)
     else:
         membership, status_error = None, None  # a basic group: nothing to ask, nothing missed
-    # The pair's status is its latest row: a restriction keeps the challenge's bot
-    # and delay, so `dialogs join-status` still names what needs the human check.
+    # The pair's status is its latest row: a restriction keeps the challenge's bot,
+    # delay and message, so `dialogs join-status` still names what needs the human
+    # check and a press by hand of it is known for the challenge's own (#2297).
     refused += await _journal_standing(
         repo, phone=phone, chat_id=chat_id, membership=membership,
         clean=challenge is None and watched > 0 and not blind and membership == MEMBER,
         bot_username=challenge.sender_name if challenge else None,
         delay_sec=max((challenge_at - joined).total_seconds(), 0.0) if challenge_at else None,
+        message_id=challenge.message_id if challenge else None,
         watched_sec=watched or None,
     )
     return JoinWatch(
@@ -547,8 +549,10 @@ async def _journal_standing(
     ``restricted`` for one the chat limits, ``clean`` for a window that saw no challenge
     (``clean``) — nothing for a member without a window (its ``joined`` row was just
     written), nor under a challenge that already said what needs the human check.
-    ``carried`` is the challenge's bot and delay, and the window's length. Returns what
-    there is to say of a row the database refused.
+    ``carried`` is the challenge's bot, delay and message, and the window's length: a
+    status row under a challenge names the challenge's message, so a press by hand of
+    it is known for the challenge's own (#2297). Returns what there is to say of a row
+    the database refused.
     """
     if membership == LEFT:
         event = "kicked"

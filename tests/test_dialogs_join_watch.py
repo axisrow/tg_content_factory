@@ -851,13 +851,16 @@ async def test_an_account_already_out_of_the_chat_is_journaled_kicked(db):
 @pytest.mark.anyio
 async def test_the_restriction_after_a_challenge_keeps_the_challenge_on_the_row(db):
     """The pair's status is its latest row: with the bot and the delay on the ``restricted``
-    row, ``dialogs join-status`` still names what needs the human check."""
+    row, ``dialogs join-status`` still names what needs the human check — and with the
+    challenge's message on it, a press by hand of that message is known for the
+    challenge's own (#2297)."""
     verdict = await _watch(db, _Transport(_banned()), (0.0, _challenge()), watch_sec=0.2)
 
     assert verdict.event == "restricted"
     rows = await _rows(db)
     assert [row["event"] for row in rows] == ["challenge", "restricted"]
     assert (rows[1]["bot_username"], rows[1]["delay_sec"]) == ("@keeper_bot", rows[0]["delay_sec"])
+    assert (rows[0]["message_id"], rows[1]["message_id"]) == (501, 501)
     assert verdict.line.startswith("restricted") and "@keeper_bot" in verdict.line
 
 
@@ -1174,6 +1177,50 @@ def test_a_pressed_button_whose_row_the_database_refused_is_reported_as_pressed(
     assert "was pressed" in result.stderr and "disk full" in result.stderr
     assert "not pressed automatically" not in result.stderr
     assert [row["event"] for row in _journaled(cli_env)] == ["joined", "challenge"]
+
+
+def _press(cli_env, transport, *argv):
+    """``dialogs press …`` over the production app, on the store a join left in this test."""
+    pool = _pool(transport, db=cli_env)
+    pool._get_account_for_phone = AsyncMock(return_value=None)  # no flood wait on record
+
+    async def _init_pool(config, db, **_kwargs):
+        from tg_shared.auth import TelegramAuth
+
+        return TelegramAuth(0, ""), pool
+
+    with patch.object(cli_env, "close", new=AsyncMock()), patch(
+        "tg_agent.cli.commands.dialogs.runtime.init_pool", side_effect=_init_pool
+    ):
+        return CliRunner().invoke(app, ["dialogs", "press", *argv])
+
+
+def test_a_press_by_hand_of_a_challenge_the_chat_muted_is_journaled(cli_env, monkeypatch):
+    """(#2297, review) The path the learned label is for, end to end: an anti-bot that
+    mutes the newcomer leaves the pair in the join checks' own `restricted` row; the
+    automatic press misses a label that is not a built-in one, and `dialogs press` of
+    the challenge by hand is journaled over that row too — whichever check wrote it, the
+    status row names the challenge's message."""
+    monkeypatch.setattr("tg_agent.services.telegram_actions._pause_before_press", AsyncMock())
+    transport = _PressableTransport(
+        _banned(), message=SimpleNamespace(reply_markup=_inline_markup(("Открой дверь", b"door")))
+    )
+
+    joined, _ = _run(
+        cli_env, transport, "@third", "--phone", PHONE, "--yes", "--watch", "0.4",
+        script=((0.0, _challenge()),),
+    )
+    pressed = _press(cli_env, transport, str(_mark(CLUB)), "501", "--text", "дверь", "--phone", PHONE, "--yes")
+
+    assert joined.exit_code == 1, joined.output  # the challenge's button is not a built-in one
+    assert pressed.exit_code == 0, pressed.output
+    assert "Pressed 'Открой дверь' on message #501" in pressed.stdout
+    rows = _journaled(cli_env)
+    assert [row["event"] for row in rows] == ["joined", "challenge", "restricted", "pressed"]
+    assert (rows[2]["bot_username"], rows[2]["message_id"]) == ("@keeper_bot", 501)
+    assert (rows[-1]["bot_username"], rows[-1]["message_id"], rows[-1]["text"]) == (
+        "@keeper_bot", 501, "Открой дверь",
+    )
 
 
 # mutmut_skip: the pin reads the coroutine's frame locals (cr_frame.f_locals);

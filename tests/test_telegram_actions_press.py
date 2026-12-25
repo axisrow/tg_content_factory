@@ -227,9 +227,10 @@ async def test_a_press_of_another_message_while_a_challenge_waits_is_not_journal
 
 @pytest.mark.anyio
 async def test_a_press_of_the_challenge_under_a_restriction_is_journaled(db):
-    """The pair's status may be the `restricted` a re-check wrote over the challenge:
-    that row keeps the challenge's message, so the press of it is known for the
-    challenge's own."""
+    """The pair's status may be the `restricted` a re-check wrote over the challenge: that
+    row keeps the challenge's message, so the press of it is known for the challenge's
+    own. (The join checks' own `restricted` row is walked end to end in
+    `test_dialogs_join_watch.py`: a join, a mute, a press by hand.)"""
     for event, fields in (
         ("joined", {}),
         ("challenge", {"bot_username": "@keeper_bot", "delay_sec": 2.0, "message_id": 11}),

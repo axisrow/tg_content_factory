@@ -500,10 +500,12 @@ async def _press_needles(
 
 async def _waiting_challenge(repo: Any, phone: str, chat_id: int) -> dict | None:
     """The pair's status row while the chat's check still waits for its press — a
-    `challenge`, or the `restricted` a re-check wrote under one (#2297) — else ``None``.
-    The row names the challenge's message, so a press is told apart from a press of some
-    other button of the chat. A read the store refuses reads as none: the press goes
-    out, journaled as nothing."""
+    `challenge`, or a `restricted` row under one: the join checks' own and a re-check's
+    alike (#2297) — else ``None``. Every such row of this build names the challenge's
+    message, so a press is told apart from a press of some other button of the chat; a
+    row an older build wrote names none, and a press by hand over it is not journaled —
+    a re-check closes the pair all the same. A read the store refuses reads as none:
+    the press goes out, journaled as nothing."""
     try:
         rows = await repo.latest_per_chat(phone=phone, events=("challenge", "restricted"))
     except Exception as exc:
