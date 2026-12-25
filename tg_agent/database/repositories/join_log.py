@@ -23,8 +23,9 @@ JOIN_EVENTS = ("joined", "requested")
 
 #: The events of a pair whose account is in the chat, or was last seen in it — what
 #: ``dialogs join-status --refresh`` re-checks (#2154). A request that still waits and
-#: an account that is out are not members.
-MEMBER_EVENTS = ("joined", "clean", "challenge", "restricted")
+#: an account that is out are not members. ``pressed`` counts as one (#2297): the
+#: challenge's button went out from the account, so it was in the chat to press it.
+MEMBER_EVENTS = ("joined", "clean", "challenge", "restricted", "pressed")
 
 
 class JoinLogRepository:
@@ -169,6 +170,20 @@ class JoinLogRepository:
             (phone, phone, *args, limit),
         )
         return [dict(row) for row in await cur.fetchall()]
+
+    async def pressed_labels(self, phone: str, chat_id: int) -> list[str]:
+        """The labels the account pressed in the chat, newest first and once each
+        (#2297) — what a later press of the chat matches a challenge's button by.
+
+        Read by event, not by the pair's status: a pair a re-check closed ``clean``, or
+        one standing in a new challenge, keeps what it pressed.
+        """
+        cur = await self._db.execute(
+            "SELECT text FROM join_log WHERE phone = ? AND chat_id = ? AND event = 'pressed'"
+            " AND text IS NOT NULL ORDER BY id DESC",
+            (phone, chat_id),
+        )
+        return list(dict.fromkeys(row["text"] for row in await cur.fetchall()))
 
     async def latest_request(self, chat_id: int) -> dict | None:
         """The newest pair whose status is still a ``requested`` join of the chat (a marked

@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any, cast
@@ -30,7 +31,7 @@ from tg_agent.cli.commands import dialogs as dialogs_cmd
 from tg_agent.cli.typer_app import app
 from tg_agent.models import Channel
 from tg_agent.parsers import bare_channel_id
-from tg_agent.services.join_watch import _JOIN_HEADROOM_SEC
+from tg_agent.services.join_watch import _JOIN_HEADROOM_SEC, PreJoinWindow
 from tg_agent.services.telegram_actions import TelegramActionService
 from tg_agent.telegram import incoming_wait
 from tg_agent.telegram.backends import TelegramTransportSession
@@ -43,6 +44,7 @@ CLOSED = 2000000003  # a private supergroup
 WAITS = 2000000004  # a supergroup whose join request still waits for an admin
 FORUM, OLDER, LIFTED, PENDING = 2000000005, 2000000006, 2000000007, 2000000008  # four more joined chats
 NEWS2 = 2000000009  # a supergroup whose request was approved where the queue never looked
+PRESSED = 2000000010  # a supergroup whose challenge button was pressed automatically (#2297)
 #: A basic group: its id carries no ``-100`` marker — `channels.getParticipant` does not serve it.
 BASIC_GROUP = -987654321
 PHONE, OTHER = "+7001", "+7999"
@@ -484,6 +486,54 @@ def test_the_window_reraises_a_dead_session_owner():
         asyncio.run(scenario())
 
 
+def test_the_window_ends_at_the_arrival_its_stop_accepts():
+    """(#2297) A stop ends the window early at the arrival it names — kept, as the last
+    one read; what was queued behind it stays in the queue."""
+
+    async def scenario():
+        queue: asyncio.Queue = asyncio.Queue()
+        for message_id in (1, 501, 3):
+            queue.put_nowait(_push(message_id))
+        arrivals = await incoming_wait.collect_window(
+            queue, seconds=5, stop=lambda item: item.message_id == 501
+        )
+        return arrivals, queue.qsize()
+
+    arrivals, left = asyncio.run(scenario())
+
+    assert [item.message_id for _, item in arrivals] == [1, 501]
+    assert left == 1
+
+
+def test_the_join_window_ends_at_the_joined_chat_s_first_challenge():
+    """(#2297) After a challenge the verdict cannot be `clean`, and the automatic press
+    must not wait the window out: the window ends at the joined chat's first challenge.
+    Another chat's message and a bot's chatter do not end it; what was queued behind
+    the challenge is not read."""
+
+    async def scenario():
+        queue: asyncio.Queue = asyncio.Queue()
+        for record in (
+            _push(5, chat_id=_mark(NEWS)),
+            _push(6, sender_id=CHATTER, sender_name="@levels_bot", has_buttons=False),
+            _push(7, sender_id=9301, is_bot=False),
+            _push(501),
+            _push(8),
+        ):
+            queue.put_nowait(record)
+        started = time.monotonic()
+        arrivals, watched = await PreJoinWindow(queue, watch_sec=5.0).collect(
+            joined=datetime.now(timezone.utc), chat_id=_mark(CLUB)
+        )
+        return time.monotonic() - started, arrivals, watched, queue.qsize()
+
+    elapsed, arrivals, watched, left = asyncio.run(scenario())
+
+    assert elapsed < 2.0 and watched < 2.0
+    assert [item.message_id for _, item in arrivals] == [6, 7, 501]
+    assert left == 1
+
+
 # --------------------------------------------------------------------------- #
 # the challenge
 # --------------------------------------------------------------------------- #
@@ -717,7 +767,8 @@ async def test_a_second_request_of_the_same_chat_is_a_join(db):
 @pytest.mark.anyio
 async def test_the_pairs_of_given_states_are_listed_alone(db):
     """Only a pair whose account is in the chat, or was last seen in it, is a member's:
-    a request that still waits and an account that is out are not."""
+    a request that still waits and an account that is out are not. A pressed challenge
+    counts as one too (#2297): the button went out from the account."""
     from tg_agent.database.repositories.join_log import MEMBER_EVENTS
 
     await _seed(db, CLUB, "joined", _at(6))
@@ -725,13 +776,14 @@ async def test_the_pairs_of_given_states_are_listed_alone(db):
     await _seed(db, CLOSED, "restricted", _at(7))
     await _seed(db, WAITS, "challenge", _at(8), bot_username="@keeper_bot", delay_sec=2.0)
     await _seed(db, FORUM, "kicked", _at(9))
+    await _seed(db, PRESSED, "pressed", _ago(minutes=1), bot_username="@keeper_bot", message_id=501)
 
-    assert MEMBER_EVENTS == ("joined", "clean", "challenge", "restricted")
+    assert MEMBER_EVENTS == ("joined", "clean", "challenge", "restricted", "pressed")
     assert [row["event"] for row in await db.repos.join_log.latest_per_chat(events=MEMBER_EVENTS)] == [
-        "challenge", "restricted", "joined",
+        "pressed", "challenge", "restricted", "joined",
     ]
     assert [row["event"] for row in await db.repos.join_log.latest_per_chat()] == [
-        "kicked", "challenge", "restricted", "joined", "requested",
+        "pressed", "kicked", "challenge", "restricted", "joined", "requested",
     ]
 
 
@@ -799,13 +851,16 @@ async def test_an_account_already_out_of_the_chat_is_journaled_kicked(db):
 @pytest.mark.anyio
 async def test_the_restriction_after_a_challenge_keeps_the_challenge_on_the_row(db):
     """The pair's status is its latest row: with the bot and the delay on the ``restricted``
-    row, ``dialogs join-status`` still names what needs the human check."""
+    row, ``dialogs join-status`` still names what needs the human check — and with the
+    challenge's message on it, a press by hand of that message is known for the
+    challenge's own (#2297)."""
     verdict = await _watch(db, _Transport(_banned()), (0.0, _challenge()), watch_sec=0.2)
 
     assert verdict.event == "restricted"
     rows = await _rows(db)
     assert [row["event"] for row in rows] == ["challenge", "restricted"]
     assert (rows[1]["bot_username"], rows[1]["delay_sec"]) == ("@keeper_bot", rows[0]["delay_sec"])
+    assert (rows[0]["message_id"], rows[1]["message_id"]) == (501, 501)
     assert verdict.line.startswith("restricted") and "@keeper_bot" in verdict.line
 
 
@@ -895,8 +950,11 @@ def test_a_join_ends_with_its_verdict_and_journals_it(cli_env):
 
 
 def test_a_challenge_is_the_last_line_of_the_join(cli_env):
+    # --no-auto-press: the press is not this test's subject, and the plain double has
+    # no message to fetch — the press itself is covered by the tests below.
     result, _ = _run(
-        cli_env, _Transport(), "@third", "--phone", PHONE, "--yes", "--watch", "0.4", script=((0.0, _challenge()),)
+        cli_env, _Transport(), "@third", "--phone", PHONE, "--yes", "--watch", "0.4",
+        "--no-auto-press", script=((0.0, _challenge()),),
     )
 
     assert result.exit_code == 0, result.output
@@ -966,6 +1024,205 @@ def test_watch_zero_leaves_the_join_as_it_was(cli_env):
     assert [row["event"] for row in _journaled(cli_env)] == ["joined"]
 
 
+def _inline_markup(*buttons: tuple[str, bytes | None]):
+    """Real TL buttons: ``(text, data)`` is a callback button, ``None`` data is a URL one."""
+    from telethon.tl.types import (
+        InlineButtonTypeCallback,
+        InlineButtonTypeUrl,
+        KeyboardInlineButton,
+        KeyboardInlineButtonRow,
+        ReplyInlineMarkup,
+    )
+
+    return ReplyInlineMarkup(rows=[KeyboardInlineButtonRow(buttons=[
+        KeyboardInlineButton(
+            text,
+            InlineButtonTypeCallback(data) if data is not None else InlineButtonTypeUrl(url="https://t.me/x"),
+        )
+        for text, data in buttons
+    ])])
+
+
+class _PressableTransport(_Transport):
+    """A transport whose challenge message can be read again by id and pressed: the
+    arrivals carry no button data, so the auto-press reads the markup off the message."""
+
+    def __init__(self, *args, message=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.message = message
+        self.presses: list[tuple[Any, int, bytes]] = []
+
+    async def iter_messages(self, entity, **kwargs):
+        if self.message is not None:
+            yield self.message
+
+    async def press_callback_button(self, entity, message_id, data):
+        self.presses.append((entity, message_id, data))
+
+
+def test_the_challenge_button_is_pressed_automatically(cli_env, monkeypatch):
+    """(#2297) A verdict of challenge ends with the button's press: the callback goes
+    out from the joining account, the `pressed` row follows, and the verdict stays the
+    command's last line."""
+    monkeypatch.setattr("tg_agent.services.telegram_actions._pause_before_press", AsyncMock())
+    transport = _PressableTransport(
+        message=SimpleNamespace(reply_markup=_inline_markup(("Правила", None), ("Я не бот!", b"yes")))
+    )
+
+    result, _ = _run(
+        cli_env, transport, "@third", "--phone", PHONE, "--yes", "--watch", "0.4",
+        script=((0.0, _challenge()),),
+    )
+
+    assert result.exit_code == 0, result.output
+    lines = result.stdout.strip().splitlines()
+    assert lines[-1].startswith("challenge from @keeper_bot after")
+    assert lines[-2] == "Auto-pressed 'Я не бот!' on the challenge's button."
+    assert transport.presses[0][1:] == (501, b"yes")
+    rows = _journaled(cli_env)
+    assert [row["event"] for row in rows] == ["joined", "challenge", "pressed"]
+    assert (rows[-1]["bot_username"], rows[-1]["message_id"]) == ("@keeper_bot", 501)
+    assert rows[-1]["text"] == "Я не бот!"  # the label a later join of this chat matches by
+
+
+def test_no_auto_press_leaves_the_challenge_to_a_human(cli_env, monkeypatch):
+    monkeypatch.setattr("tg_agent.services.telegram_actions._pause_before_press", AsyncMock())
+    transport = _PressableTransport(message=SimpleNamespace(reply_markup=_inline_markup(("Я не бот!", b"yes"))))
+
+    result, _ = _run(
+        cli_env, transport, "@third", "--phone", PHONE, "--yes", "--watch", "0.4", "--no-auto-press",
+        script=((0.0, _challenge()),),
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "Auto-pressed" not in result.stdout
+    assert transport.presses == []
+    assert [row["event"] for row in _journaled(cli_env)] == ["joined", "challenge"]
+
+
+def test_a_challenge_button_that_does_not_match_is_reported_not_pressed(cli_env, monkeypatch):
+    monkeypatch.setattr("tg_agent.services.telegram_actions._pause_before_press", AsyncMock())
+    transport = _PressableTransport(message=SimpleNamespace(reply_markup=_inline_markup(("Подтвердить", b"ok"))))
+
+    result, _ = _run(
+        cli_env, transport, "@third", "--phone", PHONE, "--yes", "--watch", "0.4",
+        script=((0.0, _challenge()),),
+    )
+
+    assert result.exit_code == 1
+    assert "no callback button that looks like an anti-bot check" in result.stderr and "Подтвердить" in result.stderr
+    assert transport.presses == []
+    assert [row["event"] for row in _journaled(cli_env)] == ["joined", "challenge"]
+
+
+def test_a_join_holds_for_its_challenge_not_for_the_whole_window(cli_env, monkeypatch):
+    """(#2297) The window ends at the challenge and the press follows its pause: a join
+    challenged at once does not sit out the five seconds it was ready to watch for it."""
+    monkeypatch.setattr("tg_agent.services.telegram_actions._pause_before_press", AsyncMock())
+    transport = _PressableTransport(
+        message=SimpleNamespace(reply_markup=_inline_markup(("Правила", None), ("Я не бот!", b"yes")))
+    )
+
+    started = time.monotonic()
+    result, _ = _run(
+        cli_env, transport, "@third", "--phone", PHONE, "--yes", "--watch", "5",
+        script=((0.05, _challenge()),),
+    )
+
+    assert result.exit_code == 0, result.output
+    assert time.monotonic() - started < 3.0
+    assert "Auto-pressed 'Я не бот!' on the challenge's button." in result.stdout
+    assert transport.presses[0][1:] == (501, b"yes")
+
+
+def test_a_mention_without_a_button_ends_the_join_on_its_verdict(cli_env):
+    """(#2297) A bot's greeting that only mentions the newcomer is a challenge with
+    nothing to press: nothing is read back or pressed, and the join ends on its verdict
+    line with exit 0 — as it did before the automatic press existed."""
+    greeting = _message(502, "Ann, welcome — read the rules first", sender=_bot(KEEPER, "keeper_bot"), mentioned=True)
+
+    result, _ = _run(
+        cli_env, _PressableTransport(), "@third", "--phone", PHONE, "--yes", "--watch", "0.4",
+        script=((0.0, greeting),),
+    )
+
+    assert result.exit_code == 0, result.output
+    assert _last_line(result).startswith("challenge from @keeper_bot after")
+    assert "Auto-pressed" not in result.stdout and "pressed" not in result.stderr
+
+
+def test_a_pressed_button_whose_row_the_database_refused_is_reported_as_pressed(cli_env, monkeypatch):
+    """(#2297, review) #2173 for the pressed row: stdout says the button was pressed —
+    it went out — stderr names the row that was not written, and the exit code is not
+    a clean join's; nothing says the press is missing, which would send a caller to
+    press again."""
+    monkeypatch.setattr("tg_agent.services.telegram_actions._pause_before_press", AsyncMock())
+    transport = _PressableTransport(message=SimpleNamespace(reply_markup=_inline_markup(("Я не бот!", b"yes"))))
+    record = cli_env.repos.join_log.record
+
+    async def _refuse_pressed(**fields):
+        if fields["event"] == "pressed":
+            raise RuntimeError("disk full")
+        return await record(**fields)
+
+    with patch.object(cli_env.repos.join_log, "record", side_effect=_refuse_pressed):
+        result, _ = _run(
+            cli_env, transport, "@third", "--phone", PHONE, "--yes", "--watch", "0.4",
+            script=((0.0, _challenge()),),
+        )
+
+    assert result.exit_code == 1
+    assert "Auto-pressed 'Я не бот!' on the challenge's button." in result.stdout
+    assert _last_line(result).startswith("challenge from @keeper_bot after")
+    assert "was pressed" in result.stderr and "disk full" in result.stderr
+    assert "not pressed automatically" not in result.stderr
+    assert [row["event"] for row in _journaled(cli_env)] == ["joined", "challenge"]
+
+
+def _press(cli_env, transport, *argv):
+    """``dialogs press …`` over the production app, on the store a join left in this test."""
+    pool = _pool(transport, db=cli_env)
+    pool._get_account_for_phone = AsyncMock(return_value=None)  # no flood wait on record
+
+    async def _init_pool(config, db, **_kwargs):
+        from tg_shared.auth import TelegramAuth
+
+        return TelegramAuth(0, ""), pool
+
+    with patch.object(cli_env, "close", new=AsyncMock()), patch(
+        "tg_agent.cli.commands.dialogs.runtime.init_pool", side_effect=_init_pool
+    ):
+        return CliRunner().invoke(app, ["dialogs", "press", *argv])
+
+
+def test_a_press_by_hand_of_a_challenge_the_chat_muted_is_journaled(cli_env, monkeypatch):
+    """(#2297, review) The path the learned label is for, end to end: an anti-bot that
+    mutes the newcomer leaves the pair in the join checks' own `restricted` row; the
+    automatic press misses a label that is not a built-in one, and `dialogs press` of
+    the challenge by hand is journaled over that row too — whichever check wrote it, the
+    status row names the challenge's message."""
+    monkeypatch.setattr("tg_agent.services.telegram_actions._pause_before_press", AsyncMock())
+    transport = _PressableTransport(
+        _banned(), message=SimpleNamespace(reply_markup=_inline_markup(("Открой дверь", b"door")))
+    )
+
+    joined, _ = _run(
+        cli_env, transport, "@third", "--phone", PHONE, "--yes", "--watch", "0.4",
+        script=((0.0, _challenge()),),
+    )
+    pressed = _press(cli_env, transport, str(_mark(CLUB)), "501", "--text", "дверь", "--phone", PHONE, "--yes")
+
+    assert joined.exit_code == 1, joined.output  # the challenge's button is not a built-in one
+    assert pressed.exit_code == 0, pressed.output
+    assert "Pressed 'Открой дверь' on message #501" in pressed.stdout
+    rows = _journaled(cli_env)
+    assert [row["event"] for row in rows] == ["joined", "challenge", "restricted", "pressed"]
+    assert (rows[2]["bot_username"], rows[2]["message_id"]) == ("@keeper_bot", 501)
+    assert (rows[-1]["bot_username"], rows[-1]["message_id"], rows[-1]["text"]) == (
+        "@keeper_bot", 501, "Открой дверь",
+    )
+
+
 # mutmut_skip: the pin reads the coroutine's frame locals (cr_frame.f_locals);
 # in the mutation sandbox the trampoline copies change what that frame holds
 # (args arrives as a tuple), so the stats phase dies on a healthy code path —
@@ -1017,7 +1274,10 @@ def test_the_watch_runs_over_the_relay_to_the_session_owner(cli_env):
     keeps the watch window and pushes the chat's messages (#1871's op, #1981's deadlines)."""
     relay = _FakeRelay([_push(501, "Ann, press the button")])
 
-    result, _ = _run(cli_env, _Transport(), "@third", "--phone", PHONE, "--yes", "--watch", "0.3", relay=relay)
+    result, _ = _run(
+        cli_env, _Transport(), "@third", "--phone", PHONE, "--yes", "--watch", "0.3",
+        "--no-auto-press", relay=relay,
+    )
 
     assert result.exit_code == 0, result.output
     assert _last_line(result).startswith("challenge from @keeper_bot after")
@@ -1125,7 +1385,7 @@ def test_a_challenge_during_the_join_rpc_is_not_lost(cli_env, path):
         relay = _FakeRelay()
         result, transport = _run(
             cli_env, _SlowJoinTransport(relay=relay), "@third", "--phone", PHONE, "--yes",
-            "--watch", "0.3", relay=relay,
+            "--watch", "0.3", "--no-auto-press", relay=relay,
         )
         assert transport.reached is True
         # On the wire: the subscription is asked for before the join is.
@@ -1134,7 +1394,7 @@ def test_a_challenge_during_the_join_rpc_is_not_lost(cli_env, path):
         client = _WatchClient()
         result, transport = _run(
             cli_env, _SlowJoinTransport(client=client), "@third", "--phone", PHONE, "--yes",
-            "--watch", "0.3", client=client,
+            "--watch", "0.3", "--no-auto-press", client=client,
         )
         assert transport.reached is True
 
@@ -1170,7 +1430,7 @@ def test_an_invite_join_watches_the_chat_the_answer_names(cli_env):
 
     result, _ = _run(
         cli_env, transport, "https://t.me/+AAAAExampleHash", "--phone", PHONE, "--yes",
-        "--watch", "0.3", script=((0.0, _challenge()),),
+        "--watch", "0.3", "--no-auto-press", script=((0.0, _challenge()),),
     )
 
     assert result.exit_code == 0, result.output
@@ -1185,9 +1445,11 @@ def test_an_invite_join_whose_answer_names_the_chat_only_in_updates_watches_it(c
     skipped."""
     transport = _Transport(invite_updates=(PeerUser(ME), PeerChannel(CLOSED)))
 
+    # --no-auto-press: the press is not this test's subject, and the plain double has
+    # no message to fetch — the auto-press's honest refusal would fail the command.
     result, _ = _run(
         cli_env, transport, "https://t.me/+AAAAExampleHash", "--phone", PHONE, "--yes",
-        "--watch", "0.3", script=((0.0, _challenge(chat=CLOSED)),),
+        "--watch", "0.3", "--no-auto-press", script=((0.0, _challenge(chat=CLOSED)),),
     )
 
     assert result.exit_code == 0, result.output
@@ -1337,6 +1599,65 @@ def test_refresh_leaves_a_basic_group_alone(cli_env):
     assert result.exit_code == 0, result.output
     assert transport.status_requests == []
     assert [row["event"] for row in _journaled(cli_env)] == ["joined"]
+
+
+def test_a_pressed_pair_is_rechecked_and_closed_clean(cli_env):
+    """(#2297) The press claims the check was passed: a re-check that finds the account
+    a member journals `clean`, and the chain challenge → pressed → clean reads whole."""
+    transport = _Transport()
+
+    _seeded(
+        cli_env,
+        (PRESSED, "challenge", {"at": _at(8), "bot_username": "@keeper_bot", "delay_sec": 0.8, "message_id": 501}),
+        (PRESSED, "pressed", {"at": _at(9), "bot_username": "@keeper_bot", "message_id": 501}),
+    )
+    result, _ = _status(cli_env, "--refresh", "--format", "json", transport=transport)
+
+    assert result.exit_code == 0, result.output
+    assert transport.status_requests == [(PRESSED, None)]
+    assert {item["chat_id"]: item["event"] for item in json.loads(result.stdout)} == {_mark(PRESSED): "clean"}
+    assert [row["event"] for row in _journaled(cli_env)] == ["challenge", "pressed", "clean"]
+
+
+def _pressed_then_muted(cli_env) -> _Transport:
+    """A pair whose challenge was pressed and which a re-check then finds still muted:
+    the transport answers `restricted`, the pair stands in `challenge` → `pressed`."""
+    _seeded(
+        cli_env,
+        (PRESSED, "challenge", {"at": _at(8), "bot_username": "@keeper_bot", "delay_sec": 0.8, "message_id": 501}),
+        (PRESSED, "pressed", {"at": _at(9), "bot_username": "@keeper_bot", "message_id": 501}),
+    )
+    return _Transport(_banned())
+
+
+def test_a_pressed_pair_the_chat_still_mutes_keeps_the_challenge_on_its_restriction_row(cli_env):
+    """(#2297) A re-check that finds a pressed challenge still restricted journals the
+    restriction with the challenge — its bot and its message, as under an unpressed one;
+    only the delay is not there to carry, a pressed row storing none."""
+    transport = _pressed_then_muted(cli_env)
+
+    result, _ = _status(cli_env, "--refresh", "--format", "json", transport=transport)
+
+    assert result.exit_code == 0, result.output
+    rows = _journaled(cli_env)
+    assert [row["event"] for row in rows] == ["challenge", "pressed", "restricted"]
+    assert (rows[-1]["bot_username"], rows[-1]["message_id"], rows[-1]["delay_sec"]) == ("@keeper_bot", 501, None)
+
+
+def test_the_join_status_table_names_a_pressed_pair_the_chat_still_mutes(cli_env):
+    """(#2297, review) The table prints that pair without failing — at the refresh that
+    wrote the row and at every later reading: a pressed row stores no delay, and the
+    line used to format the missing number and fail the whole command."""
+    transport = _pressed_then_muted(cli_env)
+    said = "restricted; challenge from @keeper_bot — needs a human check"
+
+    refreshed, _ = _status(cli_env, "--refresh", transport=transport)
+    assert refreshed.exit_code == 0, refreshed.output
+    assert said in next(row for row in refreshed.stdout.splitlines() if PHONE in row)
+
+    table, _ = _status(cli_env, transport=transport)
+    assert table.exit_code == 0, table.output
+    assert said in next(row for row in table.stdout.splitlines() if PHONE in row)
 
 
 def test_refresh_shows_member_restricted_or_out_per_chat(cli_env):

@@ -51,6 +51,7 @@ from tg_agent.services.telegram_actions import (
     TelegramActionService,
     checked_invite_limits,
     enabled_admin_rights,
+    press_journal_note,
 )
 from tg_agent.services.telegram_command_service import TelegramCommandService
 from tg_agent.telegram.backends import CHANNEL_ADMIN_RIGHTS, UnsupportedBackendOperationError
@@ -402,6 +403,7 @@ async def _dialogs_join(args, db, pool) -> None:
             target=args.target,
             force=getattr(args, "force", False),
             watch_sec=getattr(args, "watch", DEFAULT_WATCH_SEC),
+            auto_press=getattr(args, "auto_press", True),
         )
     except JoinLimitExceededError as exc:
         cli_error(f"{error_text(exc)}\nNothing was sent to Telegram. Pass --force to join anyway.")
@@ -427,6 +429,10 @@ async def _dialogs_join(args, db, pool) -> None:
         return
     print(f"Joined/subscribed to {result.target} as {result.phone} ({mode}).")
     if result.watch is not None:
+        # The verdict stays the command's last stdout line: what the press did is
+        # said before it.
+        if result.pressed_text is not None:
+            print(f"Auto-pressed {result.pressed_text!r} on the challenge's button.")
         print(result.watch.line)
         notes.extend(f"Join check: {problem}" for problem in result.watch.problems)
     elif result.watch_error is not None:
@@ -811,6 +817,57 @@ async def _dialogs_react(args, db, pool) -> None:
         cli_error(f"Client for {phone} unavailable (no lease could be acquired).")
     except Exception as exc:
         cli_error(f"Error sending reaction: {type(exc).__name__}: {error_text(exc)}")
+
+
+async def _dialogs_press(args, db, pool) -> None:
+    phone = await _resolve_phone(db, pool, args)
+    if phone is None:
+        return
+    # Surface only a long (non-transient) flood-wait explicitly; a transient one is
+    # waited out centrally inside the by-phone write resolver, as for `react`.
+    acc = await pool._get_account_for_phone(phone)
+    if (
+        acc is not None
+        and acc.flood_wait_until is not None
+        and is_blocking_flood_wait_until(acc.flood_wait_until)
+    ):
+        cli_error(f"Account {phone} is flood-waited until {acc.flood_wait_until.isoformat()}.")
+    if not _confirm_or_abort(
+        args,
+        f"Press the callback button matching {args.text!r} on message #{args.message_id} in {args.chat_id}"
+        if args.text
+        else f"Press the anti-bot check's button on message #{args.message_id} in {args.chat_id} "
+             "(auto-recognized)",
+    ):
+        return
+    try:
+        # The store is the press's own too (#2297): the labels the chat was pressed
+        # with before are read from it, and a press of a waiting challenge is journaled.
+        result = await TelegramActionService(pool, db=db).press_callback_button(
+            phone=phone,
+            chat_id=args.chat_id,
+            message_id=args.message_id,
+            text=args.text,
+            native=True,
+        )
+    except TelegramActionClientUnavailableError:
+        cli_error(f"Client for {phone} unavailable (flood-wait or not connected).")
+    except Exception as exc:
+        cli_error(f"Error pressing button: {type(exc).__name__}: {error_text(exc)}")
+    # The miss's refusal is raised outside the broad handler: cli_error's Exit is
+    # itself a RuntimeError, and a refusal swallowed here would print a press that
+    # never happened (the policy test keeps it honest). The error already names
+    # the offered buttons.
+    if result.error is not None:
+        cli_error(result.error)
+    print(
+        f"Pressed {result.pressed_text!r} on message #{args.message_id} "
+        f"in {args.chat_id} (account {result.phone})."
+    )
+    # The press went out — its line stays — and the record it could not keep is said
+    # on stderr, as a join's is (#2173).
+    if result.journal_error is not None:
+        cli_error(press_journal_note(result.journal_error))
 
 
 async def _dialogs_pin_message(args, db, pool) -> None:
@@ -1694,16 +1751,25 @@ async def _dialogs_sent_list(args, db, pool) -> None:
     _print_sent_list(rows, args.output_format)
 
 
+def _after(delay_sec: float | None) -> str:
+    """`` after N s`` when the row keeps the challenge's delay: a restriction written over
+    a pressed challenge (#2297) carries the challenge's bot, not its delay — the delay
+    is the journal's nullable column, and a table never fails on a missing one."""
+    return f" after {delay_sec:g} s" if delay_sec is not None else ""
+
+
 def _join_event_detail(item: dict) -> str:
     """What a journal event asks of the operator; an event that asks nothing prints nothing."""
     if item["event"] == "requested":
         return "join request sent — waits for an admin's approval"
     if item["event"] == "challenge":
-        return f"from {item['bot_username']} after {item['delay_sec']:g} s — needs a human check"
+        return f"from {item['bot_username']}{_after(item['delay_sec'])} — needs a human check"
     if item["event"] == "restricted" and item["bot_username"]:
         # The restriction row of a challenged join carries the challenge (the pair's
         # status is its latest row): what needs the human check stays on the line.
-        return f"restricted; challenge from {item['bot_username']} after {item['delay_sec']:g} s — needs a human check"
+        return f"restricted; challenge from {item['bot_username']}{_after(item['delay_sec'])} — needs a human check"
+    if item["event"] == "pressed":
+        return f"challenge button pressed ({item['bot_username']}, message #{item['message_id']})"
     if item["event"] == "kicked":
         return "not a member"
     if item["event"] == "clean":
@@ -1868,6 +1934,7 @@ _DIALOGS_HANDLERS: dict[str, tuple[Callable[..., Awaitable[None]], bool]] = {
     "draft-list": (_dialogs_draft_list, False),
     "delete-message": (_dialogs_delete_message, False),
     "react": (_dialogs_react, False),
+    "press": (_dialogs_press, False),
     "pin-message": (_dialogs_pin_message, False),
     "unpin-message": (_dialogs_unpin_message, False),
     "download-media": (_dialogs_download_media, False),
@@ -2078,12 +2145,20 @@ def dialogs_join(
     ),
     watch: float = typer.Option(
         DEFAULT_WATCH_SEC, "--watch", min=0,
-        help="Seconds to watch the chat after the join — an anti-bot's challenge, then the account's "
-             "standing in the chat; the verdict is the last line (0 = no watch)",
+        help="Seconds to watch the chat after the join for an anti-bot's challenge — the window ends "
+             "at the challenge, then the account's standing in the chat is asked; the verdict is "
+             "the last line (0 = no watch)",
+    ),
+    auto_press: bool = typer.Option(
+        True, "--auto-press/--no-auto-press",
+        help="Press the challenge's inline callback button that looks like an anti-bot check, 2–5 s "
+             "after the challenge arrived (auto-recognized, plus the label this chat was pressed "
+             "with before); a challenge the press cannot answer is said on stderr, exit 1; "
+             "--no-auto-press leaves the check to a human",
     ),
 ) -> None:
     """Join/subscribe to a channel or group; the last line is the verdict of the post-join check."""
-    _run_dialogs(ctx, "join", target=target, phone=phone, yes=yes, force=force, watch=watch)
+    _run_dialogs(ctx, "join", target=target, phone=phone, yes=yes, force=force, watch=watch, auto_press=auto_press)
 
 
 @dialogs_app.command("topics")
@@ -2332,6 +2407,31 @@ def dialogs_react(
 ) -> None:
     """Set or clear your reaction on a message."""
     _run_dialogs(ctx, "react", chat_id=chat_id, message_id=message_id, emoji=emoji, clear=clear, phone=phone, yes=yes)
+
+
+@dialogs_app.command("press", context_settings=_NEG_ID_POSITIONAL)
+def dialogs_press(
+    ctx: typer.Context,
+    chat_id: str = typer.Argument(..., help="Chat ID or @username"),
+    message_id: int = typer.Argument(..., help="Message ID carrying the inline button"),
+    text: str = typer.Option(
+        "", "--text",
+        help="Substring (case-insensitive) of the callback button's text; only inline callback "
+             "buttons are pressed. By default the press auto-recognizes an anti-bot check's "
+             "button (built-in needles plus the label this chat was pressed with before); "
+             "an explicit text matches by itself alone",
+    ),
+    phone: str | None = typer.Option(None, "--phone", help="Account phone (default: primary account)"),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt"),
+) -> None:
+    """Press an inline callback button of a message (e.g. an anti-bot's check).
+
+    A challenge that still waits for its press is journaled `pressed`, as the automatic
+    press of a join journals it: `dialogs join-status --refresh` then closes the pair
+    `clean`, and the pressed label is recognized at the chat's next join. Exit 1 when no
+    button matched (the offered buttons are named) or the journal row was not written.
+    """
+    _run_dialogs(ctx, "press", chat_id=chat_id, message_id=message_id, text=text, phone=phone, yes=yes)
 
 
 @dialogs_app.command("unpin-message", context_settings=_NEG_ID_POSITIONAL)

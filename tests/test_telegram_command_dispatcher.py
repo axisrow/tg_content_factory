@@ -40,7 +40,7 @@ from tg_agent.models import (
 from tg_agent.paths import DATA_DIR_ENV
 from tg_agent.services import telegram_command_dispatcher as mod
 from tg_agent.services.dispatcher import dialogs_mixin
-from tg_agent.services.telegram_actions import JoinDialogResult
+from tg_agent.services.telegram_actions import JoinDialogResult, PressCallbackResult
 from tg_agent.services.telegram_command_dispatcher import TelegramCommandDispatcher, TelegramCommandRetryLaterError
 from tg_agent.services.telegram_command_service import TelegramCommandService
 from tg_agent.telegram.backends import SchedulePublishedImmediatelyError
@@ -952,6 +952,86 @@ async def test_dialogs_join_carries_the_watch_verdict():
     # The watch is on by default for the queue (50 s, #2187); a payload may turn it off.
     awaited = svc_cls.return_value.join_dialog.await_args
     assert awaited is not None and awaited.kwargs["watch_sec"] == 50.0
+
+
+async def test_dialogs_join_presses_by_default_and_reports_the_press():
+    """(#2297) The queue's join presses the challenge's button by default; the payload
+    may turn it off, and what the press did lands on the command's row."""
+    pool = _mock_pool()
+    db = _mock_db()
+    d = _dispatcher(db=db, pool=pool)
+    pressed = JoinDialogResult("+1", "@chan", False, "joined", -1001, pressed_text="Я не бот!")
+    with patch.object(mod, "TelegramActionService") as svc_cls:
+        svc_cls.return_value.join_dialog = AsyncMock(return_value=pressed)
+        result = await d._handle_dialogs_join({"phone": "+1", "target": "@chan"})
+    assert svc_cls.return_value.join_dialog.await_args.kwargs["auto_press"] is True
+    assert "auto-pressed 'Я не бот!'" in result["detail"]
+
+    with patch.object(mod, "TelegramActionService") as svc_cls:
+        svc_cls.return_value.join_dialog = AsyncMock(return_value=pressed)
+        await d._handle_dialogs_join({"phone": "+1", "target": "@chan", "auto_press": False})
+    assert svc_cls.return_value.join_dialog.await_args.kwargs["auto_press"] is False
+
+
+async def test_dialogs_press():
+    pool = _mock_pool()
+    d = _dispatcher(pool=pool)
+    with patch.object(dialogs_mixin, "TelegramActionService") as svc_cls:
+        svc_cls.return_value.press_callback_button = AsyncMock(
+            return_value=PressCallbackResult(phone="+1", pressed_text="Я не бот!")
+        )
+        r = await d._handle_dialogs_press({"phone": "+1", "chat_id": -100, "message_id": 501, "text": "не бот"})
+    assert r == {"phone": "+1", "pressed_text": "Я не бот!"}
+    assert svc_cls.return_value.press_callback_button.await_args.kwargs["text"] == "не бот"
+
+    # No text in the payload: the press auto-recognizes (the needles' own default).
+    with patch.object(dialogs_mixin, "TelegramActionService") as svc_cls:
+        svc_cls.return_value.press_callback_button = AsyncMock(
+            return_value=PressCallbackResult(phone="+1", pressed_text="Я не бот!")
+        )
+        await d._handle_dialogs_press({"phone": "+1", "chat_id": -100, "message_id": 501})
+    assert svc_cls.return_value.press_callback_button.await_args.kwargs["text"] is None
+
+    # A press that went out succeeded the command; a `pressed` row the database refused
+    # (#2173) is the row's detail — never a failed command to run again.
+    with patch.object(dialogs_mixin, "TelegramActionService") as svc_cls:
+        svc_cls.return_value.press_callback_button = AsyncMock(
+            return_value=PressCallbackResult(phone="+1", pressed_text="Я не бот!", journal_error="disk full")
+        )
+        r = await d._handle_dialogs_press({"phone": "+1", "chat_id": -100, "message_id": 501})
+    assert r["pressed_text"] == "Я не бот!" and "disk full" in r["detail"]
+
+
+async def test_a_queued_join_says_a_pressed_button_whose_row_was_refused_as_pressed():
+    """(#2297, review) #2173 for the pressed row of a queued join: the row's detail says
+    the button was pressed and names the record that is missing — not that the press is
+    lacking, which would have the command run again."""
+    d = _dispatcher(db=_mock_db(), pool=_mock_pool())
+    pressed = JoinDialogResult(
+        "+1", "@chan", False, "joined", -1001, pressed_text="Я не бот!", press_journal_error="disk full"
+    )
+    with patch.object(mod, "TelegramActionService") as svc_cls:
+        svc_cls.return_value.join_dialog = AsyncMock(return_value=pressed)
+        result = await d._handle_dialogs_join({"phone": "+1", "target": "@chan"})
+
+    detail = result["detail"]
+    assert "auto-pressed 'Я не бот!'" in detail
+    assert "was pressed" in detail and "disk full" in detail
+    assert "not pressed automatically" not in detail
+
+
+async def test_dialogs_press_without_a_match_is_a_failed_command():
+    """A miss is a refusal, not a done command: the offered buttons travel on the reason."""
+    pool = _mock_pool()
+    d = _dispatcher(pool=pool)
+    miss = PressCallbackResult(
+        phone="+1", button_texts=("Подтвердить",),
+        error="no callback button matching 'не бот'; the message's buttons: Подтвердить",
+    )
+    with patch.object(dialogs_mixin, "TelegramActionService") as svc_cls:
+        svc_cls.return_value.press_callback_button = AsyncMock(return_value=miss)
+        with pytest.raises(RuntimeError, match="Подтвердить"):
+            await d._handle_dialogs_press({"phone": "+1", "chat_id": -100, "message_id": 501})
 
 
 async def test_dialogs_resolve():

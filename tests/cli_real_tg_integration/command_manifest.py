@@ -312,6 +312,7 @@ CLI_REAL_TG_MANUAL_OR_EXCLUDED_COMMANDS: dict[tuple[str, ...], str] = {
     ),
     ("dialogs", "edit-permissions"): "Telegram-visible permissions mutation",
     ("dialogs", "join"): "Telegram-visible join/subscribe action",
+    ("dialogs", "press"): "Telegram-visible callback-button press (an anti-bot's check)",
     ("dialogs", "kick"): "Telegram-visible participant mutation",
     ("dialogs", "add-member"): "Telegram-visible membership mutation",
     ("dialogs", "export-invite"): "Telegram-visible invite-link creation",

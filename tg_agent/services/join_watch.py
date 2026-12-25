@@ -18,7 +18,7 @@ import asyncio
 import inspect
 import logging
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -63,18 +63,28 @@ _OLD_OWNER = (
 _NO_STANDING = "standing not asked: a basic group has none"
 
 
-def challenge_in(arrivals: list[tuple[datetime, NormalizedIncoming]]) -> tuple[datetime, NormalizedIncoming] | None:
-    """The first anti-bot challenge of a watch window, or ``None``.
+def is_challenge(item: NormalizedIncoming) -> bool:
+    """Whether one arrival is an anti-bot's challenge.
 
     A challenge is a bot's message that is addressed to this account — Telegram's
     ``mentioned`` flag, true for a name or @username mention as the receiving account
     sees it — or that carries inline buttons. Not every bot's message is one: a chat
     can hold bots of its own (levels, XP) that speak to nobody in particular.
     """
+    return bool(item.is_bot and (item.has_buttons or item.mentioned))
+
+
+def challenge_in(arrivals: list[tuple[datetime, NormalizedIncoming]]) -> tuple[datetime, NormalizedIncoming] | None:
+    """The first anti-bot challenge of a watch window, or ``None``."""
     for at, item in arrivals:
-        if item.is_bot and (item.has_buttons or item.mentioned):
+        if is_challenge(item):
             return at, item
     return None
+
+
+def _ends_at_challenge(chat_id: int | None) -> Callable[[NormalizedIncoming], bool]:
+    """What ends a join watch early (#2297): the joined chat's first challenge."""
+    return lambda item: item.chat_id == chat_id and is_challenge(item)
 
 
 @dataclass(frozen=True)
@@ -176,8 +186,9 @@ async def watch_join(
     joined: datetime,
     watch_sec: float = DEFAULT_WATCH_SEC,
 ) -> JoinWatch:
-    """Listen to ``chat_id`` for ``watch_sec`` after a join, then ask for the account's
-    standing there, and journal both. ``watch_sec=0`` asks the standing alone.
+    """Listen to ``chat_id`` for ``watch_sec`` after a join — or until the chat's first
+    challenge — then ask for the account's standing there, and journal both.
+    ``watch_sec=0`` asks the standing alone.
 
     A relay that fails under the window raises; nothing is journaled then. A basic
     group has no standing to ask — ``channels.getParticipant`` serves channels and
@@ -243,13 +254,15 @@ async def evaluate_join_watch(
         membership, status_error = await _standing(pool, phone=phone, chat_id=chat_id)
     else:
         membership, status_error = None, None  # a basic group: nothing to ask, nothing missed
-    # The pair's status is its latest row: a restriction keeps the challenge's bot
-    # and delay, so `dialogs join-status` still names what needs the human check.
+    # The pair's status is its latest row: a restriction keeps the challenge's bot,
+    # delay and message, so `dialogs join-status` still names what needs the human
+    # check and a press by hand of it is known for the challenge's own (#2297).
     refused += await _journal_standing(
         repo, phone=phone, chat_id=chat_id, membership=membership,
         clean=challenge is None and watched > 0 and not blind and membership == MEMBER,
         bot_username=challenge.sender_name if challenge else None,
         delay_sec=max((challenge_at - joined).total_seconds(), 0.0) if challenge_at else None,
+        message_id=challenge.message_id if challenge else None,
         watched_sec=watched or None,
     )
     return JoinWatch(
@@ -267,7 +280,9 @@ class PreJoinWindow:
     subscribed: a join by an invite link names its chat only in the answer, and a
     public one could subscribe targeted only after the resolve — one uniform
     subscription serves both, and :meth:`collect` keeps the joined chat's arrivals
-    alone. The window ends at ``joined + watch_sec``: whatever arrived between the
+    alone. The window ends at the joined chat's first challenge — after one the verdict
+    cannot be ``clean``, and the automatic press answers it in seconds, not once the
+    window ran out (#2297) — or at ``joined + watch_sec``: whatever arrived between the
     subscription and the answer belongs to it too.
     """
 
@@ -278,12 +293,15 @@ class PreJoinWindow:
     async def collect(
         self, *, joined: datetime, chat_id: int
     ) -> tuple[list[tuple[datetime, NormalizedIncoming]], float]:
-        """Drain the queue until the window's end and how long it ran, over the joined
-        chat's arrivals alone. Raises ``WaitWindowClosedError`` when the owner stopped
-        listening first: the window did not run, and the caller says so — never a
-        verdict over a window nobody listened to."""
+        """Drain the queue until the window's end — the joined chat's first challenge,
+        or its time — and how long it ran, over the joined chat's arrivals alone.
+        Raises ``WaitWindowClosedError`` when the owner stopped listening first: the
+        window did not run, and the caller says so — never a verdict over a window
+        nobody listened to."""
         remaining = (joined + timedelta(seconds=self._watch_sec) - datetime.now(timezone.utc)).total_seconds()
-        arrivals = await incoming_wait.collect_window(self._queue, seconds=max(remaining, 0.001))
+        arrivals = await incoming_wait.collect_window(
+            self._queue, seconds=max(remaining, 0.001), stop=_ends_at_challenge(chat_id)
+        )
         watched = max((datetime.now(timezone.utc) - joined).total_seconds(), 0.0)
         return [(at, item) for at, item in arrivals if item.chat_id == chat_id], watched
 
@@ -491,15 +509,19 @@ async def _journal_refreshed(repo: JoinLogRepository, pool: Any, row: dict, memb
     An approved request gets what the queue writes: the row names the request it
     completes and carries what the join was asked by, and the requester is remembered
     as an account that can read the chat. A mute under a pending challenge keeps the
-    bot and the delay on its own row.
+    bot, the delay and the challenge's message on its own row — and so does one under
+    a pressed challenge (#2297): the press's row keeps the bot and the message, so the
+    table keeps naming the check and a press by hand is still known for the challenge's.
     """
     phone_of, chat_id = row["phone"], row["chat_id"]
     requested = row["event"] == "requested"
     for event in _refreshed_events(row["event"], membership):
-        challenge = {"bot_username": row["bot_username"], "delay_sec": row["delay_sec"]}
+        challenge = {
+            "bot_username": row["bot_username"], "delay_sec": row["delay_sec"], "message_id": row["message_id"],
+        }
         refused = await _journal(
             repo, phone=phone_of, chat_id=chat_id, event=event,
-            **(challenge if row["event"] == "challenge" else {}),
+            **(challenge if row["event"] in ("challenge", "pressed") else {}),
             **({"approves_request": row["id"], "target": row["target"]} if requested else {}),
         )
         if refused:
@@ -527,8 +549,10 @@ async def _journal_standing(
     ``restricted`` for one the chat limits, ``clean`` for a window that saw no challenge
     (``clean``) — nothing for a member without a window (its ``joined`` row was just
     written), nor under a challenge that already said what needs the human check.
-    ``carried`` is the challenge's bot and delay, and the window's length. Returns what
-    there is to say of a row the database refused.
+    ``carried`` is the challenge's bot, delay and message, and the window's length: a
+    status row under a challenge names the challenge's message, so a press by hand of
+    it is known for the challenge's own (#2297). Returns what there is to say of a row
+    the database refused.
     """
     if membership == LEFT:
         event = "kicked"
@@ -560,6 +584,9 @@ def _refreshed_events(status: str, membership: Standing) -> tuple[str, ...]:
     A member found again — never checked, or muted the last time — is ``clean``: a
     lifted restriction reaches the journal (criterion 5 of #2154), and the pair stops
     asking for a human check it no longer needs. A pair in ``challenge`` keeps it.
+    A pair whose challenge button was pressed — by the join's automatic press, or by
+    ``dialogs press`` (#2297) — is re-checked the same way: the press claims the check
+    was passed, and the standing vouches.
     """
     if status == "requested":
         # A request the queue never looked at (another account of the chat is a member):
@@ -571,7 +598,7 @@ def _refreshed_events(status: str, membership: Standing) -> tuple[str, ...]:
         return ("kicked",)
     if membership == RESTRICTED:
         return () if status == "restricted" else ("restricted",)
-    return ("clean",) if status in ("joined", "restricted") else ()
+    return ("clean",) if status in ("joined", "restricted", "pressed") else ()
 
 
 async def _listen(
@@ -588,7 +615,7 @@ async def _listen(
         pool, phone=phone, chat_id=chat_id, first_wait_sec=seconds, settle_sec=seconds, watch_fields=True
     ) as queue:
         started = time.monotonic()
-        arrivals = await incoming_wait.collect_window(queue, seconds=seconds)
+        arrivals = await incoming_wait.collect_window(queue, seconds=seconds, stop=_ends_at_challenge(chat_id))
         return arrivals, time.monotonic() - started
 
 

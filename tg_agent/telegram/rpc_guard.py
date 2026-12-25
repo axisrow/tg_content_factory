@@ -95,6 +95,10 @@ _RPC_OPERATION_TAGS: dict[str, str] = {
     # own rows, telegram_save_draft and telegram_unpin_message.
     "SaveDraftRequest": "rpc_send",
     "UnpinAllMessagesRequest": "rpc_send",
+    # Pressing a bot's callback button (#2297): a per-peer write of the send
+    # family — one RPC per press, nothing sent as content. The same budget the
+    # access layer's telegram_press_callback_button row takes.
+    "GetBotCallbackAnswerRequest": "rpc_send",
 }
 
 #: Read RPCs the installed floodgate does not list as read-only (``rpc_gate._READ_ONLY_NAMES``).
