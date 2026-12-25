@@ -1604,8 +1604,11 @@ class TestCliArchiveUnarchiveMarkRead:
 
     def test_press_ok(self, cli_db, capsys):
         from telethon.tl.types import (
-            InlineButtonTypeCallback, InlineButtonTypeUrl, KeyboardInlineButton,
-            KeyboardInlineButtonRow, ReplyInlineMarkup,
+            InlineButtonTypeCallback,
+            InlineButtonTypeUrl,
+            KeyboardInlineButton,
+            KeyboardInlineButtonRow,
+            ReplyInlineMarkup,
         )
 
         pool, client = _mock_pool()
@@ -1628,7 +1631,10 @@ class TestCliArchiveUnarchiveMarkRead:
 
     def test_press_without_a_match_exits_nonzero(self, cli_db, capsys):
         from telethon.tl.types import (
-            InlineButtonTypeCallback, KeyboardInlineButton, KeyboardInlineButtonRow, ReplyInlineMarkup,
+            InlineButtonTypeCallback,
+            KeyboardInlineButton,
+            KeyboardInlineButtonRow,
+            ReplyInlineMarkup,
         )
 
         pool, client = _mock_pool()

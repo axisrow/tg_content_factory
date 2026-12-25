@@ -21,7 +21,6 @@ from telethon.tl.types import (
 
 from tg_agent.services.telegram_actions import (
     AUTO_PRESS_NEEDLES,
-    PressCallbackResult,
     TelegramActionMessageNotFoundError,
     TelegramActionService,
     _match_callback_button,

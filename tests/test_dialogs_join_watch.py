@@ -952,8 +952,11 @@ def test_watch_zero_leaves_the_join_as_it_was(cli_env):
 def _inline_markup(*buttons: tuple[str, bytes | None]):
     """Real TL buttons: ``(text, data)`` is a callback button, ``None`` data is a URL one."""
     from telethon.tl.types import (
-        InlineButtonTypeCallback, InlineButtonTypeUrl, KeyboardInlineButton,
-        KeyboardInlineButtonRow, ReplyInlineMarkup,
+        InlineButtonTypeCallback,
+        InlineButtonTypeUrl,
+        KeyboardInlineButton,
+        KeyboardInlineButtonRow,
+        ReplyInlineMarkup,
     )
 
     return ReplyInlineMarkup(rows=[KeyboardInlineButtonRow(buttons=[

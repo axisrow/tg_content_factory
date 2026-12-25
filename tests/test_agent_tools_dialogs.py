@@ -500,7 +500,9 @@ class TestDialogsToolJoinChannel:
         mock_db.repos.join_log = SimpleNamespace(joins_since=AsyncMock(return_value=[]), record=AsyncMock())
 
         handlers = _get_tool_handlers(mock_db, client_pool=mock_pool)
-        with patch("tg_agent.agent.tools.dialogs.DEFAULT_WATCH_SEC", 0.3):  # not the 50 s a live call holds
+        # A second, not the 50 s a live call holds — but a whole second: a loaded CI
+        # runner must not starve the event loop past the window before the push lands.
+        with patch("tg_agent.agent.tools.dialogs.DEFAULT_WATCH_SEC", 1.0):
             result = await handlers[tool_name](
                 {"phone": "+79001234567", "target": "@third", "confirm": True}
             )
@@ -511,7 +513,7 @@ class TestDialogsToolJoinChannel:
         assert "Нажато автоматически: 'Я не бот!'" in text
         # The subscription opened before the request, for the default window's length.
         ((op, fields),) = mock_pool.relay.calls
-        assert op == "wait.messages" and fields["first_wait_sec"] == _JOIN_HEADROOM_SEC + 0.3
+        assert op == "wait.messages" and fields["first_wait_sec"] == _JOIN_HEADROOM_SEC + 1.0
         journal = mock_db.repos.join_log.record.await_args_list
         assert [call.kwargs["event"] for call in journal] == ["joined", "challenge", "pressed"]
 
