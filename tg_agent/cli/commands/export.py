@@ -105,7 +105,18 @@ async def export_impl(
         written, left_out = _written_records(fmt, messages)
         if output:
             target = Path(output)
-            replace_files(target.parent, [(target.name, content)])
+            # A missing directory is named as such (#2351): the write itself
+            # would answer with the name of the temporary file it stages. The
+            # database is closed on the way out, as after every refusal here.
+            if not target.parent.is_dir():
+                cli_error(f"Error: cannot write {output}: directory {target.parent} does not exist.")
+            try:
+                replace_files(target.parent, [(target.name, content)])
+            except OSError as exc:
+                # An unwritable directory, a directory where the file must
+                # land, another export still writing here: one line, not a
+                # traceback (#2351).
+                cli_error(f"Error: cannot write {output}: {exc.strerror or error_text(exc)}")
             print(f"Exported {written} messages to {output}", file=sys.stderr)
         else:
             print(content, end="")
@@ -127,6 +138,26 @@ async def export_impl(
         await db.close()
 
 
+def _refuse_media_options_without_media(wait: bool, max_file_size: int | None) -> None:
+    """Refuse ``--wait`` / ``--max-file-size`` on an export without ``--with-media`` (#2348).
+
+    Both are read by the media export alone (``_enqueue_media_export``); the
+    offline export ignores them. Called before the store is opened, so a
+    command whose flags do not hold reads, writes and queues nothing — the
+    shape of ``_refuse_db_only_filters_live`` (#2252).
+    """
+    ignored = [
+        flag
+        for flag, given in (("--wait", wait), ("--max-file-size", max_file_size is not None))
+        if given
+    ]
+    if ignored:
+        cli_error(
+            f"Media-export options: {' '.join(ignored)} — read only with --with-media "
+            "(the offline export downloads nothing). Add --with-media or drop them."
+        )
+
+
 async def telegram_impl(
     config_path: str,
     *,
@@ -144,6 +175,10 @@ async def telegram_impl(
     from tg_agent.services.export_service import run_offline_export
 
     limit = positive_count(limit, "--limit")
+    # The guard is for the export without --with-media (#2348): a media export
+    # is exactly where both options are read.
+    if not with_media:
+        _refuse_media_options_without_media(wait, max_file_size)
     _, db = await runtime.init_db(config_path)
     try:
         if not channel_id:
@@ -269,7 +304,11 @@ async def _poll_export_task(db, task_id: int, *, timeout: float = 600.0, interva
 
 
 def _export_json(messages) -> str:
-    """Flat JSON export: ``id`` is the Telegram message id, ``row_id`` the store key (#2320)."""
+    """Flat JSON export: ``id`` is the Telegram message id, ``row_id`` the store key (#2320).
+
+    ``media_type`` (#2361) is the stored media class — ``photo``, ``video``,
+    ``document`` … ; ``None`` for a text post — the last field.
+    """
     items = []
     for msg in messages:
         items.append({
@@ -281,15 +320,21 @@ def _export_json(messages) -> str:
             "views": msg.views,
             "forwards": msg.forwards,
             "row_id": msg.id,
+            "media_type": msg.media_type,
         })
     return json.dumps(items, ensure_ascii=False, indent=2)
 
 
 def _export_csv(messages) -> str:
-    """Flat CSV export: ``id`` is the Telegram message id, ``row_id`` the store key (#2320)."""
+    """Flat CSV export: ``id`` is the Telegram message id, ``row_id`` the store key (#2320).
+
+    ``media_type`` (#2361) is the last column; a text post leaves its cell empty.
+    """
     buf = io.StringIO()
     writer = csv.writer(buf)
-    writer.writerow(["id", "channel_id", "message_id", "date", "text", "views", "forwards", "row_id"])
+    writer.writerow(
+        ["id", "channel_id", "message_id", "date", "text", "views", "forwards", "row_id", "media_type"]
+    )
     for msg in messages:
         writer.writerow([
             msg.message_id, msg.channel_id, msg.message_id,
@@ -297,6 +342,7 @@ def _export_csv(messages) -> str:
             csv_safe_cell(msg.text or ""),
             msg.views, msg.forwards,
             msg.id,
+            msg.media_type or "",
         ])
     return buf.getvalue()
 
@@ -466,7 +512,9 @@ def export_telegram(
         False, "--wait", help="With --with-media: poll the enqueued task until it finishes"
     ),
     max_file_size: int | None = typer.Option(
-        None, "--max-file-size", help="Skip files larger than N MB (default: from settings or 3)"
+        None,
+        "--max-file-size",
+        help="Skip files larger than N MB (with --with-media; default: from settings or 3)",
     ),
     date_from: str | None = typer.Option(None, "--date-from", help="Start date YYYY-MM-DD"),
     date_to: str | None = typer.Option(None, "--date-to", help="End date YYYY-MM-DD"),

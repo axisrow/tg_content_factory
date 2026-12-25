@@ -20,6 +20,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from tests.agent_tools_helpers import _get_tool_handlers, _text
+from tests.helpers import channel_member
 from tg_agent.models import Account, PhotoAutoUploadJob, PhotoSendMode
 
 
@@ -39,6 +40,9 @@ def _make_mock_pool() -> tuple[MagicMock, AsyncMock]:
     mock_client.edit_admin = AsyncMock()
     mock_client.edit_permissions = AsyncMock()
     mock_client.pin_message = AsyncMock()
+    # A restriction or a demotion reads its target's standing before its request leaves
+    # (#2325): an ordinary member, so the edit goes out as it did.
+    mock_client.get_participant = AsyncMock(return_value=channel_member(111))
 
     mock_session = MagicMock()
     mock_pool = MagicMock()
@@ -57,6 +61,8 @@ def _make_mock_pool() -> tuple[MagicMock, AsyncMock]:
 async def test_edit_admin_string_false_demotes(mock_db):
     """is_admin="false" (LLM JSON string) must reach Telethon as is_admin=False."""
     mock_pool, mock_client = _make_mock_pool()
+    # A demotion has an admin to demote (#2325).
+    mock_client.get_participant = AsyncMock(return_value=channel_member(111, admin=True))
     mock_db.get_accounts = AsyncMock(return_value=[_make_account()])
     handlers = _get_tool_handlers(mock_db, client_pool=mock_pool)
 

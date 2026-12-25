@@ -14,7 +14,7 @@ import sys
 import typer
 
 from tg_agent.cli.commands.common import apply_startup, cli_error
-from tg_agent.config import load_config
+from tg_agent.cli.runtime import validated_config
 from tg_agent.security.secret_store import (
     SecretStoreError,
     backend_name,
@@ -86,7 +86,9 @@ def key_clear(ctx: typer.Context) -> None:
 def key_status(ctx: typer.Context) -> None:
     """Report the backend, stored state, and which source currently wins."""
     apply_startup(ctx)
-    config = load_config(ctx.obj.config)
+    # The object the preflight validated (#2420): never a second, permissive
+    # load that would lose the file's key to the defaults under the command.
+    config = validated_config(ctx.obj.config)
     backend = backend_name()
     print(f"store backend : {_BACKEND_LABELS[backend]}")
     print(f"stored        : {'yes' if read_stored_key() is not None else 'no'}")

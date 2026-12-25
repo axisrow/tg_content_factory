@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -31,6 +32,23 @@ def _folder_key(folder_path: str) -> str:
     """The identity of a folder: its resolved path, so that a trailing slash,
     a ``..`` segment or a symlink names the directory a job already watches."""
     return str(Path(folder_path).resolve())
+
+
+def _same_folder(first: str, second: str) -> bool:
+    """Whether two folder keys name one directory.
+
+    Equal keys do. Two that are not equal may all the same: on a filesystem
+    that matches names without regard to their case — a macOS volume, for one
+    — ``shots`` and ``SHOTS`` are one directory, which ``resolve`` keeps
+    apart; so the filesystem is asked, with ``os.path.samefile``. A folder
+    that is gone is told by its key alone: the filesystem cannot speak for
+    it, and nothing is raised here."""
+    if first == second:
+        return True
+    try:
+        return os.path.samefile(first, second)
+    except OSError:
+        return False
 
 
 #: The peer kinds the ``-100`` marker belongs to: their bare and marked ids
@@ -70,14 +88,19 @@ def _watching_job(
     The dialog is read with :func:`_dialog_key` — the marked and the bare id
     of one channel are one chat, as the resolver sees them, and two different
     peer kinds under one number are not — and the folder by
-    :func:`_folder_key`. A paused job counts: resumed, it posts what the
-    other job sent meanwhile, its own ledger knowing none of it."""
+    :func:`_folder_key`, two keys being one folder when the filesystem says
+    so (:func:`_same_folder` — on a macOS volume ``shots`` and ``SHOTS`` are
+    one directory, and a second job was armed on it, #2367). A paused job
+    counts: resumed, it posts what the other job sent meanwhile, its own
+    ledger knowing none of it."""
     dialog = _dialog_key(target_dialog_id, target_type)
     folder = _folder_key(folder_path)
     for job in jobs:
         if job.id == except_job_id or job.phone != phone:
             continue
-        if _dialog_key(job.target_dialog_id, job.target_type) == dialog and _folder_key(job.folder_path) == folder:
+        if _dialog_key(job.target_dialog_id, job.target_type) == dialog and _same_folder(
+            _folder_key(job.folder_path), folder
+        ):
             return job
     return None
 

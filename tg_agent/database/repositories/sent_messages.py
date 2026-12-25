@@ -10,7 +10,7 @@ registry stays a pure accounting of sends.
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Sequence
 
 from tg_agent.database.pool import ReadConnection
 from tg_agent.database.repositories.message_analytics import MessageAnalyticsMixin
@@ -19,6 +19,41 @@ from tg_agent.utils.datetime import utc_isoformat
 
 if TYPE_CHECKING:
     from tg_agent.database.facade import Database
+
+#: One registry row per message id, as a send leaves it. A row that is there
+#: stays as it is.
+_INSERT_SQL = (
+    "INSERT OR IGNORE INTO sent_messages"
+    "(phone, chat_id, message_id, chat_type, recipient, text, media_type, source, ref, sent_at)"
+    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+)
+
+
+def _per_row_media(
+    message_ids: list[int], media_type: Sequence[str | None] | None
+) -> list[str | None]:
+    """The media class of each sent message (#2470), aligned with the ids.
+
+    ``None`` records NULL for every row — a text send, or a boundary whose
+    answer held no message objects. A sequence must name one class per id:
+    a mismatch is a caller bug and refuses the write.
+    """
+    if media_type is None:
+        return [None] * len(message_ids)
+    classes = list(media_type)
+    if len(classes) != len(message_ids):
+        raise ValueError(
+            f"media_type names {len(classes)} class(es) for {len(message_ids)} message id(s)"
+        )
+    return classes
+
+
+def _where_account_and_chat(phone: str, chat_id: int | None) -> tuple[str, list[object]]:
+    """``(sql, params)`` naming one account's rows of one chat — the registry's
+    own identity without the message id. A private chat keeps no chat id."""
+    if chat_id is None:
+        return "phone = ? AND chat_id IS NULL", [phone]
+    return "phone = ? AND chat_id = ?", [phone, chat_id]
 
 
 class SentMessagesRepository:
@@ -43,6 +78,7 @@ class SentMessagesRepository:
         source: str,
         recipient: str | None = None,
         text: str | None = None,
+        media_type: Sequence[str | None] | None = None,
         ref: str | None = None,
         sent_at: datetime | None = None,
     ) -> int:
@@ -52,7 +88,9 @@ class SentMessagesRepository:
         ``-100…`` form for channels/supergroups, NULL for DMs and small
         groups — so the report join needs no normalization. One
         ``executemany_write`` per batch (one lock + one commit), mirroring
-        ``ObservedDeletionsRepository.record_many``.
+        ``ObservedDeletionsRepository.record_many``. ``media_type`` names one
+        class per id in the store's vocabulary (#2470) — ``None`` for a text
+        send.
         """
         if not message_ids:
             return 0
@@ -60,17 +98,71 @@ class SentMessagesRepository:
             "SentMessagesRepository.record_many requires a Database reference"
         )
         stamp = utc_isoformat(sent_at or datetime.now(timezone.utc))
-        sql = (
-            "INSERT OR IGNORE INTO sent_messages"
-            "(phone, chat_id, message_id, chat_type, recipient, text, source, ref, sent_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
-        )
+        media = _per_row_media(message_ids, media_type)
         seq = [
-            (phone, chat_id, message_id, chat_type, recipient, text, source, ref, stamp)
-            for message_id in message_ids
+            (phone, chat_id, message_id, chat_type, recipient, text, media_kind, source, ref, stamp)
+            for message_id, media_kind in zip(message_ids, media, strict=True)
         ]
-        cur = await self._database.executemany_write(sql, seq)
+        cur = await self._database.executemany_write(_INSERT_SQL, seq)
         return cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+
+    async def claim_for_ref(
+        self,
+        phone: str,
+        chat_id: int | None,
+        message_ids: list[int],
+        *,
+        ref: str | None,
+        chat_type: str,
+        source: str,
+        recipient: str | None = None,
+        text: str | None = None,
+        media_type: Sequence[str | None] | None = None,
+        sent_at: datetime | None = None,
+    ) -> str | None:
+        """Record ``message_ids`` for ``ref``, or say whose they already are
+        (#2330 review): the other ref when the registry holds one of the ids
+        for it, ``None`` when every id is (now) recorded for ``ref``.
+
+        The confirmation of a scheduled photo asks this with the post it read
+        in the chat, before it completes the item. Who holds the ids is read
+        and the rows are written in one transaction: the worker's tick and a
+        targeted run, each on a connection of its own, confirming one post for
+        two items — the first records it, the second reads whose it is. A row
+        that is there with no ref takes this one, so every later read finds
+        whose the post is. A contested claim writes nothing.
+        """
+        if not message_ids:
+            return None
+        assert self._database is not None, (
+            "SentMessagesRepository.claim_for_ref requires a Database reference"
+        )
+        ids = [int(message_id) for message_id in message_ids]
+        marks = ", ".join("?" * len(ids))
+        scope, scoped = _where_account_and_chat(phone, chat_id)
+        stamp = utc_isoformat(sent_at or datetime.now(timezone.utc))
+        media = _per_row_media(ids, media_type)
+        seq = [
+            (phone, chat_id, message_id, chat_type, recipient, text, media_kind, source, ref, stamp)
+            for message_id, media_kind in zip(ids, media, strict=True)
+        ]
+        async with self._database.transaction() as conn:
+            cur = await conn.execute(
+                f"SELECT message_id, ref FROM sent_messages WHERE {scope} AND message_id IN ({marks})",
+                (*scoped, *ids),
+            )
+            rows = await cur.fetchall()
+            held: str | None = next(
+                (row["ref"] for row in rows if row["ref"] not in (None, ref)), None
+            )
+            if held is None:
+                await conn.executemany(_INSERT_SQL, seq)
+                await conn.execute(
+                    f"UPDATE sent_messages SET ref = ? WHERE {scope} AND message_id IN ({marks})"
+                    " AND ref IS NULL",
+                    (ref, *scoped, *ids),
+                )
+        return held
 
     async def list(
         self,
@@ -104,7 +196,8 @@ class SentMessagesRepository:
             " sm.text, sm.source, sm.ref, sm.sent_at,"
             " (SELECT MIN(od.deleted_at) FROM observed_deletions od"
             "  WHERE od.message_id = sm.message_id AND od.chat_id IS sm.chat_id"
-            "  AND (od.chat_id IS NOT NULL OR od.phone = sm.phone)) AS deleted_at"
+            "  AND (od.chat_id IS NOT NULL OR od.phone = sm.phone)) AS deleted_at,"
+            " sm.media_type"
             " FROM sent_messages sm"
             " WHERE 1=1"
         )

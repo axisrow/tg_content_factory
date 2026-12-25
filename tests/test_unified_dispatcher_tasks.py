@@ -14,11 +14,14 @@ from tg_agent.models import (
     ContentGenerateTaskPayload,
     ContentPublishTaskPayload,
     ExportTaskPayload,
+    MessagesResult,
+    PingMonitor,
     PipelineRunTaskPayload,
     SqStatsTaskPayload,
     StatsAllTaskPayload,
     TranslateBatchTaskPayload,
 )
+from tg_agent.services.ping_monitor_service import PingMonitorService
 from tg_agent.services.unified_dispatcher import UnifiedDispatcher
 
 
@@ -210,6 +213,7 @@ async def test_photo_due_success():
     pts.run_due = AsyncMock(return_value=5)
     pts.last_run_failed = 0
     pts.last_run_deferred = 0
+    pts.last_run_settled = 0
     d = _dispatcher(photo_task_service=pts)
     await d._handle_photo_due(_task(CollectionTaskType.PHOTO_DUE))
     call = d._tasks.update_collection_task.call_args
@@ -225,6 +229,7 @@ async def test_photo_due_failed_sends_fail_the_task():
     pts.run_due = AsyncMock(return_value=5)
     pts.last_run_failed = 2
     pts.last_run_deferred = 0
+    pts.last_run_settled = 0
     pts.last_run_errors = ["item #7: send failed", "item #8: flood"]
     d = _dispatcher(photo_task_service=pts)
     await d._handle_photo_due(_task(CollectionTaskType.PHOTO_DUE))
@@ -244,6 +249,7 @@ async def test_photo_due_deferred_items_are_neither_sent_nor_failed():
     pts.run_due = AsyncMock(return_value=3)
     pts.last_run_failed = 0
     pts.last_run_deferred = 2
+    pts.last_run_settled = 0
     pts.last_run_errors = [
         "item #7: deferred until 2026-12-04T12:10:00+00:00: refused by the local flood guard; retry in 599s",
         "item #8: deferred until 2026-12-04T12:10:00+00:00: refused by the local flood guard; retry in 599s",
@@ -260,11 +266,32 @@ async def test_photo_due_deferred_items_are_neither_sent_nor_failed():
 
 
 @pytest.mark.anyio
+async def test_photo_due_names_the_scheduled_posts_it_confirmed_in_the_chat():
+    """#2330: a scheduled item past its time is no due work (#2076); the due
+    run reads the chat for it and completes it. That is the tick's own doing,
+    and the task says so beside the count of what it sent."""
+    pts = AsyncMock()
+    pts.run_due = AsyncMock(return_value=0)
+    pts.last_run_failed = 0
+    pts.last_run_deferred = 0
+    pts.last_run_settled = 1
+    d = _dispatcher(photo_task_service=pts)
+
+    await d._handle_photo_due(_task(CollectionTaskType.PHOTO_DUE))
+
+    call = d._tasks.update_collection_task.call_args
+    assert call[0][1] == CollectionTaskStatus.COMPLETED
+    assert call[1]["messages_collected"] == 0
+    assert "1 scheduled photo item(s) confirmed in the chat" in call[1]["note"]
+
+
+@pytest.mark.anyio
 async def test_photo_due_counts_only_what_was_sent_when_items_failed_and_deferred():
     pts = AsyncMock()
     pts.run_due = AsyncMock(return_value=5)
     pts.last_run_failed = 1
     pts.last_run_deferred = 2
+    pts.last_run_settled = 0
     pts.last_run_errors = ["item #7: send failed"]
     d = _dispatcher(photo_task_service=pts)
 
@@ -314,6 +341,69 @@ async def test_photo_auto_error():
     d = _dispatcher(photo_auto_upload_service=paus)
     await d._handle_photo_auto(_task(CollectionTaskType.PHOTO_AUTO))
     assert d._tasks.update_collection_task.call_args[0][1] == CollectionTaskStatus.FAILED
+
+
+def _ping_service(monitors, *, unreadable=()):
+    """The real `PingMonitorService` over doubles: the history of an unreadable dialog
+    raises the reason the live path stores (#2365), every other dialog is empty.
+    Answers the service and its repository double."""
+    repo = AsyncMock()
+    repo.list = AsyncMock(return_value=list(monitors))
+    actions = AsyncMock()
+
+    async def read_history(**kwargs):
+        if kwargs["chat_id"] in unreadable:
+            raise ValueError(f"Cannot find any entity corresponding to {kwargs['chat_id']}")
+        return MessagesResult(phone=kwargs["phone"], dialog_id=kwargs["chat_id"], messages=[])
+
+    actions.read_history = AsyncMock(side_effect=read_history)
+    return PingMonitorService(repo, actions), repo
+
+
+def _ping_monitor(monitor_id: int, dialog_id: int) -> PingMonitor:
+    return PingMonitor(
+        id=monitor_id, phone="+79000000001", dialog_id=dialog_id, silence_threshold_days=30, nudge_text="ping"
+    )
+
+
+@pytest.mark.anyio
+async def test_ping_due_failed_check_fails_the_task():
+    """#2365: a monitor whose check raised keeps the reason on its row; the task that
+    ran the check must not say COMPLETED — the photo handlers' rule (#1969). The
+    error names the count and each monitor with its reason; the count of what was
+    checked stays on the row."""
+    lost = _ping_monitor(7, 900000002)
+    service, repo = _ping_service([lost, _ping_monitor(8, 900000003)], unreadable=(900000002,))
+    d = _dispatcher(ping_monitor_service=service)
+
+    await d._handle_ping_due(_task(CollectionTaskType.PING_DUE))
+
+    call = d._tasks.update_collection_task.call_args
+    assert call[0][1] == CollectionTaskStatus.FAILED
+    assert call[1]["messages_collected"] == 1
+    assert call[1]["error"] == (
+        "1 of 2 ping monitor check(s) failed: monitor #7 (phone +79000000001, dialog 900000002): "
+        "Cannot find any entity corresponding to 900000002"
+    )
+    # The monitor's own row keeps the reason (the healthy one's last update cleared its own).
+    assert [c.kwargs["error"] for c in repo.update.call_args_list if c.args[0] == 7] == [
+        "Cannot find any entity corresponding to 900000002"
+    ]
+
+
+@pytest.mark.anyio
+async def test_ping_due_clean_run_completes_with_the_checked_count():
+    """A run without a failure is unchanged (#2365): COMPLETED, the count of the
+    monitors checked, no error written."""
+    service, _repo = _ping_service([_ping_monitor(7, 900000003), _ping_monitor(8, 900000004)])
+    d = _dispatcher(ping_monitor_service=service)
+
+    await d._handle_ping_due(_task(CollectionTaskType.PING_DUE))
+
+    call = d._tasks.update_collection_task.call_args
+    assert call[0][1] == CollectionTaskStatus.COMPLETED
+    assert call[1]["messages_collected"] == 2
+    assert "error" not in call[1]
 
 
 @pytest.mark.anyio

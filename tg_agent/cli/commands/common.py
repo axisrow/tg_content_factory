@@ -13,9 +13,11 @@ import typer
 
 from tg_agent.cli.typer_app import apply_startup as _apply_startup
 from tg_agent.cli.typer_app import run_async as _run_async
+from tg_agent.database.connection import DatabasePathError, check_database_path
 from tg_agent.database.live_accounts import account_row_exists
 from tg_agent.parsers import bare_channel_id, marked_channel_id
 from tg_agent.services.telegram_command_service import TelegramCommandService
+from tg_agent.telegram.collector_resolve import _channel_peer
 from tg_agent.utils.datetime import normalize_utc, parse_date_bound, parse_datetime_bound
 from tg_agent.utils.errors import error_text
 
@@ -199,12 +201,17 @@ class DmDraftStatus(str, Enum):
     unconfirmed = "unconfirmed"
 
 
-def apply_startup(ctx: typer.Context) -> None:
-    """Run CLI startup through ``typer_commands`` so existing patch paths still work."""
+def apply_startup(ctx: typer.Context, *, control: bool = False) -> None:
+    """Run CLI startup through ``typer_commands`` so existing patch paths still work.
+
+    ``control`` is for ``stop``, ``restart`` and ``daemon status`` alone: they
+    skip the strict configuration preflight (#2420) — stopping or inspecting a
+    daemon that already runs must not depend on a readable config file.
+    """
     from tg_agent.cli import typer_commands
 
     active = getattr(typer_commands, "apply_startup", _apply_startup)
-    active(ctx)
+    active(ctx, control=control)
 
 
 def caller_path(value: str) -> str:
@@ -323,6 +330,20 @@ def warn_truncated_page(
         f"Warning: truncated at --limit {limit}: {shown} of {bound}+ messages included ({advice}).",
         file=sys.stderr,
     )
+
+
+def refuse_unusable_database_path(db_path: str) -> None:
+    """Refuse a ``database.path`` no database can be opened at (#2352).
+
+    The configuration error's one CLI rendering: :func:`check_database_path`'s
+    reason through :func:`cli_error`. Called before anything is opened, built
+    or stopped for the path — by ``init_db``, and by the daemon entries before
+    the PID file is written and before a restart's stop phase.
+    """
+    try:
+        check_database_path(db_path)
+    except DatabasePathError as exc:
+        cli_error(f"Error: {error_text(exc)}")
 
 
 async def enqueue_scheduler_reconcile(db, requested_by: str) -> None:
@@ -548,6 +569,44 @@ def requested_ids(values, *, cast, what: str) -> list[int]:
 
 _Count = TypeVar("_Count", int, None)
 
+#: The largest ``--limit`` a CLI count option accepts (#2451). The bound is
+#: what actually breaks (#2417): the value feeds SQL ``LIMIT`` clauses (the
+#: search probe asks one row past its page, ``LIMIT limit + 1``) and SQLite
+#: keeps an ``INTEGER`` in 64 bits, so anything larger overflows before a row
+#: is read — exactly the ceiling ``messages read --limit`` already declares.
+MAX_CLI_LIMIT = 2**63 - 2
+
+#: The longest ``--days`` window a CLI option counts back from today (#2351,
+#: #2455). ``analytics daily`` walks one row per day back from today and
+#: ``analytics authority`` cuts its window out of the dates, and a ``datetime``
+#: has no day before 0001-01-01: a longer window overflowed the arithmetic in a
+#: traceback. Every other ``--days`` (and the unit-bearing ``pipeline
+#: --since-value``) whose window feeds the same ``timedelta``/``datetime``
+#: arithmetic rides this constant — it sits below the ``timedelta`` day
+#: magnitude (999999999) as well, so the subtraction always stays in range.
+#: The reach grows by a day each day; it is read once, as the commands are declared.
+MAX_ANALYTICS_DAYS = (datetime.now(timezone.utc) - datetime(1, 1, 1, tzinfo=timezone.utc)).days
+
+#: The longest ``--interval`` (minutes) a CLI option accepts (#2455, round-1
+#: review): the consumers build ``now + timedelta(minutes=N)`` — the scheduler's
+#: ``IntervalTrigger`` for pipeline and search-query jobs
+#: (``tg_agent/scheduler/service.py``) and ``PhotoAutoUploadService._is_due`` —
+#: so a longer interval overflows the consumer past year 9999, not the store
+#: binding. The bound is what actually breaks (#2417); it is read once, as the
+#: options are declared, like ``MAX_ANALYTICS_DAYS``. Two days of headroom: the
+#: trigger adds the interval to ``datetime.now`` in the process's local zone
+#: (round-2 review — at UTC+05 the bare UTC ceiling already refused to
+#: construct), so the constant must clear the farthest zone offset (UTC+14)
+#: with room to spare.
+MAX_INTERVAL_MINUTES = int(
+    (
+        datetime(9999, 12, 31, 23, 59, 59, tzinfo=timezone.utc)
+        - datetime.now(timezone.utc)
+        - timedelta(days=2)
+    ).total_seconds()
+    // 60
+)
+
 
 def positive_count(value: _Count, option: str) -> _Count:
     """A count below 1 is a usage error on every entry point (#2369): exit 2, as ``min=1`` on the option.
@@ -686,3 +745,31 @@ def resolve_channel(channels: list, identifier: str):
 
     uname = identifier.lstrip("@").lower()
     return next((c for c in channels if (c.username or "").lower() == uname), None)
+
+
+def stored_channel_row(channels: list, identifier: str):
+    """The stored channel row a numeric identifier names — or ``None`` (#2359).
+
+    The rule ``messages read --live`` follows since #2249, for every live read
+    that takes a numeric identifier: a number naming a local channel row — by
+    ``resolve_channel``'s precedence, the pk first and then the channel id in
+    either spelling — is that channel. A number naming no row and a name answer
+    ``None``: the caller keeps its own path, and a name resolves live.
+    """
+    try:
+        int(identifier)
+    except ValueError:
+        return None
+    return resolve_channel(channels, identifier)
+
+
+def stored_channel_peer(channels: list, identifier: str):
+    """The MTProto peer of the stored channel row a numeric identifier names — or ``None`` (#2359).
+
+    The row :func:`stored_channel_row` names, addressed by the peer of its
+    stored type (``_channel_peer``: a legacy basic group is a ``PeerChat``,
+    not a ``PeerChannel``). A local pk is thereby never sent to Telegram as a
+    bare user id.
+    """
+    local = stored_channel_row(channels, identifier)
+    return _channel_peer(local, local.channel_id) if local is not None else None

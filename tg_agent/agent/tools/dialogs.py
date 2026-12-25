@@ -20,7 +20,7 @@ from tg_agent.agent.tools._registry import (
     require_confirmation,
 )
 from tg_agent.agent.tools._telegram_runtime import prepare_telegram_tool
-from tg_agent.parsers import bare_channel_id, normalize_identifier
+from tg_agent.parsers import bare_channel_id, marked_channel_id, normalize_identifier
 from tg_agent.services.join_watch import DEFAULT_WATCH_SEC
 from tg_agent.services.telegram_actions import (
     JoinLimitExceededError,
@@ -44,12 +44,36 @@ def _resolve_tool_dialog_types(ids: list[int], my_dialogs: list[dict]) -> list[t
     ``dialog_cache`` stores bare-positive ids while callers may pass Telegram's
     marked ``-100…`` form. Unknown ids fall back to ``"channel"`` → ``PeerChannel``
     (never a guessed ``"dm"`` — #842 review).
+
+    An unmarked ``-<n>`` is a basic group's id. A channel/supergroup the cache
+    keeps under the same bare number is another peer, and that fallback would
+    hand the pool this very channel — such a list is refused whole, before the
+    service is asked (2382 review).
     """
-    type_by_bare = {bare_channel_id(d["channel_id"]): d["channel_type"] for d in my_dialogs}
+    by_bare = {bare_channel_id(d["channel_id"]): d for d in my_dialogs}
     resolved: list[tuple[int, str]] = []
     for cid in ids:
         bare = bare_channel_id(cid)
-        ctype = type_by_bare.get(bare)
+        cached = by_bare.get(bare)
+        ctype = cached["channel_type"] if cached else None
+        over_a_channel = (
+            cached is not None
+            and cid < 0
+            and bare == abs(cid)
+            and ctype not in ("dm", "bot", "saved", "group")
+            and cached["channel_id"] != cid
+        )
+        if over_a_channel:
+            # An unmarked ``-<n>`` over a channel-like row the bare key alone
+            # reached — a row kept under the very id typed is the peer the
+            # caller names: the fallback below would address that channel.
+            raise ToolInputError(
+                f"{cid}: id базовой группы, но под этим номером в диалогах аккаунта стоит "
+                f"{ctype} — id неоднозначен, ничего не отправлено. "
+                f"Назовите канал голым id {bare} или помеченным: {marked_channel_id(bare)}."
+            )
+        # A negative id whose bare number carries a different peer family is a
+        # miss (#2336, #2391 review): the row is not the peer it names.
         if ctype is None or (
             cid < 0 and (ctype in ("dm", "bot", "saved") or (bare != abs(cid) and ctype == "group"))
         ):

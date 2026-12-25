@@ -6,9 +6,10 @@ import csv
 import io
 
 from tg_agent.cli import runtime
-from tg_agent.cli.commands.common import cli_error, positive_count, warn_truncated_page
+from tg_agent.cli.commands.common import cli_error, positive_count, resolve_channel, warn_truncated_page
 from tg_agent.parsers import bare_channel_id
 from tg_agent.search.engine import (
+    CHANNEL_SCOPED_SEARCH_MODES,
     DATE_BOUNDED_SEARCH_MODES,
     SEMANTIC_SEARCH_MODES,
     TELEGRAM_SEARCH_MODES,
@@ -53,7 +54,10 @@ def _search_envelope(result) -> dict:
     A hit's ``id`` is the Telegram message id (#2320) — the value ``messages
     read`` and the live outputs carry, the one ``dialogs delete-message``
     takes — with ``message_id`` beside it; the store row's primary key is
-    ``row_id`` (``None`` for a hit the store did not keep).
+    ``row_id`` (``None`` for a hit the store did not keep). ``media_type``
+    (#2361) is the stored media class — ``photo``, ``video``, ``document``
+    … ; ``None`` for a text post — so a photo post and a text post no longer
+    render alike.
     """
     return {
         "query": result.query,
@@ -73,6 +77,7 @@ def _search_envelope(result) -> dict:
                 "views": msg.views,
                 "forwards": msg.forwards,
                 "row_id": msg.id,
+                "media_type": msg.media_type,
             }
             for msg in result.messages
         ],
@@ -83,7 +88,8 @@ def _print_search_result(result, fmt: str) -> None:
     """Render a SearchResult as text (default), json, or csv.
 
     In json and csv a hit's ``id`` is the Telegram message id and ``row_id``
-    the store key (#2320), as ``messages read`` prints them.
+    the store key (#2320), as ``messages read`` prints them; ``media_type``
+    (#2361) is the stored media class, the last field.
     """
     if fmt == "json":
         print(safe_json_dumps(_search_envelope(result), indent=2))
@@ -93,7 +99,7 @@ def _print_search_result(result, fmt: str) -> None:
         writer = csv.writer(buf)
         writer.writerow(
             ["id", "channel_id", "message_id", "date", "text",
-             "channel_username", "channel_title", "views", "forwards", "row_id"]
+             "channel_username", "channel_title", "views", "forwards", "row_id", "media_type"]
         )
         for msg in result.messages:
             writer.writerow([
@@ -104,6 +110,7 @@ def _print_search_result(result, fmt: str) -> None:
                 csv_safe_cell(msg.channel_title or ""),
                 msg.views, msg.forwards,
                 msg.id,
+                msg.media_type or "",
             ])
         print(buf.getvalue(), end="")
         return
@@ -215,13 +222,20 @@ async def search_impl(
     (JSON output only).
 
     A request this body refuses before it searches — an unsupported date
-    window, no connected account, a missing query, a batch in another format
-    — is a failed command (#2240): the reason on stderr, exit 1, nothing on
-    stdout. A search that ran and found nothing is an answer: exit 0.
+    window, ``--channel-id`` where nothing reads it, no connected account, a
+    missing query, a batch in another format — is a failed command (#2240):
+    the reason on stderr, exit 1, nothing on stdout. A search that ran and
+    found nothing is an answer: exit 0.
     """
     if mode == "tg":  # SearchMode.tg alias (#1753) — normalize before any dispatch
         mode = "telegram"
     limit = positive_count(limit, "--limit")
+    # A bound below 1 builds ``LENGTH(m.text) <= 0`` — every message filtered
+    # out, an empty answer with exit 0 (#2446). Refused before the store opens,
+    # on the argparse adapter path as on direct callers; the Typer option's
+    # ``min=1`` refuses earlier still, at the parse.
+    if max_length is not None:
+        max_length = positive_count(max_length, "--max-length")
     if channel_id is not None:
         if channel_id == 0:
             # An id of 0 names no peer: left in, it fell through the
@@ -233,6 +247,19 @@ async def search_impl(
         # every mode: the repository's ``m.channel_id = ?`` and the live
         # ``PeerChannel`` lookup both take the bare id.
         channel_id = bare_channel_id(channel_id)
+        # The option is never taken and dropped (#2374). The DB modes and the
+        # channel mode read it; a live search of all of Telegram or of the
+        # account's own dialogs does not, and neither does a side task — refused
+        # here, before the store is opened and a Premium quota is spent.
+        if mode not in CHANNEL_SCOPED_SEARCH_MODES:
+            supported = ", ".join(sorted(CHANNEL_SCOPED_SEARCH_MODES))
+            cli_error(
+                f"--channel-id is only supported with modes: {supported} (got '{mode}'). "
+                "A live search of one channel is --mode channel."
+            )
+        if purge_cache or index_now:
+            task = "--purge-cache" if purge_cache else "--index-now"
+            cli_error(f"--channel-id is not read with {task}: it scopes a search alone.")
     config, db = await runtime.init_db(config_path)
 
     if purge_cache:
@@ -282,6 +309,14 @@ async def search_impl(
         # here while no provider can be built, before the engine is asked.
         if mode in SEMANTIC_SEARCH_MODES:
             await _require_embeddings_provider(db, config)
+        if mode == "channel" and channel_id is not None:
+            # A number naming a stored channel row — its pk, or its channel id
+            # in either spelling — is that channel (#2359): the live search
+            # reads the row's channel, the one ``messages read <pk> --live``
+            # addresses (#2249), never a bare id Telegram looks up as a user.
+            stored = resolve_channel(await db.get_channels(), str(channel_id))
+            if stored is not None:
+                channel_id = stored.channel_id
 
         engine = SearchEngine(db, pool, config=config)
 

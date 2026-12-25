@@ -12,6 +12,7 @@ or not at all (#2073).
 from __future__ import annotations
 
 import json
+import sys
 from datetime import datetime, timezone
 
 import pytest
@@ -26,7 +27,9 @@ from tg_agent.services.chat_history_export import (
 from tg_agent.services.telegram_actions import TelegramActionTopicNotFoundError
 
 
-def _msg(msg_id: int, *, dialog_id: int = 1001, date: datetime | None = None) -> DialogMessage:
+def _msg(
+    msg_id: int, *, dialog_id: int = 1001, date: datetime | None = None, grouped_id: int | None = None
+) -> DialogMessage:
     return DialogMessage(
         id=msg_id,
         dialog_id=dialog_id,
@@ -38,6 +41,7 @@ def _msg(msg_id: int, *, dialog_id: int = 1001, date: datetime | None = None) ->
         media_type=None,
         reply_to_id=None,
         is_forward=False,
+        grouped_id=grouped_id,
     )
 
 
@@ -158,6 +162,27 @@ async def test_export_walks_full_history_in_pages(tmp_path, chronological):
     assert chat["chat_id"] == 1001
     assert chat["messages_exported"] == 250
     assert [record["id"] for record in chat["messages"]] == list(range(250, 0, -1))
+
+
+async def test_export_records_name_the_album(tmp_path):
+    """#2343: a record carries the album its message belongs to — `grouped_id`,
+    the same on every photo of the album, `null` for a single post — as its
+    last field; the file no longer lists an album as unrelated single photos."""
+    album = 5900000001
+    actions = _fake_actions({
+        1001: [_msg(4, grouped_id=album), _msg(3, grouped_id=album), _msg(2), _msg(1)],
+    })
+    out = tmp_path / "album.json"
+
+    await export_chat_history(
+        actions, phone="+7000", chat_identifiers=["chat-1001"], output_path=out
+    )
+
+    records = json.loads(out.read_text(encoding="utf-8"))["chats"]["1001"]["messages"]
+    assert [list(record)[-1] for record in records] == ["grouped_id"] * 4
+    assert [(record["id"], record["grouped_id"]) for record in records] == [
+        (4, album), (3, album), (2, None), (1, None),
+    ]
 
 
 async def test_export_limit_bounds_messages_per_chat(tmp_path):
@@ -298,11 +323,14 @@ async def test_export_resume_knows_a_numeric_id_from_the_file(tmp_path, identifi
     a channel (``-100<bare>``), a user (``<bare>``), a small group
     (``-<bare>``) — and the skip costs no read."""
     out = tmp_path / "prior.json"
+    # The entry says what it was read with and holds a record: one that kept
+    # nothing, or that does not say, is no export to skip on (#2346).
     prior = {
         "chats": {
             key: {
                 "chat_id": int(key), "chat_title": identifier,
-                "messages_exported": 0, "messages": [],
+                "messages_exported": 1, "messages": [{"id": 7}],
+                "limit": None, "offset_date": None,
             }
         }
     }
@@ -687,15 +715,22 @@ async def test_a_missing_topic_is_an_error_and_leaves_no_entry(tmp_path, exporte
 
 async def test_a_confirmed_topic_nobody_posted_in_is_an_empty_export(tmp_path):
     """The page of an empty topic and that of a missing one come back alike:
-    the lookup is what tells them apart, and a topic it confirms is recorded."""
+    the lookup is what tells them apart, and a topic it confirms is recorded —
+    as an empty result, which is no export for the next run to skip (#2346)."""
     actions = _forum_actions({_TOPIC_A: []})
     out = tmp_path / "empty.json"
 
     report = await _export_topic(actions, out, _TOPIC_A)
 
-    assert (report.chats_processed, report.messages_exported) == (1, 0)
+    assert (report.chats_processed, report.chats_empty, report.messages_exported) == (0, 1, 0)
     assert _exported_topics(out) == {_TOPIC_A: []}
     assert actions.topic_checks == [_TOPIC_A]
+
+    actions.calls.clear()
+    report = await _export_topic(actions, out, _TOPIC_A)
+
+    assert (report.chats_processed, report.chats_skipped, report.chats_empty) == (0, 0, 1)
+    assert len(actions.calls) == 1
 
 
 @pytest.mark.parametrize("topic_id", [0, -1])
@@ -726,3 +761,355 @@ async def test_a_topic_asked_for_by_username_resumes_on_its_one_page(tmp_path):
     assert (report.chats_processed, report.chats_skipped) == (0, 1)
     assert [call["topic_id"] for call in actions.calls] == [_TOPIC_A]
     assert actions.topic_checks == [_TOPIC_A]
+
+
+# ---------------------------------------------------------------------------
+# The resume entry remembers what it was read with (#2346)
+# ---------------------------------------------------------------------------
+
+#: A chat asked for by its numeric id, for the scope tests; its messages are dated.
+_DATED = 2000000001
+#: Two cutoffs: the earlier keeps the January messages alone, the later every
+#: message of the fixture.
+_T0 = "2026-02-01"
+_T1 = "2026-04-01"
+
+
+def _entry(out, *, topic_id=None, dialog_id=_FORUM):
+    """The entry the file holds for one location — a chat's, or a topic's."""
+    data = json.loads(out.read_text(encoding="utf-8"))
+    if topic_id is None:
+        return data["chats"][str(dialog_id)]
+    return data["topics"][str(dialog_id)][str(topic_id)]
+
+
+def _ids(entry):
+    return [record["id"] for record in entry["messages"]]
+
+
+def _dated_actions(history):
+    """FakeActions over ``history`` (newest first), the chat asked for by its
+    numeric id — so that what the file covers is skipped without a request."""
+    return _fake_actions({_DATED: history}, resolve={str(_DATED): _DATED})
+
+
+async def _export_dated(actions, out, **scope):
+    return await export_chat_history(
+        actions, phone="+7000", chat_identifiers=[str(_DATED)], output_path=out, **scope
+    )
+
+
+@pytest.mark.parametrize("topic_id", [None, _TOPIC_A], ids=["chat", "topic"])
+async def test_export_resume_reads_again_under_a_wider_limit(tmp_path, topic_id):
+    """#2346: a chat — or a topic — exported under `--limit 5` is not «already
+    exported» for `--limit 100`. The entry says what it was read with, the
+    wider request reads the location again, and what the file then covers is
+    skipped without a request."""
+    actions = _forum_actions({_TOPIC_A: _posts(12, first_id=1)})
+    out = tmp_path / "history.json"
+    chat = [str(_FORUM)]
+
+    await export_chat_history(
+        actions, phone="+7000", chat_identifiers=chat, output_path=out, limit=5, topic_id=topic_id
+    )
+    actions.calls.clear()
+    report = await export_chat_history(
+        actions, phone="+7000", chat_identifiers=chat, output_path=out, limit=100, topic_id=topic_id
+    )
+
+    assert (report.chats_processed, report.chats_skipped, report.messages_exported) == (1, 0, 12)
+    assert len(actions.calls) == 1
+    entry = _entry(out, topic_id=topic_id)
+    assert _ids(entry) == list(range(12, 0, -1))
+    assert (entry["limit"], entry["offset_date"]) == (100, None)
+
+    actions.calls.clear()
+    report = await export_chat_history(
+        actions, phone="+7000", chat_identifiers=chat, output_path=out, limit=100, topic_id=topic_id
+    )
+
+    assert (report.chats_processed, report.chats_skipped) == (0, 1)
+    assert actions.calls == []
+
+
+async def test_export_resume_reads_again_under_a_later_offset_date(tmp_path):
+    """#2346: the file holds a chat read with `--offset-date T0`; a post arrives
+    and the next run asks with the later `--offset-date T1`, which wants that
+    post too. The skip used to run before the cutoff played any role, and the
+    post between the two cutoffs never reached the file."""
+    january = datetime(2026, 1, 10, tzinfo=timezone.utc)
+    history = [_msg(i, dialog_id=_DATED, date=january) for i in range(17, 0, -1)]
+    actions = _dated_actions(history)
+    out = tmp_path / "dated.json"
+
+    await _export_dated(actions, out, offset_date=_T0)
+    history.insert(0, _msg(18, dialog_id=_DATED, date=datetime(2026, 3, 5, tzinfo=timezone.utc)))
+    actions.calls.clear()
+    report = await _export_dated(actions, out, offset_date=_T1)
+
+    assert (report.chats_processed, report.chats_skipped, report.messages_exported) == (1, 0, 18)
+    entry = _entry(out, dialog_id=_DATED)
+    assert _ids(entry) == list(range(18, 0, -1))
+    assert entry["offset_date"] == "2026-04-01T00:00:00+00:00"
+
+
+@pytest.mark.parametrize(
+    ("stored", "asked", "covered"),
+    [
+        pytest.param({}, {}, True, id="the-same-request"),
+        pytest.param({"limit": 5}, {"limit": 5}, True, id="the-same-limit"),
+        pytest.param({"limit": 5}, {"limit": 100}, False, id="a-wider-limit"),
+        pytest.param({}, {"limit": 5}, True, id="a-narrower-limit"),
+        pytest.param({"offset_date": _T1}, {"offset_date": _T1}, True, id="the-same-cutoff"),
+        pytest.param({"offset_date": _T1}, {"offset_date": _T0}, True, id="an-earlier-cutoff"),
+        pytest.param({"offset_date": _T0}, {"offset_date": _T1}, False, id="a-later-cutoff"),
+        pytest.param({}, {"limit": 5, "offset_date": _T0}, True, id="a-narrower-request"),
+        pytest.param(
+            {"limit": 5}, {"limit": 5, "offset_date": _T0}, False, id="a-limit-bound-wider-window"
+        ),
+        pytest.param({"limit": 100}, {"limit": 5, "offset_date": _T0}, True, id="a-limit-not-reached"),
+        pytest.param(
+            {"limit": 5, "offset_date": _T0}, {"limit": 5, "offset_date": _T0}, True, id="the-same-both"
+        ),
+    ],
+)
+async def test_export_resume_skips_only_what_the_entry_covers(tmp_path, stored, asked, covered):
+    """#2346: the entry is skipped against the request it is asked with. The
+    stored limit is at least the requested one and the stored cutoff at or
+    before it; and as a limit selects the newest records of its own window, a
+    different window is covered only by a read that kept the whole of its own —
+    fewer records than its limit. The chat has six January and six March
+    messages: T0 keeps the first six, T1 all twelve."""
+    march = datetime(2026, 3, 1, tzinfo=timezone.utc)
+    actions = _dated_actions(
+        [_msg(i, dialog_id=_DATED, date=None if i <= 6 else march) for i in range(12, 0, -1)]
+    )
+    out = tmp_path / "scopes.json"
+
+    await _export_dated(actions, out, **stored)
+    actions.calls.clear()
+    report = await _export_dated(actions, out, **asked)
+
+    assert (report.chats_processed, report.chats_skipped) == ((0, 1) if covered else (1, 0))
+    assert bool(actions.calls) is not covered
+
+
+async def test_export_cutoff_that_removes_everything_is_an_empty_result(tmp_path):
+    """#2346: a cutoff older than every message of the chat keeps nothing. The
+    run says so — the chat is empty, not exported — and the entry it writes is
+    no export for the next run to skip: the same request reads the chat again,
+    and one without the cutoff reads everything."""
+    march = datetime(2026, 3, 1, tzinfo=timezone.utc)
+    actions = _dated_actions([_msg(i, dialog_id=_DATED, date=march) for i in range(12, 0, -1)])
+    out = tmp_path / "past.json"
+
+    report = await _export_dated(actions, out, offset_date="2020-01-01")
+
+    assert (report.chats_processed, report.chats_skipped, report.chats_empty) == (0, 0, 1)
+    assert report.messages_exported == 0
+    entry = _entry(out, dialog_id=_DATED)
+    assert (entry["messages_exported"], entry["offset_date"]) == (0, "2020-01-01T00:00:00+00:00")
+
+    actions.calls.clear()
+    report = await _export_dated(actions, out, offset_date="2020-01-01")
+
+    assert (report.chats_processed, report.chats_skipped, report.chats_empty) == (0, 0, 1)
+    assert len(actions.calls) == 1
+
+    actions.calls.clear()
+    report = await _export_dated(actions, out)
+
+    assert (report.chats_processed, report.chats_skipped, report.chats_empty) == (1, 0, 0)
+    assert report.messages_exported == 12
+
+
+async def test_export_no_resume_replaces_the_chats_of_the_run_alone(tmp_path):
+    """#2346: `--no-resume` turns the skip off — for the chats of the run
+    alone. It used to start from an empty result, so a file built from several
+    runs lost every chat the run did not list. The file is kept as it is: the
+    listed chat's entry is replaced, the chat that was not listed stays, and so
+    does the other scope's map."""
+    first = [_msg(1, dialog_id=2001)]
+    actions = _fake_actions(
+        {2001: first, 2002: [_msg(2, dialog_id=2002)], _FORUM: [_msg(30, dialog_id=_FORUM)]},
+        resolve={"chat-2001": 2001, "chat-2002": 2002, str(_FORUM): _FORUM},
+    )
+    actions.topics = {_FORUM: {_TOPIC_A: [_msg(30, dialog_id=_FORUM)]}}
+    out = tmp_path / "file.json"
+
+    await export_chat_history(
+        actions, phone="+7000", chat_identifiers=["chat-2001", "chat-2002"], output_path=out
+    )
+    await _export_topic(actions, out, _TOPIC_A)
+    first.insert(0, _msg(5, dialog_id=2001))
+    actions.calls.clear()
+    report = await export_chat_history(
+        actions, phone="+7000", chat_identifiers=["chat-2001"], output_path=out, resume=False
+    )
+
+    assert (report.chats_processed, report.chats_skipped, report.messages_exported) == (1, 0, 2)
+    assert [call["chat_id"] for call in actions.calls] == ["chat-2001"]
+    data = json.loads(out.read_text(encoding="utf-8"))
+    assert {chat: _ids(entry) for chat, entry in data["chats"].items()} == {"2001": [5, 1], "2002": [2]}
+    assert _exported_topics(out) == {_TOPIC_A: [30]}
+
+
+async def test_export_resume_reads_again_an_entry_that_does_not_say_its_scope(tmp_path):
+    """A file written before an entry said what it was read with is read as it
+    is. Its entries vouch for nothing, so the chat asked for is read again and
+    its entry then says its scope; the chat that was not listed stays as the
+    file had it."""
+    kept = {"chat_id": 2000000002, "chat_title": "chat-2000000002", "messages_exported": 1, "messages": [{"id": 2}]}
+    old = {"chat_id": _FORUM, "chat_title": str(_FORUM), "messages_exported": 1, "messages": [{"id": 30}]}
+    out = tmp_path / "old.json"
+    out.write_text(json.dumps({"chats": {str(_FORUM): old, "2000000002": kept}}), encoding="utf-8")
+    actions = _forum_actions({_TOPIC_A: [_msg(30, dialog_id=_FORUM)]})
+
+    report = await export_chat_history(
+        actions, phone="+7000", chat_identifiers=[str(_FORUM)], output_path=out
+    )
+
+    assert (report.chats_processed, report.chats_skipped) == (1, 0)
+    data = json.loads(out.read_text(encoding="utf-8"))
+    assert set(data["chats"]) == {str(_FORUM), "2000000002"}
+    assert data["chats"]["2000000002"] == kept
+    entry = data["chats"][str(_FORUM)]
+    assert (_ids(entry), entry["limit"], entry["offset_date"]) == ([30], None, None)
+
+
+# ---------------------------------------------------------------------------
+# The confirmed state is shared: a persist keeps what the file holds now (#2478)
+# ---------------------------------------------------------------------------
+
+
+class _NeighbourConfirms(FakeActions):
+    """Another export running into the same output file: while our run reads
+    one of its chats, the neighbour confirms a location of its own — its
+    persist lands between our two persists."""
+
+    def __init__(self, store, *, neighbour_entry, **kwargs):
+        super().__init__(store, **kwargs)
+        self._neighbour_entry = neighbour_entry
+        self.neighbour_wrote = 0
+
+    async def read_history(self, *, phone, chat_id, limit=50, offset_id=0, topic_id=None):
+        result = await super().read_history(
+            phone=phone, chat_id=chat_id, limit=limit, offset_id=offset_id, topic_id=topic_id
+        )
+        if self.out_path is not None and chat_id in self._on_chats:
+            data = {}
+            if self.out_path.exists():
+                data = json.loads(self.out_path.read_text(encoding="utf-8"))
+            scope, key, entry = self._neighbour_entry
+            data.setdefault(scope, {})[key] = entry
+            self.out_path.write_text(json.dumps(data), encoding="utf-8")
+            self.neighbour_wrote += 1
+        return result
+
+    out_path = None
+    _on_chats: set[str] = set()
+
+
+async def test_a_neighbour_s_confirmed_entries_survive_our_persist(tmp_path):
+    """Two exports into one output file: our persist applies our own
+    locations onto the file's current state — the stale copy the run loaded
+    at its start no longer overwrites what a neighbour confirmed since
+    (#2478). Our entry keeps the scope it was read with."""
+    out = tmp_path / "history.json"
+    neighbour = {
+        "chat_id": 2009,
+        "chat_title": "neighbour",
+        "messages_exported": 1,
+        "messages": [{"id": 1, "dialog_id": 2009}],
+        "limit": None,
+        "offset_date": None,
+    }
+    actions = _NeighbourConfirms(
+        {1001: [_msg(3, dialog_id=1001), _msg(2, dialog_id=1001), _msg(1, dialog_id=1001)],
+         1002: [_msg(1, dialog_id=1002)]},
+        neighbour_entry=("chats", "2009", neighbour),
+    )
+    actions.resolve = {"chat-1001": 1001, "chat-1002": 1002}
+    actions._on_chats = {"chat-1002"}
+    actions.out_path = out
+
+    report = await export_chat_history(
+        actions, phone="+7000", chat_identifiers=["chat-1001", "chat-1002"], output_path=out
+    )
+
+    assert (report.chats_processed, report.messages_exported) == (2, 4)
+    assert actions.neighbour_wrote == 1
+    data = json.loads(out.read_text(encoding="utf-8"))
+    assert set(data["chats"]) == {"1001", "1002", "2009"}  # the neighbour's entry survived
+    assert data["chats"]["2009"] == neighbour
+    assert (data["chats"]["1002"]["limit"], data["chats"]["1002"]["offset_date"]) == (None, None)
+    assert [m["id"] for m in data["chats"]["1002"]["messages"]] == [1]
+
+
+async def test_our_persist_keeps_the_other_scope_s_map(tmp_path):
+    """A neighbour's topic entries live in ``topics``; a chat run that loaded
+    the file before they landed keeps them — the whole-map write would have
+    dropped a scope our run never touched."""
+    out = tmp_path / "history.json"
+    neighbour_topic = {
+        "chat_id": 2009, "topic_id": 7, "chat_title": "neighbour",
+        "messages_exported": 1, "messages": [{"id": 4, "dialog_id": 2009}],
+    }
+    actions = _NeighbourConfirms(
+        {1001: [_msg(1, dialog_id=1001)]},
+        neighbour_entry=("topics", "2009", {"7": neighbour_topic}),
+    )
+    actions.resolve = {"chat-1001": 1001}
+    actions._on_chats = {"chat-1001"}
+    actions.out_path = out
+
+    await export_chat_history(
+        actions, phone="+7000", chat_identifiers=["chat-1001"], output_path=out
+    )
+
+    data = json.loads(out.read_text(encoding="utf-8"))
+    assert data["topics"]["2009"]["7"] == neighbour_topic
+    assert set(data["chats"]) == {"1001"}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="no directory flock on Windows: publishes are not serialized")
+async def test_overlapping_persists_serialize_on_the_publisher_lock(tmp_path):
+    """Two overlapping persists cannot both merge from the same old text: the
+    whole read-merge-write holds the publisher lock (#2481 review), so the
+    second one reads what the first committed — an entry the first wrote is
+    never dropped by the second's stale copy."""
+    import asyncio
+    import threading
+
+    from tg_agent.utils.files import update_published_file
+
+    out = tmp_path / "history.json"
+    release = threading.Event()
+    slow_in = threading.Event()
+    seen: list[str | None] = []
+
+    def slow_merge(text: str | None) -> str:
+        slow_in.set()
+        release.wait(10)  # holds the lock while the neighbour queues up
+        data = json.loads(text) if text else {}
+        data.setdefault("chats", {})["slow"] = {}
+        return json.dumps(data, indent=2, ensure_ascii=False)
+
+    def fast_merge(text: str | None) -> str:
+        seen.append(text)
+        data = json.loads(text) if text else {}
+        data.setdefault("chats", {})["fast"] = {}
+        return json.dumps(data, indent=2, ensure_ascii=False)
+
+    slow = asyncio.create_task(asyncio.to_thread(update_published_file, tmp_path, "history.json", slow_merge))
+    async with asyncio.timeout(10):
+        await asyncio.to_thread(slow_in.wait, 10)  # the slow merge is inside the lock
+    fast = asyncio.create_task(asyncio.to_thread(update_published_file, tmp_path, "history.json", fast_merge))
+    release.set()
+    await asyncio.gather(slow, fast)
+
+    assert seen and seen[0] is not None  # the fast merge ran after the slow one held the lock
+    merged_seen = json.loads(seen[0])
+    assert "slow" in merged_seen["chats"]  # the fast persist read what the slow one committed
+    data = json.loads(out.read_text(encoding="utf-8"))
+    assert set(data["chats"]) == {"slow", "fast"}  # and both entries are in the file

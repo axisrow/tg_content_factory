@@ -14,8 +14,9 @@ from tg_agent.services.provider_service import DEFAULT_STUB_PREFIX
 from tg_agent.services.sent_registry import record_send
 from tg_agent.telegram.backends import adapt_transport_session
 from tg_agent.telegram.relay import RelayDeliveryUnconfirmedError
-from tg_agent.telegram.rpc_guard import describe_rpc_failure
+from tg_agent.telegram.rpc_guard import describe_rpc_failure, named_wait_sec
 from tg_agent.utils.errors import error_text
+from tg_shared.media import get_media_type
 
 logger = logging.getLogger(__name__)
 
@@ -132,6 +133,10 @@ class PublishResult:
     # failed: it must NOT be blindly re-sent on retry (would duplicate) nor
     # silently treated as delivered (might be lost). See publish_run.
     uncertain: bool = False
+    # The wait a flood/throttle refusal named — nothing was dispatched, so a
+    # retry after this deadline is safe (#2057). None: either delivered, or a
+    # failure that names no wait (the retry decision is the caller's).
+    retry_after_sec: float | None = None
 
 
 def _target_key(target: PipelineTarget) -> str:
@@ -376,17 +381,19 @@ class PublishService:
 
         Accounting only: a failed write logs and moves on — the publish
         result stays the primary fact. ``publish_files`` may deliver one
-        message or an album list; each id gets its own row.
+        message or an album list; each id gets its own row, named by the
+        media class read off it (#2470).
         """
         messages = msg if isinstance(msg, (list, tuple)) else [msg]
-        message_ids = [item.id for item in messages if getattr(item, "id", None) is not None]
+        delivered = [item for item in messages if getattr(item, "id", None) is not None]
         await record_send(
             self._db,
             phone=acquired_phone or "",
             entity=entity,
             recipient=recipient,
-            message_ids=message_ids,
+            message_ids=[item.id for item in delivered],
             text=text,
+            media_type=[get_media_type(item) for item in delivered],
             source="pipeline_publish",
             ref=str(ref) if ref is not None else None,
         )
@@ -588,11 +595,19 @@ class PublishService:
             logger.exception("Failed to publish to %s:%s", target.phone, target.dialog_id)
             # Flood/throttle refusals carry curated RPC attribution (#1828):
             # which RPC refused and whether anything was dispatched. Anything
-            # else keeps its plain message.
+            # else keeps its plain message. A refusal that names its wait is a
+            # retryable refusal of a target nothing was sent to (#2057).
             error = describe_rpc_failure(e) if isinstance(
                 e, (HandledFloodWaitError, TelegramRateLimitedError)
             ) else error_text(e)
-            return PublishResult(success=False, error=error)
+            wait = named_wait_sec(e)
+            return PublishResult(
+                success=False,
+                error=error,
+                phone=acquired_phone,
+                dialog_id=target.dialog_id,
+                retry_after_sec=wait or None,
+            )
         finally:
             if acquired_phone is not None:
                 # New ClientPool releases the exact lease session; older test

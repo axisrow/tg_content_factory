@@ -235,8 +235,16 @@ def error_payload(exc: BaseException) -> dict:
         # the client names it, a username-budget refusal is not a gate one.
         refused_by = ({"rpc": exc.rpc, "operation": exc.operation, "budget": exc.budget}
                       if isinstance(exc, TelegramRpcDeferredError) else {})
-        return {"kind": "rate_limited", "phone": exc.phone, "category": exc.category,
-                "retry_after_sec": float(exc.retry_after_sec), "message": str(exc), **refused_by}
+        payload = {"kind": "rate_limited", "phone": exc.phone, "category": exc.category,
+                   "retry_after_sec": float(exc.retry_after_sec), "message": str(exc), **refused_by}
+        # A server flood the backend translated (#2271) keeps its RPC and the
+        # telegram source on the wire, so the client-side receipt names the
+        # wait, not a local guard refusal. Local refusals carry neither.
+        rpc = getattr(exc, "rpc", None)
+        if isinstance(rpc, str) and getattr(exc, "source", None) == "telegram":
+            payload["rpc"] = rpc
+            payload["source"] = "telegram"
+        return payload
     if isinstance(exc, RelayAccountUnavailableError):
         return {"kind": "unavailable", "message": str(exc)}
     if isinstance(exc, RelayForbiddenError):
@@ -291,8 +299,14 @@ def rebuild_error(payload: dict, request: Any = None, *, phone: str | None = Non
             )
         # The owner's text names the account under the owner's key: another
         # account key gets the line the class writes for it.
-        return TelegramRateLimitedError(phone, category, retry_after,
-                                        message=None if phone != owner else message or None)
+        rebuilt = TelegramRateLimitedError(phone, category, retry_after,
+                                           message=None if phone != owner else message or None)
+        # A server flood keeps its RPC and telegram source (#2271).
+        for name in ("rpc", "source"):
+            value = payload.get(name)
+            if isinstance(value, str):
+                setattr(rebuilt, name, value)
+        return rebuilt
     if kind == "unavailable":
         return RelayAccountUnavailableError(message)
     if kind == "forbidden":

@@ -312,6 +312,83 @@ class MessageSearchMixin:
             has_more=has_more,
         )
 
+    async def search_mention_page(
+        self,
+        query: str,
+        *,
+        channel_id: int | None = None,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        is_fts: bool = False,
+        include_filtered: bool = False,
+        exclude_deleted: bool = False,
+        limit: int = 1000,
+    ) -> MessageSearchPage:
+        """One full page of keyword mentions for the client report (#2151).
+
+        Substring semantics by default — the one matcher rule with the
+        notification matcher (``sq_excluded``, #2047): a literal,
+        case-insensitive substring, correct for Cyrillic where ``LIKE`` folds
+        ASCII only. ``is_fts`` switches to the FTS5 index (raw syntax, token
+        semantics) for large corpora; asked without an index it is a
+        ``ValueError``, never a silent fall back to different semantics.
+        Deletions follow the channel-side shape of ``observed_deletions`` —
+        the marked ``-100…`` id the deletion stores keep (#1926); a NULL-chat
+        row (private/small-group, ids are per-account there) never matches a
+        channel-side message, the same shape-agreement the registry report
+        joins on.
+
+        The page is ``limit + 1`` probed like every store page (#766): no
+        exact ``COUNT(*)``; ``has_more`` says the report was cut.
+        """
+        if is_fts and not self._fts_available:
+            raise ValueError("FTS5 full-text search is unavailable (index build failed at startup).")
+        where, params = self._build_message_filters(
+            channel_id=channel_id,
+            date_from=date_from,
+            date_to=date_to,
+            include_filtered=include_filtered,
+        )
+        conditions: list[str] = []
+        # Placeholders bind in SQL order: the FTS MATCH sits before WHERE, the
+        # mention matcher and the deletion probe after it, LIMIT last.
+        fts_param: list = []
+        cond_params: list = []
+        if is_fts:
+            fts_join = (
+                " INNER JOIN (SELECT rowid FROM messages_fts"
+                " WHERE messages_fts MATCH ?) AS fts ON m.id = fts.rowid"
+            )
+            fts_param = [query]
+        else:
+            fts_join = ""
+            conditions.append("sq_excluded(m.text, ?)")
+            cond_params.append(query)
+        if exclude_deleted:
+            # The marked spelling of the message's channel — the deletion
+            # stores keep channels/supergroups there (``marked_channel_id``).
+            conditions.append(
+                "NOT EXISTS (SELECT 1 FROM observed_deletions od"
+                " WHERE od.message_id = m.message_id"
+                " AND od.chat_id = -(? + m.channel_id))"
+            )
+            cond_params.append(1_000_000_000_000)
+        extra_where = (" AND " + " AND ".join(conditions)) if conditions else ""
+        cur = await self._db.execute(
+            f"""SELECT m.*, c.title as channel_title, c.username as channel_username
+                FROM messages m{fts_join}
+                LEFT JOIN channels c ON m.channel_id = c.channel_id
+                {where}{extra_where}
+                ORDER BY m.date DESC, m.channel_id ASC, m.message_id ASC
+                LIMIT ?""",
+            (*fts_param, *params, *cond_params, limit + 1),
+        )
+        rows = await cur.fetchall()
+        has_more = len(rows) > limit
+        messages = self._rows_to_messages(rows[:limit])
+        await self._attach_topic_titles(messages)
+        return MessageSearchPage(messages=messages, total=limit, has_more=has_more)
+
     async def get_channel_messages_for_export(
         self,
         channel_id: int,

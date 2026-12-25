@@ -7,7 +7,7 @@ import io
 import json
 import sys
 import time
-from typing import Any
+from typing import Any, NoReturn
 
 import typer
 from telethon_floodgate import (
@@ -19,6 +19,7 @@ from telethon_floodgate import (
 from tg_agent.cli import runtime
 from tg_agent.cli.commands.common import (
     _NEG_ID_POSITIONAL,
+    MAX_CLI_LIMIT,
     OutputFormat,
     SentMessageSource,
     apply_startup,
@@ -28,11 +29,13 @@ from tg_agent.cli.commands.common import (
     resolve_channel,
     resolve_date_bounds,
     run_async,
+    stored_channel_peer,
     warn_truncated_page,
 )
 from tg_agent.models import Message
 from tg_agent.parsers import marked_channel_id
 from tg_agent.services.account_service import resolve_default_phone
+from tg_agent.telegram.collector_message_parse import get_media_type_for
 from tg_agent.telegram.collector_resolve import _channel_peer
 from tg_agent.telegram.incoming_wait import DEFAULT_SETTLE_MS, DEFAULT_WAIT_TIMEOUT_SEC
 from tg_agent.telegram.pool_dialogs import resolve_live_read_peer
@@ -44,7 +47,14 @@ from tg_agent.telegram.reactions import (
     normalize_reaction_users_limit,
     parse_reactions_json,
 )
-from tg_agent.telegram.utils import chat_id_and_type, marked_peer_id, message_id_out_of_range
+from tg_agent.telegram.utils import (
+    DialogKind,
+    chat_id_and_type,
+    describe_dialog,
+    marked_peer_id,
+    message_grouped_id,
+    message_id_out_of_range,
+)
 from tg_agent.utils.errors import error_text
 from tg_agent.utils.text_safety import csv_safe_cell
 
@@ -82,6 +92,13 @@ def _print_messages(messages: list[Message], fmt: str, total: int, has_more: boo
     ``message_id`` beside it; the store row's primary key is ``row_id``. In
     the CSV it sits before the sender block, so every column #1914 pinned
     keeps its position.
+
+    ``media_type`` (#2361) is the stored media class — ``photo``, ``video``,
+    ``document`` … ; ``None`` for a text post — so a photo post and a text
+    post no longer render alike: the last JSON key, the CSV column before
+    ``row_id`` (the sender block stays last), and in the text output a
+    ``[media: <type>]`` marker on the preview line — the live text mode's
+    marker — so a photo without a caption is not an empty post.
     """
     if fmt == "json":
         items = []
@@ -103,6 +120,7 @@ def _print_messages(messages: list[Message], fmt: str, total: int, has_more: boo
                 "sender_name": msg.sender_name,
                 "sender_username": msg.sender_username,
                 "sender_kind": msg.sender_kind,
+                "media_type": msg.media_type,
             })
         print(json.dumps(items, ensure_ascii=False, indent=2))
     elif fmt == "csv":
@@ -111,7 +129,7 @@ def _print_messages(messages: list[Message], fmt: str, total: int, has_more: boo
         writer.writerow(
             ["id", "channel_id", "message_id", "date", "text",
              "topic_id", "topic_title", "views", "forwards", "reactions",
-             "row_id", "sender_id", "sender_name", "sender_username", "sender_kind"]
+             "media_type", "row_id", "sender_id", "sender_name", "sender_username", "sender_kind"]
         )
         for msg in messages:
             writer.writerow([
@@ -122,6 +140,7 @@ def _print_messages(messages: list[Message], fmt: str, total: int, has_more: boo
                 csv_safe_cell(msg.topic_title or ""),
                 msg.views, msg.forwards,
                 format_reactions_json(msg.reactions_json),
+                msg.media_type or "",
                 msg.id,
                 msg.sender_id,
                 csv_safe_cell(msg.sender_name or ""),
@@ -139,6 +158,8 @@ def _print_messages(messages: list[Message], fmt: str, total: int, has_more: boo
             preview = text[:200].replace("\n", " ")
             if len(text) > 200:
                 preview += "..."
+            if msg.media_type:
+                preview = f"{preview} [media: {msg.media_type}]".strip()
             reactions = format_reactions_json(msg.reactions_json)
             fields = [f"#{msg.message_id}{_sender_label(msg)}"]
             if msg.topic_id is not None:
@@ -224,11 +245,33 @@ def _live_reply_to(msg) -> int | None:
     return getattr(reply_to, "reply_to_msg_id", None)
 
 
-def _print_live_json(collected: list, *, has_more: bool, chat_type: str) -> None:
-    """Live JSON envelope (#1872): records + the forward cursor.
+async def _live_read_dialog(pool, phone: str, entity) -> tuple[int, DialogKind]:
+    """The chat a live read addressed (#2360): its marked id — the form
+    `dialogs export-history` and `messages wait --json` use — with the type
+    and title at hand (:func:`describe_dialog`)."""
+    dialog_id = marked_peer_id(entity)
+    return dialog_id, await describe_dialog(pool, phone, entity, dialog_id)
+
+
+def _print_live_json(
+    collected: list, *, has_more: bool, chat_type: str, dialog_id: int, dialog: DialogKind
+) -> None:
+    """Live JSON envelope (#1872): records + the forward cursor + the chat.
 
     ``newest_id`` is the next ``--after-id`` for the loop read → process →
-    repeat; ``has_more`` says the page was truncated at ``--limit``.
+    repeat; ``has_more`` says the page was truncated at ``--limit``. The
+    envelope names the chat it read (#2360): ``dialog_id`` is its marked id,
+    ``dialog_type`` and ``dialog_title`` what is at hand — a channel, Saved
+    Messages and a bot chat no longer answer one shape.
+
+    Each record says what the text mode says about a message's media (#2343):
+    ``media_type`` — the store's vocabulary (``photo``, ``video``, ``voice``,
+    ``document``, ``web_page`` …), the one the store output of this command
+    (#2361), ``search`` and ``export`` carry, so the key means the same thing
+    in both modes; ``None`` for a text post — and ``grouped_id``, the album a
+    message belongs to, the same on every message of an album; ``None`` for a
+    single post. Both come last, after the #1872 fields in their order. A
+    photo without a caption used to be a record with ``"text": null`` alone.
     """
     items = []
     for msg in sorted(collected, key=lambda m: m.id):
@@ -250,11 +293,16 @@ def _print_live_json(collected: list, *, has_more: bool, chat_type: str) -> None
             "sender": _live_sender_name(msg),
             "reply_to": _live_reply_to(msg),
             "text": msg.text if msg.text else None,
+            "media_type": get_media_type_for(msg),
+            "grouped_id": message_grouped_id(msg),
         })
     print(json.dumps({
         "messages": items,
         "newest_id": items[-1]["id"] if items else None,
         "has_more": has_more,
+        "dialog_id": dialog_id,
+        "dialog_type": dialog.dialog_type,
+        "dialog_title": dialog.title,
     }, ensure_ascii=False, indent=2))
 
 
@@ -469,11 +517,13 @@ async def messages_read_impl(
                 has_more = len(collected) > limit
                 collected = collected[:limit]
                 if output_format == "json":
+                    # The envelope names the chat it read (#2360), by an empty read too.
+                    dialog_id, dialog = await _live_read_dialog(pool, phone, entity)
                     _, live_chat_type = chat_id_and_type(entity)
-                    if not collected:
-                        _print_live_json([], has_more=False, chat_type=live_chat_type)
-                    else:
-                        _print_live_json(collected, has_more=has_more, chat_type=live_chat_type)
+                    _print_live_json(
+                        collected, has_more=has_more and bool(collected),
+                        chat_type=live_chat_type, dialog_id=dialog_id, dialog=dialog,
+                    )
                     return
                 if not collected:
                     print("No messages found.")
@@ -571,6 +621,18 @@ async def messages_read_impl(
 _WAIT_POLL_SEC = 1.0
 
 
+def _refuse_incoming_wait(json_output: bool, message: str) -> NoReturn:
+    """Refuse an incoming ``messages wait`` (#2348).
+
+    A ``--json`` run answers in JSON whatever happened: the refusal is a record
+    with the timeout's keys and the reason inside, on stdout. The reason itself
+    goes to stderr with exit 1, as every refusal.
+    """
+    if json_output:
+        print(json.dumps({"event": False, "reason": message}, ensure_ascii=False))
+    cli_error(message)
+
+
 async def messages_wait_incoming_impl(
     config_path: str,
     *,
@@ -582,12 +644,15 @@ async def messages_wait_incoming_impl(
 ) -> None:
     """Block until an incoming message arrives in ``chat`` — the settled burst (#1871).
 
-    ``chat`` is a chat id / @username / phone, or ``"any"`` for inbox mode.
+    ``chat`` is a chat id / @username / phone, or ``"any"`` for inbox mode. A
+    number naming a stored channel row — its pk, or its channel id — is that
+    channel (#2359); a phone number is a name, never ``int()``'s user id.
     The event producer depends on who owns the connection: with the session-owner
     relay live (worker daemon or gateway) matches are pushed by the ``wait.messages``
     relay op — a relayed client never sees updates; without a daemon this process
     attaches the Telethon handler to its own client. ``--timeout`` bounds the wait
     for the *first* match; the settle tail may run past it (that is the debounce).
+    A refusal is ``_refuse_incoming_wait``: under ``--json`` it answers in JSON too.
     """
     from tg_agent.telegram import incoming_wait
     from tg_agent.telegram.relay import RelayError, RelayRemoteError
@@ -599,34 +664,52 @@ async def messages_wait_incoming_impl(
         # only that account; a connect refusal of its own is the failure reason.
         _, pool = await runtime.init_pool(config, db, phones=[phone] if phone else None)
         if not pool.clients:
-            cli_error(f"Account {phone} not connected." if phone else "No connected accounts.")
+            _refuse_incoming_wait(
+                json_output,
+                f"Account {phone} not connected." if phone else "No connected accounts.",
+            )
         if not phone:
             phone = await resolve_default_phone(db, connected=set(pool.clients))
         if phone is None:
-            cli_error("No connected accounts.")
+            _refuse_incoming_wait(json_output, "No connected accounts.")
         if phone not in pool.clients:
             raise_connect_deferral(pool, phone)
-            cli_error(f"Account {phone} not connected.")
+            _refuse_incoming_wait(json_output, f"Account {phone} not connected.")
         result = await pool.get_native_client_by_phone(phone)
         if result is None:
-            cli_error(f"Client for {phone} unavailable (flood-wait or not connected).")
+            _refuse_incoming_wait(
+                json_output, f"Client for {phone} unavailable (flood-wait or not connected)."
+            )
         client, _ = result
 
         target_chat_id: int | None = None
         if chat != "any":
+            # A phone number (``+7900…``) is the name spelling the option
+            # promises, not a chat id: ``int()`` takes the leading ``+`` and the
+            # digits went to Telegram as a user id (#2359).
             try:
-                entity_id = int(chat)
+                entity_id = None if chat.startswith("+") else int(chat)
             except ValueError:
                 entity_id = None
             resolve_target = entity_id if entity_id is not None else chat
+            if entity_id is not None:
+                # A number that names a stored channel row — its pk, or its
+                # channel id in either spelling — is that channel (#2359): the
+                # wait stands on the row's peer, the one ``messages read
+                # --live`` addresses (#2249), never on a bare user id built
+                # from the number. A number naming no row stays a dialog id.
+                stored = stored_channel_peer(await db.get_channels(), chat)
+                if stored is not None:
+                    resolve_target = stored
             try:
                 entity = await pool.resolve_entity_with_warm(
                     client, phone, resolve_target, operation="cli_messages_wait_resolve"
                 )
             except Exception as exc:
-                cli_error(
+                _refuse_incoming_wait(
+                    json_output,
                     f"Cannot resolve '{chat}' via account {phone}: {error_text(exc)}. "
-                    "The dialog may live on another account — retry with --phone."
+                    "The dialog may live on another account — retry with --phone.",
                 )
             target_chat_id = marked_peer_id(entity)
 
@@ -648,13 +731,16 @@ async def messages_wait_incoming_impl(
                 raise typer.Exit(1) from None
             except RelayRemoteError as exc:
                 if "unknown relay operation" in str(exc):
-                    cli_error(
+                    _refuse_incoming_wait(
+                        json_output,
                         f"The session owner does not serve the wait.messages relay op: {error_text(exc)}. "
-                        "Restart it once: `tg-agent restart`."
+                        "Restart it once: `tg-agent restart`.",
                     )
-                cli_error(f"messages wait failed: {error_text(exc)}")
+                _refuse_incoming_wait(json_output, f"messages wait failed: {error_text(exc)}")
             except (RelayError, ConnectionError, OSError) as exc:
-                cli_error(f"messages wait failed: the session owner went away: {error_text(exc)}")
+                _refuse_incoming_wait(
+                    json_output, f"messages wait failed: the session owner went away: {error_text(exc)}"
+                )
         if json_output:
             print(json.dumps(burst.to_json(), ensure_ascii=False, indent=2))
         else:
@@ -847,12 +933,19 @@ def run(args: argparse.Namespace) -> None:
 
 messages_app = typer.Typer(no_args_is_help=True, help="Read messages from DB or live Telegram")
 
+#: The largest ``--limit`` a stored read answers (#2351): the search probes one
+#: row past its page (``LIMIT limit + 1``) and SQLite keeps an ``INTEGER`` in 64
+#: bits, so a bigger value left the command in an ``OverflowError``.
+MAX_READ_LIMIT = 2**63 - 2
+
 
 @messages_app.command("read", context_settings=_NEG_ID_POSITIONAL)
 def messages_read(
     ctx: typer.Context,
     identifier: str = typer.Argument(..., help="Channel pk, channel_id, @username, or dialog ID"),
-    limit: int = typer.Option(50, "--limit", min=1, help="Max messages (default: 50)"),
+    limit: int = typer.Option(
+        50, "--limit", min=1, max=MAX_READ_LIMIT, help="Max messages (default: 50)"
+    ),
     live: bool = typer.Option(False, "--live", help="Read from Telegram instead of DB"),
     phone: str | None = typer.Option(
         None, "--phone", help="Account phone for --live (default: primary account)"
@@ -919,7 +1012,8 @@ def messages_wait(
         None,
         "--chat",
         help="Deletion mode: channel id, bare (e.g. 1900000107) or marked (-100…) — #1926. "
-        "Incoming mode (long-poll): chat id / @username / phone, or 'any' for every conversation",
+        "Incoming mode (long-poll): chat id / @username / phone, or 'any' for every conversation; "
+        "a number naming a stored channel (its pk or channel id) is that channel (#2359)",
     ),
     timeout: int | None = typer.Option(
         None,
@@ -991,7 +1085,7 @@ def messages_sent(
     ),
     date_from: str | None = typer.Option(None, "--date-from", help="Start date YYYY-MM-DD"),
     date_to: str | None = typer.Option(None, "--date-to", help="End date YYYY-MM-DD"),
-    limit: int = typer.Option(200, "--limit", min=1, help="Max rows (newest first)"),
+    limit: int = typer.Option(200, "--limit", min=1, max=MAX_CLI_LIMIT, help="Max rows (newest first)"),
     output_format: OutputFormat = typer.Option(
         OutputFormat.text, "--format", help="Output format (default: text)"
     ),

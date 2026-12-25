@@ -98,6 +98,35 @@ class ObservedDeletionsRepository:
         assert deleted_at is not None, "observed_deletions.deleted_at is NOT NULL"
         return row["phone"], row["chat_id"], deleted_at
 
+    async def latest_deleted_by_message(
+        self, message_ids: list[int]
+    ) -> dict[tuple[int | None, int], str]:
+        """Earliest observed ``deleted_at`` per ``(chat_id, message_id)`` shape.
+
+        One batch read for a report page (#2151): the caller matches the
+        channel-side shape itself (the marked ``-100…`` id) and leaves the
+        NULL-chat rows — private/small-group, ids are per-account there — to
+        the phone-scoped lookups. The journal prunes after seven days
+        (``prune``), so a marking covers only deletions observed in that
+        window; that is the honest answer the store holds.
+        """
+        if not message_ids:
+            return {}
+        result: dict[tuple[int | None, int], str] = {}
+        # Stay under SQLite's portable 999-variable limit per read (#1594-era rule).
+        for start in range(0, len(message_ids), 400):
+            chunk = message_ids[start : start + 400]
+            placeholders = ", ".join("?" for _ in chunk)
+            cur = await self._db.execute(
+                "SELECT chat_id, message_id, MIN(deleted_at) AS deleted_at"
+                f" FROM observed_deletions WHERE message_id IN ({placeholders})"
+                " GROUP BY chat_id, message_id",
+                chunk,
+            )
+            for row in await cur.fetchall():
+                result[(row["chat_id"], row["message_id"])] = row["deleted_at"]
+        return result
+
     async def prune(self, *, days: int = _RETENTION_DAYS) -> int:
         """Drop rows older than ``days``; mirror the gateway's event retention."""
         assert self._database is not None, (

@@ -20,7 +20,8 @@ import pytest
 from telethon import errors, types
 from telethon.errors import InviteRequestSentError
 from telethon.tl.functions.channels import GetParticipantRequest
-from telethon.tl.types import PeerChannel
+from telethon.tl.functions.messages import CheckChatInviteRequest
+from telethon.tl.types import PeerChannel, PeerUser
 from telethon.tl.types.channels import ChannelParticipant
 from telethon_floodgate import TelegramRateLimitGate
 from typer.testing import CliRunner
@@ -80,11 +81,12 @@ def _person(user_id: int, first_name: str = "Ann") -> SimpleNamespace:
     return SimpleNamespace(id=user_id, bot=False, username=None, first_name=first_name, last_name=None)
 
 
-def _message(message_id: int, text: str = "", *, sender=None, buttons=False, mentioned=False) -> SimpleNamespace:
+def _message(message_id: int, text: str = "", *, sender=None, buttons=False, mentioned=False,
+             chat: int = CLUB) -> SimpleNamespace:
     """A chat message as ``events.NewMessage`` hands it over: the author's entity, the
     mention flag, the inline keyboard."""
     return SimpleNamespace(
-        chat_id=_mark(CLUB),
+        chat_id=_mark(chat),
         chat=SimpleNamespace(title="Club"),
         message=SimpleNamespace(
             out=False, id=message_id, text=text, action=None, date=NOW, sender=sender,
@@ -96,11 +98,11 @@ def _message(message_id: int, text: str = "", *, sender=None, buttons=False, men
     )
 
 
-def _challenge(message_id: int = 501) -> SimpleNamespace:
+def _challenge(message_id: int = 501, *, chat: int = CLUB) -> SimpleNamespace:
     """What an anti-bot posts at a newcomer: the name mention and the button in one message."""
     return _message(
         message_id, "Ann, press the button to confirm you are not a bot",
-        sender=_bot(KEEPER, "keeper_bot"), buttons=True, mentioned=True,
+        sender=_bot(KEEPER, "keeper_bot"), buttons=True, mentioned=True, chat=chat,
     )
 
 
@@ -134,11 +136,18 @@ class _Transport:
     the chat — a participant record, or an exception to raise."""
 
     def __init__(self, standing: Any = None, *, answers: dict | None = None, outcome: BaseException | None = None,
-                 joined_chats: tuple = (CLUB,)):
+                 joined_chats: tuple = (CLUB,), invite_updates: tuple = (), invite_answer: Any = None):
         self.standing = standing or types.ChannelParticipantSelf(user_id=ME, inviter_id=ME, date=NOW)
         self.answers = answers or {}
         self.outcome = outcome
         self.joined_chats = joined_chats
+        #: The live invite answer (#2448): ``chats`` empty, the joined chat named by the
+        #: peer of the service message about the join in ``updates``.
+        self.invite_updates = invite_updates
+        #: What ``check_chat_invite`` answers for a link (#2165): the answer object, or an
+        #: exception to raise — a ChatInviteAlready's chat when the account is in already.
+        self.invite_answer = invite_answer
+        self.invite_requests: list[str] = []
         self.status_requests: list[tuple[int, Any]] = []
 
     async def get_input_entity(self, identifier):
@@ -156,7 +165,21 @@ class _Transport:
     async def import_chat_invite(self, invite):
         if self.outcome is not None:
             raise self.outcome
+        if self.invite_updates:
+            return SimpleNamespace(
+                chats=[],
+                updates=[
+                    SimpleNamespace(message=SimpleNamespace(peer_id=peer))
+                    for peer in self.invite_updates
+                ],
+            )
         return SimpleNamespace(chats=[PeerChannel(chat) for chat in self.joined_chats])
+
+    async def check_chat_invite(self, invite_hash):
+        self.invite_requests.append(invite_hash)
+        if isinstance(self.invite_answer, BaseException):
+            raise self.invite_answer
+        return self.invite_answer
 
     async def get_participant(self, entity, participant=None):
         self.status_requests.append((entity.channel_id, participant))
@@ -1255,6 +1278,25 @@ def test_an_invite_join_watches_the_chat_the_answer_names(cli_env):
     assert [row["event"] for row in _journaled(cli_env)] == ["joined", "challenge"]
 
 
+def test_an_invite_join_whose_answer_names_the_chat_only_in_updates_watches_it(cli_env):
+    """(#2448) The live invite answer leaves ``chats`` empty and names the joined chat
+    by the service message's peer in ``updates``: the id is dug out, the window runs,
+    and the journal rows name the pair. A user's peer in the same answer is no chat —
+    skipped."""
+    transport = _Transport(invite_updates=(PeerUser(ME), PeerChannel(CLOSED)))
+
+    result, _ = _run(
+        cli_env, transport, "https://t.me/+AAAAExampleHash", "--phone", PHONE, "--yes",
+        "--watch", "0.3", script=((0.0, _challenge(chat=CLOSED)),),
+    )
+
+    assert result.exit_code == 0, result.output
+    assert _last_line(result).startswith("challenge from @keeper_bot after 0.")
+    rows = _journaled(cli_env)
+    assert [row["event"] for row in rows] == ["joined", "challenge"]
+    assert rows[0]["chat_id"] == _mark(CLOSED)
+
+
 # --------------------------------------------------------------------------- #
 # the sweep of pending requests (#2187)
 # --------------------------------------------------------------------------- #
@@ -1491,3 +1533,214 @@ def test_a_chat_with_a_title_is_named_by_it_before_the_link(cli_env):
     assert result.exit_code == 0, result.output
     line = next(row for row in result.stdout.splitlines() if PHONE in row)
     assert "Hobby chat" in line and link not in line
+
+
+# --------------------------------------------------------------------------- #
+# the join request sent through an invite link (#2165): the transition by the target
+# --------------------------------------------------------------------------- #
+
+
+def _invite_answer(chat: Any = None) -> SimpleNamespace:
+    """What ``messages.checkChatInvite`` answers: ``ChatInviteAlready`` carries the chat
+    the link stood for once the account is in it; without one the request still waits."""
+    return SimpleNamespace(chat=chat)
+
+
+def _club_channel() -> types.Channel:
+    return types.Channel(id=CLUB, access_hash=9, title="Club", photo=types.ChatPhotoEmpty(), date=NOW,
+                         megagroup=True)
+
+
+@pytest.mark.anyio
+async def test_the_transport_sends_check_chat_invite_as_its_own_priced_operation(caplog, monkeypatch):
+    """One ``messages.checkChatInvite`` for the link a join request was asked by (#2165):
+    a one-shot read at the tag its registered siblings take, no "not registered"
+    fallback (the #1784 guard)."""
+
+    class _Client:
+        def __init__(self):
+            self.requests: list[Any] = []
+
+        async def __call__(self, request):
+            self.requests.append(request)
+            return _invite_answer(_club_channel())
+
+    client = _Client()
+    gate = TelegramRateLimitGate()
+    session = TelegramTransportSession(
+        client, disconnect_on_close=False, phone=PHONE, pool=SimpleNamespace(_rate_limit_gate=gate)
+    )
+    operations: list[str] = []
+    run = session._run
+
+    async def _spied(operation, awaitable, **kwargs):
+        operations.append(operation)
+        return await run(operation, awaitable, **kwargs)
+
+    monkeypatch.setattr(session, "_run", _spied)
+
+    with caplog.at_level(logging.WARNING):
+        answer = await session.check_chat_invite("AAAAExampleHash")
+
+    assert operations == ["telegram_check_chat_invite"]
+    (request,) = client.requests
+    assert isinstance(request, CheckChatInviteRequest)
+    assert request.hash == "AAAAExampleHash"
+    assert answer.chat.id == CLUB
+    assert cast(Any, gate.snapshot(PHONE))["categories"]["default"]["used"] == 1
+    assert not [record for record in caplog.records if "not registered" in record.getMessage()]
+
+
+@pytest.mark.anyio
+async def test_the_sweep_follows_an_invite_link_request_whose_account_is_in_the_chat_now(db):
+    """(#2165, the PR 2166 note) A request by an invite link names no chat; the link it
+    was asked by does. Approved since — the link answers the chat, the standing confirms
+    the account is in — the pair is settled the way the queue settles an id-bearing one:
+    ``joined`` naming the request, the requester remembered, the standing journaled."""
+    from tg_agent.services.join_watch import sweep_pending_requests
+
+    link = "https://t.me/+AAAAExampleHash"
+    await _seed(db, None, "requested", _at(6), target=link)
+    transport = _Transport(invite_answer=_invite_answer(_club_channel()))
+    pool = _pool(transport, phones=(PHONE,))
+
+    problems = await sweep_pending_requests(pool, db.repos.join_log)
+
+    assert problems == []
+    assert transport.invite_requests == ["AAAAExampleHash"]
+    rows = await _rows(db)
+    request = rows[0]
+    assert [row["event"] for row in rows] == ["requested", "joined"]
+    assert (rows[-1]["chat_id"], rows[-1]["target"], rows[-1]["approves_request"]) == (
+        _mark(CLUB), link, request["id"],
+    )
+    # The request is settled — it names no chat to group into, and the approval names
+    # it: no listing reads it as a pair waiting for an admin for ever (#2165).
+    assert await db.repos.join_log.latest_per_chat(events=("requested",)) == []
+    # The approval is the queue's own: the requester is remembered as the reading account.
+    pool.remember_channel_phone.assert_awaited_once_with(CLUB, PHONE)
+
+
+@pytest.mark.anyio
+async def test_an_invite_request_whose_account_is_not_in_the_chat_yet_is_left_waiting(db):
+    """The link answering the chat is not a membership: Telegram may name the chat to an
+    account whose request is still pending. Only the standing journals ``joined`` — a
+    ``left`` standing writes nothing, and the pair waits as before."""
+    from tg_agent.services.join_watch import sweep_pending_requests
+
+    await _seed(db, None, "requested", _at(6), target="https://t.me/+AAAAExampleHash")
+    transport = _Transport(
+        invite_answer=_invite_answer(_club_channel()),
+        answers={CLUB: errors.UserNotParticipantError(None)},
+    )
+    pool = _pool(transport, phones=(PHONE,))
+
+    problems = await sweep_pending_requests(pool, db.repos.join_log)
+
+    assert problems == []
+    assert [row["event"] for row in await _rows(db)] == ["requested"]
+    pool.remember_channel_phone.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_the_sweep_leaves_an_invite_request_whose_link_still_waits_alone(db):
+    """A link that names no chat yet — the request still waits for an admin — asks no
+    standing and journals nothing: the wait is the designed outcome."""
+    from tg_agent.services.join_watch import sweep_pending_requests
+
+    await _seed(db, None, "requested", _at(6), target="https://t.me/+AAAAExampleHash")
+    transport = _Transport(invite_answer=_invite_answer())  # no chat: still waiting
+    pool = _pool(transport, phones=(PHONE,))
+
+    problems = await sweep_pending_requests(pool, db.repos.join_log)
+
+    assert problems == []
+    assert transport.status_requests == []
+    assert [row["event"] for row in await _rows(db)] == ["requested"]
+
+
+@pytest.mark.anyio
+async def test_the_sweep_names_an_invite_request_whose_account_is_not_connected(db):
+    """A pair whose account is off is said, like an id-bearing one: silence every five
+    minutes would hide the request behind a dead account."""
+    from tg_agent.services.join_watch import sweep_pending_requests
+
+    await _seed(db, None, "requested", _at(6), phone=OTHER, target="https://t.me/+AAAAExampleHash")
+    pool = _pool(_Transport(), phones=(PHONE,))
+
+    problems = await sweep_pending_requests(pool, db.repos.join_log)
+
+    assert len(problems) == 1 and "+7999" in problems[0] and "not connected" in problems[0]
+    assert [row["event"] for row in await _rows(db, OTHER)] == ["requested"]
+
+
+@pytest.mark.anyio
+async def test_the_sweep_names_an_invite_request_whose_link_refuses(db):
+    """A link that went dead — revoked, expired — is one problem for the sweep, and the
+    pair keeps its row: a refusal is no verdict on the request."""
+    from tg_agent.services.join_watch import sweep_pending_requests
+
+    link = "https://t.me/+AAAAExampleHash"
+    await _seed(db, None, "requested", _at(6), target=link)
+    transport = _Transport(invite_answer=errors.InviteHashExpiredError(None))
+    pool = _pool(transport, phones=(PHONE,))
+
+    problems = await sweep_pending_requests(pool, db.repos.join_log)
+
+    assert len(problems) == 1 and link in problems[0]
+    assert [row["event"] for row in await _rows(db)] == ["requested"]
+
+
+def test_refresh_follows_an_invite_link_request_through_the_link(cli_env):
+    """(#2165) ``join-status --refresh`` settles an invite-link request the sweep's way:
+    the link names the chat, the standing confirms it, the journal follows. The row the
+    older build left alone forever now ends its wait."""
+    link = "https://t.me/+AAAAExampleHash"
+    asyncio.run(
+        cli_env.repos.join_log.record(phone=PHONE, chat_id=None, event="requested", at=T1, target=link)
+    )
+    transport = _Transport(invite_answer=_invite_answer(_club_channel()))
+
+    result, _ = _status(cli_env, "--refresh", "--format", "json", transport=transport)
+
+    assert result.exit_code == 0, result.output
+    assert transport.invite_requests == ["AAAAExampleHash"]
+    (item,) = json.loads(result.stdout)
+    assert (item["chat_id"], item["event"], item["target"]) == (_mark(CLUB), "joined", link)
+    rows = _journaled(cli_env)
+    request = rows[0]
+    assert [row["event"] for row in rows] == ["requested", "joined"]
+    assert (rows[-1]["chat_id"], rows[-1]["approves_request"]) == (_mark(CLUB), request["id"])
+
+
+def test_refresh_names_an_invite_request_its_link_refuses_and_fails(cli_env):
+    """A link that cannot be asked is said on stderr, and the exit code says the report
+    is not complete (#2058) — a silent `requested` pair for ever is not an answer."""
+    link = "https://t.me/+AAAAExampleHash"
+    asyncio.run(
+        cli_env.repos.join_log.record(phone=PHONE, chat_id=None, event="requested", at=T1, target=link)
+    )
+    transport = _Transport(invite_answer=errors.InviteHashInvalidError(None))
+
+    result, _ = _status(cli_env, "--refresh", transport=transport)
+
+    assert result.exit_code == 1
+    assert "refresh incomplete" in result.stderr and link in result.stderr
+    assert [row["event"] for row in _journaled(cli_env)] == ["requested"]
+
+
+@pytest.mark.anyio
+async def test_an_invite_approval_is_not_a_second_join_for_the_limit(db):
+    """The approval the link's follow journals names the request (``approves_request``):
+    the pair spends one join, as an id-bearing approval does."""
+    request_id = await db.repos.join_log.record(
+        phone=PHONE, chat_id=None, event="requested", at=_ago(hours=3), target="https://t.me/+AAAAExampleHash"
+    )
+    await db.repos.join_log.record(
+        phone=PHONE, chat_id=_mark(CLUB), event="joined", at=_ago(hours=1),
+        target="https://t.me/+AAAAExampleHash", approves_request=request_id,
+    )
+
+    rows = await db.repos.join_log.joins_since(PHONE, since=_ago(hours=24))
+
+    assert [row["event"] for row in rows] == ["requested"]

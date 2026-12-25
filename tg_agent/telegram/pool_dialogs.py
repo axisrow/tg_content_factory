@@ -24,6 +24,7 @@ Behaviour is unchanged by the split: the same methods run on the same single
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 import time
@@ -41,7 +42,17 @@ from telethon.errors import (
     UsernameNotOccupiedError,
 )
 from telethon.tl.types import Channel as TLChannel
-from telethon.tl.types import ChannelForbidden, PeerChannel, PeerChat, PeerUser, TypeInputPeer
+from telethon.tl.types import (
+    ChannelForbidden,
+    InputPeerChannel,
+    InputPeerChat,
+    InputPeerSelf,
+    InputPeerUser,
+    PeerChannel,
+    PeerChat,
+    PeerUser,
+    TypeInputPeer,
+)
 from telethon_floodgate import (
     TRANSIENT_FLOOD_WAIT_RETRY_BUDGET_SEC,
     HandledFloodWaitError,
@@ -72,7 +83,9 @@ from tg_agent.telegram.dialog_removal import (
 )
 from tg_agent.telegram.dialog_snapshots import DialogSnapshotWriter
 from tg_agent.telegram.flood_scope import LOOKUP_FAMILIES
+from tg_agent.telegram.rpc_guard import describe_rpc_failure
 from tg_agent.telegram.utils import marked_peer_id, normalize_utc
+from tg_agent.utils.datetime import parse_utc_datetime
 from tg_agent.utils.errors import error_text
 
 if TYPE_CHECKING:
@@ -93,6 +106,54 @@ _POST_LINK_RE = re.compile(r"(t\.me/[^/\s]+)/\d+$")
 def normalize_post_link(identifier: str) -> str:
     """Strip a trailing post id: ``https://t.me/channel/123`` → ``https://t.me/channel``."""
     return _POST_LINK_RE.sub(r"\1", identifier)
+
+
+def probe_peer_id(entity: object) -> int | None:
+    """The channel a resolved entity names — or ``None`` for a user or a bot (#2326).
+
+    A channel, a basic group and a ``ChannelForbidden`` — a private channel this
+    account cannot read — carry a ``title`` and their id; a user (the account's
+    own id, a bot) carries neither and names no channel. The id is known from
+    the resolve on: it is the card's ``channel_id``, and the one every refusal
+    after the resolve carries.
+    """
+    return getattr(entity, "id", None) if hasattr(entity, "title") else None
+
+
+def probe_peer_refusal(entity: object) -> str | None:
+    """Why a resolved entity cannot be probed as a channel — or ``None`` when it can (#2326).
+
+    ``channel probe`` reads a card through ``channels.getFullChannel`` and the
+    entity's history, which take a channel or supergroup alone: a user — the
+    account's own id, a bot — has no ``title`` and fails the request's cast
+    with ``TypeError: Cannot cast InputPeerUser to any kind of InputChannel``
+    after the resolve already succeeded. That is a refusal the caller names
+    before any request leaves. A ``ChannelForbidden`` is a private channel
+    this account cannot read (the answer ``resolve_entity_with_warm`` gives
+    for one).
+    """
+    if isinstance(entity, ChannelForbidden):
+        return "private channel the account cannot read"
+    if probe_peer_id(entity) is None:
+        return "not a channel: a user or a bot has no card to probe"
+    return None
+
+
+def probe_card_refusal(exc: BaseException) -> str:
+    """The reason a ``channel probe`` card read failed, worded once (#2326).
+
+    A flood refusal — Telegram's or the local guard's — goes through
+    :func:`describe_rpc_failure`: the RPC, the delivery verdict and the retry
+    deadline, never the exception text. ``ChannelPrivateError`` /
+    ``ChatAdminRequiredError`` are a private channel or one the account was
+    banned from — the request left, the answer is Telegram's own. Anything
+    else is its ``error_text``.
+    """
+    if isinstance(exc, (HandledFloodWaitError, TelegramRateLimitedError)):
+        return describe_rpc_failure(exc)
+    if isinstance(exc, (ChannelPrivateError, ChatAdminRequiredError)):
+        return f"private channel the account cannot read ({error_text(exc)})"
+    return error_text(exc)
 
 
 async def resolve_live_read_peer(pool: ClientPool, client: object, phone: str, target: object, local: Channel | None):
@@ -135,6 +196,11 @@ DIALOG_FETCH_PASS_TIMEOUT_SEC = 180.0
 DIALOG_FETCH_TOTAL_BUDGET_SEC = 300.0
 DIALOG_FETCH_MAX_PASSES = 12
 DIALOG_FETCH_UPSERT_CHUNK = 200
+# How long a saved partial-sweep boundary may drive a resume (#2272). The
+# rerun the CLI advises waits out a blocking flood, whose deadline can reach a
+# day; past this window the boundary is spent, because dialogs joined since the
+# interrupted pass sit AHEAD of it and resuming would silently skip them.
+DIALOG_SWEEP_RESUME_TTL_SEC = 24 * 3600.0
 
 
 class ForumTopicsError(RuntimeError):
@@ -230,6 +296,76 @@ def _advance_cursor(cursor: _DialogCursor, dialog: Any) -> None:
         return
     cursor.offset_id = message_id
     cursor.offset_date = message_date
+
+
+def _cursor_payload(cursor: _DialogCursor) -> dict | None:
+    """JSON-safe snapshot of a sweep position (#2272), or None at the start.
+
+    Only the four InputPeer kinds Telethon's dialog iterator anchors on are
+    serialized; anything else refuses so a resume never sends an unusable peer.
+    """
+    if cursor.is_start:
+        return None
+    peer = cursor.offset_peer
+    if isinstance(peer, InputPeerSelf):
+        peer_payload: dict[str, Any] = {"cls": "InputPeerSelf"}
+    elif isinstance(peer, InputPeerChannel):
+        peer_payload = {
+            "cls": "InputPeerChannel",
+            "channel_id": peer.channel_id,
+            "access_hash": peer.access_hash,
+        }
+    elif isinstance(peer, InputPeerUser):
+        peer_payload = {
+            "cls": "InputPeerUser",
+            "user_id": peer.user_id,
+            "access_hash": peer.access_hash,
+        }
+    elif isinstance(peer, InputPeerChat):
+        peer_payload = {"cls": "InputPeerChat", "chat_id": peer.chat_id}
+    else:
+        return None
+    date = cursor.offset_date
+    return {
+        "offset_id": cursor.offset_id,
+        "offset_date": date.isoformat() if isinstance(date, datetime) else None,
+        "offset_peer": json.dumps(peer_payload),
+    }
+
+
+def _cursor_from_payload(row: dict) -> _DialogCursor | None:
+    """Rebuild a saved sweep position; None when it cannot be trusted.
+
+    A boundary that fails to rebuild is discarded, never half-used: the sweep
+    starts fresh rather than resuming from an unusable peer.
+    """
+    try:
+        peer_data = json.loads(row["offset_peer"])
+        cls = peer_data["cls"]
+        if cls == "InputPeerSelf":
+            peer: TypeInputPeer = InputPeerSelf()
+        elif cls == "InputPeerChannel":
+            peer = InputPeerChannel(
+                channel_id=int(peer_data["channel_id"]),
+                access_hash=int(peer_data["access_hash"]),
+            )
+        elif cls == "InputPeerUser":
+            peer = InputPeerUser(
+                user_id=int(peer_data["user_id"]),
+                access_hash=int(peer_data["access_hash"]),
+            )
+        elif cls == "InputPeerChat":
+            peer = InputPeerChat(chat_id=int(peer_data["chat_id"]))
+        else:
+            return None
+        date = parse_utc_datetime(row.get("offset_date")) if row.get("offset_date") else None
+        return _DialogCursor(
+            offset_date=date,
+            offset_id=int(row.get("offset_id") or 0),
+            offset_peer=peer,
+        )
+    except (TypeError, ValueError, KeyError, json.JSONDecodeError):
+        return None
 
 
 class DialogFetchResult(list[dict]):
@@ -1875,15 +2011,93 @@ class DialogsMixin:
             )
             return 0
 
+    async def _load_sweep_resume(
+        self, phone: str, cache_mode: str
+    ) -> tuple[_DialogCursor, list[dict]] | None:
+        """The saved boundary of this account's interrupted full sweep (#2272), and the rows saved before it.
+
+        The CLI advises rerunning `dialogs refresh` after a blocking flood; the
+        rerun is a new process whose sweep would otherwise start at offset 0
+        and re-read every page the interrupted pass already saved. Only the
+        full sweep persists partial rows, so only it resumes. A boundary older
+        than the TTL is discarded: dialogs joined since the interrupted pass
+        sit ahead of it, and resuming would silently skip them. Best effort: a
+        sweep that cannot read its resume state starts fresh.
+        """
+        if cache_mode != "full":
+            return None
+        try:
+            row = await self._db.repos.dialog_cache.get_sweep_cursor(phone)
+            if row is None:
+                return None
+            updated = parse_utc_datetime(row.get("updated_at") or "")
+            if (
+                updated is not None
+                and (datetime.now(timezone.utc) - updated).total_seconds()
+                > DIALOG_SWEEP_RESUME_TTL_SEC
+            ):
+                await self._db.repos.dialog_cache.clear_sweep_cursor(phone)
+                return None
+            cursor = _cursor_from_payload(row)
+            if cursor is None:
+                return None
+            head = await self._db.repos.dialog_cache.list_dialogs(phone)
+            if not head:
+                # The rows the boundary was saving are gone (cache-clear): the
+                # boundary alone resumes nothing.
+                await self._db.repos.dialog_cache.clear_sweep_cursor(phone)
+                return None
+            return cursor, head
+        except Exception:
+            logger.debug(
+                "get_dialogs_for_phone: cannot read sweep resume state for %s",
+                phone,
+                exc_info=True,
+            )
+            return None
+
+    async def _store_sweep_boundary(self, phone: str, snapshot: DialogSnapshotWriter) -> None:
+        """Persist the boundary a partial sweep stopped at (#2272).
+
+        A completed snapshot replaces the cache wholesale — ``replace_dialogs``
+        retires the boundary in its transaction — so only the partial path
+        writes here. Best effort: losing a boundary costs a re-read next run,
+        never a wrong result.
+        """
+        if snapshot.cache_mode != "full":
+            return
+        cursor = snapshot.cursor
+        if cursor is None or cursor.is_start:
+            return
+        payload = _cursor_payload(cursor)
+        if payload is None:
+            return
+        try:
+            await self._db.repos.dialog_cache.save_sweep_cursor(phone, payload)
+        except Exception:
+            logger.warning(
+                "get_dialogs_for_phone: could not save the sweep boundary for %s",
+                phone,
+                exc_info=True,
+            )
+
     async def _sweep_dialogs_for_phone(
         self, session: TelegramTransportSession, acquired_phone: str, *,
         include_dm: bool, mode: str, snapshot: DialogSnapshotWriter, started_at: float,
+        resume: tuple[_DialogCursor, list[dict]] | None = None,
     ) -> None:
         """Traverse resumable pages under the existing pass and total budgets."""
         stats = snapshot.stats
         items = snapshot.items
-        cursor = _DialogCursor()
-        seen_ids: set[int] = set()
+        cursor = resume[0] if resume is not None else _DialogCursor()
+        # A resumed sweep seeds the ids the interrupted pass already saved, so
+        # the boundary page it re-reads drops the overlap instead of writing
+        # the head rows twice into the completed snapshot (#2272).
+        seen_ids: set[int] = (
+            {int(row["channel_id"]) for row in resume[1] if isinstance(row["channel_id"], int)}
+            if resume is not None
+            else set()
+        )
         try:
             me = await session.fetch_me()
             my_id: int | None = me.id
@@ -2067,6 +2281,9 @@ class DialogsMixin:
                 stats.passes,
                 len(items),
             )
+        # The position every exit left the sweep at (#2272): the caller saves it
+        # when the sweep ended partial, so the next process resumes from here.
+        snapshot.cursor = cursor
 
     async def _fetch_dialogs_for_phone(
         self,
@@ -2086,9 +2303,16 @@ class DialogsMixin:
             cast("ClientPool", self), acquired_phone, cache_mode, stats, chunk_size=DIALOG_FETCH_UPSERT_CHUNK
         )
         try:
+            resume = await self._load_sweep_resume(acquired_phone, cache_mode)
+            if resume is not None:
+                # #2272: the head the interrupted pass saved is part of the
+                # completed snapshot; the tail streams after the boundary. The
+                # rows go into items directly — they are already persisted and
+                # must not re-upsert.
+                snapshot.items.extend(resume[1])
             await self._sweep_dialogs_for_phone(
                 session, acquired_phone, include_dm=include_dm, mode=mode,
-                snapshot=snapshot, started_at=started_at,
+                snapshot=snapshot, started_at=started_at, resume=resume,
             )
             elapsed_ms = int((time.perf_counter() - started_at) * 1000)
             logger.info(
@@ -2109,6 +2333,8 @@ class DialogsMixin:
                 len(snapshot.items),
             )
             await snapshot.finish()
+            if stats.partial:
+                await self._store_sweep_boundary(acquired_phone, snapshot)
             return DialogFetchResult(snapshot.items, partial=stats.partial, saved=stats.saved)
         finally:
             await snapshot.flush_remaining()
@@ -2137,7 +2363,9 @@ class DialogsMixin:
 
         Marked ``-100<bare>`` channel/supergroup ids are normalised with
         ``bare_channel_id`` when building peers, while ``outcomes`` stays keyed
-        by the id as passed (#2336).
+        by the id as passed (#2336) — and take the channel route whatever type
+        came with them (2382 review): a queued payload may carry a stale type,
+        and ``PeerChat(bare)`` is a real basic group.
 
         Returns the booleans — ``True`` for a dialog that was left — carrying
         each dialog's typed outcome (``RemovalOutcomes``, #2337): a request a
@@ -2156,6 +2384,10 @@ class DialogsMixin:
         outcomes = RemovalOutcomes()
         try:
             for cid, ctype in dialogs:
+                if cid < 0 and bare_channel_id(cid) != abs(cid):
+                    # A marked ``-100<bare>`` id is a channel whatever type came
+                    # with it: ``PeerChat(bare)`` names a real basic group.
+                    ctype = "channel"
                 try:
                     if ctype in ("dm", "bot", "saved"):
                         peer = PeerUser(cid)
@@ -2238,7 +2470,10 @@ class DialogsMixin:
         dialogs: list of (channel_id, channel_type) as produced by
         ``get_dialogs_for_phone``. Marked ``-100<bare>`` channel/supergroup ids
         are normalised with ``bare_channel_id`` when building peers, while
-        ``outcomes`` stays keyed by the id as passed (#2336).
+        ``outcomes`` stays keyed by the id as passed (#2336) — and take the
+        channel route whatever type came with them (2382 review): a queued
+        payload may carry a stale type, and ``delete_chat(bare)`` is the
+        request that deletes a basic group.
 
         Returns the booleans — ``True`` for a dialog that was deleted — with
         each dialog's typed outcome, classified as ``leave_channels`` does
@@ -2256,6 +2491,10 @@ class DialogsMixin:
         outcomes = RemovalOutcomes()
         try:
             for cid, ctype in dialogs:
+                if cid < 0 and bare_channel_id(cid) != abs(cid):
+                    # A marked ``-100<bare>`` id is a channel whatever type came
+                    # with it: ``PeerChat(bare)`` names a real basic group.
+                    ctype = "channel"
                 try:
                     if ctype in ("dm", "bot", "saved"):
                         peer: object = PeerUser(cid)

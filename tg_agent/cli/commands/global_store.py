@@ -7,11 +7,13 @@ from pathlib import Path
 import typer
 
 from tg_agent.cli.commands.common import apply_startup, caller_path, cli_error, run_async
+from tg_agent.cli.runtime import reload_validated_config, validated_config
 from tg_agent.config import (
     global_marker_path,
-    load_config,
     read_global_store_marker,
 )
+from tg_agent.database.connection import DatabasePathError
+from tg_agent.utils.errors import error_text
 
 
 def _restart_hint() -> None:
@@ -35,10 +37,15 @@ async def enable_impl(config_path: str, phones: list[str] | None = None) -> None
 
     if not phones:
         cli_error("Select shared accounts explicitly: global enable --account PHONE (repeatable).")
-    binding = await enable_project(config_path, phones)
-    config = load_config(config_path)
+    config = validated_config(config_path)
+    try:
+        binding = await enable_project(config_path, phones, config=config)
+    except DatabasePathError as exc:
+        # #2352: the enrollment checks the database path itself — refused before
+        # anything is written; the command says it as every database command does.
+        cli_error(f"Error: {error_text(exc)}")
     print(f"Shared gateway enabled: {binding.store_root}")
-    print(f"Project database: {config.database.path}")
+    print(f"Project database: {binding.database_path or config.database.path}")
     _maybe_suggest_key(config)
 
 
@@ -53,12 +60,15 @@ def disable_impl(config_path: str) -> None:
     if read_binding(marker) is not None:
         from tg_agent.gateway.enrollment import disable_project
 
-        run_async(disable_project(config_path))
+        try:
+            run_async(disable_project(config_path))
+        except DatabasePathError as exc:
+            cli_error(f"Error: {error_text(exc)}")
         print("Shared gateway disabled for this project; project data and shared accounts retained.")
-        print(f"Project database: {load_config(config_path).database.path}")
+        print(f"Project database: {reload_validated_config(config_path).database.path}")
         return
     marker.unlink()
-    config = load_config(config_path)
+    config = validated_config(config_path)
     print("Global store disabled for this project; back to the local data directory.")
     print(f"local database : {config.database.path}")
     print(f"local sessions : {config.telegram_runtime.session_cache_dir}")
@@ -75,8 +85,9 @@ def status_impl(config_path: str) -> None:
 
         print(f"Shared gateway: {binding.store_root}")
         print(f"Project: {binding.project_id}")
-        print(f"Project database: {load_config(config_path).database.path}")
-        status = run_async(TelegramGatewayClient.inspect_config(load_config(config_path)))
+        config = validated_config(config_path)
+        print(f"Project database: {config.database.path}")
+        status = run_async(TelegramGatewayClient.inspect_config(config))
         print(f"Gateway relay: {'up' if status.get('available') else 'down'}"
               + (f" ({status['reason']})" if status.get("reason") else ""))
         for account in status.get("accounts", []):
@@ -90,13 +101,13 @@ def status_impl(config_path: str) -> None:
         print(f"Legacy marker detected ({global_marker_path().name}) — it no longer "
               f"redirects the database (owner decision #1724: global auth never "
               f"implies a global database).")
-        config = load_config(config_path)
+        config = validated_config(config_path)
         print(f"project database : {config.database.path}")
         print(f"project sessions : {config.telegram_runtime.session_cache_dir}")
         print("Replace it with a binding to share accounts: global enable --account PHONE "
               f"(store root would be {root}).")
         return
-    config = load_config(config_path)
+    config = validated_config(config_path)
     print(f"Global store: disabled (no {global_marker_path().name} in the project directory)")
     print(f"local database : {config.database.path}")
     print(f"local sessions : {config.telegram_runtime.session_cache_dir}")
@@ -137,7 +148,12 @@ def global_migrate(
 
     project_db = Path(caller_path(str(project_db)))  # caller-relative, pre-chdir (#1959)
     apply_startup(ctx)
-    run_async(migrate_project(ctx.obj.config, project_db, accounts))
+    try:
+        run_async(migrate_project(ctx.obj.config, project_db, accounts))
+    except DatabasePathError as exc:
+        # #2454: the migration checks its destination itself — refused before the
+        # journal and the source snapshot are written; said as every database command does.
+        cli_error(f"Error: {error_text(exc)}")
     print(f"Project migrated: {project_db}")
 
 

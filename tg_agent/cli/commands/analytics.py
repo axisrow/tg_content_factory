@@ -9,6 +9,8 @@ import typer
 from tg_agent.cli import runtime
 from tg_agent.cli.commands.common import (
     _NEG_ID_POSITIONAL,
+    MAX_ANALYTICS_DAYS,
+    MAX_CLI_LIMIT,
     AnalyticsGenre,
     AnalyticsUseful,
     apply_startup,
@@ -514,7 +516,9 @@ async def usefulness_impl(config_path: str, *, limit: int, as_json: bool) -> Non
         samples = await db.filter_repo.fetch_recent_post_samples(
             sample_size=USEFULNESS_SAMPLE_SIZE
         )
-        if not samples:
+        # The notice is for the text report alone: under --json an empty report
+        # is the JSON document of no rows, printed below (#2348).
+        if not samples and not as_json:
             print("No channels with collected posts found.")
             return
         meta = {
@@ -578,7 +582,10 @@ async def authority_impl(
     _, db = await runtime.init_db(config_path)
     try:
         posts = await collect_window_posts(db, days=days)
-        if not posts:
+        # The notice is for the text report alone: under --json an empty window
+        # is the envelope with zero counts and no rows (#2348), and --apply
+        # writes no tag over it.
+        if not posts and not as_json:
             print(f"No posts found in the last {days} days.")
             return
         ratings = compute_authority(posts)
@@ -812,7 +819,9 @@ def analytics_summary(ctx: typer.Context) -> None:
 @analytics_app.command("daily")
 def analytics_daily(
     ctx: typer.Context,
-    days: int = typer.Option(30, "--days", min=1, help="Number of days (default: 30)"),
+    days: int = typer.Option(
+        30, "--days", min=1, max=MAX_ANALYTICS_DAYS, help="Number of days (default: 30)"
+    ),
     pipeline_id: int | None = typer.Option(None, "--pipeline-id"),
 ) -> None:
     """Daily generation stats."""
@@ -845,7 +854,7 @@ def analytics_trending_topics(
 def analytics_trending_channels(
     ctx: typer.Context,
     days: int = typer.Option(7, "--days", min=1, help="Number of days (default: 7)"),
-    limit: int = typer.Option(20, "--limit", min=1),
+    limit: int = typer.Option(20, "--limit", min=1, max=MAX_CLI_LIMIT),
 ) -> None:
     """Top channels by activity."""
     apply_startup(ctx)
@@ -872,7 +881,7 @@ def analytics_peak_hours(ctx: typer.Context) -> None:
 @analytics_app.command("calendar")
 def analytics_calendar(
     ctx: typer.Context,
-    limit: int = typer.Option(20, "--limit", min=1),
+    limit: int = typer.Option(20, "--limit", min=1, max=MAX_CLI_LIMIT),
     pipeline_id: int | None = typer.Option(None, "--pipeline-id"),
 ) -> None:
     """Upcoming scheduled publications."""
@@ -883,8 +892,10 @@ def analytics_calendar(
 @analytics_app.command("trending-emojis")
 def analytics_trending_emojis(
     ctx: typer.Context,
-    days: int = typer.Option(7, "--days", min=1, help="Number of days (default: 7)"),
-    limit: int = typer.Option(20, "--limit", min=1),
+    days: int = typer.Option(
+        7, "--days", min=1, max=MAX_ANALYTICS_DAYS, help="Number of days (default: 7)"
+    ),
+    limit: int = typer.Option(20, "--limit", min=1, max=MAX_CLI_LIMIT),
 ) -> None:
     """Trending emojis in messages."""
     apply_startup(ctx)
@@ -962,7 +973,11 @@ def analytics_usefulness(
 def analytics_authority(
     ctx: typer.Context,
     days: int = typer.Option(
-        DEFAULT_WINDOW_DAYS, "--days", min=1, help="Collection window in days (default: 30)"
+        DEFAULT_WINDOW_DAYS,
+        "--days",
+        min=1,
+        max=MAX_ANALYTICS_DAYS,
+        help="Collection window in days (default: 30)",
     ),
     apply: bool = typer.Option(
         False, "--apply", help="Write tier tags (auth:A/B/C) to channels; default is a dry-run"

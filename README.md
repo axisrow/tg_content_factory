@@ -51,12 +51,17 @@ and database. The CLI resolves it deterministically and **never** from the
 working directory it was launched from (#1959): an explicit `--config` makes its
 directory the root, otherwise `--root` / `TG_AGENT_ROOT` names it, otherwise the
 well-known `~/.tg-agent` is used when it holds `config.yaml`; without any root
-the command exits 1 with a one-line cause. To bootstrap a fresh project, set the
-root once (shell profile, tmux, systemd unit) and put `.env` there — it is
-auto-loaded from the root by every command:
+the command exits 1 with a one-line cause. Every project needs a `config.yaml` in
+its root (#2420): a missing, empty (whitespace- or comment-only), `null`, scalar/list,
+malformed or otherwise invalid file is refused with exit 1 and one `Error:
+[CONFIG_NOT_FOUND | CONFIG_EMPTY | CONFIG_INVALID]: <path>` line on stderr before any
+database, log or data directory is created — an explicit `{}` opts into the defaults.
+To bootstrap a fresh project, set the root once (shell profile, tmux, systemd unit),
+write the config and put `.env` there — it is auto-loaded from the root by every command:
 
 ```bash
-mkdir -p ~/tg-agent-factory && export TG_AGENT_ROOT=~/tg-agent-factory   # or --root on each command
+mkdir -p ~/tg-agent-factory && echo '{}' > ~/tg-agent-factory/config.yaml
+export TG_AGENT_ROOT=~/tg-agent-factory   # or --root on each command
 ```
 
 ```
@@ -159,7 +164,7 @@ note, migration story, and rationale for de-emphasizing mandatory `sqlite-vec`.
 
 ### config.yaml
 
-Supports `${ENV_VAR}` substitution. Empty env vars are dropped (defaults apply).
+Required in the project root (#2420) — `{}` alone is valid and opts into the defaults. Supports `${ENV_VAR}` substitution. Empty env vars are dropped (defaults apply). A project that used to run without a `config.yaml` keeps working once it holds one; a missing or empty file is refused instead of silently running on defaults.
 
 | Section | Description |
 |---|---|

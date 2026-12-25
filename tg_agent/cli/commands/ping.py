@@ -18,6 +18,7 @@ import typer
 
 from tg_agent.cli import runtime, worker_handoff
 from tg_agent.cli.commands.common import (
+    MAX_ANALYTICS_DAYS,
     apply_startup,
     cli_error,
     require_account_phone,
@@ -166,8 +167,8 @@ async def list_impl(config_path: str, *, active_only: bool) -> None:
         if not monitors:
             print("No ping monitors found.")
             return
-        fmt = "{:<5} {:<12} {:>12} {:<20} {:>5} {:>5} {:<16} {}"
-        print(fmt.format("ID", "Phone", "Dialog", "Title", "Days", "Cyc", "Last nudge", "Active"))
+        fmt = "{:<5} {:<12} {:>12} {:<20} {:>5} {:>5} {:<16} {:<6} {}"
+        print(fmt.format("ID", "Phone", "Dialog", "Title", "Days", "Cyc", "Last nudge", "Active", "Error"))
         print("-" * 100)
         for m in monitors:
             print(
@@ -184,6 +185,9 @@ async def list_impl(config_path: str, *, active_only: bool) -> None:
                         else "-"
                     ),
                     "yes" if m.is_active else "no",
+                    # What the last check left on the row (#2365): a failure's
+                    # reason, or the #2063 note of a send that awaits its verdict.
+                    " ".join(m.error.split()) if m.error else "-",
                 )
             )
     finally:
@@ -234,6 +238,10 @@ async def run_due_impl(config_path: str) -> None:
     (окно read_history → send_message → update не межпроцессное). Рука передачи:
     serve_is_running → enqueue PING_DUE, дедуп has_active_task делает наложение
     невозможным (#1574-паттерн HANDS_OFF).
+
+    Локальный прогон, в котором проверка монитора не удалась, — неуспех команды
+    (#2365): сводка считает неудачу, каждая — строка на stderr с причиной
+    (она же на строке монитора), код выхода 1. Чистый прогон — как прежде.
     """
     config, db = await runtime.init_db(config_path)
     pool = None
@@ -253,8 +261,9 @@ async def run_due_impl(config_path: str) -> None:
 
         guard = None
         if shared_project(config) and pool.relay is not None:
-            # Another project may own automatic replies in a dialog; the
-            # gateway answers who, as for the worker (#1868).
+            # Another project may own automatic replies in a dialog; the gateway
+            # answers who, as for the worker (#1868) — a personal dialog nobody
+            # claimed is pinged, a refusal is worded and kept on the row (#2340).
             from tg_agent.gateway.client import TelegramGatewayClient
 
             guard = auto_reply_guard(db, TelegramGatewayClient(pool.relay))
@@ -263,8 +272,17 @@ async def run_due_impl(config_path: str) -> None:
             TelegramActionService(pool, db=db),
             auto_reply_guard=guard,
         )
-        checked = await service.run_due()
-        print(f"Checked {checked} ping monitor(s).")
+        result = await service.run_due(log_failures=False)
+        if result.failures:
+            # A failed check is the command's failure (#2365): the summary counts
+            # it, each monitor is one line on stderr with its reason, exit 1 — as
+            # an incomplete archive does (#2058). The pool and the DB close in the
+            # `finally` on the way out.
+            print(
+                f"Checked {result.total} ping monitor(s): {result.checked} ok, {result.failed} failed."
+            )
+            cli_error("\n".join(f"Ping {failure.describe()}" for failure in result.failures))
+        print(f"Checked {result.checked} ping monitor(s).")
     finally:
         if pool is not None:
             await pool.disconnect_all()
@@ -281,7 +299,7 @@ def ping_create(
     dialog_id: int | None = typer.Option(None, "--dialog-id", help="DM dialog id (user id)"),
     username: str | None = typer.Option(None, "--username", help="Resolve dialog by @username"),
     text: str = typer.Option(..., "--text", help="Friendly ping text"),
-    days: int = typer.Option(30, "--days", min=1, help="Base silence threshold in days"),
+    days: int = typer.Option(30, "--days", min=1, max=MAX_ANALYTICS_DAYS, help="Base silence threshold in days"),
     title: str | None = typer.Option(None, "--title", help="Dialog title label (optional)"),
 ) -> None:
     """Start monitoring a dormant 1:1 dialog."""
@@ -314,7 +332,7 @@ def ping_update(
     ctx: typer.Context,
     monitor_id: int = typer.Argument(..., metavar="id"),
     text: str | None = typer.Option(None, "--text", help="New ping text"),
-    days: int | None = typer.Option(None, "--days", min=1, help="New base threshold in days"),
+    days: int | None = typer.Option(None, "--days", min=1, max=MAX_ANALYTICS_DAYS, help="New base threshold in days"),
     active: bool = typer.Option(False, "--active", help="Enable monitor"),
     inactive: bool = typer.Option(False, "--inactive", help="Pause monitor"),
 ) -> None:
@@ -344,6 +362,6 @@ def ping_delete(
 
 @ping_app.command("run-due")
 def ping_run_due(ctx: typer.Context) -> None:
-    """Run the due-check now (reads live history, may send real pings)."""
+    """Run the due-check now (reads live history, may send real pings; exit 1 if a check failed)."""
     apply_startup(ctx)
     run_async(run_due_impl(ctx.obj.config))

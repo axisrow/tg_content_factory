@@ -502,6 +502,15 @@ def test_usefulness_empty(capsys):
     db.filter_repo.fetch_recent_post_samples.assert_awaited_once()
 
 
+def test_usefulness_json_on_an_empty_store_prints_an_empty_list(capsys):
+    """#2348: under --json an empty report is `[]` — a parser of the output must
+    not read the text notice that the plain report prints."""
+    db = _usefulness_db({})
+    with _init_patches(db)[0], _init_patches(db)[1]:
+        run(_usefulness_args(json=True))
+    assert json.loads(capsys.readouterr().out) == []
+
+
 def test_usefulness_table_sorted_by_tier(capsys):
     # Канал 1: вода (все посты со штампами), канал 2: не хватает выборки → no_data.
     # Формат сэмпла — сырой ответ репозитория: [(text, is_forward), …].
@@ -736,6 +745,28 @@ def test_authority_empty_window(capsys):
     with patches[0], patches[1]:
         run(_args(analytics_action="authority", days=30, apply=False, json=False, limit=100))
     assert "No posts found in the last 30 days." in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("apply", [False, True])
+def test_authority_json_on_an_empty_window_prints_the_zero_envelope(capsys, apply):
+    """#2348: under --json an empty window is the report's own envelope with nothing
+    in it — and --apply writes no tag over it."""
+    db = make_cli_db()
+    db.get_channels = AsyncMock(return_value=[])
+    db.repos.channels.set_channel_tags = AsyncMock()
+    db.repos.messages.fetch_authority_posts = AsyncMock(return_value=[])
+    patches = _init_patches(db)
+    with patches[0], patches[1]:
+        run(_args(analytics_action="authority", days=30, apply=apply, json=True, limit=100))
+    assert json.loads(capsys.readouterr().out) == {
+        "window_days": 30,
+        "posts": 0,
+        "channels": 0,
+        "tiers": {"A": 0, "B": 0, "C": 0},
+        "applied": 0,
+        "rows": [],
+    }
+    db.repos.channels.set_channel_tags.assert_not_awaited()
 
 
 def test_authority_report_scoop_first(capsys):

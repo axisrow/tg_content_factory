@@ -22,8 +22,11 @@ from telethon.errors import (
     UserNotParticipantError,
 )
 from telethon.tl.types import (
+    ChannelParticipantAdmin,
     ChannelParticipantBanned,
+    ChannelParticipantCreator,
     ChannelParticipantLeft,
+    ChannelParticipantSelf,
     ForumTopic,
     InlineButtonTypeCallback,
     InputPeerChannel,
@@ -61,11 +64,12 @@ from tg_agent.telegram.transcription import (
     marked_chat_id,
     transcribe_cached,
 )
-from tg_agent.telegram.utils import is_channel_peer_id, marked_peer_id, normalize_utc
+from tg_agent.telegram.utils import describe_dialog, is_channel_peer_id, marked_peer_id, normalize_utc
 from tg_agent.utils.datetime import parse_required_datetime
 from tg_agent.utils.errors import error_text
 from tg_agent.utils.introspection import explicit_pool_method
 from tg_agent.utils.sanitize import sanitize_user_content
+from tg_shared.media import get_media_type
 
 logger = logging.getLogger(__name__)
 
@@ -142,6 +146,11 @@ class TelegramActionPathEscapeError(TelegramActionError):
 class AdminRightsError(TelegramActionError):
     """An explicit admin grant (#2282) did not land as the named rights alone, or could not be
     shown to have landed. ``str()`` says which — and whether anything went out."""
+
+
+class TelegramActionCreatorError(TelegramActionError):
+    """(#2325) The user a kick, a restriction or a demotion was aimed at created the chat — the
+    one standing none of them can change. Nothing was sent."""
 
 
 #: The one admin flag no grant names and none can take away: Telegram sets it beside any right
@@ -376,6 +385,16 @@ def membership_of(participant: Any) -> Standing:
     return MEMBER
 
 
+@dataclass(frozen=True)
+class MemberStanding:
+    """(#2325) What one ``channels.getParticipant`` says about the user a kick, a restriction or
+    a demotion is aimed at, read before the edit's request leaves."""
+
+    membership: Standing
+    is_admin: bool
+    is_creator: bool
+
+
 def _marked_id(entity: Any) -> int | None:
     """The marked chat id of a joined peer; ``None`` where the answer names no peer.
 
@@ -388,6 +407,31 @@ def _marked_id(entity: Any) -> int | None:
     except Exception:
         return None
     return marked if type(marked) is int else None
+
+
+def _chat_id_from_updates(updates: Any) -> int | None:
+    """The joined chat's marked id out of an invite answer's ``updates`` (#2448).
+
+    The answer to ``messages.importChatInvite`` often names the chat only by the
+    peer of the service message about the join — ``chats`` left empty — and an id
+    nobody dug out left every invite join without its watch window. Best effort
+    like :func:`_marked_id`: a peer nothing at hand describes is skipped, and a
+    user id is no chat — the join landed in a group, never a dialog.
+    """
+    for update in getattr(updates, "updates", None) or []:
+        peer = getattr(getattr(update, "message", None), "peer_id", None)
+        marked = _marked_id(peer) if peer is not None else None
+        if marked is not None and marked < 0:
+            return marked
+    return None
+
+
+def _asks_standing(entity: Any) -> bool:
+    """Whether ``channels.getParticipant`` serves the chat ``entity``: channels and supergroups
+    alone (#2154). A basic group, a user and Saved Messages have no standing to ask — an edit
+    there goes out as it did — and a peer whose id cannot be read is asked all the same."""
+    marked = _marked_id(entity)
+    return marked is None or is_channel_peer_id(marked)
 
 
 # The outcome of an edit that had nothing to change (#2116): the message already
@@ -524,6 +568,22 @@ class ParticipantsResult:
 class BroadcastStatsResult:
     phone: str
     stats: Any
+
+
+@dataclass(frozen=True)
+class MessageStatsResult:
+    """One post's statistics (#2453), as ``stats.getMessageStats`` answered it."""
+
+    phone: str
+    stats: Any
+
+
+@dataclass(frozen=True)
+class AsyncGraphResult:
+    """A statistics graph loaded by its async token (#2453)."""
+
+    phone: str
+    graph: Any
 
 
 @dataclass(frozen=True)
@@ -1467,7 +1527,8 @@ class TelegramActionService:
             forwarded = await client.forward_messages(to_entity, messages, from_entity)
             if not isinstance(forwarded, (list, tuple)):
                 forwarded = [forwarded] if forwarded is not None else []
-            forwarded_ids = tuple(int(m.id) for m in forwarded if m is not None and hasattr(m, "id"))
+            delivered = [m for m in forwarded if m is not None and hasattr(m, "id")]
+            forwarded_ids = tuple(int(m.id) for m in delivered)
             # The row follows the delivered message (#1946): a caller that skips
             # the resolve may hand a bare dialog id (the pipeline forward node),
             # which the store would class as a DM.
@@ -1482,6 +1543,9 @@ class TelegramActionService:
                 recipient=to_chat,
                 message_ids=list(forwarded_ids),
                 text=None,
+                # Each forwarded message names its own class (#2470) — a mixed
+                # forward is one row per message, each what it is.
+                media_type=[get_media_type(m) for m in delivered],
                 source=source,
                 ref=ref,
             )
@@ -1567,6 +1631,14 @@ class TelegramActionService:
                 return LEFT
             return membership_of(answer.participant)
 
+    async def check_chat_invite(self, *, phone: str, invite_hash: str) -> Any:
+        """What an invite link names now (#2165): ``messages.checkChatInvite`` — a
+        read-only lookup for the join request follower (#2154), never a join. The answer
+        carries the chat once the account is in it; anything else is still a wait.
+        Whatever the link refuses raises, for the caller to report."""
+        async with self._client(phone=phone, native=True) as (client, acquired_phone):
+            return await client.check_chat_invite(invite_hash)
+
     async def read_history(
         self,
         *,
@@ -1587,6 +1659,10 @@ class TelegramActionService:
         (#2284): the page is the topic's thread alone, asked for under the
         topic's id on every request. The page says nothing about whether the
         topic is there — :meth:`get_forum_topic` does.
+
+        The result names the chat it read (#2360): ``dialog_id`` is its marked
+        id, ``dialog_type`` its class — refined by the account's dialog cache,
+        which also answers ``dialog_title`` — all of it without a request.
 
         See `tg_agent/telegram/dm_history.py` for why this never opens a second
         Telethon connection on the same session.
@@ -1609,7 +1685,16 @@ class TelegramActionService:
                 offset_id=offset_id,
                 reply_to=topic_id,
             )
-            return MessagesResult(phone=acquired_phone, dialog_id=peer, messages=messages)
+            # The resolve above answers an input peer, which carries no title:
+            # the type is the marked id's class, the title the dialog cache's.
+            dialog = await describe_dialog(self._pool, acquired_phone, entity, peer)
+            return MessagesResult(
+                phone=acquired_phone,
+                dialog_id=peer,
+                messages=messages,
+                dialog_type=dialog.dialog_type,
+                dialog_title=dialog.title,
+            )
 
     async def get_forum_topic(self, *, phone: str, chat_id: Any, topic_id: int) -> TelegramActionResult:
         """One forum topic by its id (#2284): the export's check that the topic it
@@ -1647,6 +1732,86 @@ class TelegramActionService:
             stats = await client.get_broadcast_stats(entity)
             return BroadcastStatsResult(phone=acquired_phone, stats=stats)
 
+    async def get_message_stats(
+        self,
+        *,
+        phone: str,
+        chat_id: Any,
+        message_id: int,
+    ) -> MessageStatsResult:
+        """One post's statistics (#2453) — admin-only, read-only, one request."""
+        async with self._client(phone=phone, native=True) as (client, acquired_phone):
+            entity = await self._resolve_entity(client, phone=acquired_phone, identifier=chat_id)
+            stats = await client.get_message_stats(entity, message_id)
+            return MessageStatsResult(phone=acquired_phone, stats=stats)
+
+    async def load_async_graph(self, *, phone: str, token: str) -> AsyncGraphResult:
+        """A graph Telegram has not drawn yet (#2453): one ``stats.loadAsyncGraph`` for the
+        token — read-only, no entity resolved."""
+        async with self._client(phone=phone, native=True) as (client, acquired_phone):
+            graph = await client.load_async_graph(token)
+            return AsyncGraphResult(phone=acquired_phone, graph=graph)
+
+    async def _member_standing(self, client: Any, entity: Any, user: Any) -> MemberStanding | None:
+        """The standing of ``user`` in the chat ``entity`` by the one ``channels.getParticipant``
+        (#2154), as a kick, a restriction or a demotion reads it before its request leaves
+        (#2325): a user who was never in the chat answers ``LEFT`` like one who is gone. ``None``
+        for a chat the request does not serve — a basic group has no standing to ask.
+
+        The account asking about itself gets ``channelParticipantSelf``, which carries no rights
+        of its own, so the chat entity says whether it created the chat or administers it — the
+        read ``set_admin_rights`` judges a grant by (#2282).
+        """
+        if not _asks_standing(entity):
+            return None
+        get_participant = self._require_explicit_operation(client, "get_participant")
+        try:
+            participant = (await get_participant(entity, user)).participant
+        except UserNotParticipantError:
+            return MemberStanding(LEFT, is_admin=False, is_creator=False)
+        if isinstance(participant, ChannelParticipantSelf):
+            channel = await client.get_entity(entity)
+            creator = bool(getattr(channel, "creator", False))
+            is_admin = creator or getattr(channel, "admin_rights", None) is not None
+            return MemberStanding(MEMBER, is_admin=is_admin, is_creator=creator)
+        is_creator = isinstance(participant, ChannelParticipantCreator)
+        return MemberStanding(
+            membership_of(participant),
+            is_admin=is_creator or isinstance(participant, ChannelParticipantAdmin),
+            is_creator=is_creator,
+        )
+
+    async def _judge_target(
+        self,
+        client: Any,
+        entity: Any,
+        user: Any,
+        *,
+        chat_id: Any,
+        user_id: Any,
+        refusal: str,
+        demotion: bool = False,
+    ) -> str | None:
+        """(#2325) What a kick, a restriction or a demotion must find in its target before its
+        request leaves: a member who is not the creator — and, for a demotion, an admin. The
+        target's standing is read first, as a delete reads its ids (#2195). An answer that leaves
+        nothing to do is the note the caller shows in place of its success line; ``None`` means
+        the edit applies. The creator raises :class:`TelegramActionCreatorError`, ``refusal``
+        saying why for this edit. A read that cannot be made is no verdict: it passes as itself.
+        """
+        standing = await self._member_standing(client, entity, user)
+        if standing is None:
+            return None
+        if standing.membership == LEFT:
+            return f"is not a member of {chat_id} — nothing to change"
+        if standing.is_creator:
+            raise TelegramActionCreatorError(
+                f"{user_id} is the creator of {chat_id} — {refusal}. Nothing was sent."
+            )
+        if demotion and not standing.is_admin:
+            return f"is not an admin in {chat_id} — nothing to demote"
+        return None
+
     async def edit_admin(
         self,
         *,
@@ -1656,9 +1821,20 @@ class TelegramActionService:
         is_admin: bool,
         title: str | None = None,
     ) -> TelegramActionResult:
+        """The plain toggle: ``is_admin=True`` grants every right, ``False`` demotes (#2282 names
+        the explicit grant). A demotion reads its target first (#2325): a user who is not in the
+        chat, or who is no admin, has nothing to demote and nothing is sent; the creator is
+        refused. A promotion is not read — a broadcast channel takes an admin who is not a member."""
         async with self._client(phone=phone, native=True) as (client, acquired_phone):
             entity = await self._resolve_entity(client, phone=acquired_phone, identifier=chat_id)
             user = await self._resolve_entity(client, phone=acquired_phone, identifier=user_id, is_user=True)
+            if not is_admin:
+                note = await self._judge_target(
+                    client, entity, user, chat_id=chat_id, user_id=user_id, demotion=True,
+                    refusal="a creator cannot be demoted",
+                )
+                if note is not None:
+                    return TelegramActionResult(phone=acquired_phone, note=note)
             kwargs: dict[str, Any] = {"is_admin": bool(is_admin)}
             if title:
                 kwargs["title"] = title
@@ -1727,9 +1903,17 @@ class TelegramActionService:
         send_messages: bool | None = None,
         send_media: bool | None = None,
     ) -> TelegramActionResult:
+        """A restriction of a member of a channel or supergroup (#2325: a user who is not in the
+        chat has nothing to restrict and nothing is sent; the creator is refused)."""
         async with self._client(phone=phone, native=True) as (client, acquired_phone):
             entity = await self._resolve_entity(client, phone=acquired_phone, identifier=chat_id)
             user = await self._resolve_entity(client, phone=acquired_phone, identifier=user_id, is_user=True)
+            note = await self._judge_target(
+                client, entity, user, chat_id=chat_id, user_id=user_id,
+                refusal="a creator's permissions cannot be changed",
+            )
+            if note is not None:
+                return TelegramActionResult(phone=acquired_phone, note=note)
             kwargs: dict[str, Any] = {}
             if until_date is not None:
                 kwargs["until_date"] = until_date
@@ -1747,9 +1931,18 @@ class TelegramActionService:
         chat_id: Any,
         user_id: Any,
     ) -> TelegramActionResult:
+        """A kick of a member of a channel or supergroup (#2325): Telegram takes the request for
+        a user who is not in the chat and changes nothing, so the standing is read first and the
+        answer is the note, not a kick. The creator — the one user no kick can remove — is
+        refused before any request. A basic group is not asked (#2154)."""
         async with self._client(phone=phone, native=True) as (client, acquired_phone):
             entity = await self._resolve_entity(client, phone=acquired_phone, identifier=chat_id)
             user = await self._resolve_entity(client, phone=acquired_phone, identifier=user_id, is_user=True)
+            note = await self._judge_target(
+                client, entity, user, chat_id=chat_id, user_id=user_id, refusal="a creator cannot be kicked",
+            )
+            if note is not None:
+                return TelegramActionResult(phone=acquired_phone, note=note)
             await client.kick_participant(entity, user)
             return TelegramActionResult(phone=acquired_phone)
 
@@ -2181,6 +2374,11 @@ class TelegramActionService:
                             updates = await import_chat_invite(invite_hash)
                             chats = getattr(updates, "chats", None) or []
                             chat_id = _marked_id(chats[0]) if chats else None
+                            if chat_id is None:
+                                # The live answer names the joined chat only by the service
+                                # message's peer in ``updates`` (#2448): dug out here, or
+                                # the watch window of a private group would never open.
+                                chat_id = _chat_id_from_updates(updates)
                         else:
                             target = self._normalize_public_join_target(target)
                             entity = await self._resolve_entity(client, phone=acquired_phone, identifier=target)

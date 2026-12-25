@@ -14,10 +14,20 @@ import pytest
 import typer
 from telethon.errors import ChannelInvalidError, ChannelPrivateError
 from telethon.tl.types import Channel as TLChannel
-from telethon.tl.types import ChatPhotoEmpty, InputPeerChannel, PeerChannel
+from telethon.tl.types import (
+    ChatPhotoEmpty,
+    Document,
+    DocumentAttributeAudio,
+    DocumentAttributeVideo,
+    InputPeerChannel,
+    MessageMediaDocument,
+    MessageMediaPhoto,
+    MessageMediaWebPage,
+    PeerChannel,
+)
 from telethon.tl.types import User as TLUser
 
-from tests.helpers import AsyncIterMessages, FakeCliTelethonClient, make_mock_message
+from tests.helpers import AsyncIterMessages, FakeCliTelethonClient, cached_dialog_lookup, make_mock_message
 from tests.helpers import cli_add_channel as _add_channel
 from tests.helpers import cli_ns as _ns
 from tg_agent.cli.main import main
@@ -31,7 +41,7 @@ NOW = __import__("datetime").datetime(
 pytestmark = pytest.mark.aiosqlite_serial
 
 
-def _add_message(db, channel_id=100, message_id=1, text="hello", reactions_json=None):
+def _add_message(db, channel_id=100, message_id=1, text="hello", reactions_json=None, media_type=None):
     __import__("asyncio").run(
         db.insert_message(
             Message(
@@ -40,6 +50,7 @@ def _add_message(db, channel_id=100, message_id=1, text="hello", reactions_json=
                 text=text,
                 date=NOW,
                 reactions_json=reactions_json,
+                media_type=media_type,
             )
         )
     )
@@ -650,15 +661,17 @@ def test_messages_read_live_rejects_csv_format(cli_env, capsys):
 # ---------------------------------------------------------------------------
 
 
-def _live_msg(i, *, text="m", out=False, mentioned=False, sender=None, reply_to=None):
+def _live_msg(i, *, text="m", out=False, mentioned=False, sender=None, reply_to=None,
+              media=None, grouped_id=None):
     return SimpleNamespace(
-        id=i, date=NOW, sender=sender, text=text, media=None, out=out, mentioned=mentioned,
-        reply_to=reply_to,
+        id=i, date=NOW, sender=sender, text=text, media=media, out=out, mentioned=mentioned,
+        reply_to=reply_to, grouped_id=grouped_id,
     )
 
 
 def _run_live_read(cli_db, identifier, *, capsys, messages, entity, output_format="json",
-                   after_id=None, offset_id=None, limit=10):
+                   after_id=None, offset_id=None, limit=10, cached_lookup=None):
+    """One live read; ``cached_lookup`` is what the pool's dialog-cache lookup answers."""
     from tg_agent.cli.commands.messages import messages_read_impl
 
     pool = MagicMock()
@@ -668,6 +681,8 @@ def _run_live_read(cli_db, identifier, *, capsys, messages, entity, output_forma
     pool.get_native_client_by_phone = AsyncMock(return_value=(fake_client, "+90000000009"))
     pool.resolve_entity_with_warm = AsyncMock(return_value=entity)
     pool.disconnect_all = AsyncMock()
+    if cached_lookup is not None:
+        pool._get_cached_dialog = cached_lookup
 
     async def fake_init_db(_):
         return AppConfig(), cli_db
@@ -763,7 +778,12 @@ def test_messages_read_live_json_empty_is_clean_envelope(cli_db, capsys):
         cli_db, "@friend", capsys=capsys, messages=[],
         entity=TLUser(id=4242, first_name="Ann"), after_id=99,
     )
-    assert json.loads(captured.out) == {"messages": [], "newest_id": None, "has_more": False}
+    envelope = json.loads(captured.out)
+    # The chat is named even by an empty read (#2360); the rest is the #1872 envelope.
+    assert {key: value for key, value in envelope.items() if not key.startswith("dialog_")} == {
+        "messages": [], "newest_id": None, "has_more": False
+    }
+    assert envelope["dialog_id"] == 4242
 
 
 def test_messages_read_live_json_group_addressed_by_mention(cli_db, capsys):
@@ -987,7 +1007,13 @@ def plain_terminal_text(text: str) -> str:
 _WIRE_PHONE = "+79000000001"
 _WIRE_PEER = InputPeerChannel(channel_id=1900000107, access_hash=1)
 _WIRE_USERNAME = "@cursor_chat"
-_EMPTY_ENVELOPE = {"messages": [], "newest_id": None, "has_more": False}
+#: The clean empty page: the #1872 envelope, which names the chat it addressed
+#: even empty (#2360) — the marked id of ``_WIRE_PEER`` and the class that id
+#: names; an input peer carries no title and the account caches no dialog.
+_EMPTY_ENVELOPE = {
+    "messages": [], "newest_id": None, "has_more": False,
+    "dialog_id": -1001900000107, "dialog_type": "channel", "dialog_title": None,
+}
 #: The issue's two values: a future id, and the top of the 32-bit range.
 _ABOVE_THE_RANGE = [
     pytest.param(2**40, id="future-id"),
@@ -1351,3 +1377,230 @@ def test_messages_read_store_and_live_json_name_one_id(tmp_path, cli_init_patch,
     assert stored["id"] == live["id"]
     assert stored["message_id"] == live["id"]
     assert stored["row_id"] == key
+
+
+# ---------------------------------------------------------------------------
+# issue #2360: the live envelope names the chat it read — a channel, Saved
+# Messages and a bot chat used to answer one shape with nothing to tell them
+# apart.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("entity", "dialog_id", "dialog_type", "dialog_title"),
+    [
+        (
+            TLChannel(id=1900000107, title="Room", photo=ChatPhotoEmpty(), date=NOW),
+            -1001900000107,
+            "channel",
+            "Room",
+        ),
+        (TLUser(id=9000000042, first_name="Ann", last_name="Lee"), 9000000042, "dm", "Ann Lee"),
+    ],
+    ids=["channel", "private-chat"],
+)
+def test_messages_read_live_json_names_the_chat_it_read(
+    cli_db, capsys, entity, dialog_id, dialog_type, dialog_title
+):
+    """#2360: the envelope carries the marked dialog id of the chat it read — the
+    form `dialogs export-history` and `messages wait --json` use — with its type
+    and title, after the fields #1872 pinned."""
+    _, captured = _run_live_read(
+        cli_db, "@room", capsys=capsys, messages=[_live_msg(5)], entity=entity
+    )
+
+    envelope = json.loads(captured.out)
+    assert list(envelope) == ["messages", "newest_id", "has_more", "dialog_id", "dialog_type", "dialog_title"]
+    named = (envelope["dialog_id"], envelope["dialog_type"], envelope["dialog_title"])
+    assert named == (dialog_id, dialog_type, dialog_title)
+
+
+def test_messages_read_live_json_takes_the_chat_from_the_dialog_cache(cli_db, capsys):
+    """#2360: the dialog cache of the account that read names the chat the way
+    `dialogs list` does — a user id the cache holds as Saved Messages reads
+    `saved`, not one more private chat. The lookup is the pool's own."""
+    _, captured = _run_live_read(
+        cli_db, "@room", capsys=capsys, messages=[_live_msg(5)],
+        entity=TLUser(id=9000000042, first_name="Ann"),
+        cached_lookup=cached_dialog_lookup(
+            "+90000000009",
+            {"channel_id": 9000000042, "channel_type": "saved", "title": "Saved Messages"},
+        ),
+    )
+
+    envelope = json.loads(captured.out)
+    named = (envelope["dialog_id"], envelope["dialog_type"], envelope["dialog_title"])
+    assert named == (9000000042, "saved", "Saved Messages")
+
+
+def test_messages_read_live_json_keeps_the_resolved_chat_where_the_cache_holds_another_peer_family(
+    cli_db, capsys
+):
+    """#2360 review: the pool's lookup strips the marker, so the account's DM cached under
+    1900000107 answered for the channel ``-1001900000107`` — the envelope named that read a
+    private chat. A row of another peer family is not the chat read: the class the marked id
+    names and the resolved peer's own title stand."""
+    _, captured = _run_live_read(
+        cli_db, "@room", capsys=capsys, messages=[_live_msg(5)],
+        entity=TLChannel(id=1900000107, title="Room", photo=ChatPhotoEmpty(), date=NOW),
+        cached_lookup=cached_dialog_lookup(
+            "+90000000009", {"channel_id": 1900000107, "channel_type": "dm", "title": "Ann"},
+        ),
+    )
+
+    envelope = json.loads(captured.out)
+    named = (envelope["dialog_id"], envelope["dialog_type"], envelope["dialog_title"])
+    assert named == (-1001900000107, "channel", "Room")
+
+
+# ---------------------------------------------------------------------------
+# issue #2361: the stored media_type reaches the store output of `messages
+# read` — json, csv and text — so a photo post and a text post no longer
+# render alike; the live text mode always printed `[media: …]`.
+# ---------------------------------------------------------------------------
+
+MEDIA_CHANNEL_ID = 1900000108
+MEDIA_POST_ID = 5002
+
+
+def _seed_photo_and_text_post(db) -> int:
+    """A photo post without a caption and a text post in one channel; the pk is returned."""
+    pk = _add_channel(db, channel_id=MEDIA_CHANNEL_ID, title="MediaCh")
+    _add_message(db, channel_id=MEDIA_CHANNEL_ID, message_id=MEDIA_POST_ID, text=None, media_type="photo")
+    _add_message(
+        db, channel_id=MEDIA_CHANNEL_ID, message_id=MEDIA_POST_ID + 1, text="text post"
+    )
+    return pk
+
+
+def test_messages_read_json_record_carries_the_stored_media_type(cli_env, capsys):
+    """#2361: the store JSON's `media_type` is the stored value — `photo` for a
+    photo post, `null` for a text post — appended after the existing fields."""
+    pk = _seed_photo_and_text_post(cli_env)
+
+    _read_store(str(pk))
+
+    records = {m["message_id"]: m for m in json.loads(capsys.readouterr().out)}
+    assert records[MEDIA_POST_ID]["media_type"] == "photo"
+    assert records[MEDIA_POST_ID]["text"] is None
+    assert records[MEDIA_POST_ID + 1]["media_type"] is None
+    assert list(records[MEDIA_POST_ID])[-1] == "media_type"  # additive: last key
+
+
+def test_messages_read_csv_has_a_media_type_column(cli_env, capsys):
+    """#2361: the store CSV carries `media_type` before the `row_id` the #2320
+    contract appends, so the sender block #1914 pinned stays last; a photo
+    post's cell is `photo`, a text post's is empty."""
+    pk = _seed_photo_and_text_post(cli_env)
+
+    _read_store(str(pk), output_format="csv")
+
+    out = capsys.readouterr().out
+    columns = out.splitlines()[0].split(",")
+    media_at = columns.index("media_type")
+    assert columns[media_at + 1 :] == ["row_id", "sender_id", "sender_name", "sender_username", "sender_kind"]
+    assert columns[: media_at + 1] == [
+        "id", "channel_id", "message_id", "date", "text",
+        "topic_id", "topic_title", "views", "forwards", "reactions", "media_type",
+    ]
+    rows = {r["message_id"]: r for r in csv.DictReader(io.StringIO(out))}
+    assert rows[str(MEDIA_POST_ID)]["media_type"] == "photo"
+    assert rows[str(MEDIA_POST_ID + 1)]["media_type"] == ""
+
+
+def test_messages_read_text_marks_a_photo_post(cli_env, capsys):
+    """#2361: the store text output names a post's media — `[media: photo]` on
+    the preview line, the live text mode's marker — so a photo without a
+    caption no longer prints as a text-less post."""
+    pk = _seed_photo_and_text_post(cli_env)
+
+    _read_store(str(pk), output_format="text")
+
+    out = capsys.readouterr().out
+    assert "[media: photo]" in out
+    lines = out.splitlines()
+    photo_header = next(i for i, line in enumerate(lines) if f"#{MEDIA_POST_ID}" in line)
+    text_header = next(i for i, line in enumerate(lines) if f"#{MEDIA_POST_ID + 1}" in line)
+    assert lines[photo_header + 1].strip() == "[media: photo]"
+    assert lines[text_header + 1].strip() == "text post"  # a text post keeps no marker
+    assert "[media" not in lines[text_header + 1]
+
+
+# ---------------------------------------------------------------------------
+# issue #2343: the live JSON says what the live text says about a message's
+# media — `media_type`, in the vocabulary the store output carries (#2361) —
+# and names the album a message belongs to (`grouped_id`); a photo without a
+# caption used to be a record with `"text": null` and nothing else.
+# ---------------------------------------------------------------------------
+
+ALBUM_ID = 5900000001
+#: The keys of a live record: the #1872 fields in their order, the new ones last.
+_LIVE_RECORD_KEYS = [
+    "id", "out", "addressed", "date", "sender", "reply_to", "text", "media_type", "grouped_id",
+]
+
+
+def _document(*attributes):
+    """A document message as Telethon hands it over — its kind is in the attributes."""
+    return MessageMediaDocument(document=Document(
+        id=2000000001, access_hash=7, file_reference=b"", date=NOW, mime_type="application/octet-stream",
+        size=5, dc_id=2, attributes=list(attributes),
+    ))
+
+
+def test_messages_read_live_json_names_the_media_and_the_album(cli_db, capsys):
+    """#2343: every record carries `media_type` and `grouped_id`, appended after
+    the #1872 fields — a photo without a caption is `photo`, the photos of an
+    album share one `grouped_id`, a single photo and a text post carry none."""
+    msgs = [
+        _live_msg(5, text=None, media=MessageMediaPhoto(), grouped_id=ALBUM_ID),
+        _live_msg(6, text=None, media=MessageMediaPhoto(), grouped_id=ALBUM_ID),
+        _live_msg(7, text="album caption", media=MessageMediaPhoto(), grouped_id=ALBUM_ID),
+        _live_msg(8, text=None, media=MessageMediaPhoto()),
+        _live_msg(9, text="plain text"),
+    ]
+    _, captured = _run_live_read(
+        cli_db, "@room", capsys=capsys, messages=msgs, entity=TLUser(id=9000000042, first_name="Ann"),
+    )
+
+    records = json.loads(captured.out)["messages"]
+    assert [list(record) for record in records] == [_LIVE_RECORD_KEYS] * 5
+    assert [(r["media_type"], r["grouped_id"], r["text"]) for r in records] == [
+        ("photo", ALBUM_ID, None), ("photo", ALBUM_ID, None), ("photo", ALBUM_ID, "album caption"),
+        ("photo", None, None), (None, None, "plain text"),
+    ]
+
+
+def test_messages_read_live_json_media_type_is_the_stored_vocabulary(cli_db, capsys):
+    """#2343: `media_type` is the vocabulary the store output of this command
+    carries (#2361) — the one `search` and `export` print — so the key means the
+    same thing in both modes: a voice note, a video and a link preview are told
+    apart, where the text marker names the Telethon class `MessageMediaDocument`."""
+    msgs = [
+        _live_msg(5, media=MessageMediaPhoto()),
+        _live_msg(6, media=_document(DocumentAttributeAudio(duration=1, voice=True))),
+        _live_msg(7, media=_document(DocumentAttributeVideo(duration=1, w=1, h=1))),
+        _live_msg(8, text="see the link", media=MessageMediaWebPage(webpage=None)),
+        _live_msg(9, text="plain text"),
+    ]
+    _, captured = _run_live_read(
+        cli_db, "@room", capsys=capsys, messages=msgs, entity=TLUser(id=9000000042, first_name="Ann"),
+    )
+
+    assert [r["media_type"] for r in json.loads(captured.out)["messages"]] == [
+        "photo", "voice", "video", "web_page", None,
+    ]
+
+
+def test_messages_read_live_text_output_gains_no_field(cli_db, capsys):
+    """#2343: the text output is unchanged — the two fields are machine-readable
+    alone; the text keeps its `[media: …]` marker."""
+    msgs = [_live_msg(5, text=None, media=MessageMediaPhoto(), grouped_id=ALBUM_ID), _live_msg(6, text="t6")]
+    _, captured = _run_live_read(
+        cli_db, "@room", capsys=capsys, messages=msgs, entity=TLUser(id=9000000042, first_name="Ann"),
+        output_format="text",
+    )
+
+    out = captured.out
+    assert "[media: MessageMediaPhoto]" in out
+    assert "media_type" not in out and "grouped_id" not in out

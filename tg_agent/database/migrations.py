@@ -127,6 +127,12 @@ SCHEMA_REPAIR_COLUMNS: Mapping[str, ColumnSpec] = {
         # shares the generation a queued item carried, and the claim is bound to
         # it atomically.
         "generation": "generation INTEGER NOT NULL DEFAULT 0",
+        # The holder pair (#2478): the process a RUNNING claim belongs to, so
+        # the startup reset frees only dead holders' rows (#2125's rule for
+        # photo items). Overwritten at the next claim; only RUNNING rows are
+        # judged.
+        "claim_pid": "claim_pid INTEGER",
+        "claim_start_identity": "claim_start_identity TEXT",
     },
     "telegram_commands": {
         "run_after": "run_after TEXT",
@@ -142,6 +148,13 @@ SCHEMA_REPAIR_COLUMNS: Mapping[str, ColumnSpec] = {
     # no reply cannot both send.
     "dm_reply_drafts": {
         "attempt_version": "attempt_version INTEGER NOT NULL DEFAULT 0",
+    },
+    # The media class captured at the send boundary (#2470): the registry is
+    # the accounting of what was sent, so it names the class itself and never
+    # joins the collected copy — which purges may have removed. NULL = a text
+    # send, or a boundary the answer held no message objects for.
+    "sent_messages": {
+        "media_type": "media_type TEXT",
     },
     # Nullable on purpose: ADD COLUMN ... NOT NULL is rejected on the existing
     # 6.8M-row table. Existing rows are filled by _backfill_message_reactions_date.

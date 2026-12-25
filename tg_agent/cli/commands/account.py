@@ -30,6 +30,7 @@ from tg_agent.cli.commands.common import (
     run_async,
     sync_prompt,
 )
+from tg_agent.database.connection import DatabasePathError
 from tg_agent.database.repositories.accounts import AccountSessionDecryptError
 from tg_agent.models import Account
 from tg_agent.services.notification_target_service import NotificationTargetService
@@ -824,7 +825,12 @@ def account_attach(ctx: typer.Context, phone: str = typer.Argument(...)) -> None
     from tg_agent.gateway.enrollment import enable_project
 
     apply_startup(ctx)
-    run_async(enable_project(ctx.obj.config, [phone]))
+    try:
+        run_async(enable_project(ctx.obj.config, [phone], config=runtime.validated_config(ctx.obj.config)))
+    except DatabasePathError as exc:
+        # #2352: the enrollment checks the database path itself — refused before
+        # anything is written; the command says it as every database command does.
+        cli_error(f"Error: {error_text(exc)}")
     print("Account attached to project")
 
 

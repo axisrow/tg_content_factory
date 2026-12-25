@@ -7,11 +7,14 @@ import sqlite3
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from contextlib import asynccontextmanager
 from datetime import datetime
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import aiosqlite
 from tenacity import AsyncRetrying, RetryCallState, RetryError, retry_if_exception, stop_after_attempt
 from tenacity.wait import wait_chain, wait_fixed
+
+if TYPE_CHECKING:
+    from tg_agent.models import TranslateBatchTaskPayload
 
 from tg_agent.database.bundles import DatabaseRepositories
 from tg_agent.database.connection import ConnectionTuning, DBConnection
@@ -1214,7 +1217,7 @@ class Database:
         run_after: datetime,
         note: str | None = None,
         messages_collected: int | None = None,
-        payload: dict[str, Any] | None = None,
+        payload: dict[str, Any] | TranslateBatchTaskPayload | None = None,
     ) -> None:
         self._require()
         assert self._tasks is not None, (
@@ -1358,12 +1361,16 @@ class Database:
         )
         return await self._tasks.reset_orphaned_running_tasks()
 
-    async def cancel_collection_task(self, task_id: int, note: str | None = None) -> bool:
+    async def cancel_collection_task(
+        self, task_id: int, note: str | None = None, *, expect_generation: int | None = None
+    ) -> bool:
         self._require()
         assert self._tasks is not None, (
             "Database.cancel_collection_task requires initialized CollectionTasksRepository"
         )
-        return await self._tasks.cancel_collection_task(task_id, note=note)
+        return await self._tasks.cancel_collection_task(
+            task_id, note=note, expect_generation=expect_generation
+        )
 
     async def log_search(self, phone: str, query: str, results_count: int) -> None:
         self._require()

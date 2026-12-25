@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from datetime import datetime, timedelta, timezone
 
 from tg_agent.models import (
     CollectionTask,
@@ -17,6 +18,11 @@ from tg_agent.services.task_handlers.base import (
 from tg_agent.utils.errors import error_text
 
 logger = logging.getLogger(__name__)
+
+# A flood/throttle refusal of a target names its wait (#2057): the follow-up
+# publish waits past it (this margin on top), then delivers the same run to
+# the targets that did not receive it — publish_run skips the recorded ones.
+AUTO_PUBLISH_RETRY_MARGIN_SEC = 5.0
 
 
 class ContentTaskHandler:
@@ -120,16 +126,50 @@ class ContentTaskHandler:
                         (r.error for r in results if not r.success and r.error),
                         "publish returned no results" if not results else "publish failed",
                     )
-                    logger.warning(
-                        "Auto-publish delivery failed for run id=%s (pipeline_id=%d): %s",
-                        run.id,
-                        pipeline_id,
-                        err,
+                    error = f"Generation ok but publish failed: {err}"[:500]
+                    # A refusal that named its wait refused a target nothing was
+                    # sent to (#2057): a follow-up CONTENT_PUBLISH past the
+                    # deadline delivers the same run to the targets that did not
+                    # receive it — publish_run skips the recorded ones. Uncertain
+                    # sends and wait-less failures stay manual.
+                    retry_after = max(
+                        (
+                            r.retry_after_sec
+                            for r in results
+                            if not r.success and not r.uncertain and r.retry_after_sec
+                        ),
+                        default=None,
                     )
+                    if retry_after is not None:
+                        run_at = datetime.now(timezone.utc) + timedelta(
+                            seconds=retry_after + AUTO_PUBLISH_RETRY_MARGIN_SEC
+                        )
+                        await ctx.tasks.create_generic_task(
+                            CollectionTaskType.CONTENT_PUBLISH,
+                            title=f"Auto-publish retry (pipeline {pipeline_id})",
+                            payload=ContentPublishTaskPayload(pipeline_id=pipeline_id),
+                            run_after=run_at,
+                        )
+                        logger.warning(
+                            "Auto-publish delivery failed for run id=%s (pipeline_id=%d): %s; "
+                            "retry for the missing targets scheduled at %s",
+                            run.id,
+                            pipeline_id,
+                            err,
+                            run_at.isoformat(),
+                        )
+                        error = f"{error}; retry for the missing targets scheduled at {run_at.isoformat()}"[:500]
+                    else:
+                        logger.warning(
+                            "Auto-publish delivery failed for run id=%s (pipeline_id=%d): %s",
+                            run.id,
+                            pipeline_id,
+                            err,
+                        )
                     await ctx.tasks.update_collection_task(
                         task.id,
                         CollectionTaskStatus.FAILED,
-                        error=f"Generation ok but publish failed: {err}"[:500],
+                        error=error,
                     )
                     return
 

@@ -188,7 +188,7 @@ def _translate_ctx(untranslated_first, remaining):
     return ctx, SimpleNamespace
 
 
-async def _run_handler(ctx, translate_results):
+async def _run_handler(ctx, translate_results, last_error=None):
     from unittest.mock import patch
 
     from tg_agent.models import CollectionTask, CollectionTaskStatus, CollectionTaskType, TranslateBatchTaskPayload
@@ -201,6 +201,8 @@ async def _run_handler(ctx, translate_results):
 
     svc = MagicMock()
     svc.translate_batch = AsyncMock(return_value=translate_results)
+    svc.last_error = last_error
+    ctx.tasks.reschedule_collection_task = AsyncMock()
 
     task = CollectionTask(
         id=1,
@@ -258,9 +260,13 @@ async def test_handler_failed_head_still_enqueues_followup_when_work_remains():
     chain always makes progress and a follow-up is enqueued while work remains — there is
     no dead "no-progress stop" branch that could strand the tail (#866 review cleanup)."""
     # id=10 is eligible but the provider returns nothing for it (failure at the head).
+    from tg_agent.services.translation_service import EMPTY_TRANSLATION_ANSWER
+
     msgs = [_tmsg(10), _tmsg(11)]
     ctx, _ = _translate_ctx(msgs, [_tmsg(20)])
-    await _run_handler(ctx, [])  # provider returned no results at all
+    # The provider ANSWERED (an empty body is still an answer): the per-row cursor
+    # mechanics apply; only a raised call refuses the whole batch (#2079).
+    await _run_handler(ctx, [], last_error=EMPTY_TRANSLATION_ANSWER)
 
     # Cursor steps past the failed head (10) instead of stalling; follow-up from 10.
     ctx.tasks.create_generic_task.assert_awaited_once()
@@ -277,3 +283,143 @@ async def test_handler_no_followup_when_nothing_remains():
     await _run_handler(ctx, [(10, "x"), (11, "y")])
 
     ctx.tasks.create_generic_task.assert_not_awaited()
+
+
+# ── #2079: a provider refusal holds the batch instead of re-submitting it ─────
+
+
+from datetime import datetime, timedelta, timezone  # noqa: E402
+
+from tg_agent.models import (  # noqa: E402
+    CollectionTask,
+    CollectionTaskStatus,
+    TranslateBatchTaskPayload,
+)
+from tg_agent.services.task_handlers import TranslationTaskHandler  # noqa: E402
+
+
+def _handler_task(payload: TranslateBatchTaskPayload) -> CollectionTask:
+    return CollectionTask(
+        id=1,
+        task_type=CollectionTaskType.TRANSLATE_BATCH,
+        status=CollectionTaskStatus.RUNNING,
+        payload=payload,
+    )
+
+
+async def _run_handler_with_svc(ctx, svc, task):
+    from unittest.mock import patch as _patch
+
+    ctx.tasks.reschedule_collection_task = AsyncMock()
+    provider_service = MagicMock()
+    provider_service.get_provider_callable = MagicMock(return_value=object())
+    provider_service._registry = MagicMock()
+    provider_service._registry.get = MagicMock(return_value=None)
+    with (
+        _patch("tg_agent.services.provider_service.build_provider_service", AsyncMock(return_value=provider_service)),
+        _patch("tg_agent.services.translation_service.TranslationService", return_value=svc),
+    ):
+        await TranslationTaskHandler(ctx).handle_translate_batch(task)
+
+
+@pytest.mark.anyio
+async def test_provider_refusal_defers_the_task_and_keeps_the_cursor():
+    """A provider call that RAISED refused the whole batch (#2079): the task goes back
+    to PENDING with a run_after, the cursor stays put, no follow-up is created, and no
+    row is marked translated — the same window is re-read after the refusal."""
+    msgs = [_tmsg(10), _tmsg(11)]
+    ctx, _ = _translate_ctx(msgs, [])
+    svc = MagicMock()
+    svc.translate_batch = AsyncMock(return_value=[])
+    svc.last_error = "RateLimitError: 429 too many requests"
+
+    await _run_handler_with_svc(ctx, svc, _handler_task(TranslateBatchTaskPayload(target_lang="en")))
+
+    ctx.tasks.update_collection_task.assert_not_awaited()
+    ctx.tasks.create_generic_task.assert_not_awaited()
+    ctx.tasks.reschedule_collection_task.assert_awaited_once()
+    kwargs = ctx.tasks.reschedule_collection_task.await_args.kwargs
+    assert kwargs["run_after"] > datetime.now(timezone.utc)
+    stored = kwargs["payload"]
+    assert isinstance(stored, TranslateBatchTaskPayload)
+    assert stored.last_processed_id == 0
+    assert stored.refusal_count == 1
+    ctx.db.repos.messages.update_translation.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_refusal_budget_spent_fails_the_task():
+    """After the refusal budget the task fails for an operator instead of retrying
+    the same refused batch forever (#2079)."""
+    msgs = [_tmsg(10)]
+    ctx, _ = _translate_ctx(msgs, [])
+    svc = MagicMock()
+    svc.translate_batch = AsyncMock(return_value=[])
+    svc.last_error = "RateLimitError: 429"
+
+    task = _handler_task(TranslateBatchTaskPayload(target_lang="en", refusal_count=9))
+    await _run_handler_with_svc(ctx, svc, task)
+
+    ctx.tasks.reschedule_collection_task.assert_not_awaited()
+    ctx.tasks.update_collection_task.assert_awaited_once()
+    call = ctx.tasks.update_collection_task.await_args
+    assert call.args[1] == CollectionTaskStatus.FAILED
+    assert "consecutive batches" in call.kwargs["error"]
+
+
+@pytest.mark.anyio
+async def test_successful_batch_resets_the_refusal_count():
+    """A batch the provider answered ends the refusal streak: the follow-up chain
+    continues from the cursor with a fresh budget (#2079)."""
+    msgs = [_tmsg(10), _tmsg(11)]
+    ctx, _ = _translate_ctx(msgs, [_tmsg(20)])
+    svc = MagicMock()
+    svc.translate_batch = AsyncMock(return_value=[(10, "x"), (11, "y")])
+    svc.last_error = None
+
+    task = _handler_task(TranslateBatchTaskPayload(target_lang="en", refusal_count=3))
+    await _run_handler_with_svc(ctx, svc, task)
+
+    ctx.tasks.reschedule_collection_task.assert_not_awaited()
+    ctx.tasks.create_generic_task.assert_awaited_once()
+    follow_up = ctx.tasks.create_generic_task.await_args.kwargs["payload"]
+    assert follow_up.refusal_count == 0
+
+
+@pytest.mark.anyio
+async def test_deferred_task_is_not_claimed_before_run_after(tmp_path):
+    """The deferral is a real PENDING task with run_after: the dispatcher's claim
+    skips it until the delay passes, so the provider is not called in the window."""
+    db = Database(str(tmp_path / "defer.db"))
+    try:
+        await db.initialize()
+        payload = TranslateBatchTaskPayload(target_lang="en", last_processed_id=5, refusal_count=2)
+        task_id = await db.repos.tasks.create_generic_task(
+            CollectionTaskType.TRANSLATE_BATCH,
+            title="Translation batch (en) cont.",
+            payload=payload,
+        )
+        await db.repos.tasks.reschedule_collection_task(
+            task_id,
+            run_after=datetime.now(timezone.utc) + timedelta(seconds=60),
+            payload=payload.model_copy(update={"refusal_count": 3}),
+            note="Provider refused the batch; retry 3/9 in 60s",
+        )
+
+        claimed = await db.repos.tasks.claim_next_due_generic_task(
+            datetime.now(timezone.utc), ["translate_batch"]
+        )
+        assert claimed is None
+
+        claimed_after = await db.repos.tasks.claim_next_due_generic_task(
+            datetime.now(timezone.utc) + timedelta(seconds=120), ["translate_batch"]
+        )
+        assert claimed_after is not None
+        assert claimed_after.id == task_id
+        assert claimed_after.status == CollectionTaskStatus.RUNNING
+        stored = claimed_after.payload
+        assert isinstance(stored, TranslateBatchTaskPayload)
+        assert stored.refusal_count == 3
+        assert stored.last_processed_id == 5
+    finally:
+        await db.close()

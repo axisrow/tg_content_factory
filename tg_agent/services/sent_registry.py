@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime
-from typing import Any
+from typing import Any, Sequence
 
 from tg_agent.telegram.utils import chat_id_and_type
 
@@ -29,6 +29,7 @@ async def record_send(
     source: str,
     ref: str | None = None,
     chat_type: str | None = None,
+    media_type: Sequence[str | None] | None = None,
     sent_at: datetime | None = None,
 ) -> None:
     """Registry rows for delivered messages; never fails the caller.
@@ -37,10 +38,17 @@ async def record_send(
     confirmed id — relay/timeout uncertainty) records nothing: an id-less
     row could neither dedupe nor join the deletion store. ``chat_type``
     overrides the class read off the entity — a comment lands in a
-    discussion group but is recorded as what it is (#1946). ``sent_at`` is
-    when the message went out, where the caller knows it — a send the
-    history read answered for later carries its own date, not the read's
-    (#2377); a send that just returned is stamped now.
+    discussion group but is recorded as what it is (#1946). ``media_type``
+    names one media class per id in the store's vocabulary (#2470) — the
+    class read off the delivered message at the send boundary with the one
+    classifier (``tg_shared.media.get_media_type``); ``None`` records a text
+    send, or a boundary whose answer carried no message objects.
+    ``sent_at`` is when the message went out, where the caller knows it — a
+    send the history read answered for later carries its own date, not the
+    read's (#2377); a send that just returned is stamped now. A write whose
+    failure the caller must see — the confirmation of a scheduled photo,
+    whose item is not completed without its row (#2330) — is the
+    repository's own ``claim_for_ref``, not this wrapper.
     """
     if db is None or not message_ids:
         return
@@ -54,6 +62,7 @@ async def record_send(
             source=source,
             recipient=str(recipient) if recipient is not None else None,
             text=text,
+            media_type=media_type,
             ref=ref,
             sent_at=sent_at,
         )

@@ -56,6 +56,7 @@ from tg_agent.cli.commands.channel import channel_app
 from tg_agent.cli.commands.collect import collect_app
 from tg_agent.cli.commands.common import (
     _NEG_ID_POSITIONAL,
+    MAX_CLI_LIMIT,
     AnalyticsGenre,
     AnalyticsUseful,
     ExportFormat,
@@ -78,6 +79,7 @@ from tg_agent.cli.commands.gateway import gateway_app
 from tg_agent.cli.commands.global_store import global_app
 from tg_agent.cli.commands.image import image_app
 from tg_agent.cli.commands.key import key_app
+from tg_agent.cli.commands.mentions import mentions_app
 from tg_agent.cli.commands.messages import messages_app
 from tg_agent.cli.commands.notification import notification_app
 from tg_agent.cli.commands.photo_loader import photo_loader_app
@@ -225,14 +227,18 @@ def stop(
     ),
 ) -> None:
     """Stop the managed daemon (worker or legacy serve) started by this app."""
-    apply_startup(ctx)
+    # A control command (#2420): the way to stop a daemon that already runs
+    # must not depend on a readable config file.
+    apply_startup(ctx, control=True)
     server_control_cmd.stop_web(ctx.obj.config, force=force)
 
 
 @app.command()
 def restart(ctx: typer.Context) -> None:
     """Restart the managed daemon: stop, then run the worker (no web panel)."""
-    apply_startup(ctx)
+    # The stop half is a control command; the worker half loads the file
+    # strictly on its own (#2420) and refuses a broken one.
+    apply_startup(ctx, control=True)
     server_control_cmd.restart_web(ctx.obj.config)
 
 
@@ -254,7 +260,7 @@ def search(
     query: list[str] = typer.Argument(
         None, help="Search query (repeat positionally for batch mode: search \"q1\" \"q2\")"
     ),
-    limit: int = typer.Option(20, "--limit", min=1, help="Max results"),
+    limit: int = typer.Option(20, "--limit", min=1, max=MAX_CLI_LIMIT, help="Max results"),
     mode: SearchMode = typer.Option(
         SearchMode.local,
         "--mode",
@@ -264,10 +270,11 @@ def search(
         None,
         "--channel-id",
         help="Channel ID (bare or -100… marked): scopes local/semantic/hybrid to one stored channel; "
-        "required for --mode=channel",
+        "required for --mode=channel, where a stored channel's pk names that channel (#2359); "
+        "refused with the other modes and with --purge-cache/--index-now (#2374)",
     ),
-    min_length: int | None = typer.Option(None, "--min-length", help="Min message length"),
-    max_length: int | None = typer.Option(None, "--max-length", help="Max message length"),
+    min_length: int | None = typer.Option(None, "--min-length", max=MAX_CLI_LIMIT, help="Min message length"),
+    max_length: int | None = typer.Option(None, "--max-length", min=1, max=MAX_CLI_LIMIT, help="Max message length"),
     fts: bool = typer.Option(False, "--fts", help="Use FTS5 boolean syntax"),
     all_channels: bool = typer.Option(
         False, "--all", help="Search all channels including filtered ones"
@@ -499,6 +506,13 @@ app.add_typer(seeding_app, name="seeding")
 # --------------------------------------------------------------------------- #
 
 app.add_typer(telegraph_app, name="telegraph")
+
+
+# --------------------------------------------------------------------------- #
+# mentions → report — keyword mentions as a client-ready report (#2151)
+# --------------------------------------------------------------------------- #
+
+app.add_typer(mentions_app, name="mentions")
 
 
 # --------------------------------------------------------------------------- #

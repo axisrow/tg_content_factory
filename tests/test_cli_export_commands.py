@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -34,6 +35,7 @@ def _make_msg(**overrides):
     msg.text = "Hello world"
     msg.views = 100
     msg.forwards = 5
+    msg.media_type = None  # a text post; the exporter reads the stored class (#2361)
     for k, v in overrides.items():
         setattr(msg, k, v)
     return msg
@@ -164,6 +166,52 @@ def test_run_to_file(capsys, tmp_path):
     with open(outfile) as f:
         data = json.load(f)
     assert len(data) == 1
+
+
+def test_run_to_a_file_in_a_missing_directory_is_refused(capsys, tmp_path):
+    """#2351: ``-o`` under a directory that does not exist ended in a
+    FileNotFoundError naming the temporary file. It is a refusal naming the
+    output and the directory, exit 1, and nothing is written."""
+    db = make_cli_db()
+    db.search_messages = AsyncMock(return_value=_page([_make_msg()]))
+    output = tmp_path / "no-such-dir" / "out.json"
+    with patch("tg_agent.cli.commands.export.runtime.init_db", AsyncMock(return_value=(MagicMock(), db))), \
+         patch("asyncio.run", fake_asyncio_run), \
+         pytest.raises(typer.Exit) as excinfo:
+        run(_args(export_action="json", output=str(output)))
+    captured = capsys.readouterr()
+    assert excinfo.value.exit_code == 1
+    assert captured.out == ""
+    assert captured.err == (
+        f"Error: cannot write {output}: directory {output.parent} does not exist.\n"
+    )
+    assert not output.parent.exists()
+
+
+def test_run_to_an_unwritable_file_is_refused(capsys, tmp_path):
+    """A directory the process cannot write into: the same refusal, with the
+    system's reason instead of a PermissionError traceback."""
+    directory = tmp_path / "locked"
+    directory.mkdir()
+    directory.chmod(0o555)
+    if os.access(directory, os.W_OK):
+        directory.chmod(0o755)
+        pytest.skip("this user writes into a read-only directory (root)")
+    output = directory / "out.json"
+    db = make_cli_db()
+    db.search_messages = AsyncMock(return_value=_page([_make_msg()]))
+    try:
+        with patch("tg_agent.cli.commands.export.runtime.init_db", AsyncMock(return_value=(MagicMock(), db))), \
+             patch("asyncio.run", fake_asyncio_run), \
+             pytest.raises(typer.Exit) as excinfo:
+            run(_args(export_action="json", output=str(output)))
+    finally:
+        directory.chmod(0o755)
+    captured = capsys.readouterr()
+    assert excinfo.value.exit_code == 1
+    assert captured.out == ""
+    assert captured.err == f"Error: cannot write {output}: Permission denied\n"
+    assert not output.exists()
 
 
 def test_run_unknown_format(capsys):

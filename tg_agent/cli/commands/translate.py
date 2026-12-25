@@ -14,6 +14,7 @@ import typer
 
 from tg_agent.cli import runtime
 from tg_agent.cli.commands.common import (
+    MAX_CLI_LIMIT,
     apply_startup,
     cli_error,
     positive_count,
@@ -181,7 +182,7 @@ def translate_stats(ctx: typer.Context) -> None:
 @translate_app.command("detect")
 def translate_detect(
     ctx: typer.Context,
-    batch_size: int = typer.Option(5000, "--batch-size", min=1),
+    batch_size: int = typer.Option(5000, "--batch-size", min=1, max=MAX_CLI_LIMIT),
 ) -> None:
     """Backfill language detection."""
     apply_startup(ctx)
@@ -193,7 +194,7 @@ def translate_run(
     ctx: typer.Context,
     target: str = typer.Option("en", "--target", help="Target language code"),
     source_filter: str = typer.Option("", "--source-filter", help="Comma-separated source languages"),
-    limit: int = typer.Option(100, "--limit", min=1, help="Max messages to translate"),
+    limit: int = typer.Option(100, "--limit", min=1, max=MAX_CLI_LIMIT, help="Max messages to translate"),
 ) -> None:
     """Run translation batch."""
     apply_startup(ctx)

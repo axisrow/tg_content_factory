@@ -8,7 +8,9 @@ run-due `runtime.init_pool`) патчится на cli_db.
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
+import sys
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -28,6 +30,7 @@ from tg_agent.models import (
     CollectionTaskType,
     DialogMessage,
     MessagesResult,
+    PingMonitor,
 )
 from tg_agent.services.telegram_actions import TelegramActionService
 
@@ -422,7 +425,7 @@ def test_cli_run_due_in_a_gateway_project_respects_the_dialog_owner(cli_db, caps
     _run_ping_impl(_create, cli_db, capsys)
 
     relay = MagicMock()
-    relay.call = AsyncMock(return_value=False)
+    relay.call = AsyncMock(return_value="other")
     pool = MagicMock(relay=relay)
     pool.disconnect_all = AsyncMock()
     actions = MagicMock(spec=TelegramActionService)
@@ -452,7 +455,10 @@ def test_cli_run_due_in_a_gateway_project_respects_the_dialog_owner(cli_db, caps
         ping_cli.run_async(ping_cli.run_due_impl("cfg"))
 
     actions.send_message.assert_not_awaited()
-    relay.call.assert_awaited_once_with("reply_owner.check", account_id="account-p", dialog_id=777)
+    relay.call.assert_awaited_once_with("reply_owner.state", account_id="account-p", dialog_id=777)
+    # The refusal is on the row for `ping list` (#2340) — it used to leave `error` empty.
+    assert "+1234" in _monitors(cli_db)[0].error
+    assert "gateway reply-owner +1234 777" in _monitors(cli_db)[0].error
 
 
 def test_cli_run_due_hands_off_to_running_worker(cli_db, capsys):
@@ -892,3 +898,316 @@ def test_require_account_phone_never_launches_a_stopped_gateway(cli_db, tmp_path
 
     # And a phone the mirror knows passes with the gateway still down.
     asyncio.run(require_account_phone(gateway_config, cli_db, "+79000000001"))
+
+
+# --------------------------------------------------------------------------- #
+# #2365: a failed check is reported by run-due and shown by list
+# --------------------------------------------------------------------------- #
+
+NO_DIALOG = "Cannot find any entity corresponding to 900000002"  # what the live history read raises
+
+
+def _seed_monitors(db, *dialog_ids) -> None:
+    """ACCOUNT watching each dialog id, written straight through the repository: a
+    monitor outlives the dialog it names (#2364 refuses the create, not a later loss)."""
+    _reopen(db)
+    for dialog_id in dialog_ids:
+        asyncio.run(
+            db.repos.ping_monitors.create(
+                PingMonitor(phone=ACCOUNT, dialog_id=dialog_id, silence_threshold_days=30, nudge_text="ping")
+            )
+        )
+
+
+def _actions(*, unreadable=()):
+    """A `TelegramActionService` double: the history of an unreadable dialog raises
+    the reason the live path stores, every other dialog answers an empty history."""
+    actions = MagicMock(spec=TelegramActionService)
+    actions.send_message = AsyncMock()
+
+    async def read_history(**kwargs):
+        if kwargs["chat_id"] in unreadable:
+            raise ValueError(f"Cannot find any entity corresponding to {kwargs['chat_id']}")
+        return MessagesResult(phone=kwargs["phone"], dialog_id=kwargs["chat_id"], messages=[])
+
+    actions.read_history = AsyncMock(side_effect=read_history)
+    return actions
+
+
+def _run_due(db, *, actions):
+    """Run `run_due_impl` over *db* without a daemon, on a pool double; answer the pool."""
+    pool = MagicMock()
+    pool.disconnect_all = AsyncMock()
+
+    async def fake_init_db(_):
+        return None, db
+
+    async def fake_init_pool(_config, _db):
+        return None, pool
+
+    _reopen(db)
+    with (
+        patch("tg_agent.cli.commands.ping.runtime.init_db", side_effect=fake_init_db),
+        patch("tg_agent.cli.commands.ping.runtime.init_pool", side_effect=fake_init_pool),
+        patch("tg_agent.cli.commands.ping.worker_handoff.serve_is_running", return_value=False),
+        # run_due_impl imports TelegramActionService locally — the source is patched.
+        patch("tg_agent.services.telegram_actions.TelegramActionService", return_value=actions),
+    ):
+        ping_cli.run_async(ping_cli.run_due_impl("cfg"))
+    return pool
+
+
+def test_cli_run_due_reports_a_failed_check_and_exits_one(cli_db, capsys):
+    """#2365: a monitor whose check failed is counted in the summary, named with its
+    reason on stderr, and the exit is 1. It used to be a traceback and `Checked 0
+    ping monitor(s).` at exit 0; the row keeps the reason for `ping list`."""
+    _seed_monitors(cli_db, CONTACT, NOBODY)
+
+    with pytest.raises(typer.Exit) as excinfo:
+        _run_due(cli_db, actions=_actions(unreadable=(NOBODY,)))
+
+    assert excinfo.value.exit_code == 1
+    captured = capsys.readouterr()
+    assert "Checked 2 ping monitor(s): 1 ok, 1 failed." in captured.out
+    assert f"Ping monitor #2 (phone {ACCOUNT}, dialog {NOBODY}): {NO_DIALOG}" in captured.err
+    assert [monitor.error for monitor in _monitors(cli_db)] == ["", NO_DIALOG]
+
+
+def test_cli_run_due_prints_one_single_line_diagnostic_with_console_logging(cli_db, capsys):
+    _seed_monitors(cli_db, NOBODY)
+    actions = _actions()
+    actions.read_history.side_effect = ValueError("history failed\n  channel unavailable")
+    service_logger = logging.getLogger("tg_agent.services.ping_monitor_service")
+    console = logging.StreamHandler(sys.stderr)
+    service_logger.addHandler(console)
+    try:
+        with pytest.raises(typer.Exit) as excinfo:
+            _run_due(cli_db, actions=actions)
+    finally:
+        service_logger.removeHandler(console)
+
+    assert excinfo.value.exit_code == 1
+    assert capsys.readouterr().err.splitlines() == [
+        f"Ping monitor #1 (phone {ACCOUNT}, dialog {NOBODY}): history failed channel unavailable"
+    ]
+    assert [monitor.error for monitor in _monitors(cli_db)] == ["history failed channel unavailable"]
+
+
+def test_cli_run_due_clean_run_keeps_its_summary_and_exit_zero(cli_db, capsys):
+    """A run without a failure is unchanged (#2365): its summary, nothing on stderr,
+    no non-zero exit, the pool closed."""
+    _seed_monitors(cli_db, CONTACT)
+
+    pool = _run_due(cli_db, actions=_actions())
+
+    captured = capsys.readouterr()
+    assert captured.out.strip() == "Checked 1 ping monitor(s)."
+    assert captured.err == ""
+    pool.disconnect_all.assert_awaited_once()
+
+
+def test_cli_list_shows_the_error_the_row_keeps(cli_db, capsys):
+    """#2365: `ping list` printed a monitor whose check failed like a healthy one —
+    the row stored the reason all along. A monitor without one shows `-`."""
+    _seed_monitors(cli_db, CONTACT, NOBODY)
+    _reopen(cli_db)
+    asyncio.run(cli_db.repos.ping_monitors.update(2, error=NO_DIALOG))
+
+    out = _run_ping_impl(lambda: ping_cli.list_impl("cfg", active_only=False), cli_db, capsys)
+
+    lines = out.splitlines()
+    assert lines[0].split()[-1] == "Error"
+    rows = {line.split()[0]: line.split() for line in lines[2:]}
+    assert rows["1"][7:] == ["yes", "-"]  # Active, then the Error column
+    assert rows["2"][7:] == ["yes", *NO_DIALOG.split()]
+
+
+# --------------------------------------------------------------------------- #
+# #2340: a gateway project pings a personal dialog nobody claimed
+# --------------------------------------------------------------------------- #
+
+GW_ACCOUNT = "19000001-0000-4000-8000-000000000001"  # the gateway's id for ACCOUNT
+
+
+def _run_due_in_a_gateway_project(db, *, actions, answer, account_id=GW_ACCOUNT):
+    """Run `run_due_impl` without a daemon in a project bound to the shared gateway:
+    the pool is a relay double whose `reply_owner.state` answers ``answer`` (the
+    gateway's, or a bare ``True``/``False`` as an older build answers), and
+    ``account_id`` is what the mirrored catalog holds for ACCOUNT (``None``: not an
+    account of this project)."""
+    relay = MagicMock()
+    relay.call = AsyncMock(return_value=answer)
+    pool = MagicMock(relay=relay)
+    pool.disconnect_all = AsyncMock()
+
+    async def fake_init_db(_):
+        return SimpleNamespace(gateway={"project_id": "project-a"}), db
+
+    async def fake_init_pool(_config, _db):
+        return None, pool
+
+    _reopen(db)
+    with (
+        patch("tg_agent.cli.commands.ping.runtime.init_db", side_effect=fake_init_db),
+        patch("tg_agent.cli.commands.ping.runtime.init_pool", side_effect=fake_init_pool),
+        patch("tg_agent.cli.commands.ping.worker_handoff.serve_is_running", return_value=False),
+        patch("tg_agent.services.telegram_actions.TelegramActionService", return_value=actions),
+        patch("tg_agent.gateway.catalog.gateway_account_id", AsyncMock(return_value=account_id)),
+    ):
+        ping_cli.run_async(ping_cli.run_due_impl("cfg"))
+    return relay
+
+
+def _silent_dialog_actions(*dialog_ids):
+    """A `TelegramActionService` double: each dialog's last message is ours and 40 days
+    old — due for a ping; every other dialog answers an empty history."""
+    actions = MagicMock(spec=TelegramActionService)
+    actions.send_message = AsyncMock()
+
+    async def read_history(**kwargs):
+        messages = (
+            [DialogMessage(id=1, dialog_id=kwargs["chat_id"], out=True, date=NOW - timedelta(days=40), text="...")]
+            if kwargs["chat_id"] in dialog_ids
+            else []
+        )
+        return MessagesResult(phone=kwargs["phone"], dialog_id=kwargs["chat_id"], messages=messages)
+
+    actions.read_history = AsyncMock(side_effect=read_history)
+    return actions
+
+
+def test_cli_run_due_in_a_gateway_project_pings_an_unclaimed_personal_dialog(cli_db):
+    """#2340: a monitor the operator created for a dialog of the account is the
+    operator's decision. Nobody ran `gateway reply-owner` for it, and the ping goes
+    out: the guard judges a personal dialog by the account's grant, not by a claim."""
+    _seed_monitors(cli_db, CONTACT)
+    actions = _silent_dialog_actions(CONTACT)
+
+    relay = _run_due_in_a_gateway_project(cli_db, actions=actions, answer="unclaimed")
+
+    actions.send_message.assert_awaited_once_with(
+        phone=ACCOUNT, recipient=CONTACT, text="ping", is_user=True, source="ping", ref="1"
+    )
+    relay.call.assert_awaited_once_with("reply_owner.state", account_id=GW_ACCOUNT, dialog_id=CONTACT)
+    assert _monitors(cli_db)[0].error == ""
+
+
+def test_cli_run_due_in_a_gateway_project_refuses_a_dialog_another_project_owns(cli_db):
+    """The refusal that stays: the reason is on the row naming `gateway reply-owner`,
+    nothing is sent, and the run itself is a clean check — not a failed one."""
+    _seed_monitors(cli_db, CONTACT)
+    actions = _silent_dialog_actions(CONTACT)
+
+    _run_due_in_a_gateway_project(cli_db, actions=actions, answer="other")
+
+    actions.send_message.assert_not_awaited()
+    monitor = _monitors(cli_db)[0]
+    assert monitor.error == (
+        f"another project owns automatic replies in this dialog; "
+        f"gateway reply-owner {ACCOUNT} {CONTACT} claims it for this project once it is released"
+    )
+    assert monitor.last_nudge_sent_at is None
+
+
+def test_cli_run_due_in_a_gateway_project_refuses_an_unclaimed_channel(cli_db):
+    """A dialog that is no personal one keeps needing the claim: nobody's channel is
+    not made pingable by an unclaimed row, and the reason names the dialog's kind. A
+    bare channel id is told from a user id by the dialog cache alone (#2364)."""
+    _seed_account_dialogs(cli_db, dialogs=((NEWS, "channel", "News"),))
+    _seed_monitors(cli_db, NEWS)
+    actions = _silent_dialog_actions(NEWS)
+
+    _run_due_in_a_gateway_project(cli_db, actions=actions, answer="unclaimed")
+
+    actions.send_message.assert_not_awaited()
+    error = _monitors(cli_db)[0].error
+    assert "it is a channel" in error
+    assert f"gateway reply-owner {ACCOUNT} {NEWS}" in error
+
+
+def test_cli_run_due_in_a_gateway_project_refuses_a_marked_channel_by_its_form(cli_db):
+    """The marked ``-100…`` form names a channel with no cache to ask: a monitor that
+    predates #2364 is still not pinged, and the reason names the kind."""
+    marked = -1001900000107
+    _seed_monitors(cli_db, marked)
+    actions = _silent_dialog_actions(marked)
+
+    _run_due_in_a_gateway_project(cli_db, actions=actions, answer="unclaimed")
+
+    actions.send_message.assert_not_awaited()
+    assert "it is a channel" in _monitors(cli_db)[0].error
+
+
+def test_cli_run_due_in_a_gateway_project_sends_nothing_where_the_history_answers_a_channel(cli_db):
+    """#2340 review: a monitor on a channel's bare id — one made before #2364, or a stale
+    one — names a positive number the dialog cache holds no row for, so the id's form
+    says a personal dialog and the unclaimed check would pass it. But the history read
+    resolves the number as the channel it is and says so with the marked id: the
+    messages are not used, the gateway is not asked, and nothing goes out — the nudge
+    path asks for a user, and a user under that number is somebody else."""
+    bare = 2000000001
+    _seed_monitors(cli_db, bare)
+    actions = _silent_dialog_actions(bare)
+    actions.read_history = AsyncMock(
+        return_value=MessagesResult(
+            phone=ACCOUNT,
+            dialog_id=-1002000000001,
+            dialog_type="channel",
+            messages=[
+                DialogMessage(id=1, dialog_id=-1002000000001, out=True, date=NOW - timedelta(days=40), text="...")
+            ],
+        )
+    )
+
+    relay = _run_due_in_a_gateway_project(cli_db, actions=actions, answer="unclaimed")
+
+    actions.send_message.assert_not_awaited()
+    relay.call.assert_not_awaited()
+    assert _monitors(cli_db)[0].error == (
+        f"the history of dialog {bare} was read as a channel (-1002000000001), not as the personal "
+        "dialog the monitor names: a ping goes to a user alone; `ping delete 1` removes the monitor"
+    )
+
+
+def test_cli_run_due_in_a_gateway_project_names_an_account_the_catalog_does_not_hold(cli_db):
+    """The account is not one this gateway project was granted: the refusal names it,
+    and the gateway is not asked — it could answer nothing about a foreign account."""
+    _seed_monitors(cli_db, CONTACT)
+    actions = _silent_dialog_actions(CONTACT)
+
+    relay = _run_due_in_a_gateway_project(cli_db, actions=actions, answer="unclaimed", account_id=None)
+
+    actions.send_message.assert_not_awaited()
+    relay.call.assert_not_awaited()
+    assert _monitors(cli_db)[0].error == f"account {ACCOUNT} is not an account of this gateway project"
+
+
+def test_cli_run_due_in_a_gateway_project_does_not_blame_another_project_for_an_older_gateway(cli_db):
+    """A gateway of an older build answers a bare `False` for both refusals: the row
+    says this project does not own automatic replies there and names the claim —
+    it does not assert another project's ownership the answer cannot vouch for."""
+    _seed_monitors(cli_db, CONTACT)
+    actions = _silent_dialog_actions(CONTACT)
+
+    _run_due_in_a_gateway_project(cli_db, actions=actions, answer=False)
+
+    actions.send_message.assert_not_awaited()
+    error = _monitors(cli_db)[0].error
+    assert "does not own automatic replies" in error
+    assert "another project" not in error
+    assert f"gateway reply-owner {ACCOUNT} {CONTACT}" in error
+
+
+def test_cli_run_due_in_a_gateway_project_pings_when_an_older_gateway_says_owner(cli_db):
+    """#2340 review: a legacy gateway answers the bare bool, and ``True`` is
+    ownership — a valid owner used to get the fallback refusal after the client
+    alone was upgraded. Both boolean results are pinned: ``True`` pings."""
+    _seed_monitors(cli_db, CONTACT)
+    actions = _silent_dialog_actions(CONTACT)
+
+    _run_due_in_a_gateway_project(cli_db, actions=actions, answer=True)
+
+    actions.send_message.assert_awaited_once_with(
+        phone=ACCOUNT, recipient=CONTACT, text="ping", is_user=True, source="ping", ref="1"
+    )
+    assert _monitors(cli_db)[0].error == ""

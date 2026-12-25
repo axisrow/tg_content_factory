@@ -9,7 +9,13 @@ from __future__ import annotations
 
 
 def get_media_type(msg) -> str | None:
-    """Determine the media type from a Telethon message."""
+    """Determine the media type from a Telethon message.
+
+    A message-like object that carries no ``media`` at all reads as a text
+    post: the classifier never refuses, so a caller that classifies at a
+    write boundary (the sent registry, #2470) keeps its row — a missing
+    attribute is ``None`` there, not a lost write.
+    """
     from telethon.tl.types import (
         DocumentAttributeAnimated,
         DocumentAttributeAudio,
@@ -26,7 +32,7 @@ def get_media_type(msg) -> str | None:
         MessageMediaWebPage,
     )
 
-    media = msg.media
+    media = getattr(msg, "media", None)
     if media is None:
         return None
     if isinstance(media, MessageMediaPhoto):

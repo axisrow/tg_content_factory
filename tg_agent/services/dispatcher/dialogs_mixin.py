@@ -541,7 +541,8 @@ class DialogsCommandsMixin(_Base):
             is_admin=bool(payload.get("is_admin", False)),
             title=payload.get("title") or None,
         )
-        return {"phone": result.phone}
+        # #2325: a demotion with nothing to demote sends nothing — the note rides in the row.
+        return {"phone": result.phone} | ({"detail": result.note} if result.note else {})
 
     async def _handle_dialogs_edit_permissions(self, payload: dict[str, Any]) -> dict[str, Any]:
         result = await TelegramActionService(self._pool).edit_permissions(
@@ -552,7 +553,7 @@ class DialogsCommandsMixin(_Base):
             send_messages=bool(payload["send_messages"]) if "send_messages" in payload else None,
             send_media=bool(payload["send_media"]) if "send_media" in payload else None,
         )
-        return {"phone": result.phone}
+        return {"phone": result.phone} | ({"detail": result.note} if result.note else {})
 
     async def _handle_dialogs_kick(self, payload: dict[str, Any]) -> dict[str, Any]:
         result = await TelegramActionService(self._pool).kick_participant(
@@ -560,7 +561,7 @@ class DialogsCommandsMixin(_Base):
             chat_id=payload["chat_id"],
             user_id=payload["user_id"],
         )
-        return {"phone": result.phone}
+        return {"phone": result.phone} | ({"detail": result.note} if result.note else {})
 
     async def _handle_dialogs_add_member(self, payload: dict[str, Any]) -> dict[str, Any]:
         result = await TelegramActionService(self._pool).add_member(

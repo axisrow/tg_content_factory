@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from typer.testing import CliRunner
 
@@ -62,3 +62,21 @@ def test_export_telegram_defaults():
 def test_export_telegram_rejects_bad_format():
     result = runner.invoke(app, ["export", "telegram", "--channel-id", "1", "--format", "pdf"])
     assert result.exit_code != 0
+
+
+def test_export_telegram_refuses_wait_without_with_media_before_the_store():
+    """#2348: `--wait` without `--with-media` is refused through the Typer command
+    itself — exit 1, the reason naming both flags on stderr, nothing on stdout — and
+    the store is not even opened for a command whose flags do not hold."""
+    from tg_agent.cli import runtime
+
+    init_db = AsyncMock()
+    with patch.object(runtime, "init_db", init_db):
+        result = runner.invoke(
+            app, ["export", "telegram", "--channel-id", "1900000107", "--wait"]
+        )
+
+    assert result.exit_code == 1
+    assert init_db.await_count == 0
+    assert result.stdout == ""
+    assert "--wait" in result.stderr and "--with-media" in result.stderr

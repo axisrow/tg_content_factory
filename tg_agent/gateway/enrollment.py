@@ -9,13 +9,15 @@ import secrets
 import sqlite3
 from contextlib import closing
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 import yaml
 
 from tg_agent.cli.process_control import is_expected_server_process, pid_file_path, read_pid
-from tg_agent.config import global_marker_path, global_store_root, load_config
+from tg_agent.config import AppConfig, global_marker_path, global_store_root, load_config
 from tg_agent.database import Database
+from tg_agent.database.connection import check_database_path
 from tg_agent.gateway.catalog import GatewayAdministrator, ProjectAccountCatalog
 from tg_agent.gateway.client import TelegramGatewayClient
 from tg_agent.gateway.project import ProjectBinding, read_binding, write_private_json
@@ -88,6 +90,9 @@ async def disable_project(config_path: str):
     if binding is None:
         raise ValueError("Project is not connected to a version 2 gateway")
     config = load_config(config_path)
+    # #2352: this path opens the database itself, not through init_db — the rule
+    # runs here, before the PID file is read.
+    check_database_path(config.database.path)
     pid = read_pid(pid_file_path(config))
     if pid is not None and is_expected_server_process(pid):
         raise ValueError(f"Stop this project's worker (PID {pid}) before detaching it")
@@ -108,16 +113,31 @@ async def disable_project(config_path: str):
         await db.close()
 
 
-async def enable_project(config_path: str, phones: list[str], *, database_path: Path | None = None,
-                         store_root: Path | None = None) -> ProjectBinding:
+async def enable_project(
+    config_path: str,
+    phones: list[str],
+    *,
+    config: AppConfig | None = None,
+    database_path: Path | None = None,
+    store_root: Path | None = None,
+) -> ProjectBinding:
     marker = global_marker_path()
     existing = read_binding(marker)
     # A legacy plain-path marker no longer blocks enable (#1724): it is an
     # inert pointer since the redirect removal — enable simply replaces it
     # with a binding. The project database stays local either way.
-    config = load_config(config_path, apply_marker=False)
+    # CLI callers pass the configuration already admitted at startup. The
+    # legacy migration path retains its existing reload after writing the new path.
+    if config is None:
+        config = load_config(config_path, apply_marker=False)
+    # #2352: the enrollment opens the database itself, not through init_db. The
+    # rule runs before the PID file is read and before the credential file is
+    # written: with a directory named, that file (a project id and a token)
+    # used to land first and the database to refuse the path after it.
+    check_database_path(config.database.path)
     target = database_path or (Path(existing.database_path) if existing and existing.database_path else None)
     db_path = await asyncio.to_thread(lambda: (target or Path(config.database.path)).expanduser().absolute())
+    check_database_path(str(db_path))
     pid = read_pid(pid_file_path(config))
     if existing is None and pid is not None and is_expected_server_process(pid):
         raise ValueError(f"Stop this project's worker (PID {pid}) before changing its account store")
@@ -125,6 +145,7 @@ async def enable_project(config_path: str, phones: list[str], *, database_path: 
     if root == Path.cwd():
         raise ValueError("Project directory must differ from the gateway store")
     credentials = Path(existing.token_file) if existing else Path.cwd() / "data" / "gateway-project.json"
+    identity: dict[str, Any]
     if await asyncio.to_thread(credentials.exists):
         identity = json.loads(await asyncio.to_thread(credentials.read_text, encoding="utf-8"))
     else:
@@ -152,10 +173,13 @@ async def enable_project(config_path: str, phones: list[str], *, database_path: 
         for index, phone in enumerate(dict.fromkeys(phones)):
             if phone in source and source[phone].session_string:
                 raw = source[phone].session_string
-                secret = config.security.session_encryption_key or None
-                if raw.startswith("enc:") and not secret:
-                    raise ValueError("Original SESSION_ENCRYPTION_KEY is required to import this account")
-                plaintext = SessionCipher(secret).decrypt(raw) if raw.startswith("enc:") else raw
+                if raw.startswith("enc:"):
+                    secret = config.security.session_encryption_key
+                    if not secret:
+                        raise ValueError("Original SESSION_ENCRYPTION_KEY is required to import this account")
+                    plaintext = SessionCipher(secret).decrypt(raw)
+                else:
+                    plaintext = raw
                 await asyncio.to_thread(check_session_owner, plaintext, root)
                 await administrator.call("accounts.import", {"phone": phone,
                     "session": source[phone].session_string,
@@ -208,6 +232,10 @@ async def migrate_project(config_path: str, destination: Path, phones: list[str]
     from tg_agent.config import GLOBAL_DB_NAME, read_global_store_marker
 
     destination = await asyncio.to_thread(destination.absolute)
+    # #2454: the destination is written before it is opened — the journal and the
+    # source snapshot first, then the copy — so open_connection's own check came
+    # only after both were on disk. The rule runs here, ahead of them.
+    check_database_path(str(destination))
     marker = global_marker_path()
     binding = read_binding(marker)
     if binding is not None:
@@ -224,6 +252,7 @@ async def migrate_project(config_path: str, destination: Path, phones: list[str]
     if pid is not None and is_expected_server_process(pid):
         raise ValueError(f"Legacy session owner PID {pid} is active; stop it from its owning project first")
     journal_path = Path.cwd() / "data" / "gateway-migration.json"
+    journal: dict[str, Any]
     if await asyncio.to_thread(journal_path.exists):
         journal = json.loads(await asyncio.to_thread(journal_path.read_text, encoding="utf-8"))
         if journal["source"] != str(source) or journal["destination"] != str(destination):

@@ -50,10 +50,12 @@ def _due_item(item_id: int) -> SimpleNamespace:
 
 def _mock_bundle() -> MagicMock:
     """A bundle double for the due path: the item's step journal is empty —
-    nothing of it has left (#2141)."""
+    nothing of it has left (#2141) — and no scheduled item waits for a read of
+    the chat (#2330)."""
     bundle = MagicMock()
     bundle.photo_loader.task_journal = AsyncMock(return_value=None)
     bundle.photo_loader.confirm_item_steps = AsyncMock()
+    bundle.photo_loader.list_scheduled_past = AsyncMock(return_value=[])
     return bundle
 
 
@@ -243,6 +245,7 @@ async def test_cancel_scheduled_item_unschedules_on_telegram():
         phone="+7",
         target_dialog_id=-100,
         target_type="channel",
+        caption=None,
         batch_id=9,
         error=None,
     )
@@ -303,6 +306,7 @@ async def test_cancel_scheduled_item_not_marked_when_unschedule_fails():
         phone="+7",
         target_dialog_id=-100,
         target_type="channel",
+        caption=None,
         batch_id=9,
         error=None,
     )
@@ -334,6 +338,7 @@ async def test_cancel_of_a_row_that_says_no_schedule_time_is_not_confirmed():
         phone="+7",
         target_dialog_id=-100,
         target_type="channel",
+        caption=None,
         batch_id=None,
         error=None,
     )
@@ -408,6 +413,14 @@ async def test_send_now_separate_marks_each_file_via_callback(real_pool_harness_
 TELETHON_ALBUM_GROUP = 10
 
 
+def _sent_photo_media() -> types.MessageMediaPhoto:
+    """A photo the send answer carries — the registry reads the class off it (#2470)."""
+    stamp = datetime.now(timezone.utc)
+    return types.MessageMediaPhoto(
+        photo=types.Photo(id=1, access_hash=1, file_reference=b"", date=stamp, sizes=[], dc_id=1)
+    )
+
+
 def _telethon_like_album_transport(state: dict):
     """A ``send_file`` stand-in with Telethon's album behaviour.
 
@@ -426,7 +439,10 @@ def _telethon_like_album_transport(state: dict):
                 raise PermissionError(errno.EACCES, "Permission denied", state["unreadable"])
             state["groups"].append((group, kwargs.get("caption")))
             base = 1000 + 10 * len(state["groups"])
-            sent.extend(SimpleNamespace(id=base + offset) for offset in range(len(group)))
+            sent.extend(
+                SimpleNamespace(id=base + offset, media=_sent_photo_media())
+                for offset in range(len(group))
+            )
         return sent
 
     return _send_file
@@ -493,8 +509,13 @@ async def test_album_keeps_the_ids_of_the_group_that_went_out(db, tmp_path, real
     assert item.telegram_message_ids == list(range(1010, 1020))
     assert item.error is not None
     assert "partial send failure" in item.error and "11.png" in item.error
-    rows = await db.execute_fetchall("SELECT message_id FROM sent_messages ORDER BY message_id")
-    assert [row["message_id"] for row in rows] == list(range(1010, 1020))
+    rows = await db.execute_fetchall(
+        "SELECT message_id, media_type FROM sent_messages ORDER BY message_id"
+    )
+    # Every delivered photo names its class at the boundary (#2470).
+    assert [(row["message_id"], row["media_type"]) for row in rows] == [
+        (message_id, "photo") for message_id in range(1010, 1020)
+    ]
 
 
 @pytest.mark.anyio
@@ -966,6 +987,25 @@ async def test_a_post_the_answer_names_past_the_schedule_time_is_not_uncertain(
     assert row.status is PhotoBatchStatus.COMPLETED
     assert row.telegram_message_ids == [901]
     assert batch.status is PhotoBatchStatus.COMPLETED
+
+
+@pytest.mark.anyio
+async def test_a_post_the_cancel_answer_names_is_in_the_registry(db, tmp_path, real_pool_harness_factory):
+    """#2330: the cancel found the post out (#2076). It is a delivered photo
+    like any other — ``messages sent`` lists it, under the item that sent it."""
+    answer = types.UpdateShort(update=_flush({501: 901}), date=_ANSWER_DATE)
+    service, _client, item_id = await _scheduled_photo(real_pool_harness_factory, db, tmp_path, answer=answer)
+
+    assert await service.cancel_item(item_id) is False
+
+    row, _batch = await _stored(db, item_id)
+    assert row.status is PhotoBatchStatus.COMPLETED
+    registry = await db.execute_fetchall(
+        "SELECT message_id, source, ref FROM sent_messages ORDER BY message_id"
+    )
+    assert [(entry["message_id"], entry["source"], entry["ref"]) for entry in registry] == [
+        (901, "photo_publish", f"photo_item:{item_id}")
+    ]
 
 
 @pytest.mark.anyio

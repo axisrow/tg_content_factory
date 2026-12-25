@@ -9,6 +9,7 @@ from tg_agent.cli.pipeline import requests
 from tg_agent.database.repositories.generation_runs import publish_send_unaccounted
 from tg_agent.services.pipeline_filters import normalize_filter_config
 from tg_agent.services.pipeline_result import result_kind_label
+from tg_agent.utils.process_claim import claim_holder, holder_judgeable
 
 
 def _preview_text(value: str | None, limit: int = 60) -> str:
@@ -145,12 +146,12 @@ def render_pipeline_publishing(runs: Any) -> None:
         # updated_at is the claim's last renewal (before each target), in UTC.
         since = run.updated_at.strftime("%Y-%m-%d %H:%M:%S") if run.updated_at else "—"
         line = f"run id={run.id} pipeline={run.pipeline_id} publishing since {since}"
-        claim = run.metadata.get("publish_claim") if isinstance(run.metadata, dict) else None
-        if not isinstance(claim, dict):
+        holder = claim_holder(run.metadata.get("publish_claim") if isinstance(run.metadata, dict) else None)
+        if holder is None:
             # A claim with no holder on record is never released by age (#2344):
             # a send may have landed that nothing records — an operator reconciles it.
             line += "; claim has no recorded holder — needs manual reconciliation"
-        elif not claim.get("pid") or not claim.get("start_identity"):
+        elif not holder_judgeable(holder):
             # A holder without a verifiable pair (#2344 review): the identity
             # read failed at claim time, liveness has no answer — a live pid
             # with no recorded identity would read as dead. The sweep keeps it;

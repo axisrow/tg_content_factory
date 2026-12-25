@@ -5,7 +5,7 @@ import inspect
 import logging
 import time
 from abc import ABC, abstractmethod
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from types import ModuleType, SimpleNamespace
@@ -152,6 +152,9 @@ _GATE_OPERATION_CATEGORIES: dict[str, str] = {
     "telegram_get_participants": "default",
     # One member's standing in a chat (#2154): the participants read's own bucket.
     "telegram_get_participant": "default",
+    # One invite link re-checked for its chat (#2165): the join request
+    # follower's read — the standing read's own shape, one link, no entity.
+    "telegram_check_chat_invite": "default",
     "telegram_stream_participants": "default",
     "telegram_get_admin_log": "default",
     "telegram_stream_admin_log": "default",
@@ -362,9 +365,19 @@ class ScheduleLeadTooShortError(ValueError):
 class SchedulePublishedImmediatelyError(RuntimeError):
     """Telegram published a scheduled send at once: the ids are of live messages, not of a schedule."""
 
-    def __init__(self, message_ids: list[int], *, item_id: int | None = None) -> None:
+    def __init__(
+        self,
+        message_ids: list[int],
+        *,
+        item_id: int | None = None,
+        messages: Sequence[Any] | None = None,
+    ) -> None:
         self.message_ids = list(message_ids)
         self.item_id = item_id
+        # The published messages themselves, when the raise site held them (#2470) —
+        # the registry reads the media class off them. A re-wrap that names the ids
+        # alone (photo_task_service) carries none.
+        self.messages = list(messages) if messages is not None else []
         record = f" (photo item #{item_id})" if item_id is not None else ""
         super().__init__(
             f"Telegram published {len(message_ids)} message(s) at once instead of scheduling them: "
@@ -396,8 +409,8 @@ def require_schedule_lead(schedule_date: Any) -> None:
         raise ScheduleLeadTooShortError(left)
 
 
-def published_at_once(result: Any) -> list[int]:
-    """Ids of the messages in ``result`` that Telegram published instead of scheduling.
+def messages_published_at_once(result: Any) -> list[Any]:
+    """The messages in ``result`` that Telegram published instead of scheduling.
 
     A schedule is answered with ``updateNewScheduledMessage``; a message published
     at once with the normal ``updateNewMessage`` / ``updateNewChannelMessage``.
@@ -405,7 +418,12 @@ def published_at_once(result: Any) -> list[int]:
     updates: list[Any] = list(getattr(result, "updates", ()))
     if isinstance(result, UpdateShort):
         updates.append(result.update)
-    return [update.message.id for update in updates if isinstance(update, _PUBLISHED_UPDATES)]
+    return [update.message for update in updates if isinstance(update, _PUBLISHED_UPDATES)]
+
+
+def published_at_once(result: Any) -> list[int]:
+    """Ids of the messages in ``result`` that Telegram published instead of scheduling."""
+    return [message.id for message in messages_published_at_once(result)]
 
 
 # A cancel is confirmed by the clock as well as by the answer (#2076).
@@ -459,9 +477,13 @@ class _ScheduleDispatch:
             await self._before_send()
         if creating and request.schedule_date:
             result = await self._client(request)
-            published = published_at_once(result)
+            published = messages_published_at_once(result)
             if published:
-                raise SchedulePublishedImmediatelyError(published)
+                # The messages ride the error: the registry reads the media
+                # class off them where they are in hand (#2470).
+                raise SchedulePublishedImmediatelyError(
+                    [message.id for message in published], messages=published
+                )
             return result
         return await self._client(request)
 
@@ -1628,9 +1650,10 @@ class TelegramTransportSession:
         )
         return await self._run("telegram_get_participants", awaitable)
 
-    async def get_participant(self, entity: Any) -> Any:
-        """One ``channels.getParticipant`` (#2154): the account's own standing in the
-        channel or supergroup ``entity`` (TL: the participant is an input peer).
+    async def get_participant(self, entity: Any, participant: Any = None) -> Any:
+        """One ``channels.getParticipant`` (#2154): the standing in the channel or supergroup
+        ``entity`` of the account itself — ``participant`` unset — or of the user it names
+        (#2325; TL: the participant is an input peer).
 
         Telethon resolves both arguments on the call, on a relayed client too: the
         channel becomes an ``InputChannel`` and ``InputPeerSelf`` stands for the account.
@@ -1638,9 +1661,10 @@ class TelegramTransportSession:
         from telethon.tl.functions.channels import GetParticipantRequest
         from telethon.tl.types import InputPeerSelf
 
+        peer = InputPeerSelf() if participant is None else participant
         return await self._run(
             "telegram_get_participant",
-            self._client(GetParticipantRequest(channel=entity, participant=InputPeerSelf())),
+            self._client(GetParticipantRequest(channel=entity, participant=peer)),
         )
 
     def _collect_with_page_gate(
@@ -2038,6 +2062,19 @@ class TelegramTransportSession:
 
         return await self.invoke_request(GetBroadcastStatsRequest(channel=entity))
 
+    async def get_message_stats(self, entity: Any, msg_id: int) -> Any:
+        """One post's statistics (#2453): ``stats.getMessageStats`` — admin-only, read-only."""
+        from telethon.tl.functions.stats import GetMessageStatsRequest
+
+        return await self.invoke_request(GetMessageStatsRequest(channel=entity, msg_id=int(msg_id)))
+
+    async def load_async_graph(self, token: str) -> Any:
+        """A statistics graph Telegram has not drawn yet (#2453): ``stats.loadAsyncGraph`` —
+        read-only, takes the token alone, no entity."""
+        from telethon.tl.functions.stats import LoadAsyncGraphRequest
+
+        return await self.invoke_request(LoadAsyncGraphRequest(token=str(token)))
+
     async def fetch_forum_topics(self, entity: Any, *, limit: int = 100) -> Any:
         from telethon.tl.functions.messages import GetForumTopicsRequest
 
@@ -2062,6 +2099,20 @@ class TelegramTransportSession:
 
         return await self.invoke_request(
             GetForumTopicsByIDRequest(peer=entity, topics=[int(topic_id)])
+        )
+
+    async def check_chat_invite(self, invite_hash: str) -> Any:
+        """A read-only lookup of an invite link (#2165): ``messages.checkChatInvite`` —
+        what the link names now, and the chat it stood for once the account is in it
+        (``ChatInviteAlready`` carries the chat). The hash alone: no entity, no join —
+        the request follower asks the link a join request was sent through, and never
+        presses one. Whatever the link refuses raises, for the caller to report.
+        """
+        from telethon.tl.functions.messages import CheckChatInviteRequest
+
+        return await self._run(
+            "telegram_check_chat_invite",
+            self._client(CheckChatInviteRequest(hash=str(invite_hash))),
         )
 
 
@@ -2254,9 +2305,17 @@ class TelethonCliBackend(TelegramBackend):
             # The saved-session probe's FloodWait propagates from the strict
             # funnel (#2238) — a wait with a deadline, not a broken session.
             # The pool defers with the retry deadline instead of a dead-session verdict.
+            # The wait is Telegram's answer (#2271): the refusal carries the RPC
+            # it named and the telegram source, so the receipt names the server's
+            # wait, never a local flood-guard refusal.
             if client is not None:
                 await _disconnect_client_safely(client, phone=account.phone)
-            raise TelegramRateLimitedError(account.phone, "auth", float(exc.seconds)) from exc
+            refusal = TelegramRateLimitedError(account.phone, "auth", float(exc.seconds))
+            request = getattr(exc, "request", None)
+            if request is not None:
+                cast(Any, refusal).rpc = type(request).__name__
+            cast(Any, refusal).source = "telegram"
+            raise refusal from exc
         except Exception:
             if client is not None:
                 await _disconnect_client_safely(client, phone=account.phone)

@@ -9,6 +9,9 @@ import typer
 
 from tg_agent.cli import runtime
 from tg_agent.cli.commands.common import (
+    MAX_ANALYTICS_DAYS,
+    MAX_CLI_LIMIT,
+    MAX_INTERVAL_MINUTES,
     GenerationBackend,
     GenerationRunStatus,
     PublishMode,
@@ -102,7 +105,24 @@ async def _dispatch(args: requests.PipelineCommand) -> None:
     ):
         # The Typer options refuse a count below 1 while parsing; the argparse adapter
         # builds the request directly, so the body asks the same question (#2369).
-        positive_count(args.limit, "--limit")
+        if args.limit is not None:
+            positive_count(args.limit, "--limit")
+    # A/B variants and the token budget are counts too (#2447): a 0 used to be
+    # replaced by one variant and by the default budget downstream. The edit
+    # interval and variant count, and the add interval, are counts of the same
+    # family (#2464): below 1 they used to fall to the service's
+    # PipelineValidationError — exit 1 — instead of this usage-error boundary.
+    if isinstance(args, (requests.PipelineAddCommand, requests.PipelineGenerateCommand, requests.PipelineEditCommand)):
+        if args.ab_variants is not None:
+            positive_count(args.ab_variants, "--ab-variants")
+    if isinstance(args, (requests.PipelineAddCommand, requests.PipelineEditCommand)):
+        if args.interval is not None:
+            positive_count(args.interval, "--interval")
+    if isinstance(
+        args,
+        (requests.PipelineRunCommand, requests.PipelineGenerateCommand, requests.PipelineGenerateStreamCommand),
+    ):
+        positive_count(args.max_tokens, "--max-tokens")
     config, db = await runtime.init_db(args.config)
     pool = None
     try:
@@ -168,15 +188,15 @@ def pipeline_add(
     image_model: str | None = typer.Option(None, "--image-model"),
     publish_mode: PublishMode = typer.Option(PublishMode.moderated, "--publish-mode"),
     generation_backend: GenerationBackend = typer.Option(GenerationBackend.chain, "--generation-backend"),
-    interval: int = typer.Option(60, "--interval"),
+    interval: int = typer.Option(60, "--interval", min=1, max=MAX_INTERVAL_MINUTES),
     inactive: bool = typer.Option(False, "--inactive"),
-    ab_variants: int = typer.Option(1, "--ab-variants"),
+    ab_variants: int = typer.Option(1, "--ab-variants", min=1, max=MAX_CLI_LIMIT),
     ab_auto_select: bool = typer.Option(False, "--ab-auto-select"),
     node_specs: list[str] = typer.Option([], "--node", help="Node spec (repeat for multiple)"),
     edge: list[str] = typer.Option([], "--edge", help="Explicit edge FROM->TO (repeat)"),
     node_configs: list[str] = typer.Option([], "--node-config", help="Node config NODE=JSON (repeat)"),
     run_after: bool = typer.Option(False, "--run-after"),
-    since_value: int = typer.Option(24, "--since-value"),
+    since_value: int = typer.Option(24, "--since-value", max=MAX_ANALYTICS_DAYS),
     since_unit: SinceUnit = typer.Option(SinceUnit.h, "--since-unit"),
 ) -> None:
     """Add a pipeline."""
@@ -214,7 +234,7 @@ def pipeline_dry_run_count(
     source: list[int] = typer.Option(
         ..., "--source", help="Source channel id, bare or marked -100… (repeat for multiple)"
     ),
-    since_value: int = typer.Option(24, "--since-value"),
+    since_value: int = typer.Option(24, "--since-value", max=MAX_ANALYTICS_DAYS),
     since_unit: SinceUnit = typer.Option(SinceUnit.h, "--since-unit"),
 ) -> None:
     """Count messages for given sources."""
@@ -236,11 +256,11 @@ def pipeline_edit(
     image_model: str | None = typer.Option(None, "--image-model"),
     publish_mode: PublishMode | None = typer.Option(None, "--publish-mode"),
     generation_backend: GenerationBackend | None = typer.Option(None, "--generation-backend"),
-    interval: int | None = typer.Option(None, "--interval"),
+    interval: int | None = typer.Option(None, "--interval", min=1, max=MAX_INTERVAL_MINUTES),
     active: bool | None = typer.Option(
         None, "--active/--inactive", help="Set active (--active) or inactive (--inactive)"
     ),
-    ab_variants: int | None = typer.Option(None, "--ab-variants"),
+    ab_variants: int | None = typer.Option(None, "--ab-variants", min=1, max=MAX_CLI_LIMIT),
     ab_auto_select: bool | None = typer.Option(None, "--ab-auto-select/--no-ab-auto-select"),
 ) -> None:
     """Edit a pipeline."""
@@ -282,8 +302,17 @@ def pipeline_run(
     id: int = typer.Argument(..., help="Pipeline id"),
     preview: bool = typer.Option(False, "--preview"),
     publish: bool = typer.Option(False, "--publish"),
-    limit: int = typer.Option(8, "--limit", min=1),
-    max_tokens: int = typer.Option(256, "--max-tokens"),
+    limit: int | None = typer.Option(
+        None,
+        "--limit",
+        min=1,
+        max=MAX_CLI_LIMIT,
+        help=(
+            "Source messages read as the context of this run: replaces the limit of every "
+            "fetch_messages/retrieve_context node (a chain pipeline retrieves 8)"
+        ),
+    ),
+    max_tokens: int = typer.Option(256, "--max-tokens", min=1),
     temperature: float = typer.Option(0.0, "--temperature"),
 ) -> None:
     """Run pipeline generation (preview/publish)."""
@@ -299,11 +328,11 @@ def pipeline_run(
 def pipeline_generate(
     ctx: typer.Context,
     id: int = typer.Argument(..., help="Pipeline id"),
-    max_tokens: int = typer.Option(512, "--max-tokens"),
+    max_tokens: int = typer.Option(512, "--max-tokens", min=1),
     temperature: float = typer.Option(0.7, "--temperature"),
     model: str | None = typer.Option(None, "--model"),
     preview: bool = typer.Option(False, "--preview"),
-    ab_variants: int | None = typer.Option(None, "--ab-variants"),
+    ab_variants: int | None = typer.Option(None, "--ab-variants", min=1, max=MAX_CLI_LIMIT),
     auto_select: bool = typer.Option(False, "--auto-select"),
 ) -> None:
     """Generate content for a pipeline."""
@@ -326,9 +355,9 @@ def pipeline_generate_stream(
     ctx: typer.Context,
     id: int = typer.Argument(..., help="Pipeline id"),
     model: str | None = typer.Option(None, "--model"),
-    max_tokens: int = typer.Option(256, "--max-tokens"),
+    max_tokens: int = typer.Option(256, "--max-tokens", min=1),
     temperature: float = typer.Option(0.0, "--temperature"),
-    limit: int = typer.Option(8, "--limit", min=1),
+    limit: int = typer.Option(8, "--limit", min=1, max=MAX_CLI_LIMIT),
 ) -> None:
     """Generate content for a pipeline, streaming JSON-Lines updates."""
     _run_pipeline(
@@ -343,7 +372,7 @@ def pipeline_generate_stream(
 def pipeline_runs(
     ctx: typer.Context,
     id: int = typer.Argument(..., help="Pipeline id"),
-    limit: int = typer.Option(20, "--limit", min=1),
+    limit: int = typer.Option(20, "--limit", min=1, max=MAX_CLI_LIMIT),
     status: GenerationRunStatus | None = typer.Option(None, "--status"),
 ) -> None:
     """List generation runs."""
@@ -384,7 +413,7 @@ def pipeline_auto_select(ctx: typer.Context, run_id: int = typer.Argument(..., h
 def pipeline_queue(
     ctx: typer.Context,
     id: int = typer.Argument(..., help="Pipeline id"),
-    limit: int = typer.Option(20, "--limit", min=1),
+    limit: int = typer.Option(20, "--limit", min=1, max=MAX_CLI_LIMIT),
 ) -> None:
     """Show pending moderation queue for a pipeline."""
     _run_pipeline(ctx, requests.PipelineQueueCommand(id=id, limit=limit))
@@ -394,7 +423,7 @@ def pipeline_queue(
 def pipeline_moderation_list(
     ctx: typer.Context,
     pipeline_id: int | None = typer.Option(None, "--pipeline-id"),
-    limit: int = typer.Option(20, "--limit", min=1),
+    limit: int = typer.Option(20, "--limit", min=1, max=MAX_CLI_LIMIT),
     publishing: bool = typer.Option(
         False, "--publishing", help="List the runs claimed for publishing instead of the moderation queue"
     ),

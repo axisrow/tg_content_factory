@@ -157,3 +157,45 @@ async def test_auto_select_best_refuses_a_run_with_fewer_than_two_variants(db):
     assert "Авто-выбран" not in text
     run = await db.repos.generation_runs.get(run_id)
     assert (run.generated_text, run.selected_variant, run.quality_score) == ("base", None, None)
+
+
+@pytest.mark.anyio
+async def test_auto_select_best_refuses_a_judge_json_without_an_overall(db):
+    """#2443: the judge's JSON without `overall` is not a score — the tool reports
+    the refusal instead of letting the fabricated 0.5 beat a genuine lower score."""
+    import json
+    from unittest.mock import AsyncMock, patch
+
+    from tg_agent.services.provider_service import RuntimeProviderRegistry
+
+    async def _judge(prompt: str = "", **kwargs):
+        content = prompt.split("Контент для оценки:\n", 1)[-1]
+        if content == "base":
+            return json.dumps({"error": "provider rate limited"})
+        return json.dumps(
+            {
+                "relevance": 0.4,
+                "language_quality": 0.4,
+                "informativeness": 0.4,
+                "structure": 0.4,
+                "overall": 0.4,
+                "issues": [],
+            }
+        )
+
+    registry = RuntimeProviderRegistry(env={})
+    registry.register_provider("offline", _judge)
+    run_id = await _seed_run(db, ["base", "the better variant"])
+    handlers = _get_tool_handlers(db)
+
+    with patch(
+        "tg_agent.services.provider_service.build_provider_service",
+        AsyncMock(return_value=registry),
+    ):
+        result = await handlers["auto_select_best"]({"run_id": run_id, "confirm": "true"})
+
+    text = _text(result)
+    assert "no overall score" in text
+    assert "Авто-выбран" not in text
+    run = await db.repos.generation_runs.get(run_id)
+    assert (run.generated_text, run.selected_variant, run.quality_score) == ("base", None, None)

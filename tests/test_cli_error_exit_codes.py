@@ -553,7 +553,7 @@ class TestDialogsExitCodes:
         from tg_agent.cli.commands import dialogs
 
         args = _dlg_args(config="config.yaml", chat_id="not-a-number")
-        with patch.object(dialogs.runtime, "load_config", return_value=AppConfig()):
+        with patch.object(dialogs.runtime, "validated_config", return_value=AppConfig()):
             with pytest.raises(typer.Exit) as excinfo:
                 asyncio.run(dialogs._dialogs_archive_history(args, MagicMock(), _dlg_pool()))
         _assert_exit(excinfo, capsys, "Invalid --chat-id")
@@ -2553,6 +2553,7 @@ class TestExitCodesWave5:
             last_run_failed=0,
             last_run_errors=[],
             last_run_deferred=0,
+            last_run_settled=0,
             last_run_unclaimed="Photo item #77 was not run: it is completed already.",
         )
 

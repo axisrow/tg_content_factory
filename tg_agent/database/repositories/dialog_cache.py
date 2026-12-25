@@ -82,13 +82,15 @@ class DialogCacheRepository:
 
         Под транзакцией удаляет прежние строки телефона и вставляет переданные,
         проставляя `cached_at`. Так кэш всегда консистентен — без частично
-        обновлённого состояния.
+        обновлённого состояния. Граница прерванного обхода (#2272) уходит
+        вместе с ним: снимок завершён, возобновлять нечего.
         """
         assert self._database is not None, (
             "DialogCacheRepository.replace_dialogs requires a Database reference"
         )
         async with self._database.transaction() as conn:
             await conn.execute("DELETE FROM dialog_cache WHERE phone = ?", (phone,))
+            await conn.execute("DELETE FROM dialog_sweeps WHERE phone = ?", (phone,))
             if dialogs:
                 cached_at = datetime.now(timezone.utc).isoformat()
                 await conn.executemany(
@@ -175,11 +177,13 @@ class DialogCacheRepository:
             )
 
     async def clear_dialogs(self, phone: str) -> None:
-        """Удалить кэш диалогов одного аккаунта."""
+        """Удалить кэш диалогов одного аккаунта вместе с границей обхода (#2272)."""
         assert self._database is not None, (
             "DialogCacheRepository.clear_dialogs requires a Database reference"
         )
-        await self._database.execute_write("DELETE FROM dialog_cache WHERE phone = ?", (phone,))
+        async with self._database.transaction() as conn:
+            await conn.execute("DELETE FROM dialog_cache WHERE phone = ?", (phone,))
+            await conn.execute("DELETE FROM dialog_sweeps WHERE phone = ?", (phone,))
 
     async def remove_dialogs(self, phone: str, dialog_ids: list[int] | set[int]) -> None:
         """Remove only the specified dialogs from an account's cache."""
@@ -231,4 +235,65 @@ class DialogCacheRepository:
         assert self._database is not None, (
             "DialogCacheRepository.clear_all_dialogs requires a Database reference"
         )
-        await self._database.execute_write("DELETE FROM dialog_cache")
+        async with self._database.transaction() as conn:
+            await conn.execute("DELETE FROM dialog_cache")
+            await conn.execute("DELETE FROM dialog_sweeps")
+
+    async def get_sweep_cursor(self, phone: str) -> dict | None:
+        """Saved boundary of an interrupted full sweep for the phone (#2272), or None."""
+        cur = await self._db.execute(
+            """
+            SELECT offset_id, offset_date, offset_peer, updated_at
+            FROM dialog_sweeps
+            WHERE phone = ?
+            """,
+            (phone,),
+        )
+        row = await cur.fetchone()
+        if not row:
+            return None
+        return {
+            "offset_id": row["offset_id"],
+            "offset_date": row["offset_date"],
+            "offset_peer": row["offset_peer"],
+            "updated_at": row["updated_at"],
+        }
+
+    async def save_sweep_cursor(self, phone: str, cursor: dict) -> None:
+        """Persist the boundary an interrupted full sweep stopped at (#2272).
+
+        The payload carries ``offset_id`` / ``offset_date`` / ``offset_peer``
+        (JSON of the InputPeer fields); ``updated_at`` rides along where a
+        caller supplies it and is stamped here otherwise.
+        """
+        assert self._database is not None, (
+            "DialogCacheRepository.save_sweep_cursor requires a Database reference"
+        )
+        updated_at = cursor.get("updated_at") or datetime.now(timezone.utc).isoformat()
+        await self._database.execute_write(
+            """
+            INSERT INTO dialog_sweeps (phone, offset_id, offset_date, offset_peer, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(phone) DO UPDATE SET
+                offset_id = excluded.offset_id,
+                offset_date = excluded.offset_date,
+                offset_peer = excluded.offset_peer,
+                updated_at = excluded.updated_at
+            """,
+            (
+                phone,
+                int(cursor.get("offset_id") or 0),
+                cursor.get("offset_date"),
+                cursor.get("offset_peer"),
+                updated_at,
+            ),
+        )
+
+    async def clear_sweep_cursor(self, phone: str) -> None:
+        """Retire the saved sweep boundary of the phone (#2272)."""
+        assert self._database is not None, (
+            "DialogCacheRepository.clear_sweep_cursor requires a Database reference"
+        )
+        await self._database.execute_write(
+            "DELETE FROM dialog_sweeps WHERE phone = ?", (phone,)
+        )

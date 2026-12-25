@@ -9,6 +9,7 @@ import os
 import xml.etree.ElementTree as ET
 from datetime import timedelta
 from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import typer
@@ -26,10 +27,12 @@ NOW = __import__("datetime").datetime(
 pytestmark = pytest.mark.aiosqlite_serial
 
 
-def _add_message(db, channel_id=100, message_id=1, text="hello"):
+def _add_message(db, channel_id=100, message_id=1, text="hello", media_type=None):
     __import__("asyncio").run(
         db.insert_message(
-            Message(channel_id=channel_id, message_id=message_id, text=text, date=NOW)
+            Message(
+                channel_id=channel_id, message_id=message_id, text=text, date=NOW, media_type=media_type
+            )
         )
     )
 
@@ -221,7 +224,7 @@ def _is_empty_export(action: str, text: str) -> bool:
         return json.loads(text) == []
     if action == "csv":
         return list(csv.reader(io.StringIO(text))) == [
-            ["id", "channel_id", "message_id", "date", "text", "views", "forwards", "row_id"]
+            ["id", "channel_id", "message_id", "date", "text", "views", "forwards", "row_id", "media_type"]
         ]
     return "<item>" not in text and ET.fromstring(text).tag == "rss"
 
@@ -309,6 +312,138 @@ def test_telegram_export_with_media_unknown_channel_exits_1_without_task(export_
     assert excinfo.value.exit_code == 1
     assert "channel 999 not found" in capsys.readouterr().err
     assert asyncio.run(export_db.repos.tasks.get_collection_tasks()) == []
+
+
+@pytest.mark.parametrize(
+    "ignored",
+    [
+        pytest.param({"wait": True}, id="wait"),
+        pytest.param({"max_file_size": 1}, id="max-file-size"),
+        pytest.param({"wait": True, "max_file_size": 1}, id="both"),
+    ],
+)
+def test_telegram_export_refuses_media_options_without_with_media(
+    export_db, tmp_path, capsys, ignored
+):
+    """#2348: `--wait` / `--max-file-size` are read by a `--with-media` export alone.
+    Without it the command is refused by name — nothing is exported, nothing queued —
+    instead of an offline export that silently drops both."""
+    _add_channel(export_db, channel_id=100)
+    _add_message(export_db, channel_id=100, message_id=1, text="from 100")
+    out_dir = tmp_path / "out"
+
+    with pytest.raises(typer.Exit) as excinfo:
+        asyncio.run(
+            telegram_impl("config.yaml", channel_id=100, output=str(out_dir), **ignored)
+        )
+
+    assert excinfo.value.exit_code == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    named = [
+        flag
+        for flag, key in (("--wait", "wait"), ("--max-file-size", "max_file_size"))
+        if key in ignored
+    ]
+    for flag in named:
+        assert flag in captured.err
+    assert "--with-media" in captured.err
+    assert not out_dir.exists()
+    assert asyncio.run(export_db.repos.tasks.get_collection_tasks()) == []
+
+
+def test_telegram_export_with_media_takes_the_media_options(export_db, capsys, monkeypatch):
+    """#2348 review: the guard is for the export without `--with-media`. A valid
+    `--with-media --wait --max-file-size` export passes it: the task is queued
+    with both options in the payload, and the command waits for the worker."""
+    from tg_agent.cli.commands import export as export_module
+
+    _add_channel(export_db, channel_id=100)
+    _add_message(export_db, channel_id=100, message_id=1, text="from 100")
+    polled = AsyncMock()
+    monkeypatch.setattr(export_module, "_poll_export_task", polled)
+
+    asyncio.run(
+        telegram_impl(
+            "config.yaml", channel_id=100, with_media=True, wait=True, max_file_size=1
+        )
+    )
+
+    captured = capsys.readouterr()
+    assert "Enqueued media export task #" in captured.err
+    tasks = asyncio.run(export_db.repos.tasks.get_collection_tasks())
+    assert len(tasks) == 1
+    assert tasks[0].payload.max_file_size_mb == 1
+    assert tasks[0].payload.with_media is True
+    assert polled.await_count == 1  # --wait is honoured: the command waited for the task
+
+
+def test_telegram_export_media_options_reach_the_worker(export_db, tmp_path, capsys, monkeypatch):
+    """#2348 review: a queued export is read by the worker as the CLI wrote it.
+    The task `--with-media --wait --max-file-size 1` queues is processed by the
+    export handler (a stand-in account downloads the photo) before the waiting
+    command looks again: the limit reaches the download as bytes, the small file
+    lands in the published tree and `--wait` reports the terminal result."""
+    from tests.test_export_task_handler import _context
+    from tg_agent.cli.commands import export as export_module
+    from tg_agent.models import CollectionTaskStatus
+    from tg_agent.services.task_handlers.export import ExportTaskHandler
+    from tg_agent.services.telegram_actions import MediaDownloadOutcome
+
+    limits = []
+
+    class FakeActionService:
+        def __init__(self, pool):
+            pass
+
+        async def download_media_sized(self, *, phone, chat_id, message_id, output_dir, max_size_bytes):
+            limits.append(max_size_bytes)
+            photo = Path(output_dir) / "photos" / f"{message_id}.jpg"
+            photo.parent.mkdir(parents=True, exist_ok=True)
+            photo.write_bytes(b"small picture")
+            return MediaDownloadOutcome(
+                phone=phone, kind="photo", subdir="photos",
+                rel_path=f"photos/{message_id}.jpg", size_bytes=14,
+            )
+
+    monkeypatch.setattr("tg_agent.services.telegram_actions.TelegramActionService", FakeActionService)
+    poll = export_module._poll_export_task
+
+    async def worker_then_poll(db, task_id, **kwargs):
+        """The worker's turn: the queued export is processed before the CLI polls."""
+        pool = MagicMock()
+        pool.clients = {"+79000000001": object()}
+        task = await db.repos.tasks.get_collection_task(task_id)
+        await ExportTaskHandler(_context(db, client_pool=pool)).handle(task)
+        return await poll(db, task_id, **kwargs)
+
+    monkeypatch.setattr(export_module, "_poll_export_task", worker_then_poll)
+    _add_channel(export_db, channel_id=100)
+    asyncio.run(
+        export_db.insert_message(
+            Message(channel_id=100, message_id=1, text="pic", media_type="photo", date=NOW)
+        )
+    )
+    out_dir = tmp_path / "out"
+
+    asyncio.run(
+        telegram_impl(
+            "config.yaml",
+            channel_id=100,
+            with_media=True,
+            wait=True,
+            max_file_size=1,
+            output=str(out_dir),
+        )
+    )
+
+    captured = capsys.readouterr()
+    assert "Export task #1 completed" in captured.err
+    assert "media: 1 ok / 0 skipped" in captured.err
+    assert limits == [1024 * 1024]  # --max-file-size 1, as the worker hands it to the download
+    assert (out_dir / "photos" / "1.jpg").read_bytes() == b"small picture"
+    tasks = asyncio.run(export_db.repos.tasks.get_collection_tasks())
+    assert [(t.status, t.payload.max_file_size_mb) for t in tasks] == [(CollectionTaskStatus.COMPLETED, 1)]
 
 
 # ── an export that names a channel reads that channel (#2375) ──────────────
@@ -500,8 +635,10 @@ def test_export_json_through_the_typer_command_says_so_on_stderr(export_db):
 # ── a failed write keeps the previous export (#2026) ───────────────────────
 
 
-def test_export_write_failure_keeps_previous_file(export_db, tmp_path):
-    """A write that fails part-way leaves the previous export untouched, with no temp left."""
+def test_export_write_failure_keeps_previous_file(export_db, tmp_path, capsys):
+    """A write that fails part-way leaves the previous export untouched, with no
+    temp left — and is a refusal naming the output and the system's reason
+    (exit 1), not an OSError traceback (#2351)."""
     _add_channel(export_db, channel_id=100)
     _add_message(export_db, channel_id=100, message_id=1, text="previous export")
     out_dir = tmp_path / "out"
@@ -509,12 +646,17 @@ def test_export_write_failure_keeps_previous_file(export_db, tmp_path):
     output_path = str(out_dir / "export.json")
     _export("json", channel_id=100, output=output_path)
     previous = Path(output_path).read_bytes()
+    capsys.readouterr()
     _add_channel(export_db, channel_id=200)
     _add_message(export_db, channel_id=200, message_id=2, text="x" * 5000)
 
-    with disk_full(out_dir), pytest.raises(OSError, match="File too large"):
+    with disk_full(out_dir), pytest.raises(typer.Exit) as excinfo:
         _export("json", channel_id=200, output=output_path)
 
+    captured = capsys.readouterr()
+    assert excinfo.value.exit_code == 1
+    assert captured.out == ""
+    assert captured.err == f"Error: cannot write {output_path}: File too large\n"
     assert Path(output_path).read_bytes() == previous
     assert [p.name for p in out_dir.iterdir()] == ["export.json"]
 
@@ -594,3 +736,46 @@ def test_export_csv_id_is_the_telegram_message_id(cli_env, capsys):
     assert row["id"] == str(IDS_POST_ID)
     assert row["message_id"] == str(IDS_POST_ID)
     assert row["row_id"] == str(key)
+
+
+# ---------------------------------------------------------------------------
+# issue #2361: the stored media_type reaches the export — a photo post and a
+# text post no longer render alike.
+# ---------------------------------------------------------------------------
+
+MEDIA_POST_ID = 5002
+
+
+def _seed_photo_and_text_post(db) -> None:
+    """A photo post without a caption beside a text post."""
+    _add_message(db, channel_id=100, message_id=MEDIA_POST_ID, text="", media_type="photo")
+    _add_message(db, channel_id=100, message_id=2, text="text post")
+
+
+def test_export_json_record_carries_the_stored_media_type(cli_env, capsys):
+    """#2361: a record's `media_type` is the stored value — `photo` for a photo
+    post, `null` for a text post — appended after the existing fields."""
+    _add_channel(cli_env, channel_id=100)
+    _seed_photo_and_text_post(cli_env)
+
+    _export("json")
+
+    records = {r["message_id"]: r for r in json.loads(capsys.readouterr().out)}
+    assert records[MEDIA_POST_ID]["media_type"] == "photo"
+    assert records[2]["media_type"] is None
+    assert list(records[MEDIA_POST_ID])[-1] == "media_type"  # additive: last key
+
+
+def test_export_csv_has_a_media_type_column(cli_env, capsys):
+    """#2361: the CSV header carries `media_type`, appended last; a photo post's
+    cell is `photo`, a text post's is empty."""
+    _add_channel(cli_env, channel_id=100)
+    _seed_photo_and_text_post(cli_env)
+
+    _export("csv")
+
+    out = capsys.readouterr().out
+    assert out.splitlines()[0].split(",")[-1] == "media_type"
+    rows = {r["message_id"]: r for r in csv.DictReader(io.StringIO(out))}
+    assert rows[str(MEDIA_POST_ID)]["media_type"] == "photo"
+    assert rows["2"]["media_type"] == ""

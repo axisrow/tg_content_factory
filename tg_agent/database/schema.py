@@ -131,7 +131,14 @@ CREATE TABLE IF NOT EXISTS collection_tasks (
     idempotency_key TEXT,
     claimed_by TEXT,
     claimed_at TEXT,
-    generation INTEGER NOT NULL DEFAULT 0
+    generation INTEGER NOT NULL DEFAULT 0,
+    -- The holder pair (#2478): the process a RUNNING claim belongs to — the
+    -- queue's worker or a one-shot `channel collect` — so the startup reset
+    -- frees only dead holders' rows (#2125's rule for photo items). Cleared
+    -- by nothing: it is overwritten at the next claim, and only RUNNING rows
+    -- are ever judged.
+    claim_pid INTEGER,
+    claim_start_identity TEXT
 );
 
 -- The generation counter (#2349 review): one row, advanced by
@@ -544,6 +551,19 @@ CREATE INDEX IF NOT EXISTS idx_dialog_cache_phone
     ON dialog_cache(phone);
 
 
+-- The saved boundary of an interrupted full dialog sweep (#2272): a blocking
+-- flood ends the sweep partial and the CLI advises rerunning it; the rerun is
+-- a new process, and this row is where it continues from. One row per phone,
+-- cleared when the sweep completes (replace_dialogs) or the cache is cleared.
+CREATE TABLE IF NOT EXISTS dialog_sweeps (
+    phone TEXT PRIMARY KEY,
+    offset_id INTEGER NOT NULL DEFAULT 0,
+    offset_date TEXT,
+    offset_peer TEXT,
+    updated_at TEXT NOT NULL
+);
+
+
 CREATE TABLE IF NOT EXISTS content_pipelines (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,
@@ -868,6 +888,7 @@ CREATE TABLE IF NOT EXISTS sent_messages (
     chat_type TEXT NOT NULL,
     recipient TEXT,
     text TEXT,
+    media_type TEXT,
     source TEXT NOT NULL,
     ref TEXT,
     sent_at TEXT NOT NULL

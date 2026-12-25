@@ -28,6 +28,7 @@ CLI_REAL_TG_COMMAND_CASES_BY_CATEGORY: dict[str, set[tuple[str, ...]]] = {
         ("channel", "stats"),
         ("channel", "tag", "get"),
         ("channel", "tag", "list"),
+        ("channel", "view-sources"),
         ("collect", "sample"),
         ("debug", "errors"),
         ("debug", "logs"),
@@ -190,6 +191,10 @@ CLI_REAL_TG_MANUAL_OR_EXCLUDED_COMMANDS: dict[tuple[str, ...], str] = {
     ),
     ("dm", "journal", "list"): "list-only local incoming_dms journal view — DB-only read (#1580)",
     ("dm", "archive", "list"): "list-only local dm_messages archive view — DB-only read (#1580)",
+    ("mentions", "report"): (
+        "local-store keyword mention report with t.me links; DB-only, no "
+        "Telegram, covered by offline CLI tests (#2151)"
+    ),
     ("messages", "wait"): (
         "two modes: --message-id = deletion verdict over the local "
         "observed_deletions store (DB-only poll, no Telegram requests, "
@@ -312,7 +317,10 @@ CLI_REAL_TG_MANUAL_OR_EXCLUDED_COMMANDS: dict[tuple[str, ...], str] = {
     ("dialogs", "add-member"): "Telegram-visible membership mutation",
     ("dialogs", "export-invite"): "Telegram-visible invite-link creation",
     ("dialogs", "delete"): "cleanup-only live CLI command; permanently deletes a channel/group created during the test",
-    ("dialogs", "leave"): "cleanup-only live CLI command; leaves/deletes a channel created during the test",
+    ("dialogs", "leave"): (
+        "not run live: since #2341 the creator of a channel is refused and the scratch "
+        "cleanups delete instead; covered by offline CLI tests (test_dialogs_cli_and_web_actions.py)"
+    ),
     ("dialogs", "queue", "cancel"): "local telegram_commands queue cancel — DB-only mutation",
     ("dialogs", "queue", "clear-pending"): "local telegram_commands queue cancel — DB-only mutation",
     ("dialogs", "queue", "status"): "list-only but depends on mutable telegram_commands queue",

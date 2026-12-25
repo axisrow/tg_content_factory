@@ -11,7 +11,6 @@
 from __future__ import annotations
 
 import logging
-import os
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
@@ -37,7 +36,8 @@ from tg_agent.models import (
 from tg_agent.utils.datetime import parse_datetime
 from tg_agent.utils.errors import error_text
 from tg_agent.utils.json import safe_json_dumps, safe_json_loads_list
-from tg_agent.utils.process_identity import holder_alive, process_start_identity
+from tg_agent.utils.process_claim import current_holder, dead_holders
+from tg_agent.utils.process_identity import process_start_identity
 
 logger = logging.getLogger(__name__)
 
@@ -55,19 +55,6 @@ def _auto_job_row_error(exc: ValidationError) -> str:
     return "; ".join(details) or error_text(exc)
 
 
-def _start_identity(pid: int) -> str | None:
-    """Когда процесс ``pid`` стартовал; ``None`` — там, где спросить нечем (нет `ps`)."""
-    try:
-        return process_start_identity(pid)
-    except OSError:
-        return None
-
-
-def _holder_alive(pid: int | None, start_identity: str | None) -> bool:
-    """Жив ли процесс, взявший захват: ``pid`` занят процессом с тем же временем старта."""
-    return holder_alive(pid, start_identity, current=_start_identity)
-
-
 if TYPE_CHECKING:
     from tg_agent.database.facade import Database
 
@@ -75,6 +62,11 @@ if TYPE_CHECKING:
 _ITEM_IDS_SQL = "UPDATE photo_batch_items SET telegram_message_ids = ? WHERE id = ?"
 #: The end of an item; its step journal goes with a clean one.
 _ITEM_DONE = (PhotoBatchStatus.COMPLETED, PhotoBatchStatus.FAILED, PhotoBatchStatus.CANCELLED)
+
+#: The first words of the note that ends the reads of the chat for a scheduled
+#: item the chat could not confirm (#2330). A row carrying it is listed by no
+#: run and named by no preview: nothing reads for it again.
+SETTLE_ENDED_NOTE_PREFIX = "The schedule time passed and the chat does not confirm this item's post"
 
 
 class PhotoLoaderRepository(TaskJournalMixin):
@@ -339,7 +331,7 @@ class PhotoLoaderRepository(TaskJournalMixin):
             "PhotoLoaderRepository.create_item requires a Database reference"
         )
         holder = (
-            (os.getpid(), _start_identity(os.getpid()))
+            current_holder(reader=process_start_identity)
             if item.status == PhotoBatchStatus.RUNNING
             else (None, None)
         )
@@ -546,6 +538,35 @@ class PhotoLoaderRepository(TaskJournalMixin):
             ),
         )
 
+    async def list_scheduled_past(
+        self, before: datetime, *, limit: int = 20, item_id: int | None = None
+    ) -> list[PhotoBatchItem]:
+        """``SCHEDULED`` items whose schedule time is at or before ``before`` (#2330).
+
+        A scheduled row is no due work — the claim takes ``pending`` only — so
+        these are the ones a due run reads the chat for: their post may be out.
+        A row whose reads ended with ``SETTLE_ENDED_NOTE_PREFIX`` on it is left
+        out: the run and its preview take this one list. Earliest time first,
+        so a bounded run settles the oldest first. With ``item_id`` only that
+        item, and only if its time is past."""
+        where = (
+            "status = ? AND schedule_at IS NOT NULL AND schedule_at <= ? "
+            "AND (error IS NULL OR instr(error, ?) = 0)"
+        )
+        params: list[object] = [
+            PhotoBatchStatus.SCHEDULED.value,
+            before.astimezone(timezone.utc).isoformat(),
+            SETTLE_ENDED_NOTE_PREFIX,
+        ]
+        if item_id is not None:
+            where += " AND id = ?"
+            params.append(int(item_id))
+        cur = await self._db.execute(
+            f"SELECT * FROM photo_batch_items WHERE {where} ORDER BY schedule_at, id LIMIT ?",
+            (*params, limit),
+        )
+        return [self._to_item(row) for row in await cur.fetchall()]
+
     async def claim_next_due_item(
         self, now: datetime, *, item_id: int | None = None
     ) -> PhotoBatchItem | None:
@@ -561,7 +582,7 @@ class PhotoLoaderRepository(TaskJournalMixin):
             "PhotoLoaderRepository.claim_next_due_item requires a Database reference"
         )
         now_iso = now.astimezone(timezone.utc).isoformat()
-        pid, started = os.getpid(), _start_identity(os.getpid())
+        pid, started = current_holder(reader=process_start_identity)
         async with self._database.transaction() as conn:
             if item_id is None:
                 # Pick which row to claim; the targeted variant already knows its id.
@@ -632,9 +653,7 @@ class PhotoLoaderRepository(TaskJournalMixin):
             "SELECT DISTINCT claim_pid, claim_start_identity FROM photo_batch_items WHERE status = ?",
             (PhotoBatchStatus.RUNNING.value,),
         )
-        gone = [
-            (pid, started) for pid, started in await cur.fetchall() if not _holder_alive(pid, started)
-        ]
+        gone = dead_holders(await cur.fetchall())
         if not gone:
             return 0
         cur = await self._database.executemany_write(
@@ -847,7 +866,7 @@ class PhotoLoaderRepository(TaskJournalMixin):
         assert self._database is not None, (
             "PhotoLoaderRepository.claim_auto_files requires a Database reference"
         )
-        pid, started = os.getpid(), _start_identity(os.getpid())
+        pid, started = current_holder(reader=process_start_identity)
         claimed: list[str] = []
         async with self._database.transaction() as conn:
             for file_path in file_paths:
@@ -892,9 +911,7 @@ class PhotoLoaderRepository(TaskJournalMixin):
         cur = await self._db.execute(
             "SELECT DISTINCT claim_pid, claim_start_identity FROM photo_auto_upload_files WHERE sent_at IS NULL"
         )
-        gone = [
-            (pid, started) for pid, started in await cur.fetchall() if not _holder_alive(pid, started)
-        ]
+        gone = dead_holders(await cur.fetchall())
         if not gone:
             return 0
         cur = await self._database.executemany_write(

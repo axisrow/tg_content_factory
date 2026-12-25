@@ -4,20 +4,43 @@ Global form: `tg-agent [--config CONFIG] [--root DIR] <group> <command> [args]`.
 Every group and command has `--help`. Where a `--format text|json|csv` flag exists, prefer
 `json` when you need to parse output. The project root is resolved deterministically (#1959),
 never from the current directory: a deliberate `--config` makes its directory the root — it
-must name an existing file, an absent one is refused (`Error: tg-agent root not found:
---config …`, exit 1, nothing written; a project without `config.yaml` is named with
-`--root`/`TG_AGENT_ROOT`); otherwise `--root` / `TG_AGENT_ROOT` names it; otherwise
-`~/.tg-agent` when it holds `config.yaml`; otherwise the command fails with a one-line cause
-and writes nothing. From the
-root come `config.yaml`, `.env`, the database, `data/` and the PID files — the same target no
-matter which directory the command was launched from. A key or section of `config.yaml` that
-nothing reads is ignored with one WARNING on stderr naming the key and the file (a typo such as
-`colect_interval_minutes`: the value you meant is not applied); a value the configuration
-refuses — `scheduler.collect_interval_minutes` below 1 — exits 1 from every command that
-loads it, `worker` and `serve` included, with `Error: <file>: invalid configuration —
+must name an existing file, an absent one is refused with `CONFIG_NOT_FOUND`; otherwise
+`--root` / `TG_AGENT_ROOT` names it; otherwise `~/.tg-agent` when it holds `config.yaml`;
+otherwise the command fails with a one-line cause and writes nothing. Every project needs a
+`config.yaml`, whichever way the root is named (#2420): a missing file, an empty /
+whitespace-only / comment-only one, an explicit `null`, a scalar or a list, malformed YAML,
+an unreadable file and a value the configuration refuses exit 1 from every command of that
+root — `worker`, `serve` and `settings set` included — with one line on stderr and a stable
+identifier: `Error: [CONFIG_NOT_FOUND]: <abs path>: no config file there …`, `Error:
+[CONFIG_EMPTY]: <abs path>: the file is empty …`, `Error: [CONFIG_INVALID]: <abs path>:
+<reason>` (a file that cannot be read or parsed is named after the verb: `Error:
+[CONFIG_INVALID]: Cannot read config file <abs path>: …`). Nothing is created — no database,
+no `data/`, no log — and no defaults or neighbouring project are tried, so an empty result
+with exit 0 always means a valid project. A project that never had a config file keeps
+working once it holds one: write `{}` to opt into the defaults (environment-driven values
+included), or a real config. `--help` (root and subcommand) and `--version` need no
+configuration and write nothing. From the root come `config.yaml`, `.env`, the database,
+`data/` and the PID files — the same target no matter which directory the command was
+launched from. A key or section of `config.yaml` that nothing reads is ignored with one
+WARNING on stderr naming the key and the file (a typo such as `colect_interval_minutes`: the
+value you meant is not applied); a value the configuration refuses —
+`scheduler.collect_interval_minutes` below 1 — exits 1 from every command that loads it,
+`worker` and `serve` included, with `Error: [CONFIG_INVALID]: <file>: invalid configuration —
 <key> = <value>: …` (#2353). `stop`, `restart` (its stop half) and `daemon status` need the
 root's paths alone: on such a file they log the refusal as a warning and keep working, looking
-the daemon up beside the `database.path` the file still names.
+the daemon up beside the `database.path` the file still names — they are control commands and
+skip the preflight, so a missing or empty `config.yaml` does not take away the way to stop or
+inspect a running daemon. A file that cannot be read or parsed, one that holds no mapping of
+sections, and a `TG_PROXY` of an unsupported scheme are refused the same way (#2351); `stop`,
+`restart` and `daemon status` keep working on them too — at the default store when the file
+names no path.
+`database.path` in `config.yaml` names
+a SQLite file in a directory the process can write: an empty value (SQLite would open a
+private temporary database per connection), a directory or an unwritable directory is a
+configuration error — every command that opens the database, and `worker`/`restart` before
+anything is written or stopped, exits 1 with `Error: config database.path …` on stderr and
+creates nothing (#2352). `:memory:` is a database that lives in one process only: the next
+command starts empty — never a place to keep anything.
 User-supplied file paths
 (`--files`, `--file`, `--manifest`, `--output/-o`, `--output-dir`, `--session-file`,
 `--project-db`, `--json-file`, `--personas`, the `channel import SOURCE` file mode
@@ -26,7 +49,8 @@ and the `pipeline import` / `dialogs edit-message-media` FILE arguments) still m
 takes over, and relative paths inside a `batch-create` manifest are anchored to the
 manifest's own directory. `TG_PROXY=socks5://user:pass@host:port`
 (or `http://...`) routes all Telegram traffic through that proxy when MTProto is blocked;
-unset = direct.
+unset = direct. Another scheme is refused in every command of the root — `Error: TG_PROXY:
+unsupported scheme 'ftp' (expected socks5:// or http://)`, exit 1 (#2351).
 `TG_CATCH_UP_INTERVAL=<seconds>` (min 30; unset/0 = off) makes the worker daemon re-poll missed
 updates every N seconds after connection gaps, instead of relying on reconnect-time catch-up.
 
@@ -103,6 +127,10 @@ daemon status          # read-only: daemon up/down, PID, PID file, project/store
   double-spawn next to a daemon registered on a previous store path. The legacy `serve`
   panel's embedded worker serves no CLI relay: live commands next to it fail at once —
   run the worker daemon (`tg-agent restart`) for them.
+- A `database.path` no database can be opened at (empty, a directory, an unwritable
+  directory) refuses `worker` before the PID file is written and `restart` before its
+  stop phase — `Error: config database.path …`, exit 1, and the running daemon stays
+  up (#2352). Fix the config, then restart again.
 - A `restart` whose start phase fails prints a loud `RESTART FAILED … NO daemon is
   running now` banner — never assume a restart succeeded; verify with `daemon status`.
 - `stop --force` is the human-operator escape hatch (#1714): it overrides the
@@ -129,6 +157,14 @@ filter analyze | apply | reset | precheck | suspects | toggle | flag | purge | p
   --channel-id`, `analytics channel|channel-rate`, `pipeline dry-run-count --source`.
   `channel add -100…` stores the bare id, so the row is addressed the same way by
   all of them; a "not found" refusal echoes the id as it was given.
+- The same rule on the live reads that take a channel (#2359): `messages wait --chat`,
+  `dialogs read`, `seeding samples|stats --chat --live`, `search --mode channel
+  --channel-id` and `channel probe` read a number that names a stored channel row —
+  its pk, or its channel id in either spelling — as that channel (a tracked channel
+  is a `PeerChannel` even on a cold entity cache); a number naming no row stays a
+  dialog id, and a name resolves live. A local pk is never sent to Telegram as a
+  bare user id. The other `dialogs` actions still take a chat id: give them the
+  channel id, not the pk.
 - `channel import FILE_OR_TEXT`: in a file, a line holding exactly one value is read as the
   text argument reads it — `@name`, `name` without `@`, a `t.me/` link, an id — and a `#`
   line is a comment. Any other line (a csv row, prose) and a spreadsheet are scanned for the
@@ -183,10 +219,19 @@ filter analyze | apply | reset | precheck | suspects | toggle | flag | purge | p
   In gateway mode a restarted gateway is picked up by the next request (the relay
   reconnects); a channel whose request was in flight during the restart counts as failed.
 - `channel probe <id|@username> [--limit 300] [--json]` — quality card from a LIVE
-  sample of the last N posts, WITHOUT adding the channel: flags use the analyzer's own
+  sample of the last N posts, WITHOUT adding the channel (`<id>` is a channel id, a
+  tracked channel's pk included, #2359): flags use the analyzer's own
   thresholds (engagement vs subscribers, forwards share, auto-feed, uniqueness,
   language, suspicious username). DB-history metrics (cross-channel spam) are listed
-  as not checked. Read-only live read.
+  as not checked. Read-only live read. The card carries the channel it probed
+  (`channel_id` — the stored row's for a number that names one, else the resolved
+  entity's id, #2360/#2326). Whatever cannot be probed is a refusal with exit 1 —
+  a name nobody uses, an id that is no channel, a user id or a bot, a private
+  channel the account cannot read, a flood wait (the retry deadline in the
+  reason): one line on stderr, and under `--json` one object `{"identifier",
+  "channel_id" (when the channel is known: a tracked channel was named, or the
+  resolve answered a channel — a private one included), "error"}` and nothing else —
+  never a traceback over an empty stdout. `--limit` is a positive integer.
 - `channel collect <channel-id-or-username>` — incremental collection for one channel; the
   identifier argument is required (there is no interactive selection). One-off; exit when
   done. With a live daemon the channel is queued to the daemon's collection queue.
@@ -282,6 +327,27 @@ filter analyze | apply | reset | precheck | suspects | toggle | flag | purge | p
   The worker's `accounts_status` snapshot carries the blocks per phone in
   `blocked_reads`. A read that stalls under a block is still one of the three
   idle passes: the task ends `failed` with the reason of the last one (#2015).
+- `channel view-sources <id|@username> --date-from DT --date-to DT [--timezone TZ] [--lookback-hours N]
+  [--limit N] [--phone P]` — the on-demand, read-only view-source export (#2453): one
+  `stats.getBroadcastStats` for the channel's per-source view series (Newsfeed, Search, …,
+  unknown labels preserved) and one `stats.getMessageStats` per candidate post, under an
+  already-authorized admin account (`--phone` picks it; without it the default account is
+  asked). Candidates are the tracked channel's own posts of
+  `[window - lookback, window)` (default lookback 24h, newest `--limit` 50 first); an
+  untracked channel still answers — with empty posts. The window is spelled in `--timezone`
+  (default UTC; a date reads as that zone's midnight, a naive datetime as the zone's own
+  time). The report is JSON on stdout: `channel_sources` and `posts` kept apart — the post
+  API exposes no per-source breakdown, so nothing is attributed; posts are ranked by the
+  views each observably gained in the window against the equally long baseline before it.
+  A gain no graph vouches for is `insufficient` with a reason (`graph_unavailable`,
+  `graph_partial` — an async chart Telegram has not drawn yet is loaded once by its token,
+  `granularity_too_coarse`, `window_not_on_time_bins`) — never a zero, never interpolated;
+  reaction timing (before/during/after the spike) is read off a time-resolved series alone,
+  an aggregate count alone is `unknown`; forwards and reaction totals ride from the store.
+  `conclusion` is `ranked_candidates` or `insufficient_evidence` — both are exit 0. A
+  refusal (a bad zone, an empty window, no connected account, a flood wait with its
+  deadline) is one stderr line with exit 1 and nothing on stdout. Read-only: no writes,
+  no polling, no view counters touched.
 - `channel stats` — queue stats collection: one channel by identifier; `--all` refreshes
   channels whose stats are missing **or older than** `stats_all_skip_fresh_hours` (24h),
   oldest first, capped per run at `stats_all_max_channels_per_run` (10; `--max-channels N`
@@ -370,6 +436,8 @@ messages sent [--phone PHONE] [--chat CHAT_ID] [--source SRC] [--date-from DATE]
               [--date-to DATE] [--limit N] [--format text|json|csv]
 search "query" ["query2" ...] [--limit N] [--mode MODE] [--channel-id ID] [--date-from DATE]
        [--date-to DATE] [--format text|json|csv]
+mentions report "keyword" [--channel ID|@USER] [--date-from DATE] [--date-to DATE]
+       [--exclude-deleted] [--fts] [--all] [--context N] [--limit N] [--format text|json|md]
 search-query list | get | add | edit | delete | toggle | run | stats
 ```
 
@@ -383,6 +451,9 @@ search-query list | get | add | edit | delete | toggle | run | stats
   `--query`, `--date-from` and `--date-to` filter the DB read alone: with
   `--live` they are refused by name — the option on stderr, exit 1, no Telegram
   request (#2252); a live read is a window of history, unfiltered.
+  `--limit` is 1 or more, up to the largest page the store answers: `--limit 0`,
+  a negative one (SQLite reads it as no limit) and `--limit 100000000000000000000`
+  are usage errors, exit 2 (#2351).
 - **`id` is the Telegram message id in every mode (#2320):** the store JSON
   (a bare list) and CSV of `messages read` put the Telegram message id in `id`
   — the same value the live envelope and the text `#N` carry, and the one
@@ -390,6 +461,16 @@ search-query list | get | add | edit | delete | toggle | run | stats
   `--after-id` take — with `message_id` beside it; the store row's primary key
   is `row_id` (CSV: its own column, right before the sender block). The text
   output is unchanged.
+- **The store output names a post's media (#2361):** the store JSON carries
+  `media_type` — the stored media class, `photo`, `video`, `video_note`,
+  `voice`, `audio`, `gif`, `sticker`, `document`, `web_page` (a link preview,
+  not an attachment), `location`, `poll` … — as the last key, `null` for a
+  text post; the CSV has the column right before `row_id`; the text output
+  marks it on the preview line as `[media: photo]` — after a caption, alone
+  for a photo without one, the live text mode's marker. A photo post and a
+  text post no longer render alike. The store keeps no album id (`grouped_id`)
+  and no `reply_to` for a collected message, so neither is a field here (the
+  live envelope below carries both, #2343).
 - **Store rows name the author (#1914):** JSON and CSV carry `sender_id`,
   `sender_name`, `sender_username`, `sender_kind`; JSON also has `sender`
   (`@username` or name — the live envelope's shape); text prints
@@ -407,12 +488,33 @@ search-query list | get | add | edit | delete | toggle | run | stats
   mutually exclusive, and `--after-id` works only with `--live`). The JSON
   envelope `{"messages": [...], "newest_id": N, "has_more": bool}` is the
   integration loop: read → process → repeat with `--after-id <newest_id>`.
+  The envelope names the chat it read (#2360), by an empty read too:
+  `dialog_id` is the marked id — `-100…` for channels and supergroups, a user
+  id for private chats, the form `dialogs export-history` and `messages wait
+  --json` use — and `dialog_type` / `dialog_title` come from the account's
+  dialog cache (`dialogs list`'s vocabulary: `channel`, `supergroup`, `dm`,
+  `bot`, `saved` …) when its row is that chat, else are the class the marked
+  id names (`channel`, `group`, `dm`) with the name the resolved peer carries,
+  `null` only when the peer carries none: a supergroup on a cold cache answers
+  `dialog_type: channel` beside a non-null `dialog_title`, so the title alone
+  does not say the type came from the cache. A channel, Saved Messages and a
+  bot chat no longer answer one shape.
   Each record carries `id`, `out` (own message), `addressed` (to the account:
   always in private chats unless own; in groups a @mention of the account or a
   reply to its message), `date` (ISO-8601), `sender` (`@username`/name/chat
   title or null), `reply_to` (the id of the message this one answers, or null
-  for a top-level message — #1938), `text`. Empty result = a clean empty
-  envelope, not an error. An id at or above the message-id range (`2**31 - 1`:
+  for a top-level message — #1938), `text`, then — last — `media_type` and
+  `grouped_id` (#2343): the live JSON says what the live text says about a
+  message's media, so a photo without a caption is no longer a record with
+  `"text": null` and nothing else. `media_type` is the store's vocabulary —
+  `photo`, `video`, `voice`, `document`, `web_page` (a link preview) … — the
+  same key the store output of this command carries (#2361), read off the
+  live message by the same classifier the collector stores; `null` for a text
+  post. (The text mode keeps its own marker, `[media: MessageMediaPhoto]`.)
+  `grouped_id` is the album the message belongs to — the same value on every
+  message of an album, `null` for a single post. Empty result = a clean empty
+  envelope, not an error.
+  An id at or above the message-id range (`2**31 - 1`:
   Telegram carries message ids as 32-bit integers) names no message and is
   answered without a history request (#2319) — such an `--after-id` or
   `--topic-id` is that clean empty page, exit 0; such an `--offset-id` reads
@@ -449,8 +551,10 @@ search-query list | get | add | edit | delete | toggle | run | stats
   verified. The store prunes deletions after 7 days.
 - **Incoming long-poll (`messages wait --chat …`, #1871):** one blocking call
   instead of a `messages read --live` polling loop — send X, then wait for the
-  peer's reply. `--chat` takes a chat id / `@username` / phone, or `any` for
-  every conversation (inbox mode). The first matching **incoming** message
+  peer's reply. `--chat` takes a chat id — for a tracked channel its pk or channel
+  id, and the wait stands on that channel's own peer (#2359) — `@username`, a phone
+  number (resolved as a name: a contact of the account), or `any` for every
+  conversation (inbox mode). The first matching **incoming** message
   (`out=false`) must arrive within `--timeout` (default 60 s; exit **1** with
   `{"event": false, "reason": "timeout"}` on `--json`, plain text otherwise);
   afterwards every further message in the same chat within `--settle-ms`
@@ -458,6 +562,10 @@ search-query list | get | add | edit | delete | toggle | run | stats
   with the burst record: `{"event": true, "chat_id", "name", "phone",
   "message_count", "first_message_id", "last_message_id", "message_ids",
   "texts", "senders", "dates"}` — usually no follow-up read is needed.
+  A run refused before the window opens — a chat the account cannot resolve, an
+  account that is not connected — answers the same way under `--json` (#2348):
+  exit **1** with `{"event": false, "reason": "<the reason>"}` on stdout, the
+  reason itself on stderr; without `--json` the reason is on stderr alone.
   `senders[i]` is the sender as `messages read --live` names it (`@username`,
   else the display name); `name` is the chat title — `null` in a private
   chat. Telegram delivers a private-chat message without its sender entity, so
@@ -484,9 +592,45 @@ search-query list | get | add | edit | delete | toggle | run | stats
   listed under the channel's discussion group — the chat its message id
   belongs to — as `type=comment`, with `to=` the channel and `comment_on=` the
   post it answers (#1946).
+  The JSON rows carry `media_type` as the last key — the media class captured
+  at the send boundary (`photo`, `video`, `document` …, #2470), `null` for a
+  text post; the same key and vocabulary as `messages read`/`search` (#2361).
+  The class is the registry's own fact: it is read off the delivered message
+  when the send is recorded, so it answers for posts the collected copy of
+  which is gone.
   Client reports = one call: filter by `--phone`/`--chat` (`--chat` takes a
   channel id in either form — bare or marked `-100…`, #1926)/`--date-from`/
   `--date-to`, `--format csv` for spreadsheets. No Telegram requests.
+- **`mentions report "keyword"` — the client mention report (#2151):** one
+  call over the collected corpus — "what does Telegram say about <brand>"
+  without a manual SQL pass, and without the premium global search (it sees
+  broadcast channels only; the organic chatter lives in groups and only the
+  local store holds it). Local store only, no Telegram requests. Every
+  mention carries `date`, the chat (`@username`/title), the message id and
+  its **t.me link** — `t.me/<user>/<topic>/<msg>` for a forum message, the
+  General topic (1) linked like a plain message; a chat without a username
+  has no public address and prints `url: null` (its ids are the address),
+  and the channel id sits beside every row. The context (`--context N`,
+  default 2) is the ±N lines around the first line carrying the keyword. The
+  aggregates (`channels` in JSON, the Сводка table in md) count the mentions
+  of the report per chat. Deletions the sessions observed mark the row
+  (`deleted_at`; `deleted=` in text, `(удалено)` in md) — the journal keeps
+  7 days, so older deletions are not on record; `--exclude-deleted` drops
+  them from the report and the counts. Matching is a case-insensitive
+  literal substring (the one rule with the notification matcher, #2047 —
+  correct for Cyrillic); `--fts` switches to the FTS5 index with raw boolean
+  syntax (refused with the reason when the query is not valid FTS5, and
+  refused without an index — never a silent fall back to the other
+  semantics). Filtered channels stay out unless `--all`, as in `search`.
+  Formats: `text` (default), `json` (the machine envelope: `query`, `mode`,
+  `total`, `has_more`, `channels` counts, `mentions` rows with `id` = the
+  Telegram message id (#2320), `row_id`, `url`, `snippet`, `text`,
+  `deleted_at`), `md` — the client document (заголовок, период, сводка по
+  чатам, список упоминаний со ссылками), Russian by design: it goes to the
+  client as is. A page cut at `--limit` (default 1000) warns on stderr like
+  every store page; a refused request (no query, an unknown `--channel`,
+  broken FTS syntax) exits 1 with the reason on stderr and nothing on
+  stdout; a report over nothing is exit 0 with the (empty) document.
 - **Join limit and journal (#2154):** every join — `dialogs join`, the queued
   `dialogs.join`, the `join_channel` tools — goes through one funnel. At most
   **2 joins in 24 h** per account: the third is refused before any Telegram
@@ -543,11 +687,15 @@ search-query list | get | add | edit | delete | toggle | run | stats
   member); local store, no Telegram calls. `--refresh` re-checks every chat an
   account is in or asked to join by its @username or id (one request per chat),
   journals what changed — a lifted restriction is `clean` again, an approved
-  request `joined` — and prints the table; a basic group and a request sent
-  through an invite link (its row names no chat) are left alone, a request still
-  waiting is left to the queue. A pair it could not check (its account is not
-  connected), or whose row the database refused, goes to stderr and the exit
-  code is **1**.
+  request `joined` — and prints the table; a basic group is left alone, and a
+  request still waiting is left to the queue. A request sent through an invite
+  link (its row names no chat) is followed through the link itself (#2165):
+  a read-only `messages.checkChatInvite` names the chat once the account is
+  in it, and the standing — never the link's answer alone — journals `joined`;
+  while the request still waits, or the link is dead (that one is said), the
+  pair keeps its row. A settled request no longer shows as waiting. A pair the
+  refresh could not check (its account is not connected), or whose row the
+  database refused, goes to stderr and the exit code is **1**.
 - **An acknowledged join with a record the database refused (#2173):** when the
   journal row or the dialog cache clear is not saved, `dialogs join` keeps its
   own line on stdout (`Joined/subscribed …` / `Join request sent …` — the join
@@ -583,14 +731,66 @@ search-query list | get | add | edit | delete | toggle | run | stats
   provider by name and exits 1 with the reason when the catalog could not be
   fetched (a missing key, an HTTP error) — `No models found` is then a real
   empty search (#1961).
+  **Broken input is refused, never a traceback (#2351):** a `config.yaml` that
+  cannot be read or parsed or is no mapping of sections, a `.env` naming a proxy
+  of an unsupported scheme, and a root the process cannot write into end every
+  command with one `Error:` line (exit 1); a configuration that is missing or
+  empty does too, with its own identifier (#2420: `[CONFIG_NOT_FOUND]`,
+  `[CONFIG_EMPTY]`, `[CONFIG_INVALID]` — see the top of this reference). An integer option outside its range
+  is a usage error (exit 2) before the body runs: `--days` of `analytics daily`
+  and `analytics authority` (1 up to as far back as a date goes —
+  `--days 1000000000` overflowed the window arithmetic) and `--limit` of
+  `messages read` and `debug logs` (1 or more). The #2451 count family — the
+  `--limit` of `search`, `messages sent`, `dialogs sent-list` and
+  `join-status`, `analytics calendar` and `trending-emojis`, `pipeline
+  moderation-list`, `photo-loader items`, `image generated` — carries the same
+  ceiling, `9223372036854775806`: the largest page the store answers, since the
+  value feeds `LIMIT limit + 1` arithmetic, and `--days` of `analytics
+  trending-emojis` shares the daily/authority window bound. The #2455 sweep
+  bounds the remaining count options the same way, each where a huge value
+  provably overflows a store binding: the `--limit` of `dm drafts list`,
+  `dm journal list`, `dm archive list`, `seeding list`, `pipeline runs`,
+  `pipeline queue`, `pipeline run`, `pipeline generate-stream`,
+  `translate run`, the `--offset` of `dm journal list`,
+  `--batch-size` of `translate detect`, `--sample-size` of `filter analyze`,
+  `--ab-variants` of `pipeline add`/`edit`/`generate`,
+  `--min-length`/`--max-length` of `search` and `--max-length` of
+  `search-query add`/`edit`. A minute interval whose consumer builds
+  `now + timedelta(minutes=N)` — `--interval` of `pipeline add`/`edit` and
+  `search-query add`/`edit` (the scheduler's `IntervalTrigger`) and of
+  `photo-loader auto-create`/`auto-update` (`_is_due`) — has a tighter
+  ceiling: past it the interval overflows the consumer past year 9999, not
+  the store. A `--days` window that feeds the date arithmetic —
+  `--days` of `seeding stats`, `samples`, `validate`, `add` and `schedule`, of
+  `ping create` and `ping update`, and the `--since-value` of `pipeline add`
+  and `pipeline dry-run-count` (any unit) — shares the analytics window bound.
+  Options whose huge value overflows nothing stay unbounded: `analytics
+  top|channel-rating|usefulness|authority|trending-topics --limit` slice the
+  fetched rows in Python, `analytics trending-topics|trending-channels|
+  velocity|channel --days` and `search-query stats --days` go into SQL date
+  modifiers, `export json|csv|rss --limit` and `export telegram --limit` clamp
+  to 10000 and say so, `settings reactions --min-interval` clamps to 1–300,
+  `messages read --reaction-users-limit` clamps to 100.
+  `export json|csv|rss -o FILE`
+  names a missing or unwritable directory (`Error: cannot write FILE: …`,
+  exit 1, nothing written); `pipeline import` and `pipeline add --json-file`
+  name a file that is missing, not valid JSON or not an object, and
+  `photo-loader batch-create --manifest` names a manifest that cannot be
+  parsed, is no list of mappings or carries `files` as a string — exit 1, and
+  no pipeline or batch is written.
   `export` gives an unknown `--channel-id` exit 1 before anything is queued
   or written; a known channel without messages keeps exit 0 and, with
-  `--output`, a valid empty export (#2018). In `export json|csv` a record's
+  `--output`, a valid empty export (#2018). `export telegram --wait` or
+  `--max-file-size` without `--with-media` is refused the same way (#2348) —
+  both are read by the media export alone — each flag named, before the store
+  is opened. In `export json|csv` a record's
   `id` is the Telegram message id and `row_id` the store key (#2320) — the
   contract of `messages read` and `search`, and the id `export telegram`
   always wrote; it used to be the row primary key. `id` is unique within one
   channel only: an export that spans channels keys a record by `row_id`, or by
   `channel_id` with `id` — the row primary key used to make `id` unique there.
+  `media_type` is the last field/column — the stored media class (`photo`,
+  `video`, `document` …), `null` / an empty cell for a text post (#2361).
   `export json|csv|rss
   --channel-id` is a read of the channel it names: its stored posts are
   exported whatever its filter flag, as `messages read` answers it (#1917,
@@ -763,8 +963,9 @@ search-query list | get | add | edit | delete | toggle | run | stats
   the same folder posted every file twice. `photo-loader auto-create` refuses
   it — exit 1, `Error: Auto job #N already watches folder …` on stderr,
   nothing on stdout — whatever the interval, however the folder is spelled (a
-  trailing slash, `..`, a symlink), whether job #N is paused, and by the peer
-  the target names: a channel under its bare id and under the marked `-100…`
+  trailing slash, `..`, a symlink, or on macOS another case),
+  whether job #N is paused, and by the peer the target names: a channel under
+  its bare id and under the marked `-100…`
   form is one chat, while a Saved Messages or user job and a channel job
   under one number, or a basic group and a user under one, are different
   peers and pass (#2367 review); change,
@@ -797,6 +998,10 @@ search-query list | get | add | edit | delete | toggle | run | stats
   a `batch-create` manifest is read from the manifest's own directory and
   stored absolute (#2090, anchored since #1959) — the item is sent from the
   worker's directory.
+  The manifest is
+  a list of mappings (`files` — a list of paths; `at`): one that cannot be
+  parsed, a list of anything but mappings, or `files` given as a string is
+  refused naming the manifest, exit 1, and no batch is stored (#2351).
   A photo schedule needs lead (#2077): Telegram publishes a time less than ten
   seconds ahead at once, so `photo-loader schedule-send` and the
   `schedule_photos` tool refuse a time closer than 15 seconds — also when the
@@ -820,6 +1025,43 @@ search-query list | get | add | edit | delete | toggle | run | stats
   sent again. `Cancelled` on stdout means every scheduled message is confirmed
   gone with its time still to come; a reason the row keeps — a photo of the
   item that is already out (#2077) — is repeated on stderr.
+  A scheduled photo is completed by the run that follows its time (#2330): a
+  `scheduled` item is no due work, so `photo-loader run-due` — the worker's
+  `photo_due` tick included — reads the chat for every one past its time and
+  completes it when the chat holds the post: `completed` with the live message
+  ids, a row in `messages sent` (`photo_publish`), the batch with it.
+  `run-due` prints `Scheduled posts confirmed in the chat=N` under the summary
+  line; the `photo.run_due` command answers `settled_items=N`, the
+  `run_photo_due` tool appends `подтверждено в чате=N`, and the `PHOTO_DUE`
+  task row carries a note. `run-due --item-id N` reads the chat for that item
+  alone when nothing of it is due to send, and runs no auto job: exit 0 with
+  the post found and the item completed, exit 1 naming the row when there was
+  nothing to complete (#2370). The read
+  takes as the item's post only the account's own photo posts dated at the
+  schedule time, as many as the row holds scheduled ids, with the item's
+  caption — a post that does not match exactly is never taken, a match in a
+  window the read could not cover is not confirmed either (a busy chat: the
+  read is bounded, and the item stays `scheduled`), and neither is a post the
+  registry already records for another photo item of that account: the
+  registry checks and records whose a post is in one operation, so of two runs
+  reading the same post one item completes, and the one published photo stays
+  the one item's delivery. An item whose
+  post is not found is read again on each run for a day; then it is
+  `cancelled` only when the chat holds no photo post near the time — none of
+  the account's in the window, none of anyone else's at the very second (the
+  schedule was removed on Telegram's side — the reason on the row says so),
+  and otherwise stays `scheduled` with a note naming what the chat holds:
+  check the chat before scheduling those files again, and expect no further
+  read — nor a line in `run-due --dry-run`. A read the flood refused is a
+  warning in the log, retried on the next run for that day — a confirmation
+  never waits out a flood, so due items are not held up — and a read that
+  keeps failing ends the same way; so does a registry write that did not
+  come — the item is not completed without its row in `messages sent`, and
+  the next run makes the row and completes it, sending nothing again. `run-due --dry-run` names both
+  kinds — `Would process N due photo item(s)` and `Would read the chat for N
+  scheduled photo item(s) past their time: #id (since <utc>)` — and reads
+  nothing; with `--item-id N` it previews that item alone and no auto job, as
+  the targeted run does.
   The destructive `filter` commands check the whole request first: a pk or a
   channel id the store does not hold, or a `--pks` token that is not a number,
   exits 1 before any prompt or deletion, and a channel that failed on the
@@ -925,7 +1167,9 @@ search-query list | get | add | edit | delete | toggle | run | stats
   back as a fact ("No messages found.", `"total": 0`, exit 0), which a program
   swapping the two arguments read as an empty project. The same day, a day and
   the next, and `--date-from` later on a day than a whole-day `--date-to` are
-  real windows and stay accepted (a date-only `--date-to` covers its whole day).
+  real windows and stay accepted (a date-only `--date-to` covers its whole day;
+  a datetime `--date-to` includes the message at its exact instant — every DB
+  mode alike, semantic's NumPy fallback included, #2030).
   This is one rule for every command taking the pair: `search`, `messages read`,
   `messages sent`, `dialogs sent-list`, `analytics top|content-types|hourly`,
   `export telegram`;
@@ -945,13 +1189,30 @@ search-query list | get | add | edit | delete | toggle | run | stats
   within one channel only: a search that spans channels keys a hit by `row_id`,
   or by `channel_id` with `id` — the row primary key used to make `id` unique
   there. The JSON
-  envelope carries `has_more`; a CSV page that `--limit` cut says so with one
+  envelope carries `has_more` — `semantic`/`hybrid` set it True only when the
+  computed `total` exceeds the returned page (#2028); `local` sets it from the
+  limit+1 probe while its `total` is the lower bound `offset` + page size
+  (#766) — decide a `local` page by `has_more`, not by comparing `total` with
+  the page. A CSV page that `--limit` cut says so with one
   stderr line instead (`Warning: truncated at --limit N: …`, #2345).
-- **`--channel-id` scopes every mode that accepts it (#2374):** on the DB modes
+  `media_type` is the last field/column — the media class (`photo`, `video`,
+  `document` …), `null` / an empty cell for a text post (#2361); a Premium-search
+  hit carries the class read off the live message.
+- **`--channel-id` scopes every mode that reads it (#2374):** on the DB modes
   (`local`/`semantic`/`hybrid`) it constrains the hits to that one stored channel —
   the answer never carries other channels' posts — and it is the channel of
   `--mode channel`. The id may be bare (`1234567890`) or marked (`-1001234567890`):
-  both name the same channel. (`--mode telegram` and `my_chats` take no channel.)
+  both name the same channel. The option is never taken and dropped: `--mode telegram`
+  and `my_chats` search a scope no channel narrows, and `--purge-cache` and
+  `--index-now` are no search — with any of them `--channel-id` is refused like the
+  refusals below (#2240): exit 1, the reason on stderr naming the modes that read it,
+  nothing on stdout, no store opened and no Premium quota spent. A live search of one
+  channel is `--mode channel --channel-id N`.
+- **`--max-length` is 1 or more (#2446):** `--max-length 0` and a negative value used to
+  build a `LENGTH(text) <= 0` filter — every message excluded, an empty answer with
+  exit 0 that read as "nothing found". Both are usage errors now, exit 2 on stderr
+  before the store is opened, as `--limit` below 1 (#2351); a positive bound and the
+  default (no bound) are unchanged.
 - **Batch mode (#1668):** 2+ positional queries — `search "нейросети" "LLM" "OpenAI" …`
   — run every keyword against the same shared filters in ONE call and print a
   single JSON object `{"queries": [<envelope>, ...]}`; each envelope carries the
@@ -965,12 +1226,13 @@ search-query list | get | add | edit | delete | toggle | run | stats
   `flood_wait` (the wait in seconds, `null` otherwise). Batch exits non-zero
   when any envelope has an `error`.
 - **A refused search is not an empty answer either (#2240):** a request the command
-  refuses before it searches — a date window on `my_chats`/`channel`, a live mode with
-  no connected account, no query (except with `--index-now`), a batch without
-  `--format json`, `--purge-cache` without a single query — exits 1 with the reason on
-  stderr and prints nothing on stdout; no Telegram request is made. A search that ran
-  and found nothing is an answer: exit 0 and a JSON envelope with `total: 0`,
-  `messages: []`, `error: null`.
+  refuses before it searches — a date window on `my_chats`/`channel`, `--channel-id`
+  where nothing reads it (`telegram`/`my_chats`, `--purge-cache`, `--index-now`,
+  #2374), a live mode with no connected account, no query (except with `--index-now`),
+  a batch without `--format json`, `--purge-cache` without a single query — exits 1
+  with the reason on stderr and prints nothing on stdout; no Telegram request is made.
+  A search that ran and found nothing is an answer: exit 0 and a JSON envelope with
+  `total: 0`, `messages: []`, `error: null`.
 - **The hits of a live search are a purgeable cache (#2333):** every live mode —
   `telegram`, `my_chats`, `channel` — stores its hits in `messages` marked with the
   query, and `search "<query>" --purge-cache` removes exactly the rows marked with
@@ -1024,6 +1286,12 @@ search-query list | get | add | edit | delete | toggle | run | stats
   A query that lands on a non-member still carries `error` in its envelope
   (`Не удалось найти канал …`), the first query of a fresh run included — it
   takes the account tried first (the primary).
+- **A tracked channel is searched by its own id (#2359):** `--mode channel
+  --channel-id N` where N names a stored channel row — its local pk, or its
+  channel id in either spelling — searches that channel: the live search reads
+  the row's channel id, never the bare number (a pk used to be looked up as a
+  channel id of its own and answered «Не удалось найти канал … (нет username для
+  fallback)», exit 1).
 - **The Premium search pause outlives the process (#2053):** a FloodWait on
   `--mode telegram` is stored per account (family `premium_search`) and every
   later run honours it until the deadline, a restarted daemon and a new CLI
@@ -1091,7 +1359,30 @@ preflight does not stop on it (#2337 review). Both `dialogs leave` and
 `dialogs delete` accept either a bare positive id or Telegram's marked `-100…`
 channel/supergroup form (as `dialogs join-status` prints) (#2336) — both
 spellings are normalized to the bare key before every check, so the own-channel
-preflight judges them identically.
+preflight judges them identically. An unmarked negative id (`-123456789`) is a
+basic group's own id: when the account's dialog cache holds a channel/supergroup
+under the same number, the id is ambiguous — `dialogs leave` and `dialogs delete`
+refuse the whole list before the prompt and before any request (exit 1, nothing
+on stdout, one stderr line: `-123456789 (bare 123456789, marked -100123456789):
+a basic group's id that shares its number with a channel/supergroup of this
+account — ambiguous, nothing was done. Name the channel by its bare id or the
+marked form.`), and the `leave_dialogs` / `delete_dialogs` tools answer with the
+same reason and send nothing. A basic group the cache keeps under that number is
+left by that id. A queued `dialogs.leave` / `dialogs.delete` item takes a marked
+`-100…` id for a channel whatever `channel_type` the payload carries — a stale
+`group` type never routes it to a basic group.
+`dialogs delete` is permanent, and what it destroys follows the type the dialog
+cache holds for each id (`dialogs list` prints it; the preview before the prompt repeats it),
+not the wording of the request: a channel or supergroup this account created is deleted itself
+for all members (`channels.DeleteChannel` — only its creator can), a legacy small group is
+deleted (`messages.DeleteChat`), a private dialog (`dm`, `bot`) loses its conversation history
+for this account (`messages.DeleteHistory`; the other side keeps its copy), and `saved` —
+Saved Messages — loses its whole history (#2372). `dialogs leave` sends that same
+`messages.DeleteHistory` for `dm`, `bot` and `saved`: a private chat is not left, its history
+is cleared for this account, and for `saved` that is all of Saved Messages. The preview names
+each id with its type — a line that reads `(saved)`, `(dm)` or `(bot)` is a history wipe under
+either verb — and `--yes` skips the preview, so read the types in `dialogs list` first. A chat
+the user only wants out of the way takes `dialogs archive`, which touches no history.
 `dialogs add-member CHAT USER [--yes]` adds one user or bot to a basic group, a supergroup
 or a channel (the account needs the right to add members there); a chat that is none of them,
 or a member that is not a user, exits 1 with nothing sent. A member is named by a positive id
@@ -1133,6 +1424,19 @@ a list are still tried after a deferral. The queued `dialogs.leave` /
 `deferred_by_gate: deferred by gate: channel_lifecycle, retry in 91 s`) beside
 `left`/`deleted` and `failed`, and the `leave_dialogs` / `delete_dialogs` tools
 list them under the count.
+
+`dialogs kick`, `dialogs edit-permissions` and a demotion (`edit-admin --no-admin`) read the
+target's standing in the chat first (#2325) — one `channels.getParticipant` before any request
+leaves, as `delete-message` reads its ids before it deletes. A user who is not in the chat (never
+joined, left, banned and gone) answers `<user> is not a member of <chat> — nothing to change.`
+on stdout, exit 0, nothing on stderr, and nothing is sent: Telegram would take the request and
+change nothing. A demotion of a member who is no admin answers
+`<user> is not an admin in <chat> — nothing to demote.` the same way. The creator of the chat —
+the account itself in its own channel included — is refused with exit 1 and nothing on stdout:
+`Error …: <user> is the creator of <chat> — a creator cannot be kicked. Nothing was sent.`
+(`… cannot be demoted.`, `… a creator's permissions cannot be changed.` for the other two). A
+promotion (`--is-admin`) is not read first — a broadcast channel takes an admin who is not a
+member — and a basic group has no standing to ask: there the request goes out as before.
 `dialogs topics --channel-id <id>` reads forum topics live; rows served from
 the local store (live read empty or failed) are labeled `(stored)` in the
 output header, and a failed live read exits 1 with the reason on stderr even
@@ -1199,8 +1503,9 @@ is the sent-messages registry (`messages sent`) laid out for client reports, wit
 account, feature, the t.me link and the first 100 characters of the text. `--format json` is
 a list of one stable shape: `message_id`, `chat_id`, `chat_type`, `username`, `title`,
 `topic_id`, `url`, `phone`, `source`, `ref`, `recipient`, `sent_at`, `deleted_at`, `text`
-(the first 100 characters, as the table shows them) and `text_truncated` — `true` when the
-preview cut the text, which is what the table's trailing `…` marks (#2345).
+(the first 100 characters, as the table shows them), `text_truncated` — `true` when the
+preview cut the text, which is what the table's trailing `…` marks (#2345) — and `media_type`
+last, the class captured at the send boundary (#2470), `null` for a text post.
 `url` is `t.me/<username>/<message_id>` for a channel post, `t.me/<username>/<topic>/<message_id>`
 for a forum message and `t.me/<username>/<post>/<comment_id>` for a comment; it is `null`
 for a chat without a public username and for DM rows — their ids are the address (the
@@ -1219,7 +1524,25 @@ has stored it, until then its link names the chat and the message alone.
 `dialogs participants` labels a full page the same way (#1923). With `--format json|csv` a full
 page is one stderr line instead — `Warning: --limit N reached; the chat may have more messages
 (older ones: --offset-id <the oldest id shown>, or raise --limit).` — and a short page prints
-none (#2345). `dialogs list` prints the cached
+none (#2345). `dialogs read <id>` takes a chat id or `@username`; a number naming a
+stored channel row — its pk, or its channel id in either spelling — is that channel
+(#2359). `--format json` is a bare list and `--format csv` a table whose every row names
+the chat it was read from (#2360): `dialog_id` (the marked id — the `chat_id` of `dialogs
+sent-list` for a channel or supergroup, the key of `dialogs export-history`), `dialog_type` and
+`dialog_title` (from the account's dialog cache, else the resolved peer's own name, `null`
+when the resolve answered an input peer — so a cold cache can answer `null`) come last, after
+the existing fields in their order; the CSV also gains the `reply_to_id` the JSON branch emits.
+The final field is `grouped_id` (#2343): all messages in an album share it; single posts have
+`null` (or an empty CSV cell). The text output is unchanged. One chat has two id spellings in the CLI's output, both
+deliberate: `channel_id` is the bare stored channel id (`channel list`, `messages read`,
+`channel probe --json`); `dialog_id` / `chat_id` is the marked id — `-(10^12 + channel_id)` for
+channels and supergroups, a user id for private chats, `-<chat id>` for basic groups
+(`dialogs read`, `messages read --live --format json`, `dialogs export-history`,
+`messages wait --json`; and the `chat_id` of `dialogs sent-list` for a channel or supergroup
+alone — the registry rows of a private chat, a bot and a basic group answer `chat_id: null`
+and are named by `recipient`; a `--chat` equal to the `dialog_id` of such a read filters the
+report to nothing — an empty answer there is the filter, not proof that nothing was sent: find
+that send by `--phone`/`--source` and read `recipient`). `dialogs list` prints the cached
 dialog snapshot and its date; an account with no cached dialogs is an error (exit 1) that names
 `dialogs refresh --phone …` (#1923). `channel list-for-import` reads the same cache across every
 account and answers an unbuilt cache the same way — exit 1 with the reason on stderr, `[]` on
@@ -1229,15 +1552,25 @@ stdout for `--json`; the cache is built per account (`dialogs refresh --phone �
 `dialogs export-history <chat_ids> --output FILE [--limit N] [--offset-date ISO] [--topic-id ID] [--no-resume] [--phone P]`
 exports live chat history to a structured JSON file ({"chats": {...}} keyed by dialog id),
 read-only: walks newest→oldest in pages of up to 100 messages through the established read
-path. `--limit` bounds messages per chat (default: full history) and sizes each history
+path; each record's last field is `grouped_id` (#2343) — the album its message belongs to,
+`null` for a single post — as in `dialogs read`, so an album is not exported as unrelated
+single photos. `--limit` bounds messages per chat (default: full history) and sizes each history
 request to what it still lacks; `--offset-date` keeps only messages before an ISO date; the
-output file doubles as resume state — a re-run skips already-exported chats (disable with
-`--no-resume`) without a request when they are given by numeric id, and a write the disk
-refuses leaves the exported chats in place.
+output file doubles as resume state, and every entry records what its chat was read with
+(`limit`, `offset_date` beside `messages_exported`). A re-run skips a chat only when the
+file holds it read with a scope that covers the request — a stored `--limit` at least the
+requested one and a stored `--offset-date` at or before it (#2346) — without a request when
+it is given by numeric id; a chat exported under a smaller limit, under an earlier
+`--offset-date`, to zero messages, or by an older build (no scope on record) is read again.
+`--no-resume` reads every listed chat again and replaces its entry — the other chats of the
+file and its `topics` map stay. A chat that yields nothing (empty, or a cutoff older than
+every message) is reported as `N empty` and not among the `Exported N chat(s)`, exit 0; a
+write the disk refuses leaves the exported chats in place.
 `--topic-id ID` exports one forum topic of each chat instead of the chat (#2284): only that
 topic's thread is read, page by page (`1` is the General topic), and it lands under
 `{"topics": {"<dialog id>": {"<topic id>": {chat_id, topic_id, chat_title, messages_exported,
-messages}}}}`. The resume key is the pair (chat, topic): one finished topic skips neither its
+messages}}}}`. The resume key is the pair (chat, topic), judged by the same scope rule: one
+finished topic skips neither its
 chat's other topics nor the chat itself. A topic that is absent or deleted, or a chat that is
 no forum, is an error — exit 1, the reason on stderr, nothing exported for it; the summary
 line of a topic run says `topic(s)`.
@@ -1347,9 +1680,9 @@ seeding samples --chat <chat-id> [--days N] [--windows N] [--window N] [--sender
                 [--gap-minutes N] [--min-messages N] [--min-speakers N] [--format text|json]
                 [--live] [--phone P] [--limit N]
 seeding stats <chat-id> [--days N] [--live] [--phone P] [--limit N]
-seeding validate <scenario.json> --chat <chat-id> [--days N] [--start-at ISO] [--transcript]
+seeding validate <scenario.json> --chat <chat-id> [--days N] [--start-at ISO; window: 5 min back … 30 days ahead, #2368] [--transcript]
 seeding thread-create --chat <chat-id> --personas personas.json [--ref REF]
-seeding add <scenario.json> --thread <thread-id> --start-at ISO [--days N]
+seeding add <scenario.json> --thread <thread-id> --start-at ISO (window: 5 min back … 30 days ahead, #2368) [--days N]
 seeding list [--status draft|scheduled|active|done|failed|cancelled] [--limit N]
 seeding show <thread-id> [--transcript]
 seeding approve <thread-id>
@@ -1388,7 +1721,9 @@ scenario's `chat_channel_id` in either spelling too (#2358). By default both
 read collected messages from the DB; an unregistered chat is reported as such with two ways out —
 `--live` (read the last `--limit`, default 500, messages straight from
 Telegram via the same read-only path as `messages read --live`; nothing is
-saved; `samples`/`stats` note the live read and its coverage) or
+saved; `samples`/`stats` note the live read and its coverage; with `--live` a
+tracked channel's pk names that channel too — the read goes to the row's peer
+and the stats speak the row's channel id, #2359) or
 `channel add <chat-id>` + collect, which the publisher rails require.
 A registered chat with no qualifying windows keeps the widen/backfill hint;
 `validate`/`add`/`schedule` on an unregistered chat name the real cause
@@ -1398,7 +1733,32 @@ instead of validating against an empty profile or rejecting on "quiet hours".
 «name → account_phone» in `personas_json`); `add` records the scenario as
 `seeding_messages` rows with `status=draft` and `planned_at` = `--start-at`
 + cumulative `delay_seconds` (draft schedule visible immediately).
-Scenario writes are accepted only while the thread is in `draft`.
+`--start-at` of `validate` and `add` lies inside one window (#2368): no more
+than 5 minutes in the past — the publisher's past-rail tolerance, such a
+draft would be refused at `schedule` anyway — and no more than 30 days
+ahead. A start outside it (2020 or 2099 alike) is refused by both commands
+first, before the profile is read and before anything is written: exit 1,
+nothing on stdout, `--start-at <start> UTC вне окна посева (в прошлом |
+в будущем): старт — не старше 5 мин от текущего времени и не дальше 30 дней
+вперёд; сейчас <now> UTC, окно <earliest> … <latest> UTC`. Inside the
+window the behaviour is unchanged; `validate` without `--start-at` has no
+window to check.
+Scenario writes are accepted only while the thread is in `draft`. Every
+persona's `account_phone` must be an ACTIVE account of this project, spelled
+as `account list` stores it (with the `+`) — the worker sends each replica
+from its persona's account: `thread-create` and `add` refuse another number
+before any write (exit 1, `Personas: … аккаунт <phone> (<name>) — не аккаунт
+этого проекта` / `… — аккаунт проекта выключен (Active=No; сверь account list:
+…)`, then `аккаунты проекта: <phones>`; for an account that differs only
+by the `+` the line adds `в проекте есть <phone> — пиши номер так, как его
+хранит account list`), and `approve` refuses a thread whose personas do
+(#2339). The advice of a switched-off account goes by the switches: in a
+gateway project an account has two (#2242) and `account toggle` flips this
+project's own switch alone — under a switched-off shared switch it would
+switch that one off too — so the line sends the operator to `account list`
+first (`Project=No` → `account toggle`; `Shared=No` → the gateway
+administrator's `gateway account enable --shared`; no `Project`/`Shared`
+columns, a project without a gateway → `account toggle`).
 
 Publisher half (#1757), each publish run gated on explicit owner consent:
 
@@ -1406,21 +1766,41 @@ Publisher half (#1757), each publish run gated on explicit owner consent:
   messages `draft→approved` (atomic). Not sending yet. A thread without
   replicas is refused before any write (`Тред #<id> без реплик — нечего
   утверждать (запиши сценарий: seeding add).`, exit 1) and stays `draft`, so
-  the advice it gives holds (#2356).
+  the advice it gives holds (#2356). A thread whose persona names a number
+  that is not an active account of this project is refused before the
+  transition the same way (exit 1, the `Personas:` text above; the thread
+  stays `draft`) — its personas do not change: `thread-create` a fresh one.
 - `seeding schedule <thread-id>` — safety rails, then messages
   `approved→scheduled` and a SEED_DUE worker task of its own, armed at the
   earliest `planned_at` across threads (a task already pending for a later time
   never stands in for it); the command names this thread's first send (UTC).
-  Rails REJECT the whole scheduling on: any link in any text (spam-reportable),
+  Rails REJECT the whole scheduling on: a replica whose account is not an
+  active account of this project (`Scenario INVALID — … аккаунт <phone>
+  (<name>) — не аккаунт этого проекта` and `аккаунты проекта: <phones>` —
+  nothing is scheduled and no SEED_DUE task is armed for a number that cannot
+  send, #2339), any link in any text (spam-reportable),
   a gap < 20s between consecutive messages of different accounts, any message
   planned more than 5 minutes in the past (an overdue prefix would fire as one
   burst — the machine pattern the rails exist to prevent; re-record the
   scenario with a future `--start-at`), a per-account daily total > 12 replicas
   (UTC day, all threads), or any message landing in the chat's learned quiet
-  hours. There is NO scheduler automation: SEED_DUE is created only by `seeding schedule`, by the resume chain of an already
+  hours. The account rail runs twice: the rails judge the accounts before they
+  load the daily counts and the chat history, so the schedule's own transaction
+  reads them again under its `BEGIN IMMEDIATE` — an account another CLI
+  switched off or removed in between refuses the write, the replicas stay
+  `approved` and nothing is armed. There is NO scheduler automation: SEED_DUE is created only by `seeding schedule`, by the resume chain of an already
   approved schedule, or by worker-startup reconcile (stuck `sending` replicas
   fail with an error instead of re-sending — a restart mid-send never
-  duplicates; sent replicas are idempotent by `tg_message_id`). One SEED_DUE
+  duplicates; sent replicas are idempotent by `tg_message_id`). A replica the
+  pool had no client for fails naming its account: `аккаунт <phone> (<name>)
+  — не аккаунт этого проекта (client unavailable)` when the store does not
+  hold the number or holds it switched off, `аккаунт <phone> не подключён у
+  воркера (client unavailable)` for an account the project does hold — in
+  `error_text` and in the `Seeding send failed for message #N (thread T,
+  account <phone>): …` log line; `seeding show` prints a failed replica's
+  stored reason on its line (#2339). That account lookup is a diagnostic:
+  when the store read fails, the reason still names the phone and the original
+  refusal and the run goes on — the replica is `failed`, the tail is armed. One SEED_DUE
   run sends one replica and arms the next on the remaining `planned_at`; when
   the run came back late (downtime, a restart), the next run is armed on the
   planned gap — at least 20 s, at most 10 min — so an overdue schedule is never
@@ -1479,6 +1859,26 @@ cache, where a bare channel id is told from a user id by nothing else.
 `--username` must resolve to a user or a bot: a channel or group is the same
 usage error. `--username` opens the pool, so the account must be connected there
 too.
+A check that fails is a reported failure, never a clean summary (#2365): without
+the daemon `run-due` counts it — `Checked 2 ping monitor(s): 1 ok, 1 failed.` —
+names each failed monitor with its reason on stderr (`Ping monitor #7 (phone P,
+dialog ID): <reason>`) and exits 1; a clean run keeps `Checked N ping
+monitor(s).` and exit 0. The reason stays on the monitor's row and `ping list`
+prints it in its `Error` column (`-` when the last check was clean). Under the
+daemon the PING_DUE task ends `failed` with the count and the reasons in its
+`error`, and the worker log carries the same line.
+In a project bound to the shared gateway the account's dialogs are shared with the
+other projects granted the account: a ping in a dialog another project owns automatic
+replies in is skipped, and the reason stays on the monitor's row — `another project
+owns automatic replies in this dialog; gateway reply-owner P D claims it for this
+project once it is released` — in the worker log and in `ping list`. A personal
+dialog nobody has claimed is pinged (#2340): it is the account's own chat, and the
+monitor the operator created for it is the operator's decision. A channel or a group
+is never pinged without the claim. Nor is a monitor whose history read answers
+another peer: a channel's bare id the dialog cache holds no row for reads as the
+channel under its marked id, the row keeps `the history of dialog D was read as a
+channel (-100…), not as the personal dialog the monitor names: …`, and `ping delete
+<id>` removes such a monitor — in a standalone project alike.
 
 ## content factory (LLM pipelines)
 
@@ -1519,6 +1919,23 @@ batch names the run): reject the run. `pipeline ai-edit` (and the `ai_edit_pipel
 tool) resolves strictly too (#2331): with no provider registered or an unregistered
 `--llm-model`, it refuses on stderr (exit 1) without changing the pipeline. A DAG
 without an LLM node needs no provider.
+
+`pipeline run --limit N` sizes the context of that run (#2445): the source
+messages a `fetch_messages` or `retrieve_context` node reads — the option
+replaces the node's own `limit` for this run — and the 8 a chain pipeline
+retrieves; without it the pipeline's own limits stand (a deep-agents backend
+reads no context and takes none). `--max-tokens` / `--temperature` of
+`pipeline run` and `pipeline generate` reach graph pipelines too (#2462):
+they are the defaults of an `llm_generate` / `llm_refine` / `agent_loop` node
+that sets none of its own, and a node config that sets one keeps it. On a
+chain pipeline they are the generation call's budget as before.
+`--ab-variants` (`pipeline add`, `pipeline generate`, `pipeline edit`),
+`--max-tokens` (`pipeline run`, `generate`, `generate-stream`) and
+`--interval` (`pipeline add`, `pipeline edit`) are counts like `--limit`:
+below 1 they are a usage error (exit 2) before anything is written or run —
+never a 0 quietly replaced by one variant or by the default budget (#2447,
+#2464), and `pipeline import` refuses a file whose `ab_num_variants` is below
+1 or no number, naming the field (#2463).
 
 `pipeline approve | reject | bulk-approve | bulk-reject` are operator decisions
 (`moderation_origin='human'`, journaled in `decisions`): automation never overrides
@@ -1584,12 +2001,26 @@ from the CLI) and the run keeps showing the text that was sent (#2023).
 `pipeline auto-select` and the `auto_select_best` tool score the variants with the LLM
 provider and write the winner's score on the run, so they refuse what they cannot score:
 with no provider registered (`No LLM provider is registered (only the default stub, …)`,
-exit 1 from the CLI) and for a run with fewer than two variants (`Run id=N has fewer than
-two variants, nothing to auto-select`) — nothing is selected and no score is written; the
-default stub's 0.5 never picks a variant (#2366).
+exit 1 from the CLI), when the provider's answer is JSON without a usable `overall`
+score (`… has no overall score`, #2443 — the 0.5 default is not persisted), and for a run
+with fewer than two variants (`Run id=N has fewer than two variants, nothing to
+auto-select`) — nothing is selected and no score is written; the default stub's 0.5 never
+picks a variant (#2366).
 
+`pipeline import FILE` and `pipeline add NAME --json-file FILE` read a file that
+must be readable JSON holding an object (the export for the first, the graph for
+the second): one that is missing, not valid JSON or an array is refused naming
+the file — `Error: … cannot be read: …` / `is not valid JSON: …` / `must hold a
+JSON object, not a list` — exit 1, and no pipeline is written (#2351).
+One name is one pipeline (#2477): every add path (`add`, `--json-file`, `--node`,
+`from-template`, `import`) refuses a name another pipeline already holds —
+`Error: Pipeline id=N already uses the name 'dup': pick another name, or edit
+id=N.` — exit 1, nothing written; a `pipeline edit --name` rename onto a taken
+name is refused the same way, and passing a row its own name back stays fine.
 `pipeline export` carries the account chosen for the pipeline (`account_phone`) and
-`pipeline import` restores it (#2032). `pipeline edit` changes only the options it is
+`pipeline import` restores it (#2032). `pipeline refinement-steps ID` reads the
+steps as one JSON document — `[]` for a pipeline without steps (#2348); `--set`
+replaces them and answers with a line. `pipeline edit` changes only the options it is
 given: the account, the publish times (`publish_times`) and every other field it has no
 option for keep their stored value (#2109), and so does the `edit_pipeline` tool for the
 arguments it is not given. Neither `edit` nor `add` takes an option for the account or
@@ -1604,7 +2035,8 @@ queued for that pipeline is said on stdout and is not an error (#2034).
 scheduler start | trigger | status | stop | job-toggle | set-interval | task-cancel
 scheduler start    # writes scheduler_autostart=1 + reconciles the running worker; exits
 scheduler clear-pending | queue-pause | queue-resume
-scheduler queue-status [--format json]    # live collection queue: remaining, throughput, ETA; other types' pending tasks
+scheduler queue-status [--format text|json]    # live collection queue: remaining, throughput, ETA; other types' pending tasks
+# any other --format value is a usage error (exit 2), never the text report (#2348)
 # scheduler status: shows live worker state from runtime_snapshots (heartbeat age, is_running,
 # next-run per job, queue paused/running) when a worker publishes; config-only otherwise.
 worker    # long-lived process: collection queue, scheduler, dispatchers — run in background
@@ -1680,6 +2112,11 @@ Telegram's marked `-100…` form — both name the stored row (#2358). `Channel 
 not found` (exit 1) is only for an id the store has no row for; the agent tool
 `get_channel_analytics` decides the same way.
 
+`analytics daily [--days N] [--pipeline-id ID]` — daily generation stats over the
+window. `--days` of `daily` and of `authority` is 1 or more, up to as far back
+as a date goes; outside that it is a usage error (exit 2) — `--days 1000000000`
+used to end in `OverflowError: date value out of range` (#2351).
+
 `analytics trending-emojis [--days N] [--limit N]` — the most-used reactions of
 the window (default 7 days) over the channels that are not excluded from
 analytics: a channel with `is_filtered=1` stays out of the top, as it does in
@@ -1715,6 +2152,12 @@ tier-C echoes are not coverage, and one channel counts once per topic, so a
 single channel can never be "most of the links". Default is a dry-run report;
 `--apply` merges tier tags into existing channel tags (stale `auth:*`
 replaced, e.g. `keep` kept). DB-only: no live Telegram, no LLM.
+
+Under `--json` both reports answer in JSON on an empty store as well (#2348),
+exit 0: `analytics usefulness --json` prints `[]`, `analytics authority --json`
+the report's envelope with zero counts and no rows (`--apply` writes nothing
+there). The text reports keep their one-line notice (`No channels with
+collected posts found.` / `No posts found in the last N days.`).
 
 ## plugins — installed plugin tools
 
@@ -1818,10 +2261,13 @@ settings get | set | info | server-time | agent | filter-criteria | reactions | 
 # take a whole number of minutes within 1–1440 (the range of scheduler set-interval) and
 # enqueue it too. Any other value exits 1 with the reason on stderr: nothing is stored
 # and nothing is enqueued (#2050, #2051).
+# export json|csv|rss -o FILE: the directory must exist and be writable — otherwise
+# `Error: cannot write FILE: …`, exit 1, nothing written (#2351).
 export json | csv | rss
 translate stats | detect | run | message
 image generate | models | providers | generated
 provider list | add | delete | probe | refresh | test-all
+# debug logs --limit N: 1 or more (any other value is a usage error, exit 2; #2351).
 debug logs | memory | timing
 test all | read | write | telegram | benchmark
 test-db build                            # fixture test DB from committed seeds (#1770)

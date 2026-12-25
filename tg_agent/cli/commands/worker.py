@@ -4,13 +4,14 @@ import argparse
 import logging
 import sys
 
+from tg_agent.cli.commands.common import refuse_unusable_database_path
 from tg_agent.cli.process_control import (
     ensure_no_sibling_daemon,
     pid_file_path,
     register_current_process,
     unregister_current_process,
 )
-from tg_agent.config import load_config
+from tg_agent.cli.runtime import validated_config
 from tg_agent.utils.errors import error_text
 
 
@@ -23,8 +24,14 @@ def serve_worker(config_path: str) -> None:
     managed PID file, so ``stop``/``restart`` and CLI processes (which run on
     its relay, #1868) see it; ``run_worker`` owns its own event loop, so this
     stays a plain ``def``. The automation contract has no human-facing surface.
+    The configuration is loaded strictly (#2420): a daemon on a missing or
+    empty file would be a false success on the defaults — `restart` reaches
+    this with no validated object (its stop half is a control command), so the
+    refusal is made here for that path.
+    A database path that cannot be opened is refused before PID registration (#2352).
     """
-    config = load_config(config_path)
+    config = validated_config(config_path)
+    refuse_unusable_database_path(config.database.path)
     pid_path = pid_file_path(config)
     try:
         # Refuse a double-spawn next to a daemon still registered on a

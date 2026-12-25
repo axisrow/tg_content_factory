@@ -55,6 +55,23 @@ class PipelineTargetRef:
     dialog_id: int
 
 
+def _import_ab_num_variants(payload: dict[str, Any]) -> int:
+    """The file's A/B variant count, or the default 1 when the key is absent.
+
+    The import refuses what the CLI paths refuse (#2447) instead of the old
+    ``… or 1``, which stored a 1 for a file's ``ab_num_variants: 0`` (#2463);
+    a value that is no number is the same named refusal, not a bare ``ValueError``.
+    """
+    raw = payload.get("ab_num_variants", 1)
+    try:
+        variants = int(raw)
+    except (TypeError, ValueError):
+        raise PipelineValidationError(f"ab_num_variants must be an integer, got {raw!r}.") from None
+    if variants < 1:
+        raise PipelineValidationError("ab_num_variants must be at least 1 — число A/B-вариантов не меньше 1.")
+    return variants
+
+
 def _coerce_target_ref(ref: Any) -> PipelineTargetRef | None:
     """Normalise one exported target ref into a ``PipelineTargetRef``.
 
@@ -171,6 +188,17 @@ class PipelineService:
             bundle = PipelineBundle.from_database(bundle)
         self._bundle = bundle
 
+    async def _refuse_taken_name(self, name: str, *, exclude_id: int | None = None) -> None:
+        """One name is one pipeline: a second row of one name cannot be told apart
+        from it (#2477, the case PR 2385 excluded). A list read before the write;
+        no unique index — two racing adds can both pass, the #2367 twin-check ceiling."""
+        for row in await self._bundle.get_all(active_only=False):
+            if row.id != exclude_id and row.name == name:
+                raise PipelineValidationError(
+                    f"Pipeline id={row.id} already uses the name '{name}': "
+                    f"pick another name, or edit id={row.id}."
+                )
+
     @staticmethod
     def _hydrate_runtime_refs(
         pipeline: ContentPipeline,
@@ -228,6 +256,7 @@ class PipelineService:
         ab_num_variants: int = 1,
         ab_auto_select: bool = False,
     ) -> int:
+        await self._refuse_taken_name(name)
         pipeline = await self._build_pipeline(
             name=name,
             prompt_template=prompt_template,
@@ -272,6 +301,9 @@ class PipelineService:
         Returns ``False`` when there is no pipeline with this id.
         """
         existing = await self.get(pipeline_id)
+        # A rename onto a name another row holds is the #2477 twin; the row's own
+        # name passing back (what the CLI edit does when --name is left out) stays fine.
+        await self._refuse_taken_name(name, exclude_id=pipeline_id)
         # The arguments patch the stored row: one left out is not a change and keeps the
         # stored value. Each of these used to default to a reset value, so a caller
         # without an option for the field wrote that value back — a rename cleared the
@@ -680,6 +712,7 @@ class PipelineService:
         else:
             payload = data
         name = name_override or payload.get("name", "Imported pipeline")
+        await self._refuse_taken_name(name)
         prompt_template = payload.get("prompt_template", "")
         source_ids = [int(x) for x in payload.get("source_ids", [])]
         target_refs_raw = payload.get("target_refs", [])
@@ -712,7 +745,11 @@ class PipelineService:
             # written with quoted flags switched its pipeline on (#2045).
             is_active=is_affirmative(payload.get("is_active", False)),
             account_phone=payload.get("account_phone"),
-            ab_num_variants=int(payload.get("ab_num_variants", 1) or 1),
+            # A file's below-1 count is refused, not replaced by 1 (#2463): the
+            # CLI paths refuse it (#2447), and `… or 1` here silently stored a
+            # 0 the file never asked for. A value that is no number is the same
+            # named refusal, not a bare ValueError.
+            ab_num_variants=_import_ab_num_variants(payload),
             ab_auto_select=is_affirmative(payload.get("ab_auto_select", False)),
         )
         self._inject_runtime_refs(pipeline_json, source_ids, target_refs)
@@ -764,6 +801,7 @@ class PipelineService:
         tpl = await self._bundle.pipeline_templates.get_by_id(template_id)
         if tpl is None:
             raise PipelineValidationError(f"Шаблон id={template_id} не найден.")
+        await self._refuse_taken_name(name)
 
         graph = tpl.template_json
         overrides = overrides or {}

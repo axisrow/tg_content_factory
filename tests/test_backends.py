@@ -14,6 +14,7 @@ from telethon import TelegramClient
 from telethon.crypto import AuthKey
 from telethon.errors import FloodWaitError, TypeNotFoundError, UnauthorizedError
 from telethon.sessions import StringSession
+from telethon.tl.functions.updates import GetStateRequest
 from telethon_cli import runtime as telethon_cli_runtime
 from telethon_cli.errors import CLIError
 from telethon_floodgate import (
@@ -717,7 +718,7 @@ async def test_telethon_cli_backend_disconnects_partial_client_on_acquire_error(
     ("probe_result", "expected"),
     [
         (
-            FloodWaitError(request=None, capture=120),
+            FloodWaitError(request=GetStateRequest(), capture=120),
             None,
         ),
         (
@@ -732,7 +733,9 @@ async def test_telethon_cli_backend_probe_verdicts_are_separate(
 ):
     """#2238 on the telethon-cli path: a probe FloodWait is a wait with a
     deadline (the shared refusal root the pool defers on), never the
-    invalid-session verdict — that stays reserved for revoked authorization."""
+    invalid-session verdict — that stays reserved for revoked authorization.
+    #2271: the wait is Telegram's answer, so the refusal carries the RPC it
+    named and the telegram source — never a local-guard verdict."""
     from telethon_floodgate import TelegramRateLimitedError
 
     from tg_agent.telegram.backends import BackendAcquireError
@@ -755,6 +758,9 @@ async def test_telethon_cli_backend_probe_verdicts_are_separate(
         assert excinfo.value.retry_after_sec == 120.0
         assert excinfo.value.__cause__ is probe_result
         assert not isinstance(excinfo.value, BackendAcquireError)
+        # #2271: server wait, not a local flood-guard refusal.
+        assert excinfo.value.__dict__.get("rpc") == "GetStateRequest"
+        assert excinfo.value.__dict__.get("source") == "telegram"
     else:
         with pytest.raises(BackendAcquireError, match="Session is no longer valid"):
             await backend.acquire_client(

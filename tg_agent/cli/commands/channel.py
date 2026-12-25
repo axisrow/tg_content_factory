@@ -5,6 +5,8 @@ import asyncio
 import logging
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import NoReturn
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import typer
 from telethon_floodgate import (
@@ -17,6 +19,7 @@ from telethon_floodgate import (
 from tg_agent.cli import runtime, worker_handoff
 from tg_agent.cli.commands.common import (
     _NEG_ID_POSITIONAL,
+    MAX_ANALYTICS_DAYS,
     CollectStoppedError,
     apply_startup,
     caller_path,
@@ -30,6 +33,7 @@ from tg_agent.cli.commands.common import (
     run_async,
     stop_on_termination,
     stopped_collect_error,
+    stored_channel_peer,
 )
 from tg_agent.collection_queue import TERMINAL_CODE_MISMATCH, TERMINAL_USERNAME_CODES
 from tg_agent.filters.probe import ProbeMessage, probe_channel_snapshots
@@ -48,7 +52,13 @@ from tg_agent.services.collection_service import (
     terminal_defer_days,
 )
 from tg_agent.services.join_watch import follow_join_request
+from tg_agent.services.telegram_actions import TelegramActionService
 from tg_agent.services.telegram_command_service import TelegramCommandService
+from tg_agent.services.view_source_stats import (
+    MAX_MESSAGE_STATS_POSTS,
+    ViewSourceStatsService,
+    candidates_from_store,
+)
 from tg_agent.telegram.backends import adapt_transport_session
 from tg_agent.telegram.block_state import blocked_accounts_suffix
 from tg_agent.telegram.collector import (
@@ -62,6 +72,8 @@ from tg_agent.telegram.collector import (
 )
 from tg_agent.telegram.collector_resolve import TRANSIENT_REVIEW_REASONS
 from tg_agent.telegram.collector_types import ChannelCollectionTerminalError
+from tg_agent.telegram.pool_dialogs import probe_card_refusal, probe_peer_id, probe_peer_refusal
+from tg_agent.utils.datetime import parse_date_bound
 from tg_agent.utils.errors import error_text
 from tg_agent.utils.json import safe_json_dumps
 
@@ -1435,6 +1447,84 @@ async def candidates_impl(
         await db.close()
 
 
+def _probe_refusal(as_json: bool, identifier: str, channel_id: int | None, message: str) -> NoReturn:
+    """A failed ``channel probe``: one JSON object on stdout under ``--json``, else one
+    stderr line — exit 1 either way (#2326).
+
+    The object names the identifier as given, the ``channel_id`` when one is known
+    (a stored row the number named, or the channel the resolve answered — a
+    private one included) and the ``error`` reason, and carries nothing else — a
+    caller parses it where a raw traceback over an empty stdout used to land.
+    The text form is the way ``channel add`` refuses: ``cli_error``.
+    """
+    if as_json:
+        payload: dict = {"identifier": identifier}
+        if channel_id is not None:
+            payload["channel_id"] = channel_id
+        payload["error"] = message
+        print(safe_json_dumps(payload, indent=2))
+        raise typer.Exit(1)
+    cli_error(message)
+
+
+async def _probe_card(session, client, pool, phone, entity, *, limit: int) -> tuple[int | None, list]:
+    """The live part of ``channel probe``: the subscriber count and the last ``limit`` posts."""
+    full = await run_with_flood_wait(
+        session.fetch_full_channel(entity),
+        operation="channel_probe_full",
+        phone=phone,
+        pool=pool,
+        timeout=30.0,
+    )
+    participants = full.full_chat.participants_count if full and full.full_chat else None
+
+    collected: list = []
+
+    async def _read() -> None:
+        async for msg in client.iter_messages(entity, limit=limit):
+            collected.append(msg)
+
+    await run_with_flood_wait(
+        _read(), operation="channel_probe_read", phone=phone, pool=pool
+    )
+    return participants, collected
+
+
+async def _probe_entity(pool, client, phone, peer, identifier: str, channel_id, as_json: bool):
+    """Resolve ``identifier``'s peer and answer the entity a card can be read from,
+    with the channel it names: the stored row's id, else the resolved one's.
+
+    The id is taken here, right after the resolve, so the card and every refusal
+    after it name the channel — a private channel the resolve forbids included.
+
+    A failed resolve, a flood refusal, or an entity that is not a channel — a
+    user, a bot, a private channel this account cannot read — is the command's
+    refusal (#2326), raised from here; nothing is read from the entity then.
+    """
+    try:
+        entity = await pool.resolve_entity_with_warm(
+            client, phone, peer, operation="channel_probe_resolve"
+        )
+    except (HandledFloodWaitError, TelegramRateLimitedError) as exc:
+        # A refusal is not a miss (#2150): a local gate or Telegram's own
+        # wait stopped the lookup — a reason with a deadline.
+        _probe_refusal(as_json, identifier, channel_id, probe_card_refusal(exc))
+    except Exception as exc:
+        _probe_refusal(
+            as_json, identifier, channel_id,
+            f"Could not resolve channel {identifier}: {error_text(exc)}",
+        )
+    if channel_id is None:
+        # Known from the resolve on, whatever the card read answers; a user or
+        # a bot names no channel.
+        channel_id = probe_peer_id(entity)
+    not_channel = probe_peer_refusal(entity)
+    if not_channel is not None:
+        # The way `channel add` refuses one — before any request leaves.
+        _probe_refusal(as_json, identifier, channel_id, f"{identifier}: {not_channel}")
+    return entity, channel_id
+
+
 async def probe_impl(
     config_path: str, *, identifier: str, limit: int = 300, as_json: bool = False
 ) -> None:
@@ -1445,11 +1535,28 @@ async def probe_impl(
     and runs the analyzer's own thresholds over the sample
     (``tg_agent/filters/probe.py``). Metrics that need collected history
     (cross-channel spam, subscriber/message ratio) are reported as not checked.
+    ``--json`` names what it probed (#2360): ``channel_id`` is the resolved
+    entity's id, beside ``identifier`` as it was typed.
     """
     limit = positive_count(limit, "--limit")
     config, db = await runtime.init_db(config_path)
     pool = None
+    # None until a stored row or the resolve names a channel.
+    channel_id: int | None = None
     try:
+        # A number naming a stored channel row — its pk, or its channel id in
+        # either spelling — is that channel (#2359): the card is read from the
+        # row's peer, never from a bare user id built from the number, and the
+        # report names that channel (#2326). A number naming no row stays a
+        # dialog id; a name resolves live. Read before any request leaves, so
+        # a refusal — the account lease's included — can name the channel the
+        # number meant.
+        channels = await db.get_channels()
+        peer = stored_channel_peer(channels, identifier)
+        local = resolve_channel(channels, identifier) if peer is not None else None
+        channel_id = local.channel_id if local is not None else None
+        if peer is None:
+            peer = int(identifier) if identifier.lstrip("-").isdigit() else identifier
         _, pool = await runtime.init_pool(config, db)
         if not pool.clients:
             cli_error(runtime.NO_ACCOUNTS_HINT)
@@ -1460,31 +1567,16 @@ async def probe_impl(
         if result is None:
             cli_error(f"Client for {phone} unavailable (flood-wait or not connected).")
         client, _ = result
-        peer = int(identifier) if identifier.lstrip("-").isdigit() else identifier
-        entity = await pool.resolve_entity_with_warm(
-            client, phone, peer, operation="channel_probe_resolve"
-        )
+        entity, channel_id = await _probe_entity(pool, client, phone, peer, identifier, channel_id, as_json)
         session = adapt_transport_session(
             client, disconnect_on_close=False, phone=phone, pool=pool
         )
-        full = await run_with_flood_wait(
-            session.fetch_full_channel(entity),
-            operation="channel_probe_full",
-            phone=phone,
-            pool=pool,
-            timeout=30.0,
-        )
-        participants = full.full_chat.participants_count if full and full.full_chat else None
-
-        collected: list = []
-
-        async def _read() -> None:
-            async for msg in client.iter_messages(entity, limit=limit):
-                collected.append(msg)
-
-        await run_with_flood_wait(
-            _read(), operation="channel_probe_read", phone=phone, pool=pool
-        )
+        try:
+            participants, collected = await _probe_card(session, client, pool, phone, entity, limit=limit)
+        except Exception as exc:
+            # main() renders only a few classes cleanly: anything else that
+            # escapes here is a raw traceback over an empty --json stdout.
+            _probe_refusal(as_json, identifier, channel_id, probe_card_refusal(exc))
         snapshots = [
             ProbeMessage(
                 text=msg.text,
@@ -1520,6 +1612,10 @@ async def probe_impl(
                 safe_json_dumps(
                     {
                         "identifier": identifier,
+                        # The id of what was probed (#2326, #2360): the stored row's
+                        # channel id for a number that names one, else the resolved
+                        # entity's id — the form `channel list` prints.
+                        "channel_id": channel_id,
                         "title": title,
                         "username": username,
                         "participants_count": participants,
@@ -1544,8 +1640,113 @@ async def probe_impl(
         hits = [n for n, f in card["flags"].items() if f["hit"]]
         if hits:
             print(f"  flags: {', '.join(hits)}")
-    except HandledFloodWaitError as exc:
-        print(f"Flood wait: {exc.info.detail}")
+    except typer.Exit:
+        raise
+    except (HandledFloodWaitError, TelegramRateLimitedError) as exc:
+        # A refusal of the account setup — the connect, the lease — is a reason
+        # with a deadline too, not a success (it printed `Flood wait:` and
+        # exited 0), and under --json not an empty stdout (#2326).
+        _probe_refusal(as_json, identifier, channel_id, probe_card_refusal(exc))
+    finally:
+        if pool:
+            await pool.disconnect_all()
+        await db.close()
+
+
+def _window_bound(value: str, zone: ZoneInfo, option: str) -> datetime:
+    """One ``--date-from``/``--date-to`` edge of ``channel view-sources`` (#2453):
+    a ``YYYY-MM-DD`` reads as that day's midnight in ``zone``, a naive ISO datetime
+    as the zone's own time, an aware one as given — the spike is spelled in the
+    zone the report prints. Anything else is a usage error, before anything opens."""
+    try:
+        day = parse_date_bound(value)
+        return datetime(day.year, day.month, day.day, tzinfo=zone)
+    except ValueError:
+        pass
+    try:
+        moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        raise typer.BadParameter(
+            f"invalid window bound {value!r}: expected YYYY-MM-DD or an ISO datetime",
+            param_hint=option,
+        ) from None
+    if moment.tzinfo is None:
+        return moment.replace(tzinfo=zone)
+    return moment
+
+
+async def view_sources_impl(
+    config_path: str,
+    *,
+    identifier: str,
+    date_from: str,
+    date_to: str,
+    timezone_name: str,
+    lookback_hours: int,
+    limit: int,
+    phone: str | None,
+) -> None:
+    """``channel view-sources`` — the on-demand, read-only view-source export (#2453).
+
+    One ``stats.getBroadcastStats`` for the channel's per-source view series and one
+    ``stats.getMessageStats`` per candidate post (the store's posts of
+    ``[window - lookback, window)``, newest first), ranked by the views each observably
+    gained in the window. The report is JSON on stdout: a gain nobody vouches for is
+    ``insufficient`` with a reason there, never a zero — the envelope is the answer,
+    including an empty one. A refused request (a bad zone, an empty window, no account)
+    is one stderr line with exit 1 and nothing on stdout.
+    """
+    limit = positive_count(limit, "--limit")
+    try:
+        zone = ZoneInfo(timezone_name)
+    except ZoneInfoNotFoundError:
+        cli_error(f"Unknown --timezone: {timezone_name} — expected an IANA zone name.")
+    window_start = _window_bound(date_from, zone, "--date-from")
+    window_end = _window_bound(date_to, zone, "--date-to")
+    if window_end <= window_start:
+        cli_error(f"--date-to must be after --date-from (got {date_from} … {date_to}).")
+
+    config, db = await runtime.init_db(config_path)
+    pool = None
+    try:
+        # A number naming a stored channel row — its pk, or its channel id in either
+        # spelling — is that channel (#2359): the row's own id is what both the store
+        # candidates read (#2358: the SQL sees the row's spelling) and the live stats
+        # request address; a name resolves live as given.
+        stored = resolve_channel(await db.get_channels(), identifier)
+        chat_id = stored.channel_id if stored is not None else identifier
+        _, pool = await runtime.init_pool(config, db, phones=[phone] if phone else None)
+        if not pool.clients:
+            cli_error(runtime.NO_ACCOUNTS_HINT)
+        if phone is None:
+            phone = await resolve_default_phone(db, connected=set(pool.clients))
+        if phone is None:
+            cli_error(runtime.NO_ACCOUNTS_HINT)
+        candidates = []
+        if stored is not None:
+            candidates = await candidates_from_store(
+                db,
+                channel_id=stored.channel_id,
+                window_start=window_start,
+                window_end=window_end,
+                lookback=timedelta(hours=lookback_hours),
+                limit=limit,
+            )
+        report = await ViewSourceStatsService(TelegramActionService(pool)).collect_report(
+            phone=phone,
+            chat_id=chat_id,
+            window_start=window_start,
+            window_end=window_end,
+            timezone=timezone_name,
+            posts=candidates,
+        )
+        print(safe_json_dumps(report, indent=2))
+    except typer.Exit:
+        raise
+    except (HandledFloodWaitError, TelegramRateLimitedError) as exc:
+        cli_error(probe_card_refusal(exc))
+    except Exception as exc:
+        cli_error(f"Error collecting view sources: {error_text(exc)}")
     finally:
         if pool:
             await pool.disconnect_all()
@@ -2065,6 +2266,58 @@ def channel_refresh_card(
     )
 
 
+@channel_app.command("view-sources", context_settings=_NEG_ID_POSITIONAL)
+def channel_view_sources(
+    ctx: typer.Context,
+    identifier: str = typer.Argument(..., help="Channel pk, channel_id, or @username"),
+    date_from: str = typer.Option(
+        ..., "--date-from", help="Window start: YYYY-MM-DD or ISO datetime, in --timezone"
+    ),
+    date_to: str = typer.Option(
+        ..., "--date-to", help="Window end, exclusive: YYYY-MM-DD or ISO datetime, in --timezone"
+    ),
+    timezone_name: str = typer.Option(
+        "UTC", "--timezone", help="IANA zone the window is spelled in and the report prints"
+    ),
+    lookback_hours: int = typer.Option(
+        24,
+        "--lookback-hours",
+        min=0,
+        max=MAX_ANALYTICS_DAYS * 24,
+        help="Candidate lookback before the window start, in hours",
+    ),
+    limit: int = typer.Option(
+        MAX_MESSAGE_STATS_POSTS,
+        "--limit",
+        min=1,
+        max=MAX_MESSAGE_STATS_POSTS,
+        help="Candidate posts to fetch stats for (newest first)",
+    ),
+    phone: str | None = typer.Option(
+        None, "--phone", help="Account to read the stats with (an admin of the channel)"
+    ),
+) -> None:
+    """Export the channel's traffic sources and per-post view trends (#2453).
+
+    Read-only live stats under an admin account: channel source series
+    (Newsfeed, Search, …) apart from the candidate posts, each ranked by the
+    views it observably gained in the window. JSON on stdout.
+    """
+    apply_startup(ctx)
+    run_async(
+        view_sources_impl(
+            ctx.obj.config,
+            identifier=identifier,
+            date_from=date_from,
+            date_to=date_to,
+            timezone_name=timezone_name,
+            lookback_hours=lookback_hours,
+            limit=limit,
+            phone=phone,
+        )
+    )
+
+
 @channel_app.command("review-list")
 def channel_review_list(
     ctx: typer.Context,
@@ -2171,11 +2424,15 @@ def channel_candidates(
 @channel_app.command("probe", context_settings=_NEG_ID_POSITIONAL)
 def channel_probe(
     ctx: typer.Context,
-    identifier: str = typer.Argument(..., help="Channel @username, t.me link, or numeric ID"),
+    identifier: str = typer.Argument(
+        ..., help="Channel @username, t.me link, or numeric ID (a tracked channel's pk included)"
+    ),
     limit: int = typer.Option(
         300, "--limit", min=1, help="How many recent posts to sample (default: 300)"
     ),
-    as_json: bool = typer.Option(False, "--json", help="Output as JSON"),
+    as_json: bool = typer.Option(
+        False, "--json", help="Output as JSON (a refusal is a JSON object with an error key, exit 1)"
+    ),
 ) -> None:
     """Quality card from a LIVE sample — without adding the channel to the DB."""
     apply_startup(ctx)

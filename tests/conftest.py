@@ -48,9 +48,40 @@ def _pin_cli_root(tmp_path, monkeypatch):
     root-wide ``data/`` database between tests: the root is this test's
     ``tmp_path``, so every default-rooted invocation lands in test-private
     state. Resolution tests delenv to exercise the real fallbacks.
+
+    Since #2420 a project without a ``config.yaml`` is refused before anything
+    is written, so the pinned root gets an explicit ``{}`` — the deliberate
+    opt-in into the defaults — but only when a test actually starts the CLI
+    against it: ``tmp_path`` is also every test's scratch directory (the
+    export tests write an output set into it and assert the listing holds
+    nothing else). The strict load is wrapped for that: the first load of
+    ``<pinned root>/config.yaml`` finds the file absent and writes it. A
+    startup against any other root — the refusal tests name a bare one on
+    purpose — is left exactly as the test made it. Tests of the refusal
+    itself name their own root without the file.
     """
-    monkeypatch.setenv("TG_AGENT_ROOT", str(tmp_path))
+    root = tmp_path
+    monkeypatch.setenv("TG_AGENT_ROOT", str(root))
     monkeypatch.delenv("TG_CONFIG_PATH", raising=False)
+    pinned_config = root / "config.yaml"
+
+    def _with_pinned_config(strict_load):
+        def load(config_path="config.yaml", **kwargs):
+            path = Path(config_path).expanduser()
+            if not path.is_absolute():
+                path = Path.cwd() / path
+            if path.resolve() == pinned_config.resolve() and not pinned_config.exists():
+                pinned_config.write_text("{}\n", encoding="utf-8")
+            return strict_load(config_path, **kwargs)
+
+        return load
+
+    # `apply_startup` looks the strict load up as a module global at call
+    # time, and `runtime.validated_config` falls back to its own: both seams.
+    from tg_agent.cli import runtime, typer_app
+
+    monkeypatch.setattr(typer_app, "load_cli_config", _with_pinned_config(typer_app.load_cli_config))
+    monkeypatch.setattr(runtime, "load_cli_config", _with_pinned_config(runtime.load_cli_config))
     yield
 
 
@@ -64,6 +95,34 @@ def _restore_cwd_after_cli():
     cwd = os.getcwd()
     yield
     os.chdir(cwd)
+
+
+@pytest.fixture
+def cli_startup_databases(monkeypatch):
+    """Every ``Database`` a CLI startup builds, closed at teardown (#2352).
+
+    ``init_db`` builds it through the ``Database`` name of
+    ``tg_agent.cli.runtime``. A startup that fails after its connections are
+    open keeps them, and an aiosqlite worker thread outlives the test — the
+    interpreter then never exits. A test that expects a startup refusal gets
+    the list of what was built (empty when nothing was opened for the path);
+    whatever a regression leaves open is closed here, so that regression fails
+    the test instead of hanging the run.
+    """
+    from tg_agent.cli import runtime as cli_runtime
+
+    built: list[Database] = []
+    real_database = cli_runtime.Database
+
+    def build(*args, **kwargs) -> Database:
+        db = real_database(*args, **kwargs)
+        built.append(db)
+        return db
+
+    monkeypatch.setattr(cli_runtime, "Database", build)
+    yield built
+    for db in built:
+        asyncio.run(db.close())
 
 
 @pytest.fixture(autouse=True)

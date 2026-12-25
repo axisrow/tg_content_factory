@@ -12,7 +12,12 @@ from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from telethon.errors import ChatWriteForbiddenError, MessageIdInvalidError, MessageNotModifiedError
+from telethon.errors import (
+    ChatWriteForbiddenError,
+    MessageIdInvalidError,
+    MessageNotModifiedError,
+    UserNotParticipantError,
+)
 from telethon_floodgate import (
     FloodWaitInfo,
     HandledFloodWaitError,
@@ -20,6 +25,7 @@ from telethon_floodgate import (
     TelegramRpcDeferredError,
 )
 
+from tests.helpers import channel_member
 from tg_agent.database import Database, DatabaseBusyError
 from tg_agent.database.repositories import telegram_commands as commands_repo
 from tg_agent.models import (
@@ -352,6 +358,9 @@ def _client_mock():
     c.get_entity = AsyncMock(return_value="entity")
     # Writes resolve cache-first (#1831): the input entity is the entry.
     c.get_input_entity = AsyncMock(return_value="entity")
+    # A kick, a restriction or a demotion reads its target's standing first (#2325): an
+    # ordinary member, so the edit goes out as it did.
+    c.get_participant = AsyncMock(return_value=channel_member(42))
     return c
 
 
@@ -551,7 +560,7 @@ async def test_collection_cancel_task_sets_cancel_event_of_running_task():
     r = await d._handle_collection_cancel_task({"task_id": 7})
     assert r == {"cancelled": True}
     assert cancel_event.is_set()
-    channels.cancel_collection_task.assert_awaited_once_with(7, note=None)
+    channels.cancel_collection_task.assert_awaited_once_with(7, note=None, expect_generation=None)
 
 
 async def test_collection_cancel_task_without_queue_flips_db():
@@ -751,9 +760,12 @@ async def test_dialogs_delete():
     )
 
 
-async def test_dialogs_leave_and_delete_marked_channel_id():
+@pytest.mark.parametrize("payload_type", ["supergroup", "group"])
+async def test_dialogs_leave_and_delete_marked_channel_id(payload_type):
     """#2336: queued ``dialogs.leave`` and ``dialogs.delete`` carrying a marked
-    ``-100<bare>`` channel id resolve ``PeerChannel(bare)`` in the pool."""
+    ``-100<bare>`` channel id resolve ``PeerChannel(bare)`` in the pool — with a
+    stale ``group`` type too (#2382 review): a marked id is a channel whatever
+    type came with it, and ``PeerChat(bare)`` is a real basic group."""
     from telethon.tl.functions.channels import DeleteChannelRequest
     from telethon.tl.types import PeerChannel
 
@@ -788,18 +800,19 @@ async def test_dialogs_leave_and_delete_marked_channel_id():
     with patch("tg_agent.telegram.pool_dialogs.asyncio.sleep", AsyncMock()):
         left = await d._handle_dialogs_leave({
             "phone": "+79000000001",
-            "dialogs": [{"dialog_id": marked_id, "title": "Marked Channel"}],
+            "dialogs": [{"dialog_id": marked_id, "title": "Marked Channel", "channel_type": payload_type}],
         })
         deleted = await d._handle_dialogs_delete({
             "phone": "+79000000001",
-            "dialogs": [{"dialog_id": marked_id, "channel_type": "supergroup"}],
+            "dialogs": [{"dialog_id": marked_id, "channel_type": payload_type}],
         })
 
     assert left == {"left": 1, "failed": 0, "outcomes": {str(marked_id): "done"}}
     assert deleted == {"deleted": 1, "failed": 0, "outcomes": {str(marked_id): "done"}}
     assert resolved_peers == [PeerChannel(bare_id), PeerChannel(bare_id)]
     client.delete_dialog.assert_awaited_once_with(entity)
-    assert len([r for r in invoked if isinstance(r, DeleteChannelRequest)]) == 1
+    # The delete is the channel's request alone: no ``DeleteChatRequest`` to a basic group.
+    assert [type(request) for request in invoked] == [DeleteChannelRequest]
 
 
 @pytest.mark.parametrize(
@@ -2034,6 +2047,20 @@ async def test_a_queued_export_marks_its_step_where_the_request_leaves():
     )
 
 
+async def test_dialogs_kick_names_a_user_who_is_not_in_the_chat():
+    """#2325: the kick of a user who is not in the chat sends nothing, and the note rides in
+    the row's result the way #2116's does."""
+    pool = _mock_pool()
+    c = _client_mock()
+    c.get_participant = AsyncMock(side_effect=UserNotParticipantError(None))
+    c.kick_participant = AsyncMock()
+    pool.get_native_client_by_phone.return_value = (c, "+1")
+    d = _dispatcher(pool=pool)
+    r = await d._handle_dialogs_kick({"phone": "+1", "chat_id": -100, "user_id": 42})
+    assert r == {"phone": "+1", "detail": "is not a member of -100 — nothing to change"}
+    c.kick_participant.assert_not_awaited()
+
+
 async def test_dialogs_archive_unarchive():
     pool = _mock_pool()
     c = _client_mock()
@@ -2635,6 +2662,7 @@ async def test_photo_run_due():
     mock_task_svc.run_due = AsyncMock(return_value=3)
     mock_task_svc.last_run_failed = 0
     mock_task_svc.last_run_deferred = 0
+    mock_task_svc.last_run_settled = 0
     mock_auto_svc = MagicMock()
     mock_auto_svc.run_due = AsyncMock(return_value=1)
     with patch.object(type(d), "_photo_task_service", return_value=mock_task_svc), \
@@ -2656,12 +2684,45 @@ async def test_photo_run_due_reports_items_that_were_not_sent():
     mock_task_svc.run_due = AsyncMock(return_value=3)
     mock_task_svc.last_run_failed = 2
     mock_task_svc.last_run_deferred = 1
+    mock_task_svc.last_run_settled = 0
     mock_auto_svc = MagicMock()
     mock_auto_svc.run_due = AsyncMock(return_value=1)
     with patch.object(type(d), "_photo_task_service", return_value=mock_task_svc), \
          patch.object(type(d), "_photo_auto_upload_service", return_value=mock_auto_svc):
         r = await d._handle_photo_run_due({})
-    assert r == {"processed_items": 3, "failed_items": 2, "deferred_items": 1, "processed_jobs": 1}
+    assert r == {
+        "processed_items": 3,
+        "failed_items": 2,
+        "deferred_items": 1,
+        "settled_items": 0,
+        "processed_jobs": 1,
+    }
+
+
+async def test_photo_run_due_names_the_scheduled_posts_confirmed_in_the_chat():
+    """#2330: a scheduled photo item past its time is no due work (#2076); the
+    run reads the chat for it and completes it. The receipt counts those apart
+    from the items it sent."""
+    db = _mock_db()
+    pool = _mock_pool()
+    d = _dispatcher(db=db, pool=pool)
+    mock_task_svc = MagicMock()
+    mock_task_svc.run_due = AsyncMock(return_value=0)
+    mock_task_svc.last_run_failed = 0
+    mock_task_svc.last_run_deferred = 0
+    mock_task_svc.last_run_settled = 1
+    mock_auto_svc = MagicMock()
+    mock_auto_svc.run_due = AsyncMock(return_value=0)
+    with patch.object(type(d), "_photo_task_service", return_value=mock_task_svc), \
+         patch.object(type(d), "_photo_auto_upload_service", return_value=mock_auto_svc):
+        r = await d._handle_photo_run_due({})
+    assert r == {
+        "processed_items": 0,
+        "failed_items": 0,
+        "deferred_items": 0,
+        "settled_items": 1,
+        "processed_jobs": 0,
+    }
 
 
 async def test_photo_run_due_dry_run_returns_plan_without_sending():
@@ -3668,6 +3729,8 @@ async def test_dialogs_edit_admin_default_not_admin():
     pool = _mock_pool()
     c = _client_mock()
     c.edit_admin = AsyncMock()
+    # A demotion has an admin to demote (#2325).
+    c.get_participant = AsyncMock(return_value=channel_member(42, admin=True))
     pool.get_native_client_by_phone.return_value = (c, "+1")
     d = _dispatcher(pool=pool)
     await d._handle_dialogs_edit_admin({"phone": "+1", "chat_id": -100, "user_id": 42})

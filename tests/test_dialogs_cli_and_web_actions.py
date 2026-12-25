@@ -21,7 +21,7 @@ from telethon.tl.types import PeerChannel
 from telethon.utils import get_peer_id
 from telethon_floodgate import FloodWaitInfo, HandledFloodWaitError, TelegramRpcDeferredError
 
-from tests.helpers import cli_ns
+from tests.helpers import channel_member, cli_ns
 from tg_agent.config import AppConfig, TelegramRuntimeConfig
 from tg_agent.models import Account
 from tg_agent.services.telegram_actions import (
@@ -89,6 +89,9 @@ _FAKE_DIALOGS = [
 def _mock_pool(*, clients=None, native_result=None, get_forum_topics=None):
     """Build a mock ClientPool with common defaults."""
     mock_client = AsyncMock()
+    # A kick, a restriction or a demotion reads its target's standing first (#2325): an
+    # ordinary member, so the edit goes out as it did.
+    mock_client.get_participant = AsyncMock(return_value=channel_member(1))
     # The production shape of a message lookup (#2195): a plain call returning
     # an async iterator whose every id belongs to this conversation.
     async def _iter_messages(conversation, ids=None, **_kwargs):
@@ -1012,7 +1015,44 @@ class TestCliRead:
             "id": 5, "sender_id": 42, "sender_name": None, "out": True,
             "date": "2026-01-01T00:00:00+00:00", "text": "hi",
             "media_type": None, "reply_to_id": None, "is_forward": False,
+            # The chat the read addressed (#2360): the marked id the client answers
+            # and its class — the double's id is no `-100…` channel id — with no
+            # title at hand: the entity is no Telegram peer and no dialog is cached.
+            "dialog_id": -100777, "dialog_type": "group", "dialog_title": None,
+            # The album the message belongs to (#2343); none for a single message.
+            "grouped_id": None,
         }]
+
+    def test_read_json_names_the_album_of_the_messages(self, cli_db, capsys):
+        """#2343: the album id is read off the Telethon message — tg_messenger's
+        `Message` keeps none — so the photos of an album answer one `grouped_id`
+        and a single photo none, oldest first like the page."""
+        import datetime as dt
+
+        album = 5900000001
+        photos = [
+            SimpleNamespace(
+                id=i, sender_id=42, out=False, date=dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc),
+                text=None, media=object(), photo=object(), reply_to=None, forward=None,
+                sender=None, grouped_id=album,
+            )
+            for i in (7, 6, 5)
+        ]
+        single = SimpleNamespace(
+            id=4, sender_id=42, out=False, date=dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc),
+            text=None, media=object(), photo=object(), reply_to=None, forward=None,
+            sender=None, grouped_id=None,
+        )
+        pool, _ = self._client_with_history([*photos, single])
+        _run_cli("read", pool, cli_db, {
+            "phone": _PHONE, "chat_id": "@ch", "limit": 50, "offset_id": 0, "format": "json",
+        })
+
+        items = json.loads(capsys.readouterr().out)
+        assert [(item["id"], item["media_type"], item["grouped_id"]) for item in items] == [
+            (4, "photo", None), (5, "photo", album), (6, "photo", album), (7, "photo", album),
+        ]
+        assert [list(item)[-1] for item in items] == ["grouped_id"] * 4
 
     def test_read_no_accounts(self, cli_db, capsys):
         pool, _ = _mock_pool(clients={})
@@ -1035,6 +1075,65 @@ class TestCliRead:
             })
         assert "Error reading history" in capsys.readouterr().err
 
+    def _pool_with_dialog_funnel(self, messages):
+        """The read harness with the pool's numeric funnel explicit, as the real pool's
+        is: it records the dialog id the action funnel is asked for."""
+        pool, _client = self._client_with_history(messages)
+        entity = SimpleNamespace(id=1)
+        pool.resolve_dialog_entity = AsyncMock(return_value=entity)
+        pool.resolve_entity_with_warm = AsyncMock(return_value=entity)
+        return pool
+
+    def _read(self, pool, cli_db, chat_id):
+        _run_cli("read", pool, cli_db, {
+            "phone": _PHONE, "chat_id": chat_id, "limit": 50, "offset_id": 0, "format": "text",
+        })
+
+    def test_read_a_stored_channel_pk_reads_that_channel(self, cli_db, capsys):
+        """#2359: `dialogs read <pk>` — the local pk of a stored channel row — reads that
+        channel: its action funnel is handed the row's channel id, the one `dialogs read
+        <channel id>` reads. The pk used to go in as a bare id, tried as `PeerChannel(pk)`
+        and then as `PeerUser(pk)`."""
+        import datetime as dt
+
+        from tg_agent.models import Channel
+
+        msg = SimpleNamespace(
+            id=5, sender_id=42, out=False, date=dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc),
+            text="hello there", media=None, reply_to=None, forward=None, sender=None,
+        )
+        pool = self._pool_with_dialog_funnel([msg])
+        pk = asyncio.run(cli_db.add_channel(Channel(channel_id=1900000107, title="PkCh")))
+        assert pk != 1900000107
+
+        self._read(pool, cli_db, str(pk))
+
+        assert pool.resolve_dialog_entity.await_args.args[2] == 1900000107
+        assert "hello there" in capsys.readouterr().out
+
+    def test_read_a_stored_username_is_resolved_live(self, cli_db, capsys):
+        """#2359: the name branch of the stored-channel lookup. `dialogs read @name` with a
+        stored row answering that name asks the pool for the string as given — a stored
+        username may be stale, and the row stands in for a number alone."""
+        import datetime as dt
+
+        from tg_agent.models import Channel
+
+        msg = SimpleNamespace(
+            id=5, sender_id=42, out=False, date=dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc),
+            text="hello there", media=None, reply_to=None, forward=None, sender=None,
+        )
+        pool = self._pool_with_dialog_funnel([msg])
+        asyncio.run(
+            cli_db.add_channel(Channel(channel_id=1900000107, title="PkCh", username="pkch"))
+        )
+
+        self._read(pool, cli_db, "@pkch")
+
+        pool.resolve_dialog_entity.assert_not_awaited()
+        assert pool.resolve_entity_with_warm.await_args.args[2] == "@pkch"
+        assert "hello there" in capsys.readouterr().out
+
 
 class TestCliExportHistory:
     """CLI dialogs export-history over the real read seam (#2064).
@@ -1044,11 +1143,12 @@ class TestCliExportHistory:
     which hands a page back oldest first.
     """
 
-    def _pool_over_history(self, total, *, flood_on_call=None):
+    def _pool_over_history(self, total, *, flood_on_call=None, albums=None):
         """A pool whose client serves a Telegram-faithful history:
         ``iter_messages`` yields newest→oldest, at most ``limit`` a page,
-        strictly below the exclusive ``offset_id``. Returns the pool and the
-        list every requested ``offset_id`` lands in."""
+        strictly below the exclusive ``offset_id``. ``albums`` is ``{message
+        id: album id}`` — the ``grouped_id`` an album's photos share (#2343).
+        Returns the pool and the list every requested ``offset_id`` lands in."""
         from tg_shared.auth import TelegramAuth
 
         pool, client = _mock_pool()
@@ -1058,11 +1158,13 @@ class TestCliExportHistory:
         client.get_entity = AsyncMock(return_value=peer)
         client.get_input_entity = AsyncMock(return_value=peer)
         client.get_peer_id = AsyncMock(side_effect=get_peer_id)
+        albums = albums or {}
         messages = [
             SimpleNamespace(
                 id=i, sender_id=42, out=False,
                 date=datetime(2026, 1, 1, tzinfo=timezone.utc),
                 text=f"m{i}", media=None, reply_to=None, forward=None, sender=None,
+                grouped_id=albums.get(i),
             )
             for i in range(total, 0, -1)
         ]
@@ -1130,6 +1232,43 @@ class TestCliExportHistory:
         assert offsets == [0]
         assert "skipped 1 (already exported), 0 messages" in capsys.readouterr().out
 
+    def test_a_wider_limit_reads_the_chat_again(self, cli_db, tmp_path, capsys):
+        """#2346: the file holds the chat read with `--limit 5`; `--limit 100`
+        asks for what that entry does not cover — the chat is read again and
+        the file holds the whole history. The same request once more is
+        skipped without a page."""
+        pool, offsets = self._pool_over_history(12)
+        out = tmp_path / "history.json"
+
+        self._export(pool, cli_db, out, limit=5, chat="777")
+        self._export(pool, cli_db, out, limit=100, chat="777")
+
+        assert offsets == [0, 0]
+        assert self._exported_ids(out) == list(range(12, 0, -1))
+        assert "Exported 1 chat(s), skipped 0 (already exported), 12 messages" in capsys.readouterr().out
+
+        self._export(pool, cli_db, out, limit=100, chat="777")
+
+        assert offsets == [0, 0]
+        assert "skipped 1 (already exported), 0 messages" in capsys.readouterr().out
+
+    def test_the_export_keeps_an_album_together(self, cli_db, tmp_path, capsys):
+        """#2343: the photos of an album are written with the `grouped_id` they
+        share — the last field of a record — and a single post with none, so the
+        file no longer lists three photos of one album as unrelated single photos."""
+        album = 5900000001
+        pool, _ = self._pool_over_history(5, albums={3: album, 4: album, 5: album})
+        out = tmp_path / "album.json"
+
+        self._export(pool, cli_db, out)
+
+        records = json.loads(out.read_text(encoding="utf-8"))["chats"]["-1000000000777"]["messages"]
+        assert [(record["id"], record["grouped_id"]) for record in records] == [
+            (5, album), (4, album), (3, album), (2, None), (1, None),
+        ]
+        assert [list(record)[-1] for record in records] == ["grouped_id"] * 5
+        assert "5 messages" in capsys.readouterr().out
+
     def test_blocking_flood_on_a_later_page_fails_the_export(self, cli_db, tmp_path, capsys):
         """A 68 s FloodWait ends the export with exit 1 after the refused
         request — nothing is retried or worked around, and the chat is not
@@ -1177,17 +1316,18 @@ def _forum_topics(*topics: Any) -> types.messages.ForumTopics:
 _FORUM = "-1000000000777"
 
 
-def _pool_over_forum(threads=None, *, lookup=None, phone: str | None = _PHONE):
+def _pool_over_forum(threads=None, *, lookup=None, phone: str | None = _PHONE, albums=None):
     """A pool whose one account reaches Telegram through a real transport
     session (#2284).
 
     ``threads`` is ``{topic id: [message ids, newest first]}``, the key
     ``None`` being the chat's own history; ``lookup`` answers the topic lookup
     (a live topic for every id unless given one); ``phone`` is what the session
-    is bound to. Synthetic: the Telethon iterator and the client's raw call.
-    Returns the pool and what was asked of the client — ``pages``: the
-    ``(offset_id, topic id)`` of every page; ``lookups``: the topic ids of
-    every lookup; ``others``: the type of every other request.
+    is bound to; ``albums`` is ``{message id: album id}`` — the ``grouped_id``
+    an album's photos share (#2343). Synthetic: the Telethon iterator and the
+    client's raw call. Returns the pool and what was asked of the client —
+    ``pages``: the ``(offset_id, topic id)`` of every page; ``lookups``: the
+    topic ids of every lookup; ``others``: the type of every other request.
     """
     from tg_shared.auth import TelegramAuth
 
@@ -1197,6 +1337,7 @@ def _pool_over_forum(threads=None, *, lookup=None, phone: str | None = _PHONE):
     client.get_entity = AsyncMock(return_value=peer)
     client.get_input_entity = AsyncMock(return_value=peer)
     client.get_peer_id = AsyncMock(side_effect=get_peer_id)
+    albums = albums or {}
     pages: list[tuple[int, int | None]] = []
     lookups: list[list[int]] = []
     others: list[str] = []
@@ -1214,6 +1355,7 @@ def _pool_over_forum(threads=None, *, lookup=None, phone: str | None = _PHONE):
                     id=message_id, sender_id=42, out=False,
                     date=datetime(2026, 1, 1, tzinfo=timezone.utc),
                     text=f"m{message_id}", media=None, reply_to=None, forward=None, sender=None,
+                    grouped_id=albums.get(message_id),
                 )
 
         return _FakeGatedIterator(_gen(), client)
@@ -1270,6 +1412,20 @@ class TestCliExportHistoryTopic:
         assert lookups == [[11]]
         assert others == []
         assert "Exported 1 topic(s), skipped 0 (already exported), 2 messages" in capsys.readouterr().out
+
+    def test_an_album_in_the_topic_keeps_its_album_id(self, cli_db, tmp_path, capsys):
+        """#2343: the topic read names the album like the chat read — the photos
+        of one album in the thread share their `grouped_id` in the file."""
+        album = 5900000001
+        pool, _, _, _ = _pool_over_forum({11: [30, 21, 20, 10]}, albums={20: album, 21: album})
+        out = tmp_path / "topic-album.json"
+
+        self._export(pool, cli_db, out, 11)
+
+        records = json.loads(out.read_text(encoding="utf-8"))["topics"][_FORUM]["11"]["messages"]
+        assert [(record["id"], record["grouped_id"]) for record in records] == [
+            (30, None), (21, album), (20, album), (10, None),
+        ]
 
     def test_a_long_topic_is_paged_on_its_own_thread(self, cli_db, tmp_path):
         """250 posts of one topic with another topic's posts between them in the
@@ -1858,13 +2014,16 @@ class TestCliLeave:
         assert resolved_peers == [PeerChannel(bare_id)]
         mock_client.delete_dialog.assert_awaited_once_with(entity)
 
-    def test_leave_unmarked_negative_id_misses_a_cached_channel_row(self, cli_db, capsys):
-        """#2391 review: ``-107`` (an unmarked negative) does not ADDRESS a cached
-        CHANNEL row under the same number — the row is excluded from the match
-        and the #2336 fallback resolves PeerChannel. The deeper question —
-        whether an unmarked negative may resolve a channel at all — stays with
-        the owner: the fallback contract predates this campaign."""
-        pool, _ = _mock_pool()
+    @pytest.mark.parametrize("action", ["leave", "delete"])
+    def test_unmarked_negative_id_over_a_cached_channel_refuses_the_list(self, action, cli_db, capsys):
+        """#2382 review: ``-107`` is a basic group's id — a CHANNEL cached under the
+        same number is not what it names, and the #2336 fallback would hand the
+        pool ``PeerChannel(107)``, that very channel (``dialogs delete`` would
+        delete it). The list is refused whole before the prompt and before any
+        request, as an own channel is (#1965). An id the cache does not hold at
+        all keeps the fallback — whether an unmarked negative may name a channel
+        then is the owner's call; so does a channel row kept under the very id
+        typed (``test_leave_of_a_repeated_dialog_leaves_once``)."""
         cached_channel = {
             "channel_id": 107,
             "title": "Channel 107",
@@ -1873,13 +2032,55 @@ class TestCliLeave:
             "deactivate": False,
             "is_own": False,
         }
-        pool.leave_channels = AsyncMock(return_value={-107: True})
-        with patch(_SVC_DIALOGS, new_callable=AsyncMock, return_value=[cached_channel]):
-            _run_cli("leave", pool, cli_db, {
-                "phone": _PHONE, "dialog_ids": ["-107"], "yes": True,
+        pool, _ = _mock_pool()
+        pool.leave_channels = AsyncMock(return_value={})
+        pool.delete_dialogs = AsyncMock(return_value={})
+        with (
+            patch(_SVC_DIALOGS, new_callable=AsyncMock, return_value=[cached_channel, _FAKE_DIALOGS[1]]),
+            patch("builtins.input", return_value="y") as prompt,
+            pytest.raises(typer.Exit) as excinfo,
+        ):
+            _run_cli(action, pool, cli_db, {
+                "phone": _PHONE, "dialog_ids": ["-107", "-100222"], "yes": False,
             })
-        pool.leave_channels.assert_awaited_once_with(_PHONE, [(-107, "channel")])
-        assert "Done: 1 left, 0 failed." in capsys.readouterr().out
+
+        assert excinfo.value.exit_code == 1
+        prompt.assert_not_called()
+        pool.leave_channels.assert_not_awaited()
+        pool.delete_dialogs.assert_not_awaited()
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert captured.err.strip() == (
+            "-107 (bare 107, marked -1000000000107): a basic group's id that shares its number "
+            "with a channel/supergroup of this account — ambiguous, nothing was done. "
+            "Name the channel by its bare id or the marked form."
+        )
+
+    def test_leave_unmarked_negative_id_is_never_read_as_the_own_channel(self, cli_db, capsys):
+        """#2382 review: an unmarked ``-<n>`` is a basic group's id — the own-channel
+        preflight does not take it for the channel cached under that number, so the
+        refusal never advises deleting "the channel the account created" over it.
+        The list is still refused before the prompt and before any request: over
+        the cached own channel the id is ambiguous."""
+        unmarked = -_OWN_ID
+        pool, _ = _mock_pool()
+        with (
+            patch(_SVC_DIALOGS, new_callable=AsyncMock, return_value=[_OWN_DIALOG]),
+            pytest.raises(typer.Exit) as excinfo,
+        ):
+            _run_cli("leave", pool, cli_db, {
+                "phone": _PHONE, "dialog_ids": [str(unmarked)], "yes": True,
+            })
+
+        assert excinfo.value.exit_code == 1
+        pool.leave_channels.assert_not_awaited()
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert "created it" not in captured.err
+        assert (
+            f"{unmarked} (bare {_OWN_ID}, marked -1001900000107): a basic group's id that shares "
+            "its number with a channel/supergroup of this account — ambiguous, nothing was done."
+        ) in captured.err
 
     def test_leave_marked_own_channel_refused_before_the_prompt(self, cli_db, capsys):
         """#2336 + #2341 review: a marked id of an own channel is normalized to the

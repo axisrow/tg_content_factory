@@ -89,6 +89,34 @@ def _current_node_id(services: dict, default: str = "?") -> str:
     return str(value) if value else default
 
 
+def _context_limit(services: dict, node_config: dict) -> int | None:
+    """How many source messages a context node reads: ``None`` when nothing limits it.
+
+    The run's own ``limit`` (``services["limit"]``, the ``pipeline run --limit``
+    of #2445) replaces the node's for that run; without one the node's
+    ``limit`` stands.
+    """
+    return services.get("limit") or node_config.get("limit")
+
+
+def _run_llm_param(services: dict, node_config: dict, key: str, cast, fallback):
+    """A token budget / temperature of an LLM node: node config first.
+
+    The run's own value (``services[key]`` — the ``--max-tokens`` /
+    ``--temperature`` of ``pipeline run`` / ``generate``, #2462) is the default
+    of a node that sets none of its own; *fallback* is the handler's own when
+    the executor is driven without run values. The precedence is the reverse of
+    ``_context_limit`` on purpose: the run's limit is ``None`` unless given,
+    while a token budget always rides the run (both options have command
+    defaults) — run-wins here would silently retune every graph whose nodes
+    carry explicit budgets.
+    """
+    if key in node_config:
+        return cast(node_config[key])
+    value = services.get(key)
+    return fallback if value is None else cast(value)
+
+
 async def _dedup_context(
     services: dict, node_id: str, action: str, node_config: dict, *, target: str | None = None
 ):
@@ -163,7 +191,8 @@ class FetchMessagesHandler(BaseNodeHandler):
         channel_ids = context.get_global("source_channel_ids", [])
         since_hours = float(services.get("since_hours", context.get_global("since_hours", 24.0)))
         messages = await db.repos.messages.get_recent_for_channels(channel_ids, since_hours)
-        limit = int(node_config["limit"]) if "limit" in node_config else None
+        limit = _context_limit(services, node_config)
+        limit = None if limit is None else int(limit)
         if limit is not None and len(messages) > limit:
             messages = messages[:limit]
         context.set_global("context_messages", messages)
@@ -194,7 +223,7 @@ class RetrieveContextHandler(BaseNodeHandler):
 
         node_id = _current_node_id(services, default="retrieve_context")
         query = context.get_global("generation_query", "") or context.get_global("prompt_template", "")
-        limit = int(node_config.get("limit", 8))
+        limit = int(_context_limit(services, node_config) or 8)
         method = node_config.get("method", "hybrid")
         source_channel_ids = context.get_global("source_channel_ids", [])
         channel_id = source_channel_ids[0] if len(source_channel_ids) == 1 else context.get_global("channel_id")
@@ -241,8 +270,8 @@ class LlmGenerateHandler(BaseNodeHandler):
         from tg_agent.agent.prompt_template import render_prompt_template
 
         prompt_template = node_config.get("prompt_template") or context.get_global("prompt_template", "")
-        max_tokens = int(node_config.get("max_tokens", 2000))
-        temperature = float(node_config.get("temperature", 0.7))
+        max_tokens = _run_llm_param(services, node_config, "max_tokens", int, 2000)
+        temperature = _run_llm_param(services, node_config, "temperature", float, 0.7)
         model = node_config.get("model") or services.get("default_model") or ""
 
         # Build source messages string from context
@@ -304,8 +333,8 @@ class LlmRefineHandler(BaseNodeHandler):
 
         prompt = node_config.get("prompt", "Перепиши следующий текст:\n\n{text}")
         rendered = prompt.replace("{text}", text)
-        max_tokens = int(node_config.get("max_tokens", 1000))
-        temperature = float(node_config.get("temperature", 0.7))
+        max_tokens = _run_llm_param(services, node_config, "max_tokens", int, 1000)
+        temperature = _run_llm_param(services, node_config, "temperature", float, 0.7)
         model = node_config.get("model") or services.get("default_model") or ""
 
         result = await provider_callable(
@@ -1070,8 +1099,8 @@ class AgentLoopHandler(BaseNodeHandler):
 
         system_prompt = node_config.get("system_prompt", "Ты полезный ассистент.")
         model = node_config.get("model") or services.get("default_model") or ""
-        max_tokens = int(node_config.get("max_tokens", 2000))
-        temperature = float(node_config.get("temperature", 0.7))
+        max_tokens = _run_llm_param(services, node_config, "max_tokens", int, 2000)
+        temperature = _run_llm_param(services, node_config, "temperature", float, 0.7)
         max_steps = max(1, int(node_config.get("max_steps", 5)))
         agent_tools = services.get("agent_tools", {})
 

@@ -29,6 +29,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from typer.testing import CliRunner
 
+from tests.helpers import plain_terminal_text
 from tg_agent.cli.main import main
 from tg_agent.cli.typer_app import app
 
@@ -134,6 +135,45 @@ def test_analytics_daily_flags():
         result = runner.invoke(app, ["analytics", "daily", "--days", "7", "--pipeline-id", "3"])
     assert result.exit_code == 0
     mock_impl.assert_called_once_with("config.yaml", days=7, pipeline_id=3)
+
+
+@pytest.mark.parametrize("command", ["daily", "authority"])
+def test_analytics_rejects_an_out_of_range_days(command):
+    """#2351: ``analytics daily --days 1000000000`` overflowed the window
+    arithmetic — ``OverflowError: date value out of range`` — and ``analytics
+    authority`` cuts its window out of the dates the same way. A window is 1 or
+    more days, up to as far back as a date goes: a usage error before the body
+    runs. The runner is given CI's condition (colour forced, width 80), so the
+    message is read through ``plain_terminal_text``."""
+    mock_impl = MagicMock()
+    with (
+        patch(f"tg_agent.cli.typer_commands.analytics_cmd.{command}_impl", mock_impl),
+        patch("tg_agent.cli.typer_commands.run_async") as mock_run_async,
+    ):
+        for value in ("1000000000", "0", "-5"):
+            result = runner.invoke(
+                app, ["analytics", command, "--days", value], env={"GITHUB_ACTIONS": "true"}
+            )
+            assert result.exit_code == 2, f"--days {value}: {result.exit_code}"
+            shown = plain_terminal_text(result.output)
+            assert "Invalid value for" in shown, shown
+            assert "--days" in shown, shown
+        mock_run_async.assert_not_called()
+    mock_impl.assert_not_called()
+
+
+@pytest.mark.parametrize("command", ["daily", "authority"])
+def test_analytics_takes_a_long_window(command):
+    """The bound is the reach of the dates, not a shorter one invented here: a
+    window of a hundred years still reaches the body."""
+    mock_impl = MagicMock()
+    with (
+        patch(f"tg_agent.cli.typer_commands.analytics_cmd.{command}_impl", mock_impl),
+        patch("tg_agent.cli.typer_commands.run_async"),
+    ):
+        result = runner.invoke(app, ["analytics", command, "--days", "36500"])
+    assert result.exit_code == 0
+    assert mock_impl.call_args.kwargs["days"] == 36500
 
 
 def test_analytics_summary():

@@ -4,11 +4,13 @@ import json
 import os
 import sqlite3
 from contextlib import closing
+from pathlib import Path
 
 import pytest
 
 from tg_agent.config import GLOBAL_DB_NAME, load_config
 from tg_agent.database import Database
+from tg_agent.database.connection import DatabasePathError
 from tg_agent.gateway import enrollment
 from tg_agent.gateway.catalog import GatewayAdministrator
 from tg_agent.gateway.client import TelegramGatewayClient
@@ -19,6 +21,8 @@ from tg_agent.telegram.relay import RELAY_PROTOCOL, RelayConnection, RelayEndpoi
 from tg_agent.telegram.session_lock import SessionLock, _lock_dir
 
 pytestmark = pytest.mark.aiosqlite_serial
+
+_RUNNING_AS_ROOT = hasattr(os, "geteuid") and os.geteuid() == 0
 
 
 class Access:
@@ -107,6 +111,50 @@ async def test_migration_refuses_foreign_destination(migration):
         await enrollment.migrate_project("config.yaml", destination)
     assert destination.read_bytes() == b"belongs to someone else"
     assert marker.read_text() == str(root)
+
+
+#: Destinations the rule of #2352 refuses (#2454) — the shapes of
+#: tests/test_database_path.py, each with the reason that must come instead.
+_NOT_FOR_ROOT = pytest.mark.skipif(_RUNNING_AS_ROOT, reason="root writes into any directory")
+_UNUSABLE_DESTINATIONS = [
+    pytest.param("locked/independent.db", "not writable", marks=_NOT_FOR_ROOT),
+    pytest.param("data/\x00x.db", "NUL byte", id="nul-byte"),
+    pytest.param("", "is a directory", id="empty"),  # Path("") is the project directory
+    pytest.param("data/store", "is a directory", id="directory"),
+]
+
+
+@pytest.mark.parametrize("destination, reason", _UNUSABLE_DESTINATIONS)
+async def test_migration_refuses_an_unusable_destination_before_the_journal(migration, destination, reason):
+    """#2454: the destination is written before it is opened — the journal and
+    the source snapshot first, then the copy — so `open_connection`'s own check
+    came too late: an unwritable directory failed in `_migration_copy` with a
+    raw PermissionError after both were on disk, and a directory answered
+    "already exists". The rule runs first: nothing of the migration is written."""
+    project, root, _, marker, _ = migration
+    locked = project / "locked"
+    locked.mkdir()
+    locked.chmod(0o555)
+    (project / "data" / "store").mkdir(parents=True)
+    try:
+        with pytest.raises(DatabasePathError, match=reason):
+            await enrollment.migrate_project("config.yaml", Path(destination))
+    finally:
+        locked.chmod(0o755)
+    assert not (project / "data" / "gateway-migration.json").exists()
+    assert [path.name for path in (project / "data").iterdir()] == ["store"]
+    assert marker.read_text() == str(root)
+
+
+@pytest.mark.parametrize("name", ["data/nested/independent.db", ":memory:"])
+async def test_migration_takes_the_destinations_the_rule_allows(migration, name):
+    """The rule's pass shapes at the migration: a file under directories that do
+    not exist yet, and `:memory:` — an ordinary file name here, the destination
+    being made absolute before the rule reads it. Neither is refused."""
+    project, _, _, _, _ = migration
+    binding = await enrollment.migrate_project("config.yaml", Path(name))
+    assert binding.database_path == str(project / name)
+    assert (project / name).is_file()
 
 
 async def test_migration_resumes_after_marker_commit_interruption(migration, monkeypatch):

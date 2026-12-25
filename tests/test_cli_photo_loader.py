@@ -13,6 +13,7 @@ import typer
 from telethon_floodgate import TelegramRateLimitedError
 
 from tg_agent.database import Database
+from tg_agent.database.bundles import PhotoLoaderBundle
 from tg_agent.models import Account, PhotoSendMode
 from tg_agent.services.photo_task_service import CancelItemResult
 
@@ -262,9 +263,11 @@ def _create_fake_services(task_methods=None, auto_methods=None):
     """Create fake service classes with proper __init__."""
 
     class FakePhotoTaskService:
-        # What a run with every item sent leaves behind (#1969).
+        # What a run with every item sent leaves behind (#1969) — and with no
+        # scheduled post found in the chat (#2330).
         last_run_failed = 0
         last_run_deferred = 0
+        last_run_settled = 0
         last_run_errors: list[str] = []
         last_run_unclaimed = None
 
@@ -597,6 +600,139 @@ def test_batch_create_action(tmp_path, cli_init_patch, capsys):
     assert "Created photo batch #3" in out
 
 
+def _run_batch_create(tmp_path, db_name: str, cli_init_patch, capsys, manifest: str) -> tuple:
+    """``photo-loader batch-create --manifest`` over the real task service: the
+    exit code and what the command printed."""
+    from tg_agent.cli.main import main
+
+    db = Database(str(tmp_path / db_name))
+    asyncio.run(db.initialize())
+    _setup_photo_db(db)
+    _seed_project_account(db)
+
+    async def fake_init_pool(_config, _db, *, phones=None):
+        assert phones == ["+79000000001"]
+        pool = MagicMock()
+        pool.disconnect_all = AsyncMock()
+        pool.clients = {"+79000000001": object()}
+        return MagicMock(), pool
+
+    with (
+        cli_init_patch(db, _PHOTO_LOADER_INIT_DB_TARGET),
+        patch("tg_agent.cli.commands.photo_loader.runtime.init_pool", side_effect=fake_init_pool),
+        patch(
+            "sys.argv",
+            [
+                "main.py", "photo-loader", "batch-create",
+                "--phone", "+79000000001", "--target", "100", "--manifest", manifest,
+            ],
+        ),
+        pytest.raises(SystemExit) as excinfo,
+    ):
+        main()
+
+    captured = capsys.readouterr()
+    return excinfo.value.code, captured.out, captured.err
+
+
+def _photo_batch_count(db_path: str) -> int:
+    """Batches stored at *db_path*, read on a connection of its own."""
+    db = Database(db_path)
+    asyncio.run(db.initialize())
+    try:
+        return len(asyncio.run(PhotoLoaderBundle.from_database(db).list_batches()))
+    finally:
+        asyncio.run(db.close())
+
+
+@pytest.mark.parametrize(
+    ("suffix", "body", "reason"),
+    [
+        pytest.param(
+            ".yaml",
+            "files: [\n",
+            "is not valid YAML: expected the node content, but found '<stream end>' "
+            "(line 2, column 1)",
+            id="broken-yaml",
+        ),
+        pytest.param(
+            ".json",
+            '{"files": [',
+            "is not valid JSON: Expecting value: line 1 column 12 (char 11)",
+            id="broken-json",
+        ),
+        pytest.param(
+            ".yaml",
+            "- a.png\n",
+            "entry #1 must be a mapping with a 'files' list, not str",
+            id="list-of-strings",
+        ),
+        pytest.param(
+            ".json",
+            '[{"files": "a.png", "at": "2027-01-01T10:00:00"}]',
+            "'files' of entry #1 must be a list of file paths, not str",
+            id="files-is-a-string",
+        ),
+        pytest.param(
+            ".yaml",
+            "- files: null\n",
+            "'files' of entry #1 must be a list of file paths, not null",
+            id="files-null-yaml",
+        ),
+        pytest.param(
+            ".json",
+            '[{"files": null}]',
+            "'files' of entry #1 must be a list of file paths, not null",
+            id="files-null-json",
+        ),
+    ],
+)
+def test_batch_create_refuses_a_broken_manifest(tmp_path, cli_init_patch, capsys, suffix, body, reason):
+    """#2351: a manifest that cannot be parsed ended in a ParserError / a
+    JSONDecodeError, a list of strings in ``AttributeError: 'str' object has no
+    attribute 'get'``, and ``files: "a.png"`` was walked character by character
+    and refused as ``File not found: …/a``. Each is one Error line naming the
+    manifest, exit 1, and no batch is stored."""
+    manifest = tmp_path / f"manifest{suffix}"
+    manifest.write_text(body, encoding="utf-8")
+    db_name = "photo_batch_broken.db"
+
+    code, out, err = _run_batch_create(tmp_path, db_name, cli_init_patch, capsys, str(manifest))
+
+    assert code == 1
+    assert out == ""
+    assert err.count("\n") == 1
+    assert err.startswith(f"Error: Manifest {manifest}"), err
+    assert reason in err
+    assert _photo_batch_count(str(tmp_path / db_name)) == 0
+
+
+@pytest.mark.parametrize(
+    ("name", "body", "line"),
+    [
+        pytest.param("missing.yaml", None, "Error: Manifest not found: {manifest}\n", id="missing"),
+        pytest.param(
+            "mapping.yaml", "files:\n  - a.png\n", "Error: Manifest must be a list\n", id="mapping"
+        ),
+    ],
+)
+def test_batch_create_keeps_its_refusals_of_an_absent_or_non_list_manifest(
+    tmp_path, cli_init_patch, capsys, name, body, line
+):
+    """The two shapes the command already refused cleanly keep their lines."""
+    manifest = tmp_path / name
+    if body is not None:
+        manifest.write_text(body, encoding="utf-8")
+
+    code, out, err = _run_batch_create(
+        tmp_path, "photo_batch_kept.db", cli_init_patch, capsys, str(manifest)
+    )
+
+    assert code == 1
+    assert out == ""
+    assert err == line.format(manifest=manifest)
+
+
 def test_publish_action(tmp_path, cli_init_patch, capsys):
     """Test publish action moves held batch items into the due queue."""
     db_path = str(tmp_path / "photo_publish.db")
@@ -730,12 +866,15 @@ def _seed_project_account(db: Database, phone: str = "+79000000001") -> None:
     asyncio.run(db.add_account(Account(phone=phone, session_string="sess")))
 
 
-def test_auto_create_refuses_a_second_job_for_the_same_folder(tmp_path, cli_init_patch, capsys):
+@pytest.mark.parametrize("spelling", ["trailing-slash", "case"])
+def test_auto_create_refuses_a_second_job_for_the_same_folder(tmp_path, cli_init_patch, capsys, spelling):
     """#2367: the setup command run again on the folder of a job of the same
     account and target added a second job — `Created auto job #2`, exit 0 —
     `run-due --dry-run` listed the folder's file once per job, and the run
     posted it once per job. The second job is refused: exit 1, the reason on
-    stderr, and the plan lists the file once. The real service and store."""
+    stderr, and the plan lists the file once — with a trailing slash, and with
+    the folder typed in another case (one directory on a macOS volume, which
+    armed the second job the same way). The real service and store."""
     folder = tmp_path / "shots"
     folder.mkdir()
     (folder / "photo.png").write_bytes(b"\x89PNG")
@@ -776,8 +915,11 @@ def test_auto_create_refuses_a_second_job_for_the_same_folder(tmp_path, cli_init
             )
 
         assert create(str(folder), 5) == 0
-        # The re-run: another interval, and the folder spelled with a trailing slash.
-        second = create(f"{folder}/", 60)
+        # The re-run: another interval, and the folder spelled another way.
+        again = folder.with_name(folder.name.upper()) if spelling == "case" else Path(f"{folder}/")
+        if not again.is_dir():  # `SHOTS` is `shots` only where the filesystem does not tell them apart
+            pytest.skip("the filesystem here tells SHOTS from shots: two folders, not one")
+        second = create(str(again), 60)
         run(_ns(photo_loader_action="run-due", item_id=None, dry_run=True))
 
     captured = capsys.readouterr()
@@ -1470,8 +1612,10 @@ def test_run_due_action_with_item_id_skips_auto_jobs(tmp_path, cli_init_patch, c
 
 def test_run_due_dry_run_previews_without_running_items(tmp_path, cli_init_patch, capsys):
     """run-due --dry-run prints the auto-job plan, asks auto.run_due(dry_run=True),
-    and never touches the photo-item path (which has no dry-run)."""
+    and never touches the photo-item path (which has no dry-run): the items are
+    previewed from the store alone (#2330)."""
     from tg_agent.services.photo_auto_upload_service import PhotoAutoPreview
+    from tg_agent.services.photo_task_service import DuePreview
 
     db_path = str(tmp_path / "photo_run_due_dry.db")
     db = Database(db_path)
@@ -1494,7 +1638,10 @@ def test_run_due_dry_run_previews_without_running_items(tmp_path, cli_init_patch
     task_run_due = AsyncMock(return_value=9)
     auto_run_due = AsyncMock(return_value=[preview])
     fake_task, fake_auto = _create_fake_services(
-        task_methods={"run_due": task_run_due},
+        task_methods={
+            "run_due": task_run_due,
+            "preview_due": AsyncMock(return_value=DuePreview(0, [])),
+        },
         auto_methods={"run_due": auto_run_due},
     )
 

@@ -16,6 +16,7 @@ import asyncio
 import json
 import math
 from datetime import datetime, timezone
+from enum import Enum
 
 import typer
 
@@ -279,7 +280,12 @@ async def task_cancel_impl(config_path: str, *, task_id: int) -> None:
             cli_error(f"Task {task_id} not found or already completed.")
         released = kept = in_flight = 0
         async with db.transaction() as conn:
-            ok = await db.repos.tasks.cancel_collection_task(task_id, conn=conn)
+            # Bound to the row the read above answered (#2476): a drain that
+            # lands between the read and the flip hands the id to another task,
+            # and the flip must not cancel that one.
+            ok = await db.repos.tasks.cancel_collection_task(
+                task_id, conn=conn, expect_generation=task.generation
+            )
             if ok and task.task_type is CollectionTaskType.SEED_DUE:
                 repo = db.repos.seeding
                 released = await repo.release_scheduled_without_task(conn=conn)
@@ -610,11 +616,24 @@ def scheduler_queue_resume(ctx: typer.Context) -> None:
     run_async(queue_resume_impl(ctx.obj.config))
 
 
+class QueueStatusFormat(str, Enum):
+    """``scheduler queue-status --format`` choices — text or json (#2348).
+
+    A ``str`` subclass, so the command body hands a plain string on. Without
+    the declared set any value printed the text report with exit 0.
+    """
+
+    text = "text"
+    json = "json"
+
+
 @scheduler_app.command("queue-status")
 def scheduler_queue_status(
     ctx: typer.Context,
-    format: str = typer.Option("text", "--format", help="Output format: text or json"),
+    format: QueueStatusFormat = typer.Option(
+        QueueStatusFormat.text, "--format", help="Output format: text or json"
+    ),
 ) -> None:
     """Show collection queue progress, an ETA, and the other types' pending tasks."""
     apply_startup(ctx)
-    run_async(queue_status_impl(ctx.obj.config, output_format=format))
+    run_async(queue_status_impl(ctx.obj.config, output_format=format.value))

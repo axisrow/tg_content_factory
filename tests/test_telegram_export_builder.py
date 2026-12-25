@@ -12,6 +12,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -475,6 +476,29 @@ async def test_write_export_a_rename_that_fails_mid_commit_restores_the_previous
 # ── the tree commit: guards and stale cleanup cover media paths too (#2197) ──
 
 
+def test_publishing_media_preserves_files_outside_the_output_directory(tmp_path):
+    """#2216: a media subdirectory of the export root symlinked outside it must
+    not carry the publication with it — the commit refuses before any rename,
+    and the file the link points at keeps its bytes."""
+    from tg_agent.utils.files import publish_tree
+
+    outside = tmp_path / "other-directory"
+    target = tmp_path / "export"
+    outside.mkdir()
+    target.mkdir()
+    protected = outside / "picture.jpg"
+    protected.write_bytes(b"existing contents")
+    (target / "photos").symlink_to(outside, target_is_directory=True)
+    staging = target / "staging"
+    (staging / "photos").mkdir(parents=True)
+    (staging / "photos" / protected.name).write_bytes(b"new export contents")
+
+    with suppress(OSError, ValueError):
+        publish_tree(staging, target, stale=is_export_file)
+
+    assert protected.read_bytes() == b"existing contents"
+
+
 def test_publish_tree_refuses_when_a_media_subdir_is_blocked(tmp_path):
     """A file sitting where a media directory must land refuses the whole
     commit before any rename (#2197) — the blocker is left alone."""
@@ -670,7 +694,7 @@ _PHOTO = "photos/new.jpg"
 # back — a worker that dies mid-commit. A file the commit of a killed run left
 # in its staging and the next one moves in counts the same way.
 _EXPORT_IN_ANOTHER_PROCESS = """
-import asyncio, os, signal, sys
+import asyncio, os, signal, sys, threading
 from datetime import datetime, timezone
 from pathlib import Path
 from tg_agent.models import Channel, Message
@@ -681,6 +705,7 @@ date = datetime(2026, 6, 12, 15, 4, 5, tzinfo=timezone.utc)
 channel = Channel(channel_id=100, title=title, username="testchan", channel_type="channel")
 message = Message(channel_id=100, message_id=1, date=date, text="message 1")
 replace, landed = os.replace, 0
+stopped = threading.Event()
 
 
 def stop_after_a_landing(source, target):
@@ -694,6 +719,11 @@ def stop_after_a_landing(source, target):
         landed += 1
         if landed == stop_after:
             os.kill(os.getpid(), signal.SIGKILL)
+        if stop_after and landed >= stop_after:
+            # macOS: SIGKILL is not synchronous — the loop may land another
+            # file before the process dies. Hold it still, so what the kill
+            # leaves is exactly `stop_after` files under their own names.
+            stopped.wait()
 
 
 os.replace = stop_after_a_landing
@@ -902,6 +932,22 @@ def test_the_next_publisher_into_the_directory_finishes_the_set_a_dead_one_left(
 
     assert _published(tmp_path) == {**_REPLACEMENT, "notes.txt": b"a", "more.txt": b"b"}
     assert not any(path.is_file() for path in staging.rglob("*"))
+
+
+def test_a_one_file_publish_into_the_directory_finishes_the_set_a_dead_one_left(tmp_path):
+    """A publish of one file into the export directory — the resume file of
+    ``dialogs export-history`` lands by a one-file commit (#2346) — finishes
+    the set a dead publisher left, too (#2212): the interrupted export is
+    whole under its own names, its backups and journal are gone, and the
+    consumer's file stands beside it. A partial archive does not outlive the
+    next write into the directory, whichever size that write is."""
+    _commit_interrupted(tmp_path, "landing")
+    assert _in_place(tmp_path) == [MANIFEST_JSON_NAME]  # where the death caught the commit
+
+    assert replace_files(tmp_path, [("resume.json", '{"chats": {}}')]) == ["resume.json"]
+
+    assert _published(tmp_path) == {**_REPLACEMENT, "resume.json": b'{"chats": {}}'}
+    assert not any(path.is_file() for path in tmp_path.rglob("*.old"))
 
 
 @pytest.mark.parametrize("dies_after", ["journal", "aside"])

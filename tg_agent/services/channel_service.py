@@ -187,12 +187,15 @@ class ChannelService:
                 channel.channel_id
             )
         await self._channels.delete_channel(pk)
-        # Delete succeeded — now safely cancel the orphaned tasks.
+        # Delete succeeded — now safely cancel the orphaned tasks. The flip is
+        # bound to the row the read before the delete answered (#2476): a drain
+        # landing in the delete's window hands the id to another task.
         for task in tasks_to_cancel:
             if task.id is not None and self._queue is not None:
                 await self._queue.cancel_task(
                     task.id,
                     note="Канал удалён пользователем.",
+                    expect_generation=task.generation,
                 )
 
     async def leave_dialogs(self, phone: str, dialogs: list[tuple[int, str]]) -> dict[int, bool]:

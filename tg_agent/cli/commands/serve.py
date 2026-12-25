@@ -10,7 +10,7 @@ from tg_agent.cli.process_control import (
     register_current_process,
     unregister_current_process,
 )
-from tg_agent.config import load_config
+from tg_agent.cli.runtime import validated_config
 from tg_agent.security.password_policy import is_strong_password
 from tg_agent.utils.errors import error_text
 
@@ -54,7 +54,9 @@ def serve_web(config_path: str, *, web_pass: str | None = None, no_worker: bool 
     matching the pre-migration behaviour.
     """
     create_app = _load_web_surface()
-    config = load_config(config_path)
+    # Strict (#2420): the validated object when `apply_startup` made one, the
+    # same strict answer otherwise — never the defaults of a missing file.
+    config = validated_config(config_path)
     if web_pass:
         config.web.password = web_pass
     if not config.web.password:

@@ -905,6 +905,28 @@ class TestPipelineAddRW:
         assert "Added pipeline" in out and "happy" in out
 
 
+    def test_add_refuses_a_duplicate_name(self, tmp_path, cli_init_patch, capsys):
+        """`pipeline add --name dup` twice (the case PR 2385 excluded): the second
+        add is refused with the id of the pipeline that holds the name, and the
+        store keeps one row — a second pipeline of one name cannot be told apart."""
+        db_path = _empty_db_path(tmp_path, "pipeline_add_dup_name.db")
+        add = _pipeline_ns(
+            "add",
+            name="dup",
+            node_specs=["source", "publish"],
+            source=None,
+            target=None,
+            prompt_template=None,
+        )
+        _pipeline_cli_run(db_path, cli_init_patch, add)
+
+        with pytest.raises(typer.Exit) as excinfo:
+            _pipeline_cli_run(db_path, cli_init_patch, add)
+        assert excinfo.value.exit_code == 1
+        assert "id=1" in capsys.readouterr().err
+        assert _count_pipelines(db_path) == 1
+
+
 class TestPipelineEditRW:
     def test_edit_renames_pipeline(self, tmp_path, cli_init_patch, capsys):
         db_path = _empty_db_path(tmp_path, "pipeline_edit.db")
@@ -1296,6 +1318,31 @@ class TestPipelineModerationListPublishing:
         assert f"run id={run_id} pipeline={pid} publishing since" in out
         assert "claim has no recorded holder" in out
 
+    def test_names_a_claim_whose_holder_cannot_be_judged(self, tmp_path, cli_init_patch, capsys):
+        """A holder without a verifiable pair — the identity read failed at claim
+        time — is not a lease the sweep can judge: it is kept and named, never
+        released by age (#2344 review)."""
+        db_path = _empty_db_path(tmp_path, "pipeline_publishing_unjudgeable.db")
+        pid = _seed_minimal_pipeline(db_path)
+        run_id = _seed_generation_run(db_path, pid)
+        _claim_run_for_publish(db_path, run_id)
+        db = _open_db(db_path)
+        try:
+            asyncio.run(db.repos.generation_runs.set_metadata(
+                run_id,
+                {"publish_claim": {"pid": os.getpid(), "start_identity": None, "previous_status": "approved"}},
+            ))
+        finally:
+            _close_db(db)
+
+        _pipeline_cli_run(
+            db_path, cli_init_patch, _pipeline_ns("moderation-list", pipeline_id=None, limit=20, publishing=True)
+        )
+
+        out = capsys.readouterr().out
+        assert f"run id={run_id} pipeline={pid} publishing since" in out
+        assert "claim holder cannot be judged (no verifiable identity)" in out
+
     def test_after_the_release_the_run_reads_in_the_moderation_queue_again(self, tmp_path, cli_init_patch, capsys):
         """The post-sweep output, pinned: the released claim is in no `--publishing`
         list and back in the moderation queue, its send quarantined as unconfirmed."""
@@ -1409,6 +1456,16 @@ class TestPipelineRefinementStepsRW:
         assert json.loads(row["refinement_steps"]) == steps
         out = capsys.readouterr().out
         assert f"Set 2 refinement step(s) for pipeline id={pid}" in out
+
+    def test_a_pipeline_without_steps_reads_as_an_empty_json_array(self, tmp_path, cli_init_patch, capsys):
+        """#2348: the read answers a JSON document whatever the pipeline holds — `[]`
+        for one without steps, not a sentence a parser of the output fails on."""
+        db_path = _empty_db_path(tmp_path, "pipeline_refine_none.db")
+        pid = _seed_minimal_pipeline(db_path)
+
+        _pipeline_cli_run(db_path, cli_init_patch, _pipeline_ns("refinement-steps", id=pid))
+
+        assert json.loads(capsys.readouterr().out) == []
 
     @pytest.mark.parametrize(
         "steps_json",
@@ -1561,6 +1618,36 @@ class TestPipelineImportRW:
         _pipeline_cli_run(db_path, cli_init_patch, _pipeline_ns("list"))
         assert "Good" in capsys.readouterr().out
 
+    def test_import_refuses_a_non_positive_ab_num_variants(self, tmp_path, cli_init_patch, capsys):
+        """#2463: a file's `ab_num_variants: 0` was stored as 1 — the `… or 1`
+        of import_json, the silent-replacement class of #2447 on the file path.
+        The import refuses it naming the field, and stores nothing."""
+        db_path = _empty_db_path(tmp_path, "pipeline_import_variants.db")
+
+        payload_path = tmp_path / "pipeline.json"
+        payload_path.write_text(
+            json.dumps(
+                {
+                    "name": "ZeroVariants",
+                    "prompt_template": "from file",
+                    "ab_num_variants": 0,
+                    "source_ids": [],
+                    "target_refs": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        with pytest.raises(typer.Exit) as excinfo:
+            _pipeline_cli_run(
+                db_path, cli_init_patch, _pipeline_ns("import", file=str(payload_path), name=None)
+            )
+        captured = capsys.readouterr()
+        assert excinfo.value.exit_code == 1
+        assert "ab_num_variants" in captured.err
+        assert "Imported pipeline" not in captured.out
+        assert _count_pipelines(db_path) == 0
+
     def test_failed_import_leaves_nothing_and_the_retry_leaves_one_pipeline(
         self, tmp_path, cli_init_patch, capsys
     ):
@@ -1607,6 +1694,83 @@ class TestPipelineImportRW:
         assert _count_pipelines(db_path) == 1
         assert json.loads(_read_pipeline_row(db_path, 1)["refinement_steps"]) == steps
         assert "Imported pipeline" in capsys.readouterr().out
+
+
+class TestPipelineJsonFileErrors:
+    """#2351: a JSON file that cannot be read, parsed or taken for an object is a
+    refusal naming the file — exit 1, nothing on stdout, no pipeline written — not
+    a FileNotFoundError / JSONDecodeError / AttributeError traceback."""
+
+    @pytest.mark.parametrize(
+        ("body", "reason"),
+        [
+            pytest.param(None, "cannot be read: No such file or directory", id="missing-file"),
+            pytest.param(
+                '{"name": ',
+                "is not valid JSON: Expecting value: line 1 column 10 (char 9)",
+                id="broken-json",
+            ),
+            pytest.param("[1, 2]", "must hold a JSON object, not a list", id="json-array"),
+        ],
+    )
+    def test_import_refuses_the_file(self, tmp_path, cli_init_patch, capsys, body, reason):
+        db_path = _empty_db_path(tmp_path, "pipeline_import_unreadable.db")
+        payload_path = tmp_path / "pipeline.json"
+        if body is not None:
+            payload_path.write_text(body, encoding="utf-8")
+
+        with pytest.raises(typer.Exit) as excinfo:
+            _pipeline_cli_run(
+                db_path, cli_init_patch, _pipeline_ns("import", file=str(payload_path), name=None)
+            )
+
+        captured = capsys.readouterr()
+        assert excinfo.value.exit_code == 1
+        assert captured.out == ""
+        assert captured.err == f"Error: pipeline file {payload_path} {reason}.\n"
+        assert _count_pipelines(db_path) == 0
+
+    @pytest.mark.parametrize(
+        ("body", "reason"),
+        [
+            pytest.param(None, "cannot be read: No such file or directory", id="missing-file"),
+            pytest.param(
+                '{"nodes": [',
+                "is not valid JSON: Expecting value: line 1 column 12 (char 11)",
+                id="broken-json",
+            ),
+            pytest.param("[1, 2]", "must hold a JSON object, not a list", id="json-array"),
+        ],
+    )
+    def test_add_refuses_the_json_file(self, tmp_path, cli_init_patch, capsys, body, reason):
+        """`pipeline add NAME --json-file FILE`: the same refusal before the
+        pipeline is built. A JSON array used to be dropped with a log line alone
+        and the pipeline added without its graph (the sources and targets are
+        left empty as the DAG add does, so the rest of the request is valid)."""
+        db_path = _empty_db_path(tmp_path, "pipeline_add_unreadable.db")
+        payload_path = tmp_path / "graph.json"
+        if body is not None:
+            payload_path.write_text(body, encoding="utf-8")
+
+        with pytest.raises(typer.Exit) as excinfo:
+            _pipeline_cli_run(
+                db_path,
+                cli_init_patch,
+                _pipeline_ns(
+                    "add",
+                    name="P-json",
+                    json_file=str(payload_path),
+                    source=None,
+                    target=None,
+                    prompt_template=None,
+                ),
+            )
+
+        captured = capsys.readouterr()
+        assert excinfo.value.exit_code == 1
+        assert captured.out == ""
+        assert captured.err == f"Error: --json-file {payload_path} {reason}.\n"
+        assert _count_pipelines(db_path) == 0
 
 
 class TestPipelineFromTemplateRW:
@@ -2646,3 +2810,48 @@ class TestPipelineVariantsCommands:
         captured = capsys.readouterr()
         assert captured.out == f"Auto-selected variant 1 for run id={run_id}\n"
         assert _read_run_selection(db_path, run_id) == ("OTHER TEXT BETA", 1, 0.91)
+
+    def test_auto_select_refuses_a_judge_json_without_an_overall_score(self, tmp_path, cli_init_patch, capsys):
+        """#2443: the judge answered valid JSON without `overall` for ALPHA and a
+        genuine 0.4 rubric for BETA. The fabricated 0.5 used to win the comparison,
+        be recorded as ALPHA's quality and print `Auto-selected variant 0`, exit 0;
+        now the strict scorer refuses — one line on stderr, exit 1, nothing on
+        stdout, the row untouched."""
+        db_path = _empty_db_path(tmp_path, "pipeline_auto_select_no_overall.db")
+        pid = _seed_minimal_pipeline(db_path)
+        run_id = _seed_run_with_variants(db_path, pid, ["ALPHA", "BETA"])
+
+        from tg_agent.services.provider_service import RuntimeProviderRegistry
+
+        async def _judge(prompt: str = "", **kwargs):
+            content = prompt.split("Контент для оценки:\n", 1)[-1]
+            if content == "ALPHA":
+                return json.dumps({"error": "provider rate limited"})
+            return json.dumps(
+                {
+                    "relevance": 0.4,
+                    "language_quality": 0.4,
+                    "informativeness": 0.4,
+                    "structure": 0.4,
+                    "overall": 0.4,
+                    "issues": [],
+                }
+            )
+
+        registry = RuntimeProviderRegistry(env={})
+        registry.register_provider("offline", _judge)
+
+        with (
+            patch(
+                "tg_agent.services.provider_service.build_provider_service",
+                AsyncMock(return_value=registry),
+            ),
+            pytest.raises(typer.Exit) as excinfo,
+        ):
+            _pipeline_cli_run(db_path, cli_init_patch, _ns(pipeline_action="auto-select", run_id=run_id))
+        captured = capsys.readouterr()
+
+        assert excinfo.value.exit_code == 1
+        assert "no overall score" in captured.err
+        assert captured.out == ""
+        assert _read_run_selection(db_path, run_id) == ("ALPHA", None, None)

@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta, timezone
 
 import pytest
+
+from tg_agent.database import Database
 
 
 @pytest.mark.anyio
@@ -145,3 +148,132 @@ async def test_list_filters_by_phone_source_chat_and_period(db):
     assert len(await sm.list(limit=2)) == 2
     # Newest first.
     assert [row["message_id"] for row in await sm.list()] == [3, 2, 1]
+
+
+# ── the media class is captured at the send boundary (#2470) ─────────────────
+
+
+@pytest.mark.anyio
+async def test_record_many_names_one_class_per_id(db):
+    sm = db.repos.sent_messages
+
+    # One class for the whole batch (an album of photos)…
+    await sm.record_many(
+        "+7001", -100200, [61, 62], chat_type="channel", source="photo_publish",
+        media_type=["photo", "photo"],
+    )
+    # …and one per id (a mixed forward).
+    await sm.record_many(
+        "+7001", -100200, [63, 64], chat_type="channel", source="dialogs_forward",
+        media_type=["photo", None],
+    )
+    rows = await db.execute_fetchall(
+        "SELECT message_id, media_type FROM sent_messages ORDER BY message_id"
+    )
+    assert [tuple(row) for row in rows] == [
+        (61, "photo"),
+        (62, "photo"),
+        (63, "photo"),
+        (64, None),
+    ]
+    # The report reads the classes off the rows.
+    listed = {row["message_id"]: row["media_type"] for row in await sm.list()}
+    assert listed == {61: "photo", 62: "photo", 63: "photo", 64: None}
+
+
+@pytest.mark.anyio
+async def test_a_media_count_that_names_no_class_per_id_refuses_the_write(db):
+    sm = db.repos.sent_messages
+
+    with pytest.raises(ValueError, match="1 class"):
+        await sm.record_many(
+            "+7001", -100200, [65, 66], chat_type="channel", source="photo_publish",
+            media_type=["photo"],
+        )
+    rows = await db.execute_fetchall("SELECT message_id FROM sent_messages")
+    assert rows == []
+
+
+@pytest.mark.anyio
+async def test_a_claim_writes_the_media_class_of_the_post_it_takes(db):
+    """The claim of a scheduled photo records the post whole: ref and the media
+    class land with the row it takes (#2470)."""
+    sm = db.repos.sent_messages
+    claim = dict(chat_type="channel", source="photo_publish")
+
+    assert await sm.claim_for_ref(
+        "+7001", -100200, [71], ref="photo_item:7", **claim, media_type=["photo"]
+    ) is None
+    rows = await db.execute_fetchall(
+        "SELECT message_id, ref, media_type FROM sent_messages"
+    )
+    assert [tuple(row) for row in rows] == [(71, "photo_item:7", "photo")]
+
+
+# ── claim_for_ref: whose a post is, read and recorded together (#2330 review) ──
+
+
+@pytest.mark.anyio
+async def test_a_claim_is_one_accounts_own(db):
+    """A private chat leaves no chat id on a registry row, and message ids are
+    each account's own: another account's row of the same number says nothing
+    about this account's post."""
+    sm = db.repos.sent_messages
+    claim = dict(chat_type="dm", source="photo_publish")
+
+    await sm.record_many("+7002", None, [31], ref="photo_item:9001", **claim)
+    assert await sm.claim_for_ref("+7001", None, [31], ref="photo_item:1", **claim) is None
+    # The same account, another item: the row just recorded says whose the post is.
+    assert await sm.claim_for_ref("+7001", None, [31], ref="photo_item:2", **claim) == "photo_item:1"
+    # And the other account's row is still that account's to answer for.
+    assert await sm.claim_for_ref("+7002", None, [31], ref="photo_item:2", **claim) == "photo_item:9001"
+
+
+@pytest.mark.anyio
+async def test_a_claim_takes_a_row_that_carries_no_ref_and_writes_nothing_when_contested(db):
+    """A row of the post that is there with no ref takes the claiming item's. A
+    post one of whose ids another item holds is not partly recorded: the rest of
+    it is not written under the ref that lost."""
+    sm = db.repos.sent_messages
+    claim = dict(chat_type="channel", source="photo_publish")
+
+    await sm.record_many("+7001", -100200, [41], **claim)
+    assert await sm.claim_for_ref("+7001", -100200, [41], ref="photo_item:7", **claim) is None
+    rows = await db.execute_fetchall("SELECT message_id, ref FROM sent_messages")
+    assert [tuple(row) for row in rows] == [(41, "photo_item:7")]
+
+    await sm.record_many("+7001", -100200, [43], ref="photo_item:9", **claim)
+    contested = await sm.claim_for_ref("+7001", -100200, [42, 43], ref="photo_item:8", **claim)
+    assert contested == "photo_item:9"
+    rows = await db.execute_fetchall("SELECT message_id, ref FROM sent_messages ORDER BY message_id")
+    assert [tuple(row) for row in rows] == [(41, "photo_item:7"), (43, "photo_item:9")]  # no 42
+
+
+@pytest.mark.anyio
+async def test_one_post_is_claimed_once_across_two_connections(tmp_path):
+    """The worker's tick and a targeted run confirm the same post for two items,
+    each on its own connection. Who holds the post is read where it is recorded:
+    one claim takes it, the other is answered with whose it is."""
+    path = str(tmp_path / "claims.db")
+    first, second = Database(path), Database(path)
+    refs = ["photo_item:1", "photo_item:2"]
+    claim = dict(chat_type="channel", source="photo_publish")
+
+    async def claim_from(repo, ref):
+        return await repo.claim_for_ref("+7001", -100200, [51], ref=ref, **claim)
+
+    try:
+        await first.initialize()
+        await second.initialize()
+        held = await asyncio.gather(
+            claim_from(first.repos.sent_messages, refs[0]),
+            claim_from(second.repos.sent_messages, refs[1]),
+        )
+        assert held.count(None) == 1
+        winner = held.index(None)
+        assert held[1 - winner] == refs[winner]
+        rows = await first.execute_fetchall("SELECT message_id, ref FROM sent_messages")
+        assert [tuple(row) for row in rows] == [(51, refs[winner])]
+    finally:
+        await second.close()
+        await first.close()

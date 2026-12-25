@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import json
 import subprocess
+import sys
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -14,6 +15,7 @@ import typer
 
 from tests.helpers import cli_add_channel as _add_channel
 from tests.helpers import cli_ns as _ns
+from tests.helpers import fake_tg_tui_modules
 from tg_agent.config import AppConfig
 from tg_agent.database import Database
 from tg_agent.models import Account, CollectionTaskStatus, Message
@@ -694,6 +696,30 @@ class TestCLIChannelRefusals:
         assert excinfo.value.exit_code == 1
         captured = capsys.readouterr()
         assert "SKIP: -1000000000107 — not found in dialogs" in captured.out
+        assert "Added: 0, Skipped: 0, Failed: 1" in captured.out
+        # Nothing was written: the persist path (its metadata fetch) never ran.
+        pool_with_client.fetch_channel_meta.assert_not_awaited()
+
+    def test_add_bulk_does_not_import_a_channel_under_a_basic_group_id(
+        self, cli_env, pool_with_client, capsys
+    ):
+        """#2382 review, the other direction: an unmarked ``-<n>`` is a basic
+        group's id — a CHANNEL cached under the same number is another peer. It is
+        not imported and no stats are queued for it."""
+        from tg_agent.cli.commands.channel import add_bulk_impl
+
+        pool_with_client.fetch_channel_meta = AsyncMock(return_value=None)
+        asyncio.run(
+            cli_env.repos.dialog_cache.replace_dialogs(
+                "+70001112233",
+                [{"channel_id": 107, "title": "A Channel", "username": None, "channel_type": "channel"}],
+            )
+        )
+        with pytest.raises(typer.Exit) as excinfo:
+            asyncio.run(add_bulk_impl("config.yaml", phone="+70001112233", dialog_ids="-107"))
+        assert excinfo.value.exit_code == 1
+        captured = capsys.readouterr()
+        assert "SKIP: -107 — not found in dialogs" in captured.out
         assert "Added: 0, Skipped: 0, Failed: 1" in captured.out
         # Nothing was written: the persist path (its metadata fetch) never ran.
         pool_with_client.fetch_channel_meta.assert_not_awaited()
@@ -2032,9 +2058,12 @@ class TestCLIAgent:
             (["agent", "chat", "-p", "hi"], "hi", None),
             (["agent", "chat"], None, None),
         ]:
+            # The optional TUI is asked for ahead of `apply_startup` (#1959,
+            # #2420): the wiring test stands the package in for the no-prompt case.
             with (
                 patch("tg_agent.cli.typer_commands.agent_cmd.chat_impl", new_callable=MagicMock) as mock_chat,
                 patch("tg_agent.cli.typer_commands.run_async", side_effect=lambda coro: coro.close()),
+                patch.dict(sys.modules, fake_tg_tui_modules(MagicMock())),
             ):
                 result = runner.invoke(app, argv)
             assert result.exit_code == 0, result.output

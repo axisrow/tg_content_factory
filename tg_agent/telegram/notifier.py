@@ -3,19 +3,28 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from datetime import datetime, timedelta, timezone
 from typing import Any, cast
 
 import aiohttp
 import pybreaker
-from telethon_floodgate import HandledFloodWaitError, TelegramRateLimitedError
 
 from tg_agent.database.bundles import NotificationBundle
 from tg_agent.services.notification_target_service import NotificationTargetService
 from tg_agent.telegram.relay import RelayDeliveryUnconfirmedError
+from tg_agent.telegram.rpc_guard import named_wait_sec
 
 logger = logging.getLogger(__name__)
 
 _BOT_API_URL = "https://api.telegram.org/bot{token}/sendMessage"
+
+# The two remembered waits persist across a restart (#2103): a Bot API 429's
+# window (#2060) and a Telegram refusal's wait (#2061) outlive the process that
+# learned them, stored as wall-clock UTC ISO deadlines in the settings table
+# through the notification bundle. Without this a restarted worker sent into a
+# still-open 429 window and collected another 429.
+_SETTINGS_BOT_API_RETRY = "notification_bot_api_retry_until"
+_SETTINGS_TELEGRAM_PAUSED = "notification_telegram_paused_until"
 
 # Circuit-breaker defaults (issue #553): after this many consecutive failures
 # the notifier stops attempting sends for a cooldown window instead of logging
@@ -38,15 +47,6 @@ def _bot_api_retry_after(data: Any) -> int | None:
         return int(data["parameters"]["retry_after"])
     except (KeyError, TypeError, ValueError):
         return None
-
-
-def _named_wait_sec(exc: BaseException) -> float:
-    """The wait a Telegram refusal named, in seconds; ``0.0`` when it named none."""
-    if isinstance(exc, HandledFloodWaitError):
-        return float(exc.info.wait_seconds)
-    if isinstance(exc, TelegramRateLimitedError):
-        return float(exc.retry_after_sec)
-    return 0.0
 
 
 class _NotifierProbeError(RuntimeError):
@@ -145,6 +145,9 @@ class Notifier:
         # wait (#2061). Either one ends by itself.
         self._bot_api_retry_until: float | None = None
         self._telegram_paused_until: float | None = None
+        # The persisted waits are read back once, on the first notify (#2103).
+        # Without a bundle (one-shot CLI sends) there is nothing to persist to.
+        self._persisted_waits_loaded = notification_bundle is None
         # pybreaker drives the state machine; the previously bespoke semantics
         # map 1:1 — open after `fail_max` consecutive failures, hold the circuit
         # open for `reset_timeout`, then allow a single half-open trial call
@@ -173,6 +176,44 @@ class Notifier:
         """Invalidate the cached me.id. Call when the notification account changes."""
         self._cached_me_id = None
 
+    @staticmethod
+    def _wall_deadline_iso(deadline: float) -> str:
+        """The monotonic deadline as a wall-clock UTC ISO stamp (survives a restart)."""
+        remaining = max(0.0, deadline - time.monotonic())
+        return (datetime.now(timezone.utc) + timedelta(seconds=remaining)).isoformat()
+
+    async def _load_persisted_waits(self) -> None:
+        """Read the waits a previous process remembered back into deadlines (#2103)."""
+        if self._persisted_waits_loaded or self._notification_bundle is None:
+            return
+        self._persisted_waits_loaded = True
+        try:
+            now_ts = time.time()
+            now_mono = time.monotonic()
+            for key, attr in (
+                (_SETTINGS_BOT_API_RETRY, "_bot_api_retry_until"),
+                (_SETTINGS_TELEGRAM_PAUSED, "_telegram_paused_until"),
+            ):
+                raw = await self._notification_bundle.get_setting(key)
+                if not isinstance(raw, str) or not raw:
+                    continue
+                remaining = datetime.fromisoformat(raw).timestamp() - now_ts
+                if remaining > 0:
+                    setattr(self, attr, now_mono + remaining)
+        except Exception:
+            # A cooldown that cannot be restored degrades to the #2060 behavior:
+            # the next send walks into the window and learns the wait again.
+            logger.warning("Could not restore persisted notification waits", exc_info=True)
+
+    async def _persist_wait(self, key: str, deadline: float | None) -> None:
+        """Write a remembered wait to the settings table (#2103). Best effort."""
+        if self._notification_bundle is None or deadline is None:
+            return
+        try:
+            await self._notification_bundle.set_setting(key, self._wall_deadline_iso(deadline))
+        except Exception:
+            logger.warning("Could not persist a notification wait", exc_info=True)
+
     async def notify(self, text: str) -> bool:
         # The send is async and already returns a bool (it swallows its own
         # exceptions), so it runs outside pybreaker; we only feed the outcome
@@ -184,6 +225,7 @@ class Notifier:
         # callers both probe in half-open, or re-open the breaker mid-send and
         # surface an uncaught CircuitBreakerError to the caller (#955).
         async with self._send_lock:
+            await self._load_persisted_waits()
             if not self._enter_attempt():
                 # Degraded and still within cooldown: skip (no log spam).
                 return False
@@ -338,8 +380,10 @@ class Notifier:
             return True
         except _BotApiRateLimitedError as exc:
             # Telegram refused the send and said for how long (#2060): a wait,
-            # not a failure — the next send is due when it ends.
+            # not a failure — the next send is due when it ends. The wait is
+            # persisted so a restart does not walk into the window (#2103).
             self._bot_api_retry_until = time.monotonic() + exc.retry_after_sec
+            await self._persist_wait(_SETTINGS_BOT_API_RETRY, self._bot_api_retry_until)
             logger.warning(
                 "Bot API refused the notification with 429; no send to the bot for the next %ds",
                 exc.retry_after_sec,
@@ -348,11 +392,13 @@ class Notifier:
         except asyncio.CancelledError:
             raise
         except Exception as e:
-            wait = _named_wait_sec(e)
+            wait = named_wait_sec(e)
             if wait > 0:
-                # The Telegram leg refused and named its wait (#2061): remembered
-                # and waited out, not retried into and not a breaker failure.
+                # The Telegram leg refused and named its wait (#2061): remembered,
+                # waited out, persisted for a restart (#2103), not retried into
+                # and not a breaker failure.
                 self._telegram_paused_until = time.monotonic() + wait
+                await self._persist_wait(_SETTINGS_TELEGRAM_PAUSED, self._telegram_paused_until)
                 logger.warning("Notification path refused for %.0fs: %s", wait, e)
                 return None
             logger.error("Failed to send notification: %s", e)

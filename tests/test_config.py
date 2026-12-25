@@ -1,11 +1,21 @@
+import codecs
+import locale
 import logging
+import os
 from pathlib import Path
 
 import click
 import pytest
 import yaml
 
-from tg_agent.config import AppConfig, load_config, parse_proxy_url, resolve_session_encryption_secret
+from tg_agent.config import (
+    AppConfig,
+    ConfigError,
+    load_cli_config,
+    load_config,
+    parse_proxy_url,
+    resolve_session_encryption_secret,
+)
 
 
 def test_default_config():
@@ -124,6 +134,19 @@ def test_parse_proxy_url_rejects_bad_scheme_and_missing_host():
         parse_proxy_url("socks5://")
 
 
+def test_parse_proxy_url_missing_host_does_not_echo_the_url():
+    """#2351 review: the refusal carried the whole URL, the user and the password
+    included — and the loader hands that text on as the command's `Error:` line
+    and as the warning the control commands log."""
+    with pytest.raises(ValueError) as excinfo:
+        parse_proxy_url("http://operator:PLACEHOLDER-SECRET@")
+
+    message = str(excinfo.value)
+    assert "PLACEHOLDER-SECRET" not in message
+    assert "operator" not in message
+    assert "TG_PROXY" in message and "missing host" in message
+
+
 def test_load_config_tg_proxy_env_override(tmp_path, monkeypatch):
     monkeypatch.setenv("TG_PROXY", "socks5://u:p@h:1080")
     config = load_config(tmp_path / "missing.yaml")
@@ -145,7 +168,9 @@ def test_load_config_tg_proxy_unset_is_none(tmp_path, monkeypatch):
 
 def test_load_config_tg_proxy_malformed_fails_fast(tmp_path, monkeypatch):
     monkeypatch.setenv("TG_PROXY", "ftp://h:1")
-    with pytest.raises(ValueError, match="TG_PROXY"):
+    # The loader's own refusal (#2351): one line `main()` renders, not a
+    # ValueError traceback in every command of the root.
+    with pytest.raises(ConfigError, match="TG_PROXY"):
         load_config(tmp_path / "missing.yaml")
 
 
@@ -440,6 +465,74 @@ def test_load_control_config_keeps_the_path_of_a_refused_database_section(
     assert len(_config_warnings(caplog)) == 1
 
 
+# --- a config.yaml that cannot be read or parsed names no path (#2351) ---
+
+
+@pytest.mark.parametrize(
+    ("body", "special", "phrase"),
+    [
+        pytest.param(
+            "database:\n  path: data/prod.db\nscheduler: [\n",
+            None,
+            "Invalid YAML in config file",
+            id="not-yaml",
+        ),
+        pytest.param("- a\n", None, "the file holds one list value", id="not-a-mapping"),
+        pytest.param(
+            "database:\n  path: data/prod.db\n", "unreadable", "Cannot read config file", id="unreadable"
+        ),
+    ],
+)
+def test_load_control_config_answers_the_default_paths_of_a_file_that_names_none(
+    tmp_path, caplog, no_fallback_model_env, body, special, phrase
+):
+    """A file that cannot be read or parsed, or that is no mapping of sections,
+    leaves no `database` section to go on with: the default store answers, and
+    the refusal is said once, as a warning."""
+    from tg_agent.config import load_control_config
+
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(body, encoding="utf-8")
+    if special == "unreadable":
+        config_file.chmod(0o000)
+        if os.access(config_file, os.R_OK):
+            config_file.chmod(0o600)
+            pytest.skip("this user reads a file without read permission (root)")
+    caplog.set_level("WARNING")
+    try:
+        config = load_control_config(config_file)
+    finally:
+        config_file.chmod(0o600)
+
+    assert config.database.path == "data/tg_search.db"
+    warnings = _config_warnings(caplog)
+    assert len(warnings) == 1, warnings
+    assert str(config_file) in warnings[0] and phrase in warnings[0]
+    assert "go on with the default paths" in warnings[0]
+
+
+def test_load_control_config_keeps_the_paths_of_a_file_refused_for_its_proxy(
+    tmp_path, caplog, monkeypatch, no_fallback_model_env
+):
+    """A `TG_PROXY` the runtime cannot use is refused after the file was read:
+    its `database` section stands, and the control config carries no proxy."""
+    from tg_agent.config import load_control_config
+
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text("database:\n  path: data/prod.db\n", encoding="utf-8")
+    monkeypatch.setenv("TG_PROXY", "ftp://h:1")
+    caplog.set_level("WARNING")
+
+    config = load_control_config(config_file)
+
+    assert config.database.path == "data/prod.db"
+    assert config.telegram_runtime.proxy is None
+    warnings = _config_warnings(caplog)
+    assert len(warnings) == 1, warnings
+    assert "TG_PROXY: unsupported scheme" in warnings[0]
+    assert "go on with the paths the file still names" in warnings[0]
+
+
 def test_shipped_config_yaml_web_host_overridable_via_env(monkeypatch):
     """The repo's own config.yaml must let WEB_HOST override the loopback
     default, or Docker (which bind-mounts this exact file) can never expose
@@ -484,3 +577,290 @@ def test_resolve_session_encryption_secret_does_not_fallback_to_web_pass():
     config = AppConfig()
     config.web.password = "web-pass"
     assert resolve_session_encryption_secret(config) is None
+
+
+# --- a config.yaml that cannot be loaded is refused, not a traceback (#2351) ---
+
+
+def test_load_config_refuses_a_file_that_is_not_yaml(tmp_path):
+    """A YAML syntax error names the file, the line and the column on one line.
+
+    It used to leave every command of the root in a raw `ParserError`.
+    """
+    path = tmp_path / "broken.yaml"
+    path.write_text("scheduler: [\n", encoding="utf-8")
+
+    with pytest.raises(ConfigError) as excinfo:
+        load_config(path)
+
+    message = str(excinfo.value)
+    assert message.startswith(f"Invalid YAML in config file {path.resolve()}: ")
+    assert "expected the node content, but found '<stream end>' (line 2, column 1)" in message
+    assert "\n" not in message
+
+
+@pytest.mark.parametrize(
+    ("body", "holds"),
+    [
+        pytest.param("- a\n", "list", id="list"),
+        pytest.param("42\n", "int", id="scalar"),
+        pytest.param("just a string\n", "str", id="string"),
+        pytest.param("false\n", "bool", id="false-scalar"),
+        pytest.param("0\n", "int", id="zero-scalar"),
+        pytest.param("[]\n", "list", id="empty-list"),
+    ],
+)
+def test_load_config_refuses_a_file_that_is_not_a_mapping(tmp_path, body, holds):
+    """A list or a scalar is no configuration: pydantic's "Input should be a
+    valid dictionary or instance of AppConfig" used to be a traceback."""
+    path = tmp_path / "flat.yaml"
+    path.write_text(body, encoding="utf-8")
+
+    with pytest.raises(ConfigError) as excinfo:
+        load_config(path)
+
+    message = str(excinfo.value)
+    assert message.startswith(
+        f"{path.resolve()}: invalid configuration — the file holds one {holds} value, "
+        "expected a mapping of sections"
+    )
+    assert "The file was not loaded." in message
+
+
+def test_load_config_refuses_a_directory(tmp_path):
+    """`--config` naming a directory used to end in `IsADirectoryError`."""
+    with pytest.raises(ConfigError) as excinfo:
+        load_config(tmp_path)
+
+    assert str(excinfo.value).startswith(f"Cannot read config file {tmp_path.resolve()}: Is a directory")
+
+
+def test_load_config_refuses_a_file_without_read_permission(tmp_path):
+    path = tmp_path / "unreadable.yaml"
+    path.write_text("web:\n  port: 8080\n", encoding="utf-8")
+    path.chmod(0o000)
+    if os.access(path, os.R_OK):
+        path.chmod(0o600)
+        pytest.skip("this user reads a file without read permission (root)")
+    try:
+        with pytest.raises(ConfigError) as excinfo:
+            load_config(path)
+    finally:
+        path.chmod(0o600)
+
+    assert str(excinfo.value).startswith(f"Cannot read config file {path.resolve()}: Permission denied")
+
+
+def test_load_config_refuses_a_file_that_is_not_text(tmp_path):
+    """Bytes the text decoder rejects are a file that cannot be read, not a
+    UnicodeDecodeError traceback."""
+    if codecs.lookup(locale.getpreferredencoding(False)).name != "utf-8":
+        pytest.skip("the locale decoder is not UTF-8: these bytes may be valid text in it")
+    path = tmp_path / "binary.yaml"
+    path.write_bytes(b"web:\n  port: \xff\xfe\x80\n")
+
+    with pytest.raises(ConfigError) as excinfo:
+        load_config(path)
+
+    assert str(excinfo.value).startswith(f"Cannot read config file {path.resolve()}: ")
+    assert "The file was not loaded." in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "body",
+    ["null\n", "~\n", "Null\n", "NULL\n", "---\n# a marker, a comment, then the word\nnull\n", "\ufeffnull\n"],
+    ids=["null", "tilde", "capitalised", "upper", "after-a-marker", "behind-a-bom"],
+)
+def test_load_config_refuses_a_file_that_says_null(tmp_path, body):
+    """#2351 review: `yaml.safe_load` answers None for an explicit `null` / `~`
+    document as well as for an empty one, and the loader took both for the
+    default configuration — the silent default database the refusal of the
+    other non-mappings exists to prevent. A text that still says something
+    without its comments and document markers names null on purpose: the same
+    refusal, with `NoneType`."""
+    path = tmp_path / "null.yaml"
+    path.write_text(body, encoding="utf-8")
+
+    with pytest.raises(ConfigError) as excinfo:
+        load_config(path)
+
+    message = str(excinfo.value)
+    assert message.startswith(
+        f"{path.resolve()}: invalid configuration — the file holds one NoneType value, "
+        "expected a mapping of sections"
+    )
+    assert "The file was not loaded." in message
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "",
+        "\n",
+        "# a comment and nothing else\n",
+        "# one comment\n# another\n",
+        "---\n",
+        "---\n# a marker, a comment\n",
+        "\ufeff# a comment behind a byte-order mark\n",
+        "\ufeff\n",
+    ],
+    ids=[
+        "empty",
+        "blank-line",
+        "comment",
+        "comments",
+        "marker",
+        "marker-and-comment",
+        "bom-and-comment",
+        "bom-alone",
+    ],
+)
+def test_load_config_keeps_the_defaults_for_an_absent_document(tmp_path, body):
+    """An empty file and a comments-only one hold no document: the default
+    configuration — a UTF-8 byte-order mark in front included (an editor writes
+    one, and the YAML parser skips it)."""
+    path = tmp_path / "absent.yaml"
+    path.write_text(body, encoding="utf-8")
+
+    assert load_config(path).database.path == AppConfig().database.path
+
+
+# --- the strict CLI load: missing, empty and invalid are three refusals (#2420) ---
+
+
+def test_config_error_carries_the_invalid_identifier_by_default(tmp_path):
+    """Every refusal of the permissive loader is a `CONFIG_INVALID` one."""
+    path = tmp_path / "broken.yaml"
+    path.write_text("scheduler: [\n", encoding="utf-8")
+
+    with pytest.raises(ConfigError) as excinfo:
+        load_config(path)
+
+    assert excinfo.value.identifier == "CONFIG_INVALID"
+
+
+def test_load_cli_config_of_a_missing_file_is_config_not_found(tmp_path):
+    """`load_config` answers an absent file with the defaults (#2420 keeps that
+    for internal callers); the CLI load names the file that was expected."""
+    path = tmp_path / "absent.yaml"
+
+    with pytest.raises(ConfigError) as excinfo:
+        load_cli_config(path)
+
+    assert excinfo.value.identifier == "CONFIG_NOT_FOUND"
+    assert str(excinfo.value) == (
+        f"{path.resolve()}: no config file there — a project needs a config.yaml "
+        "(an explicit `{}` opts into the defaults)"
+    )
+    # The permissive loader keeps its shape: the defaults, the environment's
+    # direct fallbacks included.
+    permissive = load_config(path)
+    assert permissive.database.path == AppConfig().database.path
+    assert permissive.web.port == AppConfig().web.port
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param("", id="empty"),
+        pytest.param("   \n\n   \n", id="whitespace"),
+        pytest.param("# a comment\n# another\n", id="comments"),
+        pytest.param("---\n", id="marker-only"),
+    ],
+)
+def test_load_cli_config_refuses_a_file_that_holds_no_document(tmp_path, body):
+    """An empty, whitespace-only or comment-only file is `yaml.safe_load → None`
+    — the same `or {}` path a missing file took. The CLI names it CONFIG_EMPTY."""
+    path = tmp_path / "config.yaml"
+    path.write_text(body, encoding="utf-8")
+
+    with pytest.raises(ConfigError) as excinfo:
+        load_cli_config(path)
+
+    assert excinfo.value.identifier == "CONFIG_EMPTY"
+    assert str(excinfo.value) == (
+        f"{path.resolve()}: the file is empty (no configuration document) — write a "
+        "config.yaml, or an explicit `{}` to opt into the defaults"
+    )
+
+
+@pytest.mark.parametrize(
+    ("body", "reason"),
+    [
+        pytest.param("null\n", "holds null", id="null"),
+        pytest.param("~\n", "holds null", id="tilde"),
+        pytest.param("false\n", "holds one bool value", id="false"),
+        pytest.param("0\n", "holds one int value", id="zero"),
+        pytest.param("- scheduler\n", "holds one list value", id="list"),
+        pytest.param("scheduler: [\n", "Invalid YAML", id="malformed"),
+        pytest.param(
+            "scheduler:\n  collect_interval_minutes: -5\n",
+            "scheduler.collect_interval_minutes = -5",
+            id="schema",
+        ),
+    ],
+)
+def test_load_cli_config_refuses_a_document_that_is_no_mapping_as_invalid(tmp_path, body, reason):
+    """Explicit null, scalars, lists, malformed YAML and a refused value are
+    CONFIG_INVALID — a file that says the wrong thing, not one that says nothing."""
+    path = tmp_path / "config.yaml"
+    path.write_text(body, encoding="utf-8")
+
+    with pytest.raises(ConfigError) as excinfo:
+        load_cli_config(path)
+
+    assert excinfo.value.identifier == "CONFIG_INVALID"
+    assert str(path.resolve()) in str(excinfo.value)
+    assert reason in str(excinfo.value)
+    assert "\n" not in str(excinfo.value)
+
+
+def test_load_cli_config_accepts_an_explicit_empty_mapping(tmp_path, monkeypatch):
+    """A deliberately supplied `{}` is valid and opts into the defaults."""
+    monkeypatch.delenv("TG_PROXY", raising=False)
+    path = tmp_path / "config.yaml"
+    path.write_text("{}\n", encoding="utf-8")
+
+    config = load_cli_config(path)
+
+    defaults = load_config(tmp_path / "absent.yaml")  # the defaults, environment included
+    assert config == defaults
+    assert config.database.path == "data/tg_search.db"
+
+
+def test_load_cli_config_loads_the_env_of_the_root_before_validating(tmp_path, monkeypatch):
+    """A `${VAR}` the environment fills is validated with its value: the
+    environment is read at the load, no second permissive pass afterwards."""
+    path = tmp_path / "config.yaml"
+    path.write_text("scheduler:\n  collect_interval_minutes: ${COLLECT_MIN}\n", encoding="utf-8")
+    monkeypatch.setenv("COLLECT_MIN", "5")
+
+    assert load_cli_config(path).scheduler.collect_interval_minutes == 5
+
+    monkeypatch.setenv("COLLECT_MIN", "0")
+    with pytest.raises(ConfigError) as excinfo:
+        load_cli_config(path)
+    assert excinfo.value.identifier == "CONFIG_INVALID"
+    assert "scheduler.collect_interval_minutes = 0" in str(excinfo.value)
+
+
+def test_config_error_renders_with_its_identifier():
+    """`ClickException.show` prints `Error [<identifier>]: <message>`."""
+    error = ConfigError("something is wrong", identifier="CONFIG_INVALID")
+
+    assert error.format_message() == "[CONFIG_INVALID]: something is wrong"
+
+
+def test_load_cli_config_never_shows_a_secret_looking_value(tmp_path):
+    """The masking rule of #2353 holds on the strict path: the identifier and the
+    key are named, the value is not."""
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text("web:\n  password: 12345678\n")
+
+    with pytest.raises(ConfigError) as excinfo:
+        load_cli_config(config_file)
+
+    line = excinfo.value.format_message()
+    assert line.startswith("[CONFIG_INVALID]: ")
+    assert "web.password" in line
+    assert "12345678" not in line

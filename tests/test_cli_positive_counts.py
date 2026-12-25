@@ -6,6 +6,11 @@ a few bodies raised the 0 to 1 — each an empty or cut report with exit 0. Ever
 count option now declares ``min=1`` (``--offset``: ``min=0``), and the shared
 bodies refuse the same values on the argparse ``run(args)`` path.
 
+The pipeline counts joined with #2447: ``--ab-variants 0`` was replaced by one
+variant on the ``--json-file`` and ``--node`` paths of ``pipeline add`` and by
+the stored number on ``pipeline generate``, and ``--max-tokens`` below 1 reached
+the provider unchecked.
+
 Offline only: the production Typer ``app`` over ``CliRunner``, a tmp-dir DB
 through ``cli_env``, a fake pool where a live read is involved.
 """
@@ -28,7 +33,8 @@ from typer.testing import CliRunner
 
 from tests.helpers import cli_add_channel, cli_ns, make_mock_message
 from tg_agent.cli.typer_app import app
-from tg_agent.models import Account, Message, TelegramCommand
+from tg_agent.models import Account, ContentPipeline, Message, TelegramCommand
+from tg_agent.services.provider_service import RuntimeProviderRegistry
 from tg_shared.auth import TelegramAuth
 
 # --- plain_terminal_text (#2347) — the helper PR #2387 adds to tests/helpers.py --- #
@@ -66,12 +72,27 @@ COUNT_OPTIONS = [
     (["messages", "read", str(NEWS)], "--limit", ("0", "-1")),
     (["messages", "sent"], "--limit", ("0", "-1")),
     (["search", "needle"], "--limit", ("0", "-1")),
+    (["search", "needle"], "--max-length", ("0", "-1")),
     (["search", "needle", "--mode", "channel", "--channel-id", str(NEWS)], "--limit", ("0", "-1")),
     (["pipeline", "runs", "1"], "--limit", ("0", "-1")),
     (["pipeline", "queue", "1"], "--limit", ("0", "-1")),
     (["pipeline", "moderation-list"], "--limit", ("0", "-1")),
     (["pipeline", "run", "1"], "--limit", ("0", "-1")),
     (["pipeline", "generate-stream", "1"], "--limit", ("0", "-1")),
+    # Every path of `pipeline add` takes one --ab-variants (#2447).
+    (["pipeline", "add", "P", "--prompt-template", "t"], "--ab-variants", ("0", "-1")),
+    (["pipeline", "add", "P", "--json-file", "graph.json"], "--ab-variants", ("0", "-1")),
+    (["pipeline", "add", "P", "--node", "source"], "--ab-variants", ("0", "-1")),
+    (["pipeline", "generate", "1"], "--ab-variants", ("0", "-1")),
+    # The edit interval and variant count are counts too (#2464): below 1 they
+    # used to fall to the service's PipelineValidationError (exit 1) instead of
+    # this boundary — and `add --interval 0` with them.
+    (["pipeline", "edit", "1"], "--ab-variants", ("0", "-1")),
+    (["pipeline", "edit", "1"], "--interval", ("0", "-1")),
+    (["pipeline", "add", "P", "--prompt-template", "t"], "--interval", ("0", "-1")),
+    (["pipeline", "run", "1"], "--max-tokens", ("0", "-1")),
+    (["pipeline", "generate", "1"], "--max-tokens", ("0", "-1")),
+    (["pipeline", "generate-stream", "1"], "--max-tokens", ("0", "-1")),
     (["dm", "drafts", "list"], "--limit", ("0", "-1")),
     (["dm", "journal", "list"], "--limit", ("0", "-1")),
     (["dm", "journal", "list"], "--offset", ("-1",)),
@@ -353,6 +374,98 @@ def test_queue_status_does_not_read_a_zero_limit_as_the_default(cli_env):
 
 
 # --------------------------------------------------------------------------- #
+# #2447: zero was replaced downstream — a refusal leaves the store as it was
+# --------------------------------------------------------------------------- #
+
+#: A graph that both `pipeline add --json-file` and `--node` take.
+_ADD_GRAPH = {
+    "nodes": [
+        {"id": "s", "type": "source", "name": "src", "config": {}},
+        {"id": "f", "type": "fetch_messages", "name": "fetch", "config": {}},
+    ],
+    "edges": [{"from_node": "s", "to_node": "f"}],
+}
+
+#: The two `pipeline add` paths that skipped the validation of the ordinary one.
+_SILENT_ADD_PATHS = [
+    pytest.param(["--json-file", "graph.json"], id="json-file"),
+    pytest.param(["--node", "source", "--node", "fetch_messages"], id="node"),
+]
+
+
+def _ab_variants(db) -> list[int]:
+    """The A/B variant count of every stored pipeline."""
+    pipelines = asyncio.run(db.repos.content_pipelines.get_all())
+    return [pipeline.ab_num_variants for pipeline in pipelines]
+
+
+@pytest.mark.parametrize("path", _SILENT_ADD_PATHS)
+def test_pipeline_add_refuses_a_non_positive_ab_variants_and_writes_nothing(cli_env, tmp_path, path):
+    """`pipeline add … --ab-variants 0` stored 1 variant on the --json-file and --node paths."""
+    (tmp_path / "graph.json").write_text(json.dumps(_ADD_GRAPH), encoding="utf-8")
+    add = ["pipeline", "add", "Counted", "--inactive", *path]
+
+    control = _invoke(cli_env, [*add, "--ab-variants", "3"])
+
+    assert control.exit_code == 0, control.output
+    assert _ab_variants(cli_env) == [3]
+    for value in ("0", "-1"):
+        _assert_usage_error(_invoke(cli_env, [*add, "--ab-variants", value]), "--ab-variants")
+        assert _ab_variants(cli_env) == [3]
+
+
+def test_pipeline_generate_refuses_a_non_positive_ab_variants_and_runs_nothing(cli_env):
+    """`pipeline generate … --ab-variants 0` ran with the stored number of variants."""
+    _seed_channel(cli_env)
+    pipeline_id = asyncio.run(
+        cli_env.repos.content_pipelines.add(
+            pipeline=ContentPipeline(
+                name="Variants", prompt_template="Write: {source_messages}", llm_model="offline"
+            ),
+            source_channel_ids=[NEWS],
+            targets=[],
+        )
+    )
+    prompts: list[str] = []
+
+    async def offline(prompt: str = "", **_kwargs) -> str:
+        prompts.append(prompt)
+        return f"answer {len(prompts)}"
+
+    registry = RuntimeProviderRegistry(env={})
+    registry.register_provider("offline", offline)
+
+    def generate(*options: str):
+        """`pipeline generate <id> <options>` over the production app, without Telegram."""
+        os.chdir(Path(cli_env._db_path).parent)
+        with (
+            patch.object(cli_env, "close", new=AsyncMock()),
+            patch("tg_agent.cli.pipeline.generation._generation_pool", AsyncMock(return_value=None)),
+            patch(
+                "tg_agent.services.provider_service.build_provider_service",
+                AsyncMock(return_value=registry),
+            ),
+        ):
+            return CliRunner().invoke(app, ["pipeline", "generate", str(pipeline_id), *options])
+
+    def variant_counts() -> list[int]:
+        runs = asyncio.run(cli_env.repos.generation_runs.list_by_pipeline(pipeline_id, limit=10))
+        return [len(run.variants or []) for run in runs]
+
+    control = generate("--ab-variants", "3")
+
+    # The control: the option is live — three variants for a pipeline stored with one.
+    assert control.exit_code == 0, control.output
+    assert "--- A/B VARIANTS (3) ---" in control.stdout
+    assert variant_counts() == [3]
+    asked = len(prompts)
+    for value in ("0", "-1"):
+        _assert_usage_error(generate("--ab-variants", value), "--ab-variants")
+    assert len(prompts) == asked
+    assert variant_counts() == [3]
+
+
+# --------------------------------------------------------------------------- #
 # The argparse ``run(args)`` adapters: the bodies refuse before anything is opened
 # --------------------------------------------------------------------------- #
 
@@ -361,6 +474,7 @@ def test_queue_status_does_not_read_a_zero_limit_as_the_default(cli_env):
 ADAPTERS = [
     ("messages", {"messages_action": "read", "identifier": str(NEWS), "limit": 0}),
     ("search", {"query": "needle", "limit": 0}),
+    ("search", {"query": "needle", "max_length": 0}),
     ("analytics", {"analytics_action": "top", "limit": 0}),
     ("analytics", {"analytics_action": "daily", "days": 0}),
     ("export", {"export_action": "json", "limit": 0}),
@@ -391,6 +505,21 @@ ADAPTERS = [
     # -1 read as no limit (the whole history of the channel).
     ("pipeline", {"pipeline_action": "run", "id": 1, "limit": 0}),
     ("pipeline", {"pipeline_action": "generate-stream", "id": 1, "limit": -1}),
+    # Zero was replaced downstream, never refused (#2447): one variant on every
+    # path of `pipeline add`, the stored number on `pipeline generate`, and a
+    # token budget nothing checked.
+    ("pipeline", {"pipeline_action": "add", "name": "P", "ab_variants": 0}),
+    ("pipeline", {"pipeline_action": "add", "name": "P", "json_file": "graph.json", "ab_variants": -1}),
+    ("pipeline", {"pipeline_action": "add", "name": "P", "node_specs": ["source"], "ab_variants": 0}),
+    ("pipeline", {"pipeline_action": "generate", "id": 1, "ab_variants": 0}),
+    ("pipeline", {"pipeline_action": "run", "id": 1, "max_tokens": 0}),
+    ("pipeline", {"pipeline_action": "generate", "id": 1, "max_tokens": -1}),
+    ("pipeline", {"pipeline_action": "generate-stream", "id": 1, "max_tokens": 0}),
+    # `pipeline edit` refused below-1 counts at the service (exit 1), `add
+    # --interval 0` with them (#2464): the boundary asks first.
+    ("pipeline", {"pipeline_action": "edit", "id": 1, "ab_variants": 0}),
+    ("pipeline", {"pipeline_action": "edit", "id": 1, "interval": 0}),
+    ("pipeline", {"pipeline_action": "add", "name": "P", "interval": 0}),
 ]
 
 

@@ -208,8 +208,8 @@
 |------|-----------|----------|
 | `search_dialogs` | READ | Поиск диалогов по названию (search, type, limit) |
 | `refresh_dialogs` | WRITE | Обновить кеш |
-| `leave_dialogs` | DELETE | Покинуть диалоги |
-| `delete_dialogs` | DELETE | Удалить диалоги навсегда (DeleteChannel/DeleteChat) |
+| `leave_dialogs` | DELETE | Покинуть диалоги; для `dm`/`bot`/`saved` — тот же запрос, что у `delete_dialogs`: история очищается для аккаунта, для `saved` — всё «Избранное» (#2372) |
+| `delete_dialogs` | DELETE | Удалить диалоги навсегда (DeleteChannel/DeleteChat/DeleteHistory): свой канал — целиком для всех участников, личный диалог — история для аккаунта, `saved` — всё «Избранное» (#2372) |
 | `join_channel` | WRITE | Подписаться/вступить в канал или группу |
 | `join_chat` | WRITE | Alias: вступить в группу/чат |
 | `subscribe_channel` | WRITE | Alias: подписаться на канал |

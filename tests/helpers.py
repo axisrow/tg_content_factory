@@ -9,6 +9,7 @@ import json
 import re
 import subprocess
 import sys
+import time
 import tomllib
 from collections.abc import Callable
 from contextlib import contextmanager
@@ -22,12 +23,13 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from telethon.errors import UsernameNotOccupiedError
 from telethon.tl.functions.updates import GetStateRequest
+from telethon.tl.types import ChannelParticipant, ChannelParticipantAdmin, ChatAdminRights
 from telethon_floodgate import ResolveRateLimiter
 
 from tg_agent.config import AppConfig, TelegramRuntimeConfig
 from tg_agent.database import Database
 from tg_agent.models import Account, Channel, IncomingDm
-from tg_agent.telegram.client_pool import ClientPool
+from tg_agent.telegram.client_pool import ClientPool, DialogCacheEntry
 from tg_agent.telegram.resolve_guard import ResolveGuardMixin, build_resolve_rate_limiter
 from tg_shared.auth import TelegramAuth
 
@@ -78,6 +80,29 @@ def cli_ns(**kwargs) -> argparse.Namespace:
     defaults = {"config": "config.yaml"}
     defaults.update(kwargs)
     return argparse.Namespace(**defaults)
+
+
+def run_cli_main(argv: list[str]) -> tuple[int, BaseException | None]:
+    """``main()`` on *argv*: the exit status, and what escaped the entry point.
+
+    The production entry point answers a refusal with an exit status and a
+    reason; anything else that leaves a command reaches the user as a raw
+    traceback. A ``SystemExit`` is the entry point's own exit and comes back as
+    the status; another exception is returned beside it with the status a
+    traceback leaves the process with, so the caller asserts ``None`` and names
+    what it got (#2351). ``capsys`` reads the streams; the caller's cwd is
+    restored by the root conftest.
+    """
+    from tg_agent.cli.main import main
+
+    with patch("sys.argv", ["tg-agent", *argv]):
+        try:
+            main()
+        except SystemExit as exc:
+            return (exc.code if isinstance(exc.code, int) else 0), None
+        except BaseException as exc:
+            return 1, exc
+    return 0, None
 
 
 def fake_asyncio_run(coro):
@@ -258,6 +283,45 @@ class AsyncIterMessages:
             return next(self._iter)
         except StopIteration as exc:
             raise StopAsyncIteration from exc
+
+
+def channel_member(user_id: int = 9000000001, *, admin: bool = False) -> SimpleNamespace:
+    """What ``channels.getParticipant`` answers for a member of a supergroup — an ordinary one,
+    or an admin — in the shape the transport returns it: the double of the read a kick, a
+    restriction or a demotion pays before its request (#2325)."""
+
+    date = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    member: Any = ChannelParticipant(user_id=user_id, date=date)
+    if admin:
+        member = ChannelParticipantAdmin(
+            user_id=user_id, promoted_by=user_id, date=date, admin_rights=ChatAdminRights()
+        )
+    return SimpleNamespace(participant=member)
+
+
+def cached_dialog_lookup(phone: str, *rows) -> Any:
+    """The pool's own dialog-cache lookup (``ClientPool._get_cached_dialog``) over ``rows`` of
+    ``phone`` — the double of the local read that names a chat (#2360).
+
+    The real lookup strips the peer marker before it compares ids (#1829), so a test hands it
+    the rows the way the sweep wrote them: under the bare number. That is what a marked id of
+    any peer family is answered with — a DM cached under 1900000107 stands for the channel
+    ``-1001900000107``. A bare number no row holds answers ``None``, as an empty store does.
+    """
+    pool: Any = SimpleNamespace(
+        _dialogs_cache_ttl_sec=300,
+        _dialogs_cache={
+            (phone, "full"): DialogCacheEntry(fetched_at_monotonic=time.monotonic(), dialogs=list(rows)),
+        },
+        _db=SimpleNamespace(
+            repos=SimpleNamespace(dialog_cache=SimpleNamespace(get_dialog=AsyncMock(return_value=None)))
+        ),
+    )
+
+    async def lookup(_phone: str, dialog_id: int) -> dict | None:
+        return await ClientPool._get_cached_dialog(pool, _phone, dialog_id)
+
+    return lookup
 
 
 class FakeConversation:

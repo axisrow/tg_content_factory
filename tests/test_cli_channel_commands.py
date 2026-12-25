@@ -6,16 +6,19 @@ import argparse
 import asyncio
 import json
 from datetime import datetime, timezone
+from types import SimpleNamespace
+from typing import ClassVar
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import typer
 
+from tests.helpers import AsyncIterMessages, fake_asyncio_run, make_cli_config, make_cli_db, plain_terminal_text
 from tests.helpers import cli_add_channel as _add_channel
 from tests.helpers import cli_ns as _ns
-from tests.helpers import fake_asyncio_run, make_cli_config, make_cli_db
 from tg_agent.cli.commands.channel import _handle_tag, run, tag_add_impl, tag_get_impl, tag_set_impl
 from tg_agent.database import Database
+from tg_agent.models import Message
 
 
 @pytest.mark.anyio
@@ -68,6 +71,455 @@ async def test_channel_add_lets_a_local_refusal_reach_the_receipt(capsys):
     captured = capsys.readouterr()
     assert "Could not resolve channel" not in captured.out + captured.err
     assert "No connected accounts" not in captured.out + captured.err
+
+
+def _probe_pool(entity):
+    """The pool ``probe_impl`` reads through; its resolver records the identifier it
+    is asked for."""
+    client = SimpleNamespace(
+        iter_messages=lambda _entity, *, limit: AsyncIterMessages([
+            SimpleNamespace(text="пост", views=10, fwd_from=None, entities=None),
+            SimpleNamespace(text="ещё пост", views=12, fwd_from=None, entities=None),
+        ]),
+    )
+    return SimpleNamespace(
+        clients={"+79000000001": object()},
+        get_native_client_by_phone=AsyncMock(return_value=(client, "+79000000001")),
+        resolve_entity_with_warm=AsyncMock(return_value=entity),
+        disconnect_all=AsyncMock(),
+    )
+
+
+def _run_probe(pool, identifier: str):
+    """``channel probe <identifier>`` over ``pool``; the transport double it read."""
+    from tg_agent.cli import runtime
+    from tg_agent.cli.commands import channel
+
+    async def fake_init_pool(_config, _db, **_kwargs):
+        return MagicMock(), pool
+
+    session = SimpleNamespace(
+        fetch_full_channel=AsyncMock(
+            return_value=SimpleNamespace(full_chat=SimpleNamespace(participants_count=5))
+        )
+    )
+    with patch.object(runtime, "init_pool", fake_init_pool), patch.object(
+        channel, "adapt_transport_session", return_value=session
+    ):
+        asyncio.run(channel.probe_impl("config.yaml", identifier=identifier))
+    return session
+
+
+def test_channel_probe_with_a_channel_pk_reads_that_channel(cli_env, capsys):
+    """#2359: `channel probe <pk>` — the local pk of a stored channel row — reads
+    that channel's peer, the one `messages read <pk> --live` addresses (#2249);
+    the number used to go to Telegram as a bare user id."""
+    from telethon.tl.types import Channel as TLChannel
+    from telethon.tl.types import ChatPhotoEmpty, PeerChannel
+
+    pk = _add_channel(cli_env, channel_id=1900000107, title="PkCh")
+    entity = TLChannel(
+        id=1900000107, title="PkCh", photo=ChatPhotoEmpty(), date=datetime(2026, 1, 1, tzinfo=timezone.utc)
+    )
+    pool = _probe_pool(entity)
+
+    session = _run_probe(pool, str(pk))
+
+    assert pool.resolve_entity_with_warm.await_args.args[2] == PeerChannel(1900000107)
+    assert session.fetch_full_channel.await_args.args[0] is entity
+    assert "PkCh (@—) — 5 subscribers, last 2 posts" in capsys.readouterr().out
+
+
+def test_channel_probe_with_a_stored_username_resolves_live(cli_env, capsys):
+    """#2359: the name branch of the stored-channel lookup. `channel probe @name`
+    with a stored row answering that name asks the pool for the string as given
+    — a stored username may be stale, and the row's peer stands in for a number
+    alone."""
+    from telethon.tl.types import Channel as TLChannel
+    from telethon.tl.types import ChatPhotoEmpty
+
+    from tg_agent.models import Channel
+
+    entity = TLChannel(
+        id=1900000107, title="PkCh", username="pkch", photo=ChatPhotoEmpty(),
+        date=datetime(2026, 1, 1, tzinfo=timezone.utc),
+    )
+    pool = _probe_pool(entity)
+    asyncio.run(cli_env.add_channel(Channel(channel_id=1900000107, title="PkCh", username="pkch")))
+
+    _run_probe(pool, "@pkch")
+
+    assert pool.resolve_entity_with_warm.await_args.args[2] == "@pkch"
+    assert "PkCh (@pkch) — 5 subscribers, last 2 posts" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------------------
+# channel probe refusals (#2326) — through the Typer command: a failure is a
+# refusal, one line on stderr with exit 1, and under --json one JSON object
+# {"identifier", "channel_id" (when the channel is known), "error"} and
+# nothing else — never a traceback over an empty stdout.
+# ---------------------------------------------------------------------------
+
+_PROBE_PHONE = "+79000000001"
+_PROBE_USER_ID = 900000001
+_PROBE_CHANNEL_ID = 1900000107
+
+
+def _probe_channel_entity(title="ProbeCh", username=None):
+    from telethon.tl.types import Channel as TLChannel
+    from telethon.tl.types import ChatPhotoEmpty
+
+    return TLChannel(
+        id=_PROBE_CHANNEL_ID,
+        title=title,
+        username=username,
+        photo=ChatPhotoEmpty(),
+        date=datetime(2026, 1, 1, tzinfo=timezone.utc),
+    )
+
+
+def _probe_refusal_pool(entity, *, resolve_error=None):
+    """A pool double for the refusal tests: its resolver answers *entity* (or
+    raises *resolve_error*), the card read goes through a session double whose
+    ``fetch_full_channel`` records the entity it was asked for — a user or a
+    bot must never reach it (#2326: the request is where the ``Cannot cast
+    InputPeerUser to any kind of InputChannel`` traceback came from)."""
+    client = SimpleNamespace(
+        iter_messages=lambda _entity, *, limit: AsyncIterMessages([
+            SimpleNamespace(text="пост", views=10, fwd_from=None, entities=None),
+            SimpleNamespace(text="ещё пост", views=12, fwd_from=None, entities=None),
+        ]),
+    )
+    session = SimpleNamespace(
+        fetch_full_channel=AsyncMock(
+            return_value=SimpleNamespace(full_chat=SimpleNamespace(participants_count=5))
+        )
+    )
+    resolve = (
+        AsyncMock(side_effect=resolve_error) if resolve_error is not None
+        else AsyncMock(return_value=entity)
+    )
+    pool = SimpleNamespace(
+        clients={_PROBE_PHONE: object()},
+        get_native_client_by_phone=AsyncMock(return_value=(client, _PROBE_PHONE)),
+        resolve_entity_with_warm=resolve,
+        disconnect_all=AsyncMock(),
+    )
+    return pool, session
+
+
+def _invoke_probe(pool, session, *args):
+    """The Typer ``channel probe`` command over the doubles; the CliRunner result."""
+    from typer.testing import CliRunner
+
+    from tg_agent.cli import runtime
+    from tg_agent.cli.commands import channel
+    from tg_agent.cli.typer_app import app
+
+    async def fake_init_pool(_config, _db, **_kwargs):
+        return MagicMock(), pool
+
+    with patch.object(runtime, "init_pool", fake_init_pool), patch.object(
+        channel, "adapt_transport_session", return_value=session
+    ):
+        return CliRunner().invoke(app, ["channel", "probe", *args])
+
+
+def test_channel_probe_json_reports_a_stored_pk_as_the_channel_it_names(cli_env):
+    """#2326: `channel probe <pk> --json` — the card names the channel the pk
+    is: the object carries that channel's id (the pk is a local row number,
+    never a Telegram user id), beside the identifier as given. The peer asked
+    for is the row's own."""
+    from telethon.tl.types import PeerChannel
+
+    pk = _add_channel(cli_env, channel_id=_PROBE_CHANNEL_ID, title="PkCh")
+    pool, session = _probe_refusal_pool(_probe_channel_entity(title="PkCh"))
+
+    result = _invoke_probe(pool, session, str(pk), "--limit", "35", "--json")
+
+    assert result.exit_code == 0, result.output
+    card = json.loads(result.stdout)
+    assert pool.resolve_entity_with_warm.await_args.args[2] == PeerChannel(_PROBE_CHANNEL_ID)
+    assert card["identifier"] == str(pk)
+    assert card["channel_id"] == _PROBE_CHANNEL_ID
+    assert card["title"] == "PkCh"
+    assert "error" not in card
+
+
+def test_channel_probe_json_refuses_a_user_id(cli_env):
+    """#2326: the account's own user id — `channel probe <OWN_USER_ID> --json`
+    answered a `TypeError: Cannot cast InputPeerSelf …` traceback over an
+    empty stdout. It is a refusal: one JSON object, exit 1, no card read."""
+    from telethon.tl.types import User
+
+    pool, session = _probe_refusal_pool(User(id=_PROBE_USER_ID, is_self=True))
+
+    result = _invoke_probe(pool, session, str(_PROBE_USER_ID), "--limit", "2", "--json")
+
+    assert result.exit_code == 1
+    card = json.loads(result.stdout)
+    assert card["identifier"] == str(_PROBE_USER_ID)
+    assert "channel_id" not in card
+    assert "not a channel" in card["error"]
+    assert set(card) == {"identifier", "error"}
+    session.fetch_full_channel.assert_not_awaited()
+    assert "Traceback" not in result.stderr
+
+
+def test_channel_probe_json_refuses_a_bot_username(cli_env):
+    """#2326: `channel probe @<a bot> --json` answered the InputPeerUser cast
+    traceback. A bot is not a channel either — refused the same way."""
+    from telethon.tl.types import User
+
+    pool, session = _probe_refusal_pool(User(id=900000002, bot=True, username="probe_bot_2326"))
+
+    result = _invoke_probe(pool, session, "@probe_bot_2326", "--limit", "2", "--json")
+
+    assert result.exit_code == 1
+    card = json.loads(result.stdout)
+    assert card["identifier"] == "@probe_bot_2326"
+    assert "channel_id" not in card
+    assert "not a channel" in card["error"]
+    assert set(card) == {"identifier", "error"}
+    session.fetch_full_channel.assert_not_awaited()
+
+
+def test_channel_probe_json_refuses_an_unresolvable_username(cli_env):
+    """#2326 comment: `channel probe https://t.me/<a name nobody uses> --json`
+    printed nothing on stdout and `No user has "<name>" as username` on stderr.
+    A definitive miss is a refusal with a JSON error object."""
+    from telethon.errors import UsernameNotOccupiedError
+
+    miss = ValueError('Cannot find any entity corresponding to "nobody_uses_this_2326"')
+    miss.__cause__ = UsernameNotOccupiedError(request=None)
+    pool, session = _probe_refusal_pool(None, resolve_error=miss)
+
+    result = _invoke_probe(pool, session, "https://t.me/nobody_uses_this_2326", "--json")
+
+    assert result.exit_code == 1
+    card = json.loads(result.stdout)
+    assert card["identifier"] == "https://t.me/nobody_uses_this_2326"
+    assert card["error"].startswith("Could not resolve channel")
+    assert set(card) == {"identifier", "error"}
+    session.fetch_full_channel.assert_not_awaited()
+    assert "Traceback" not in result.stderr
+
+
+def test_channel_probe_json_refuses_a_marked_id_that_is_no_channel(cli_env):
+    """#2326 comment: `channel probe -100<an id that is no channel> --json` — a
+    peer miss after the warm-up — answered a `ValueError: Could not find the
+    input entity` traceback. The marked spelling stays in the error object."""
+    miss = ValueError(
+        "Could not find the input entity for PeerChannel(channel_id=1900000199) (PeerChannel)."
+    )
+    pool, session = _probe_refusal_pool(None, resolve_error=miss)
+
+    result = _invoke_probe(pool, session, "-1001900000199", "--json")
+
+    assert result.exit_code == 1
+    card = json.loads(result.stdout)
+    assert card["identifier"] == "-1001900000199"
+    assert "Could not find the input entity" in card["error"]
+    assert set(card) == {"identifier", "error"}
+    assert "Traceback" not in result.stderr
+
+
+def test_channel_probe_json_refuses_a_private_channel(cli_env):
+    """#2326: a private channel the account cannot read is refused — the
+    `ChannelPrivateError` of the card read becomes the error object, not a
+    traceback. The channel id was known from the request, so the object
+    carries it; a row the number named is named by its channel id too."""
+    from telethon.errors import ChannelPrivateError
+
+    _add_channel(cli_env, channel_id=_PROBE_CHANNEL_ID, title="PkCh")
+    pool, session = _probe_refusal_pool(_probe_channel_entity())
+    session.fetch_full_channel = AsyncMock(side_effect=ChannelPrivateError(request=None))
+
+    result = _invoke_probe(pool, session, "1", "--json")
+
+    assert result.exit_code == 1
+    card = json.loads(result.stdout)
+    assert card["identifier"] == "1"
+    assert card["channel_id"] == _PROBE_CHANNEL_ID
+    assert "private" in card["error"]
+    assert set(card) == {"identifier", "channel_id", "error"}
+    assert "Traceback" not in result.stderr
+
+
+def test_channel_probe_json_names_the_resolved_channel_when_the_card_read_fails(cli_env):
+    """#2326 review: a name that resolved to a channel is a channel the probe
+    knows before the card is read. A card read that fails after it names that
+    channel in the error object — the way a stored row's refusal names its own;
+    the id used to be taken only once the card and the history had succeeded,
+    so the object left out the id the resolve had just answered."""
+    from telethon.errors import ChannelPrivateError
+
+    pool, session = _probe_refusal_pool(_probe_channel_entity(username="probe_ch_2326"))
+    session.fetch_full_channel = AsyncMock(side_effect=ChannelPrivateError(request=None))
+
+    result = _invoke_probe(pool, session, "@probe_ch_2326", "--json")
+
+    assert result.exit_code == 1
+    card = json.loads(result.stdout)
+    assert card["identifier"] == "@probe_ch_2326"
+    assert card["channel_id"] == _PROBE_CHANNEL_ID
+    assert "private" in card["error"]
+    assert set(card) == {"identifier", "channel_id", "error"}
+    assert "Traceback" not in result.stderr
+
+
+def test_channel_probe_json_refuses_a_card_read_that_raised(cli_env):
+    """#2326: a legacy basic group answers the resolve but the card request
+    (`channels.getFullChannel`) casts with the issue's own `Cannot cast
+    InputPeerChat to any kind of InputChannel`; whatever the card read raises
+    is the refusal's reason, never a traceback. The stored channel the number
+    named is in the object."""
+    from telethon.tl.types import Chat, ChatPhotoEmpty
+
+    _add_channel(cli_env, channel_id=_PROBE_CHANNEL_ID, title="Grp")
+    pool, session = _probe_refusal_pool(
+        Chat(
+            id=_PROBE_CHANNEL_ID,
+            title="Grp",
+            photo=ChatPhotoEmpty(),
+            date=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            participants_count=3,
+            version=0,
+        )
+    )
+    session.fetch_full_channel = AsyncMock(
+        side_effect=TypeError("Cannot cast InputPeerChat to any kind of InputChannel.")
+    )
+
+    result = _invoke_probe(pool, session, "1", "--json")
+
+    assert result.exit_code == 1
+    card = json.loads(result.stdout)
+    assert card["identifier"] == "1"
+    assert card["channel_id"] == _PROBE_CHANNEL_ID
+    assert card["error"] == "Cannot cast InputPeerChat to any kind of InputChannel."
+    assert set(card) == {"identifier", "channel_id", "error"}
+    assert "Traceback" not in result.stderr
+
+
+def test_channel_probe_json_refuses_a_private_channel_the_resolve_answers_forbidden(cli_env):
+    """#2326: a private channel the account cannot read may be answered by the
+    resolve itself as `ChannelForbidden` — refused there, before any request
+    leaves, nothing read from it. The refusal names the channel all the same
+    (review): a forbidden peer is a channel and carries its id, so one private
+    channel gets `channel_id` whether Telegram refuses at the resolve or at the
+    card read. A user or a bot still gets none."""
+    from telethon.tl.types import ChannelForbidden
+
+    pool, session = _probe_refusal_pool(
+        ChannelForbidden(id=_PROBE_CHANNEL_ID, title="ProbeCh", access_hash=0)
+    )
+
+    result = _invoke_probe(pool, session, "@probe_private_2326", "--json")
+
+    assert result.exit_code == 1
+    card = json.loads(result.stdout)
+    assert card["identifier"] == "@probe_private_2326"
+    assert card["channel_id"] == _PROBE_CHANNEL_ID
+    assert card["error"] == "@probe_private_2326: private channel the account cannot read"
+    assert set(card) == {"identifier", "channel_id", "error"}
+    session.fetch_full_channel.assert_not_awaited()
+
+
+def test_channel_probe_json_refuses_a_flood_wait(cli_env):
+    """#2326: a flood refusal is reported through `describe_rpc_failure` — the
+    curated line with the RPC and the retry deadline — as a JSON error object
+    with exit 1. `Flood wait:` used to go to stdout with exit 0, card or not."""
+    from telethon_floodgate import FloodWaitInfo, HandledFloodWaitError
+
+    refused = HandledFloodWaitError(FloodWaitInfo(
+        operation="channel_probe_full",
+        wait_seconds=17,
+        next_available_at_utc=datetime(2026, 1, 1, 0, 1, tzinfo=timezone.utc),
+        detail="wait",
+        rpc="GetFullChannelRequest",
+        delivery_state="not_sent",
+    ))
+    pool, session = _probe_refusal_pool(_probe_channel_entity())
+    session.fetch_full_channel = AsyncMock(side_effect=refused)
+
+    result = _invoke_probe(pool, session, "@probe_ch_2326", "--json")
+
+    assert result.exit_code == 1
+    card = json.loads(result.stdout)
+    assert card["identifier"] == "@probe_ch_2326"
+    assert card["error"].startswith("Telegram FloodWait")
+    assert "rpc=GetFullChannelRequest" in card["error"]
+    assert "retry in 17s" in card["error"]
+    # The name resolved to a channel before the refusal: that channel is named.
+    assert card["channel_id"] == _PROBE_CHANNEL_ID
+    assert set(card) == {"identifier", "channel_id", "error"}
+    assert "Flood wait:" not in result.stdout
+
+
+def test_channel_probe_json_refuses_a_flood_wait_of_the_account_lease(cli_env):
+    """#2326: a flood refusal before any read — the account lease — printed
+    `Flood wait: …` to stdout and exited 0. It is the same refusal: a JSON
+    object naming the channel the pk meant, exit 1."""
+    from datetime import datetime as _dt
+
+    from telethon_floodgate import FloodWaitInfo, HandledFloodWaitError
+
+    pk = _add_channel(cli_env, channel_id=_PROBE_CHANNEL_ID, title="PkCh")
+    refused = HandledFloodWaitError(FloodWaitInfo(
+        operation="acquire_client",
+        wait_seconds=17,
+        next_available_at_utc=_dt(2026, 1, 1, 0, 1, tzinfo=timezone.utc),
+        detail="wait",
+        rpc="GetStateRequest",
+        delivery_state="not_sent",
+    ))
+    pool, session = _probe_refusal_pool(_probe_channel_entity())
+    pool.get_native_client_by_phone = AsyncMock(side_effect=refused)
+
+    result = _invoke_probe(pool, session, str(pk), "--limit", "2", "--json")
+
+    assert result.exit_code == 1
+    card = json.loads(result.stdout)
+    assert card["identifier"] == str(pk)
+    assert card["channel_id"] == _PROBE_CHANNEL_ID
+    assert card["error"].startswith("Telegram FloodWait")
+    assert set(card) == {"identifier", "channel_id", "error"}
+    assert "Flood wait:" not in result.stdout
+    pool.resolve_entity_with_warm.assert_not_awaited()
+
+
+def test_channel_probe_plain_refusal_is_one_line_on_stderr(cli_env):
+    """#2326: without --json the refusal is the way `channel add` refuses —
+    one line on stderr, exit 1, nothing on stdout; the entity is not read."""
+    from telethon.tl.types import User
+
+    pool, session = _probe_refusal_pool(User(id=_PROBE_USER_ID, is_self=True))
+
+    result = _invoke_probe(pool, session, str(_PROBE_USER_ID), "--limit", "2")
+
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    assert len(result.stderr.strip().splitlines()) == 1
+    assert "not a channel" in result.stderr
+    assert "Traceback" not in result.stderr
+
+
+def test_channel_probe_limit_must_be_positive(cli_env):
+    """#2326: `--limit` is a positive integer — `--limit 0` is a usage error
+    (exit 2, `positive_count` in probe_impl, #2369), refused before any account
+    is asked for; the rendered message is read through plain_terminal_text
+    (Rich draws the flag on CI)."""
+    from telethon.tl.types import User
+
+    pool, session = _probe_refusal_pool(User(id=_PROBE_USER_ID, is_self=True))
+
+    result = _invoke_probe(pool, session, str(_PROBE_CHANNEL_ID), "--limit", "0", "--json")
+
+    assert result.exit_code == 2
+    assert result.stdout == ""
+    assert "Invalid value" in plain_terminal_text(result.output)
+    pool.get_native_client_by_phone.assert_not_awaited()
 
 
 # ---------------------------------------------------------------------------
@@ -608,3 +1060,330 @@ class TestChannelReject:
                 await fresh.close()
 
         asyncio.run(check())
+
+
+# ---------------------------------------------------------------------------
+# #2360 — `channel probe --json` answers the id of what it probed
+# ---------------------------------------------------------------------------
+
+PROBE_CHANNEL_ID = 1900000107
+
+
+async def _one_post():
+    yield SimpleNamespace(text="post", views=5, fwd_from=None, entities=None)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("identifier", "channel_id"),
+    [
+        ("@probechannel", PROBE_CHANNEL_ID),
+        ("-1001900000107", PROBE_CHANNEL_ID),
+        (str(PROBE_CHANNEL_ID), PROBE_CHANNEL_ID),
+    ],
+    ids=["username", "marked-id", "bare-id"],
+)
+async def test_channel_probe_json_answers_the_resolved_channel_id(identifier, channel_id, capsys):
+    """#2360: `--json` carries `channel_id` — the resolved entity's id, the stored
+    channel id form `channel list` prints — beside `identifier` as typed, so a
+    probe by username names an id the next command can use."""
+    from telethon.tl.types import Channel, ChatPhotoEmpty
+
+    from tg_agent.cli import runtime
+    from tg_agent.cli.commands.channel import probe_impl
+    from tg_agent.config import AppConfig
+
+    entity = Channel(
+        id=PROBE_CHANNEL_ID, title="Probed", username="probechannel", photo=ChatPhotoEmpty(),
+        date=datetime(2025, 1, 1, tzinfo=timezone.utc),
+    )
+    client = MagicMock()
+    client.iter_messages = MagicMock(return_value=_one_post())
+    pool = MagicMock()
+    pool.clients = {"+79000000001": object()}
+    pool.get_native_client_by_phone = AsyncMock(return_value=(client, "+79000000001"))
+    pool.resolve_entity_with_warm = AsyncMock(return_value=entity)
+    pool.disconnect_all = AsyncMock()
+    db = MagicMock()
+    db.get_account_summaries = AsyncMock(return_value=[])
+    # #2359: the probe asks the store whether the identifier names a channel
+    # row; this store holds none.
+    db.get_channels = AsyncMock(return_value=[])
+    db.get_setting = AsyncMock(return_value=None)
+    db.close = AsyncMock()
+    full = SimpleNamespace(full_chat=SimpleNamespace(participants_count=321))
+
+    with patch.object(runtime, "init_db", AsyncMock(return_value=(AppConfig(), db))), \
+         patch.object(runtime, "init_pool", AsyncMock(return_value=(None, pool))), \
+         patch(
+             "tg_agent.cli.commands.channel.adapt_transport_session",
+             return_value=SimpleNamespace(fetch_full_channel=AsyncMock(return_value=full)),
+         ):
+        await probe_impl("unused.yaml", identifier=identifier, limit=5, as_json=True)
+
+    document = json.loads(capsys.readouterr().out)
+    assert list(document)[:3] == ["identifier", "channel_id", "title"]
+    assert document["identifier"] == identifier
+    assert document["channel_id"] == channel_id
+    assert document["participants_count"] == 321
+
+
+# ---------------------------------------------------------------------------
+# channel view-sources (#2453) — the on-demand JSON export. The stored row's
+# own channel id is what both the store candidates and the live stats address
+# (#2359/#2358); the report is the JSON envelope on stdout, a refusal is one
+# stderr line with exit 1 and nothing on stdout.
+# ---------------------------------------------------------------------------
+
+
+def _view_source_pool(phone: str = "+79000000001") -> SimpleNamespace:
+    return SimpleNamespace(clients={phone: object()}, disconnect_all=AsyncMock())
+
+
+class _StubViewSourceService:
+    """The fetch-service double: records what the CLI handed it, answers a fixed report."""
+
+    instances: ClassVar[list] = []
+
+    def __init__(self, actions) -> None:
+        self.actions = actions
+        self.kwargs: dict | None = None
+        _StubViewSourceService.instances.append(self)
+
+    async def collect_report(self, **kwargs) -> dict:
+        self.kwargs = kwargs
+        return {"conclusion": "ranked_candidates", "posts": []}
+
+
+async def _seed_view_source_channel(db, *, channel_id: int, title: str) -> int:
+    """The channel row and the window posts, awaited — the tests already run in a loop."""
+    from tg_agent.models import Channel
+
+    pk = await db.add_channel(Channel(channel_id=channel_id, title=title))
+    await db.insert_messages_batch(
+        [
+            Message(
+                channel_id=channel_id,
+                message_id=101,
+                date=datetime(2025, 12, 31, 12, tzinfo=timezone.utc),
+                text="older than the lookback",
+            ),
+            Message(
+                channel_id=channel_id,
+                message_id=102,
+                date=datetime(2026, 1, 2, 5, tzinfo=timezone.utc),
+                text="in the lookback",
+            ),
+            Message(
+                channel_id=channel_id,
+                message_id=103,
+                date=datetime(2026, 1, 2, 12, tzinfo=timezone.utc),
+                text="in the window",
+            ),
+        ]
+    )
+    return pk
+
+
+async def _run_view_sources(cli_env_db, identifier: str, **overrides) -> SimpleNamespace:
+    from tg_agent.cli import runtime
+    from tg_agent.cli.commands import channel
+    from tg_agent.config import AppConfig
+
+    pool = overrides.pop("pool", None) or _view_source_pool()
+    phone = overrides.pop("phone", None)
+    date_from = overrides.pop("date_from", "2026-01-02")
+    date_to = overrides.pop("date_to", "2026-01-03")
+    timezone_name = overrides.pop("timezone_name", "UTC")
+    _StubViewSourceService.instances = []
+    db = MagicMock()
+    db.get_channels = AsyncMock(return_value=await cli_env_db.get_channels())
+    db.close = AsyncMock()
+
+    async def fake_init_db(_config_path):
+        return AppConfig(), cli_env_db
+
+    with patch.object(runtime, "init_db", fake_init_db), patch.object(
+        runtime, "init_pool", AsyncMock(return_value=(None, pool))
+    ), patch.object(channel, "ViewSourceStatsService", _StubViewSourceService):
+        await channel.view_sources_impl(
+            "unused.yaml",
+            identifier=identifier,
+            date_from=date_from,
+            date_to=date_to,
+            timezone_name=timezone_name,
+            lookback_hours=24,
+            limit=50,
+            phone=phone,
+            **overrides,
+        )
+    return pool
+
+
+@pytest.mark.anyio
+async def test_view_sources_with_a_pk_reads_that_row(cli_env, capsys):
+    """#2359/#2358: `channel view-sources <pk>` — the row's own channel id is what
+    the store candidates read and the live stats request names; the candidates are
+    the store's posts of [window - lookback, window), newest first, and the report
+    is the JSON envelope."""
+    channel_id = 1900000107
+    pk = await _seed_view_source_channel(cli_env, channel_id=channel_id, title="VsCh")
+
+    pool = await _run_view_sources(cli_env, str(pk))
+
+    service = _StubViewSourceService.instances[-1]
+    assert service.kwargs["chat_id"] == channel_id
+    assert [post.message_id for post in service.kwargs["posts"]] == [103, 102]
+    assert (service.kwargs["window_start"], service.kwargs["window_end"]) == (
+        datetime(2026, 1, 2, tzinfo=timezone.utc),
+        datetime(2026, 1, 3, tzinfo=timezone.utc),
+    )
+    pool.disconnect_all.assert_awaited_once()
+    document = json.loads(capsys.readouterr().out)
+    assert document["conclusion"] == "ranked_candidates"
+
+
+@pytest.mark.anyio
+async def test_view_sources_window_and_zone_read_as_one(cli_env, capsys):
+    """The window is spelled in --timezone: date edges read as that zone's midnight,
+    naive datetimes as the zone's own time — the report's window is the same instants."""
+    channel_id = 1900000108
+    await _seed_view_source_channel(cli_env, channel_id=channel_id, title="VsTz")
+
+    await _run_view_sources(
+        cli_env,
+        str(channel_id),
+        date_from="2026-01-02T10:00",
+        date_to="2026-01-02T16:00",
+        timezone_name="Asia/Tokyo",
+    )
+
+    service = _StubViewSourceService.instances[-1]
+    # 10:00 and 16:00 in +09:00 are 01:00Z and 07:00Z — one window, whatever it is spelled in.
+    assert (service.kwargs["window_start"], service.kwargs["window_end"]) == (
+        datetime(2026, 1, 2, 1, tzinfo=timezone.utc),
+        datetime(2026, 1, 2, 7, tzinfo=timezone.utc),
+    )
+    assert service.kwargs["timezone"] == "Asia/Tokyo"
+
+
+@pytest.mark.anyio
+async def test_view_sources_pins_the_requested_account(cli_env):
+    """#2237: a --phone read initializes only that account, and the stats are asked
+    under it — a wrong account's CHAT_ADMIN_REQUIRED would not be the command's answer."""
+    channel_id = 1900000109
+    await _seed_view_source_channel(cli_env, channel_id=channel_id, title="VsPhone")
+
+    pool = SimpleNamespace(clients={"+79000000007": object()}, disconnect_all=AsyncMock())
+
+    async def pinned_init_pool(_config, _db, *, phones=None):
+        assert phones == ["+79000000007"]
+        return None, pool
+
+    from tg_agent.cli import runtime
+    from tg_agent.cli.commands import channel
+    from tg_agent.config import AppConfig
+
+    _StubViewSourceService.instances = []
+    with patch.object(runtime, "init_db", AsyncMock(return_value=(AppConfig(), cli_env))), \
+         patch.object(runtime, "init_pool", pinned_init_pool), \
+         patch.object(channel, "ViewSourceStatsService", _StubViewSourceService):
+        await channel.view_sources_impl(
+            "unused.yaml",
+            identifier=str(channel_id),
+            date_from="2026-01-02",
+            date_to="2026-01-03",
+            timezone_name="UTC",
+            lookback_hours=24,
+            limit=50,
+            phone="+79000000007",
+        )
+
+    service = _StubViewSourceService.instances[-1]
+    assert service.kwargs["phone"] == "+79000000007"
+
+
+@pytest.mark.anyio
+async def test_view_sources_refuses_before_anything_opens(cli_env, capsys):
+    """A bad zone or an empty window is a refusal before the store is opened —
+    one line on stderr, exit 1, nothing on stdout (#2351)."""
+    from tg_agent.cli import runtime
+    from tg_agent.cli.commands import channel
+
+    opened = []
+
+    async def refusing_init_db(_config_path):
+        opened.append("db")
+        raise AssertionError("the store must not open for a refused request")
+
+    with patch.object(runtime, "init_db", refusing_init_db):
+        with pytest.raises(typer.Exit):
+            await channel.view_sources_impl(
+                "unused.yaml",
+                identifier="@nosuch",
+                date_from="2026-01-02",
+                date_to="2026-01-03",
+                timezone_name="Mars/Olympus_Mons",
+                lookback_hours=24,
+                limit=50,
+                phone=None,
+            )
+        with pytest.raises(typer.Exit):
+            await channel.view_sources_impl(
+                "unused.yaml",
+                identifier="@nosuch",
+                date_from="2026-01-03",
+                date_to="2026-01-02",
+                timezone_name="UTC",
+                lookback_hours=24,
+                limit=50,
+                phone=None,
+            )
+        with pytest.raises(typer.BadParameter):
+            await channel.view_sources_impl(
+                "unused.yaml",
+                identifier="@nosuch",
+                date_from="not-a-date",
+                date_to="2026-01-03",
+                timezone_name="UTC",
+                lookback_hours=24,
+                limit=50,
+                phone=None,
+            )
+    assert opened == []
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "Mars/Olympus_Mons" in captured.err
+
+
+@pytest.mark.anyio
+async def test_view_sources_of_an_untracked_channel_asks_sources_alone(cli_env):
+    """A channel the store does not track has no candidates — the export asks the
+    channel sources and answers an empty posts list, not a refusal."""
+    _StubViewSourceService.instances = []
+    pool = _view_source_pool()
+    from tg_agent.cli import runtime
+    from tg_agent.cli.commands import channel
+    from tg_agent.config import AppConfig
+
+    db = MagicMock()
+    db.get_channels = AsyncMock(return_value=[])
+    db.close = AsyncMock()
+
+    with patch.object(runtime, "init_db", AsyncMock(return_value=(AppConfig(), cli_env))), \
+         patch.object(runtime, "init_pool", AsyncMock(return_value=(None, pool))), \
+         patch.object(channel, "ViewSourceStatsService", _StubViewSourceService):
+        await channel.view_sources_impl(
+            "unused.yaml",
+            identifier="@untracked2453",
+            date_from="2026-01-02",
+            date_to="2026-01-03",
+            timezone_name="UTC",
+            lookback_hours=24,
+            limit=50,
+            phone=None,
+        )
+
+    service = _StubViewSourceService.instances[-1]
+    assert service.kwargs["chat_id"] == "@untracked2453"
+    assert service.kwargs["posts"] == []

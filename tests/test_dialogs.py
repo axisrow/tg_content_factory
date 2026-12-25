@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
+import json
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -79,6 +80,9 @@ def _bind_dialog_cache_methods(pool):
     # #1359 added the resumable-sweep collaborators; bind them for the same
     # reason as above, or the sweep silently runs against mocks.
     pool._flush_dialog_chunk = ClientPool._flush_dialog_chunk.__get__(pool, ClientPool)
+    # #2272: the cross-process resume boundary rides the same bind-or-mock trap.
+    pool._load_sweep_resume = ClientPool._load_sweep_resume.__get__(pool, ClientPool)
+    pool._store_sweep_boundary = ClientPool._store_sweep_boundary.__get__(pool, ClientPool)
     pool._dialog_refresh_tasks = {}
 
 
@@ -489,6 +493,35 @@ async def test_leave_channels_marked_own_channel_still_refused_by_creator_guard(
     assert not [record.getMessage() for record in caplog.records if "failed for" in record.getMessage()]
 
 
+@pytest.mark.anyio
+async def test_leave_channels_marked_id_takes_the_channel_route_whatever_type_came(caplog):
+    """#2382 review: a marked ``-100<bare>`` id is a channel whatever type came
+    with it. Only a queued payload pairs one with a stale type — and
+    ``PeerChat(bare)`` is a real basic group, which that payload used to leave."""
+    from telethon.tl.types import PeerChannel
+
+    from tg_agent.telegram.client_pool import ClientPool
+
+    bare_a, marked_a = 1900182000, -1001900182000
+    bare_b, marked_b = 1001900182, -1001001900182
+    ch_a = _channel_entity(bare_a, title="Public Channel", creator=False)
+    ch_b = _channel_entity(bare_b, title="Public Supergroup", creator=False, megagroup=True)
+    pool, mock_client, resolved = _creator_guard_pool({bare_a: ch_a, bare_b: ch_b})
+
+    with (
+        patch("tg_agent.telegram.pool_dialogs.asyncio.sleep", AsyncMock()),
+        caplog.at_level("WARNING", logger="tg_agent.telegram.pool_dialogs"),
+    ):
+        result = await ClientPool.leave_channels(
+            pool, _GUARD_PHONE, [(marked_a, "group"), (marked_b, "dm")]
+        )
+
+    assert result == {marked_a: True, marked_b: True}
+    assert resolved == [(PeerChannel(bare_a), False), (PeerChannel(bare_b), False)]
+    assert mock_client.delete_dialog.await_args_list == [((ch_a,), {}), ((ch_b,), {})]
+    assert not caplog.records
+
+
 # ------------------------------------------------------------------
 # dialogs leave / delete: an outcome that is not the word "failed" (#2337)
 # ------------------------------------------------------------------
@@ -842,6 +875,59 @@ async def test_delete_dialogs_marked_channel_id_resolves_bare_peer(caplog):
     assert result == {marked_a: True, marked_b: True}
     assert resolved_peers == [PeerChannel(bare_a), PeerChannel(bare_b)]
     assert len([r for r in invoked_requests if isinstance(r, DeleteChannelRequest)]) == 2
+    assert not caplog.records
+
+
+@pytest.mark.anyio
+async def test_delete_dialogs_marked_id_takes_the_channel_route_whatever_type_came(caplog):
+    """#2382 review: a marked ``-100<bare>`` id is a channel whatever type came
+    with it — a stale ``group`` type used to send ``delete_chat(bare)``, the
+    request that deletes a basic group under that number."""
+    from telethon.tl.functions.channels import DeleteChannelRequest
+    from telethon.tl.types import PeerChannel
+
+    from tg_agent.telegram.client_pool import ClientPool
+
+    bare_a, marked_a = 1900182000, -1001900182000
+    bare_b, marked_b = 1001900182, -1001001900182
+    entities = {
+        bare_a: _channel_entity(bare_a, title="Owned Channel", creator=True),
+        bare_b: _channel_entity(bare_b, title="Owned Supergroup", creator=True, megagroup=True),
+    }
+
+    pool = MagicMock(spec=ClientPool)
+    invoked_requests = []
+    resolved_peers = []
+
+    async def _invoke(request):
+        invoked_requests.append(request)
+
+    async def _resolve(session, phone, peer, *, operation, use_input_entity):
+        resolved_peers.append(peer)
+        if not isinstance(peer, PeerChannel) or peer.channel_id not in entities:
+            raise ValueError(f"Could not find the input entity for {peer!r}")
+        return entities[peer.channel_id]
+
+    mock_client = MagicMock(side_effect=_invoke)
+    mock_client.delete_dialog = AsyncMock()
+    pool.resolve_entity_with_warm = _resolve
+    pool.get_client_by_phone = AsyncMock(return_value=(mock_client, _GUARD_PHONE))
+    pool.release_client = AsyncMock()
+    pool._db = MagicMock()
+    pool._db.repos.dialog_cache.clear_dialogs = AsyncMock()
+    pool.invalidate_dialogs_cache = MagicMock()
+
+    with (
+        patch("tg_agent.telegram.pool_dialogs.asyncio.sleep", AsyncMock()),
+        caplog.at_level("WARNING", logger="tg_agent.telegram.pool_dialogs"),
+    ):
+        result = await ClientPool.delete_dialogs(
+            pool, _GUARD_PHONE, [(marked_a, "group"), (marked_b, "dm")]
+        )
+
+    assert result == {marked_a: True, marked_b: True}
+    assert resolved_peers == [PeerChannel(bare_a), PeerChannel(bare_b)]
+    assert [type(request) for request in invoked_requests] == [DeleteChannelRequest, DeleteChannelRequest]
     assert not caplog.records
 
 
@@ -1981,6 +2067,109 @@ async def test_sweep_keeps_progress_on_blocking_flood(db):
     assert mock_client.iter_dialogs.call_count == 1
     cached = await db.repos.dialog_cache.list_dialogs("+1234567890")
     assert [row["channel_id"] for row in cached] == [-1001]
+
+    # The boundary the interrupted pass stopped at is saved for the next
+    # process (#2272).
+    boundary = await db.repos.dialog_cache.get_sweep_cursor("+1234567890")
+    assert boundary is not None
+    assert boundary["offset_id"] == 11
+
+
+async def test_blocking_flood_boundary_resumes_in_a_new_process(db):
+    """#2272: the rerun the CLI advises after a blocking flood is a NEW process,
+    and its sweep continues from the saved boundary instead of re-reading every
+    page the interrupted pass already saved. The completed snapshot keeps the
+    head rows, and the spent boundary is retired."""
+    from telethon_floodgate import FloodWaitInfo, HandledFloodWaitError
+
+    from tg_agent.telegram.client_pool import ClientPool
+
+    head = _make_channel_dialog(-1001, title="Head", message_id=11)
+    tail = _make_channel_dialog(-1002, title="Tail", message_id=22)
+
+    async def _floods():
+        yield head
+        raise HandledFloodWaitError(
+            FloodWaitInfo(
+                operation="get_dialogs_for_phone",
+                phone="+1234567890",
+                wait_seconds=3600,
+                next_available_at_utc=datetime(2026, 1, 1, tzinfo=timezone.utc),
+                detail="blocking",
+            )
+        )
+
+    pool = _sweep_pool(db)
+    mock_client = MagicMock()
+    mock_client.iter_dialogs.side_effect = [_floods()]
+    pool.get_client_by_phone = AsyncMock(return_value=(mock_client, "+1234567890"))
+    result = await ClientPool._fetch_dialogs_for_phone(
+        pool, "+1234567890", True, "full", "full"
+    )
+    assert result.partial is True
+
+    # The rerun: a fresh pool over the same database, like a new CLI process.
+    pool2 = _sweep_pool(db)
+    mock_client2 = MagicMock()
+    pages: list[dict] = []
+
+    def _tail_page(**kwargs):
+        pages.append(kwargs)
+        return _dialog_stream([tail])
+
+    mock_client2.iter_dialogs = MagicMock(side_effect=_tail_page)
+    pool2.get_client_by_phone = AsyncMock(return_value=(mock_client2, "+1234567890"))
+    result2 = await ClientPool._fetch_dialogs_for_phone(
+        pool2, "+1234567890", True, "full", "full"
+    )
+
+    # Decisive: the rerun did not start at offset 0 -- it resumed from the
+    # boundary, so page one was never requested again.
+    assert pages and pages[0].get("offset_peer") is not None
+    assert result2.partial is False
+    # The completed snapshot preserves the head the first pass persisted.
+    cached = await db.repos.dialog_cache.list_dialogs("+1234567890")
+    assert [row["channel_id"] for row in cached] == [-1001, -1002]
+    # The boundary is spent: a completed sweep leaves no resume state.
+    assert await db.repos.dialog_cache.get_sweep_cursor("+1234567890") is None
+
+
+async def test_stale_sweep_boundary_is_discarded_not_resumed(db):
+    """A boundary older than the resume TTL is spent: the sweep restarts at the
+    top, because dialogs joined since the interrupted pass sit ahead of the
+    boundary and resuming would silently skip them."""
+    from tg_agent.telegram.client_pool import ClientPool
+
+    stale_peer = {"cls": "InputPeerChannel", "channel_id": 1001, "access_hash": 0}
+    await db.repos.dialog_cache.save_sweep_cursor(
+        "+1234567890",
+        {
+            "offset_id": 11,
+            "offset_date": datetime(2026, 1, 1, tzinfo=timezone.utc).isoformat(),
+            "offset_peer": json.dumps(stale_peer),
+            "updated_at": (
+                datetime.now(timezone.utc) - timedelta(days=3)
+            ).isoformat(),
+        },
+    )
+
+    pool = _sweep_pool(db)
+    mock_client = MagicMock()
+    pages: list[dict] = []
+
+    def _page(**kwargs):
+        pages.append(kwargs)
+        return _dialog_stream([_make_channel_dialog(-1003, message_id=33)])
+
+    mock_client.iter_dialogs = MagicMock(side_effect=_page)
+    pool.get_client_by_phone = AsyncMock(return_value=(mock_client, "+1234567890"))
+    result = await ClientPool._fetch_dialogs_for_phone(
+        pool, "+1234567890", True, "full", "full"
+    )
+
+    # Decisive: the stale boundary was not fed to the iterator.
+    assert pages and pages[0].get("offset_peer") is None
+    assert result.partial is False
 
 
 async def test_sweep_stops_when_a_resumed_pass_adds_nothing(db):

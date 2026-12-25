@@ -25,10 +25,12 @@ OLD = datetime(2024, 12, 30, 12, 0, 0, tzinfo=timezone.utc)
 pytestmark = pytest.mark.aiosqlite_serial
 
 
-def _add_message(db, message_id: int, text: str, date: datetime) -> None:
+def _add_message(db, message_id: int, text: str, date: datetime, media_type: str | None = None) -> None:
     asyncio.run(
         db.insert_message(
-            Message(channel_id=100, message_id=message_id, text=text, date=date)
+            Message(
+                channel_id=100, message_id=message_id, text=text, date=date, media_type=media_type
+            )
         )
     )
 
@@ -235,6 +237,30 @@ def test_search_channel_id_reaches_semantic_and_hybrid_engines(mode):
     assert called.await_args.kwargs["channel_id"] == CHANNEL
 
 
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        pytest.param({"mode": "tg"}, id="tg-alias"),
+        pytest.param({"mode": "telegram"}, id="telegram"),
+        pytest.param({"mode": "my_chats"}, id="my_chats"),
+        pytest.param({"purge_cache": True}, id="purge-cache"),
+        pytest.param({"index_now": True}, id="index-now"),
+    ],
+)
+def test_search_channel_id_is_refused_before_the_store_opens(overrides):
+    """#2374: a mode or a side task that reads no channel took --channel-id and dropped it —
+    the Premium search spent its quota on every channel's posts. On the argparse entry as on
+    the Typer one: refused before the store is opened (the ``tg`` alias included)."""
+    from tg_agent.cli.commands.search import run
+
+    init_db = AsyncMock(side_effect=AssertionError("the store was opened"))
+    with patch("tg_agent.cli.commands.search.runtime.init_db", init_db), pytest.raises(typer.Exit) as excinfo:
+        run(_ns(query="test", channel_id=CHANNEL, **overrides))
+
+    assert excinfo.value.exit_code == 1
+    init_db.assert_not_awaited()
+
+
 # ---------------------------------------------------------------------------
 # issue #2345: --format csv has no envelope for `has_more`, so a cut says so on stderr
 # ---------------------------------------------------------------------------
@@ -324,3 +350,46 @@ def test_search_csv_id_is_the_telegram_message_id(cli_env, capsys):
     row = next(r for r in rows if r["message_id"] == str(IDS_POST_ID))
     assert row["id"] == str(IDS_POST_ID)
     assert row["row_id"] == str(key)
+
+
+# ---------------------------------------------------------------------------
+# issue #2361: the stored media_type reaches the hit — a photo post and a
+# text post no longer render alike.
+# ---------------------------------------------------------------------------
+
+MEDIA_POST_ID = 5002
+
+
+def _seed_photo_and_text_post(db) -> None:
+    """One photo post without a caption beside the text hits, under one keyword."""
+    _add_message(db, MEDIA_POST_ID, "нейросети", FRESH, media_type="photo")
+
+
+def test_search_json_hit_carries_the_stored_media_type(cli_env, capsys):
+    """#2361: a hit's `media_type` is the stored value — `photo` for a photo
+    post, `null` for a text post — appended after the existing fields."""
+    _seed(cli_env)
+    _seed_photo_and_text_post(cli_env)
+
+    _run_search(output_format="json")
+
+    hits = {m["message_id"]: m for m in json.loads(capsys.readouterr().out)["messages"]}
+    assert hits[MEDIA_POST_ID]["media_type"] == "photo"
+    assert hits[MEDIA_POST_ID]["text"] == "нейросети"  # a photo with a caption is a photo still
+    assert hits[1]["media_type"] is None
+    assert list(hits[MEDIA_POST_ID])[-1] == "media_type"  # additive: last key
+
+
+def test_search_csv_has_a_media_type_column(cli_env, capsys):
+    """#2361: the CSV header carries `media_type`, appended last; a photo post's
+    cell is `photo`, a text post's is empty."""
+    _seed(cli_env)
+    _seed_photo_and_text_post(cli_env)
+
+    _run_search(output_format="csv")
+
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0].split(",")[-1] == "media_type"
+    rows = {r["message_id"]: r for r in csv.DictReader(io.StringIO("\n".join(lines)))}
+    assert rows[str(MEDIA_POST_ID)]["media_type"] == "photo"
+    assert rows["1"]["media_type"] == ""

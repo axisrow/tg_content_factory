@@ -14,7 +14,7 @@ from tg_agent.cli.commands.search import run
 
 def _args(**overrides):
     defaults = {"config": "config.yaml", "mode": "local", "query": "test", "limit": 20,
-                "channel_id": None, "min_length": 0, "max_length": 0, "fts": False,
+                "channel_id": None, "min_length": 0, "max_length": None, "fts": False,
                 "index_now": False, "reset_index": False}
     defaults.update(overrides)
     return cli_ns(**defaults)
@@ -303,7 +303,7 @@ def test_hybrid_search(capsys):
          patch("tg_agent.cli.commands.search.EmbeddingService", return_value=_make_embedding_service()), \
          patch("tg_agent.cli.commands.search.SearchEngine", return_value=mock_engine), \
          patch("asyncio.run", fake_asyncio_run):
-        run(_args(mode="hybrid", fts=True, min_length=0, max_length=0))
+        run(_args(mode="hybrid", fts=True, min_length=0, max_length=None))
     assert "Found 0" in capsys.readouterr().out
 
 
@@ -333,7 +333,9 @@ def test_my_chats_search(capsys):
 
 
 def test_channel_search(capsys):
-    db = make_cli_db()
+    # #2359: the channel mode asks the store whether the number names a channel
+    # row; this store holds none, so the id reaches the engine as given.
+    db = make_cli_db(get_channels=AsyncMock(return_value=[]))
     config = make_cli_config()
     pool = _make_pool()
     result = MagicMock(total=0, query="test", messages=[], error=None)
@@ -345,12 +347,15 @@ def test_channel_search(capsys):
          patch("asyncio.run", fake_asyncio_run):
         run(_args(mode="channel", channel_id=100))
     assert "Found 0" in capsys.readouterr().out
+    assert mock_engine.search_in_channel.await_args.args[0] == 100
 
 
 def test_channel_search_normalises_marked_channel_id(capsys):
     # The marked ``-100<bare>`` spelling names the same channel as the bare id
     # the store and the PeerChannel lookup use (#2374): the engine gets it bare.
-    db = make_cli_db()
+    # #2359: the channel mode asks the store whether the number names a channel
+    # row; this store holds none.
+    db = make_cli_db(get_channels=AsyncMock(return_value=[]))
     config = make_cli_config()
     pool = _make_pool()
     result = MagicMock(total=0, query="test", messages=[], has_more=False, error=None)
