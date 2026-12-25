@@ -416,13 +416,22 @@ def _chat_id_from_updates(updates: Any) -> int | None:
     peer of the service message about the join — ``chats`` left empty — and an id
     nobody dug out left every invite join without its watch window. Best effort
     like :func:`_marked_id`: a peer nothing at hand describes is skipped, and a
-    user id is no chat — the join landed in a group, never a dialog.
+    user id is no chat — the join landed in a group, never a dialog. The relayed
+    answer may nest the update list one shape deeper (an Updates where the list
+    belongs, live on 2026-12-26) — unwrapped once, and whatever else unwalkable
+    costs the id alone, never the join it already answered (#2173).
     """
-    for update in getattr(updates, "updates", None) or []:
-        peer = getattr(getattr(update, "message", None), "peer_id", None)
-        marked = _marked_id(peer) if peer is not None else None
-        if marked is not None and marked < 0:
-            return marked
+    try:
+        entries = getattr(updates, "updates", None)
+        if entries is not None and not isinstance(entries, (list, tuple)):
+            entries = getattr(entries, "updates", None)
+        for update in entries or []:
+            peer = getattr(getattr(update, "message", None), "peer_id", None)
+            marked = _marked_id(peer) if peer is not None else None
+            if marked is not None and marked < 0:
+                return marked
+    except Exception:
+        return None
     return None
 
 

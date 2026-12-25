@@ -1,0 +1,13 @@
+{
+  // Pyright resolves the workspace's own packages and the project venv; without
+  // this file every `tg_agent.*` import reads "could not be resolved" although
+  // pytest/ruff/CI are green — the editable install lives in .venv, and tg_shared
+  // is a workspace package the tests import.
+  "include": ["tg_agent", "tests"],
+  "extraPaths": [".", "packages/tg_shared/src"],
+  "venvPath": ".",
+  "venv": ".venv",
+  "reportMissingImports": "warning",
+  "reportMissingTypeStubs": false,
+  "typeCheckingMode": "off"
+}
