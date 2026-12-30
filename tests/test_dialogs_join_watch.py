@@ -2000,3 +2000,20 @@ async def test_an_invite_approval_is_not_a_second_join_for_the_limit(db):
     rows = await db.repos.join_log.joins_since(PHONE, since=_ago(hours=24))
 
     assert [row["event"] for row in rows] == ["requested"]
+
+
+@pytest.mark.parametrize("chats", [42, True, "invalid", {"id": 1}])
+def test_malformed_invite_chats_preserves_answered_join_audit(cli_env, chats):
+    """Malformed optional response metadata must not lose the acknowledged audit row."""
+    class MalformedChatsTransport(_Transport):
+        async def import_chat_invite(self, invite):
+            return SimpleNamespace(chats=chats, updates=[])
+
+    result, _ = _run(
+        cli_env, MalformedChatsTransport(), "https://t.me/+AAAAExampleHash", "--phone", PHONE, "--yes",
+        "--watch", "0", "--no-auto-press",
+    )
+    assert result.exit_code == 0, result.output
+    rows = _journaled(cli_env)
+    assert [row["event"] for row in rows] == ["joined"]
+    assert [row["chat_id"] for row in rows] == [None]

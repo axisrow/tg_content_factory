@@ -2447,13 +2447,16 @@ class TelegramActionService:
                         if invite_hash:
                             import_chat_invite = self._require_explicit_operation(client, "import_chat_invite")
                             updates = await import_chat_invite(invite_hash)
-                            chats = getattr(updates, "chats", None) or []
-                            chat_id = _marked_id(chats[0]) if chats else None
-                            if chat_id is None:
-                                # The live answer names the joined chat only by the service
-                                # message's peer in ``updates`` (#2448): dug out here, or
-                                # the watch window of a private group would never open.
-                                chat_id = _chat_id_from_updates(updates)
+                            try:
+                                chats = getattr(updates, "chats", None)
+                                if chats is None or isinstance(chats, (list, tuple)):
+                                    chat_id = _marked_id(chats[0]) if chats else None
+                                    if chat_id is None:
+                                        chat_id = _chat_id_from_updates(updates)
+                                # Invalid optional metadata must not lose the acknowledged audit row.
+                                # Leave the chat id unknown rather than acting on a malformed answer.
+                            except Exception:
+                                chat_id = None
                         else:
                             target = self._normalize_public_join_target(target)
                             entity = await self._resolve_entity(client, phone=acquired_phone, identifier=target)
