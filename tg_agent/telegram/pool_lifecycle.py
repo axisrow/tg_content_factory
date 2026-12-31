@@ -44,6 +44,7 @@ from tg_agent.telegram.backends import (
     TelegramTransportSession,
     TelethonCliRequiredError,
 )
+from tg_agent.telegram.session_lock import SessionLockError
 from tg_agent.telegram.utils import normalize_utc
 from tg_agent.utils.safe_logging import mask_phone
 
@@ -114,8 +115,8 @@ class ClientLifecycleMixin:
     _backend_router: BackendRouter
     _session_overrides: dict[str, str]
     # phone → the refusal that stopped this round's connect before anything was sent:
-    # a local-limit deferral with a deadline (#2138) or telethon-cli's own (#2285).
-    _connect_deferrals: dict[str, TelegramRateLimitedError | TelethonCliRequiredError]
+    # a flood deadline (#2138), backend refusal (#2285) or competing lock (#2493).
+    _connect_deferrals: dict[str, TelegramRateLimitedError | TelethonCliRequiredError | SessionLockError]
     _active_leases: dict[str, list[BackendClientLease]]
     _dialogs_fetched: set[str]
     clients: dict[str, object]
@@ -324,11 +325,9 @@ class ClientLifecycleMixin:
                     "Connect of %s deferred by the local flood guard: %s", mask_phone(acc.phone), e
                 )
                 return None
-            except TelethonCliRequiredError as e:
-                # telethon-cli is the one way to Telegram (#2285): its refusal is why
-                # this account is not connected. Kept like a deferral, so the CLI
-                # reports the reason instead of advising `account add` — this one has
-                # no deadline to wait out. One line: the message is the whole reason.
+            except (TelethonCliRequiredError, SessionLockError) as e:
+                # Keep the backend refusal or competing session holder (#2493)
+                # so the CLI can explain why this phone never connected.
                 self._connect_deferrals[acc.phone] = e
                 logger.error("Connect of %s refused: %s", mask_phone(acc.phone), e)
                 return None

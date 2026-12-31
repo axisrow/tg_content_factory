@@ -375,10 +375,7 @@ async def init_pool(
         # only a real pool's dict of refusals may trigger the raise.
         deferrals = getattr(pool, "_connect_deferrals", None)
         if isinstance(deferrals, dict) and deferrals:
-            # The pool is empty because the local flood guard refused every
-            # connect before anything was sent (#2138): that is a reason with
-            # a deadline, not "no accounts". Re-raise the refusal — main()
-            # prints the curated `Refused:` line and exits 1, the same
-            # contract as every other local-limit refusal.
+            # Surface the recorded refusal (flood deadline, backend error
+            # or session lock holder) instead of advising `account add`.
             raise next(iter(deferrals.values()))
     return auth, pool
