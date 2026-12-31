@@ -416,13 +416,22 @@ def _chat_id_from_updates(updates: Any) -> int | None:
     peer of the service message about the join — ``chats`` left empty — and an id
     nobody dug out left every invite join without its watch window. Best effort
     like :func:`_marked_id`: a peer nothing at hand describes is skipped, and a
-    user id is no chat — the join landed in a group, never a dialog.
+    user id is no chat — the join landed in a group, never a dialog. The relayed
+    answer may nest the update list one shape deeper (an Updates where the list
+    belongs, live on 2026-12-26) — unwrapped once, and whatever else unwalkable
+    costs the id alone, never the join it already answered (#2173).
     """
-    for update in getattr(updates, "updates", None) or []:
-        peer = getattr(getattr(update, "message", None), "peer_id", None)
-        marked = _marked_id(peer) if peer is not None else None
-        if marked is not None and marked < 0:
-            return marked
+    try:
+        entries = getattr(updates, "updates", None)
+        if entries is not None and not isinstance(entries, (list, tuple)):
+            entries = getattr(entries, "updates", None)
+        for update in entries or []:
+            peer = getattr(getattr(update, "message", None), "peer_id", None)
+            marked = _marked_id(peer) if peer is not None else None
+            if marked is not None and marked < 0:
+                return marked
+    except Exception:
+        return None
     return None
 
 
@@ -2438,13 +2447,16 @@ class TelegramActionService:
                         if invite_hash:
                             import_chat_invite = self._require_explicit_operation(client, "import_chat_invite")
                             updates = await import_chat_invite(invite_hash)
-                            chats = getattr(updates, "chats", None) or []
-                            chat_id = _marked_id(chats[0]) if chats else None
-                            if chat_id is None:
-                                # The live answer names the joined chat only by the service
-                                # message's peer in ``updates`` (#2448): dug out here, or
-                                # the watch window of a private group would never open.
-                                chat_id = _chat_id_from_updates(updates)
+                            try:
+                                chats = getattr(updates, "chats", None)
+                                if chats is None or isinstance(chats, (list, tuple)):
+                                    chat_id = _marked_id(chats[0]) if chats else None
+                                    if chat_id is None:
+                                        chat_id = _chat_id_from_updates(updates)
+                                # Invalid optional metadata must not lose the acknowledged audit row.
+                                # Leave the chat id unknown rather than acting on a malformed answer.
+                            except Exception:
+                                chat_id = None
                         else:
                             target = self._normalize_public_join_target(target)
                             entity = await self._resolve_entity(client, phone=acquired_phone, identifier=target)
