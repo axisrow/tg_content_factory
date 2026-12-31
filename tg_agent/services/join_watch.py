@@ -64,7 +64,7 @@ _NO_STANDING = "standing not asked: a basic group has none"
 
 
 def is_challenge(item: NormalizedIncoming) -> bool:
-    """Whether one arrival is an anti-bot's challenge.
+    """Whether one arrival is a candidate for the join challenge.
 
     A challenge is a bot's message that is addressed to this account — Telegram's
     ``mentioned`` flag, true for a name or @username mention as the receiving account
@@ -75,16 +75,21 @@ def is_challenge(item: NormalizedIncoming) -> bool:
 
 
 def challenge_in(arrivals: list[tuple[datetime, NormalizedIncoming]]) -> tuple[datetime, NormalizedIncoming] | None:
-    """The first anti-bot challenge of a watch window, or ``None``."""
+    """Prefer the first bot mention, falling back to the first inline keyboard (#2495)."""
+    fallback = None
     for at, item in arrivals:
-        if is_challenge(item):
+        if not is_challenge(item):
+            continue
+        if item.mentioned:
             return at, item
-    return None
+        if fallback is None:
+            fallback = at, item
+    return fallback
 
 
 def _ends_at_challenge(chat_id: int | None) -> Callable[[NormalizedIncoming], bool]:
-    """What ends a join watch early (#2297): the joined chat's first challenge."""
-    return lambda item: item.chat_id == chat_id and is_challenge(item)
+    """Only an addressed challenge is decisive. A keyboard alone may be a greeting."""
+    return lambda item: item.chat_id == chat_id and is_challenge(item) and bool(item.mentioned)
 
 
 @dataclass(frozen=True)
@@ -187,7 +192,7 @@ async def watch_join(
     watch_sec: float = DEFAULT_WATCH_SEC,
 ) -> JoinWatch:
     """Listen to ``chat_id`` for ``watch_sec`` after a join — or until the chat's first
-    challenge — then ask for the account's standing there, and journal both.
+    bot mention — then ask for the account's standing there, and journal both.
     ``watch_sec=0`` asks the standing alone.
 
     A relay that fails under the window raises; nothing is journaled then. A basic
@@ -280,10 +285,8 @@ class PreJoinWindow:
     subscribed: a join by an invite link names its chat only in the answer, and a
     public one could subscribe targeted only after the resolve — one uniform
     subscription serves both, and :meth:`collect` keeps the joined chat's arrivals
-    alone. The window ends at the joined chat's first challenge — after one the verdict
-    cannot be ``clean``, and the automatic press answers it in seconds, not once the
-    window ran out (#2297) — or at ``joined + watch_sec``: whatever arrived between the
-    subscription and the answer belongs to it too.
+    alone. The window ends at the joined chat's first bot mention or at
+    ``joined + watch_sec``. Arrivals between subscription and the answer count too.
     """
 
     def __init__(self, queue: asyncio.Queue, *, watch_sec: float):
@@ -293,7 +296,7 @@ class PreJoinWindow:
     async def collect(
         self, *, joined: datetime, chat_id: int
     ) -> tuple[list[tuple[datetime, NormalizedIncoming]], float]:
-        """Drain the queue until the window's end — the joined chat's first challenge,
+        """Drain the queue until the window's end — the joined chat's first bot mention,
         or its time — and how long it ran, over the joined chat's arrivals alone.
         Raises ``WaitWindowClosedError`` when the owner stopped listening first: the
         window did not run, and the caller says so — never a verdict over a window
