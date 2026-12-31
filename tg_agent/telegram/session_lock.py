@@ -43,6 +43,7 @@ import asyncio
 import atexit
 import hashlib
 import os
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -102,12 +103,11 @@ class SessionLock:
     """Exclusive, OS-released lock for one Telegram session, held for process lifetime."""
 
     def __init__(self, label: str, session_identity: str, *, lock_dir: Path = DEFAULT_LOCK_DIR):
-        digest = hashlib.sha256(session_identity.encode("utf-8")).hexdigest()[:16]
         lock_dir.mkdir(parents=True, exist_ok=True)
         # Keyed by the session alone: with the label in the name, renaming an
         # account (e.g. "default" -> "work") let an old and a new process both
         # connect the same session, each holding its own lock file.
-        self.path = lock_dir / f"session-{digest}.lock"
+        self.path = _lock_path(lock_dir, session_identity)
         self._fh: Optional[IO] = None
 
     def acquire(
@@ -225,6 +225,62 @@ def _lock_dir() -> Path:
     without sharing any project config.
     """
     return Path(os.environ.get("TGCF_SESSION_LOCK_DIR") or DEFAULT_LOCK_DIR)
+
+
+def _lock_path(directory: Path, identity: str) -> Path:
+    digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16]
+    return directory / f"session-{digest}.lock"
+
+
+def _process_age(pid: int, snapshot: float) -> int | None:
+    """Linux stat field 22 is in ticks since boot. Ignore PIDs newer than the lock snapshot."""
+    try:
+        # The parenthesized command may contain spaces and closing parentheses.
+        fields = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[1].split()
+        started = int(fields[19]) / os.sysconf("SC_CLK_TCK")
+        if 0 < started <= snapshot:
+            return int(snapshot - started)
+    except (OSError, ValueError, IndexError, ZeroDivisionError):
+        pass
+    return None
+
+
+class SessionLockSnapshot:
+    """Read Linux flock owners once per listing, without taking locks or trusting stale PID text."""
+
+    def __init__(self) -> None:
+        self._owners: dict[str, int] = {}
+        self._snapshot = 0.0
+        if sys.platform != "linux":
+            return
+        try:
+            if not _lock_dir().is_dir():
+                return
+            self._snapshot = time.clock_gettime(time.CLOCK_BOOTTIME)
+            with Path("/proc/locks").open(encoding="ascii") as locks:
+                for line in locks:
+                    fields = line.split()
+                    if len(fields) >= 6 and fields[1:4] == ["FLOCK", "ADVISORY", "WRITE"]:
+                        pid = int(fields[4])
+                        if pid > 0:
+                            self._owners[fields[5]] = pid
+        except (OSError, ValueError):
+            self._owners.clear()
+
+    def __bool__(self) -> bool:
+        return bool(self._owners)
+
+    def holder(self, session: str) -> tuple[int, int | None] | None:
+        """Match by device and inode. Expose only the PID and verifiable process age."""
+        if not session:
+            return None
+        try:
+            info = _lock_path(_lock_dir(), f"string:{session}").lstat()
+        except OSError:
+            return None
+        key = f"{os.major(info.st_dev):02x}:{os.minor(info.st_dev):02x}:{info.st_ino}"
+        pid = self._owners.get(key)
+        return (pid, _process_age(pid, self._snapshot)) if pid else None
 
 
 def _grace_seconds() -> float:
