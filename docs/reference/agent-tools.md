@@ -67,7 +67,7 @@
 | `add_pipeline` | WRITE | Создать пайплайн |
 | `edit_pipeline` | WRITE | Редактировать |
 | `toggle_pipeline` | WRITE | Вкл/выкл |
-| `delete_pipeline` | DELETE | Удалить |
+| `delete_pipeline` | DELETE | Удалить только после «Разрешить один раз» для указанного `pipeline_id`. Без интерактивного диалога удаление запрещено. |
 | `run_pipeline` | WRITE | Запустить |
 | `generate_draft` | WRITE | Генерировать контент |
 | `list_pipeline_runs` | READ | История запусков |
@@ -106,7 +106,7 @@
 | `get_search_query` | READ | Получить запрос |
 | `add_search_query` | WRITE | Добавить запрос |
 | `edit_search_query` | WRITE | Редактировать |
-| `delete_search_query` | DELETE | Удалить |
+| `delete_search_query` | DELETE | Удалить только после «Разрешить один раз» для указанного `sq_id`. Без интерактивного диалога удаление запрещено. |
 | `toggle_search_query` | WRITE | Вкл/выкл |
 | `run_search_query` | WRITE | Запустить вручную |
 | `get_search_query_stats` | READ | Статистика совпадений за период |

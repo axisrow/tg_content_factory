@@ -6,6 +6,7 @@ from typing import Any
 from claude_agent_sdk import tool
 from mcp.types import ToolAnnotations
 
+from tg_agent.agent.permission_gate import require_delete_approval
 from tg_agent.agent.tools._pipeline_runtime import parse_agent_target_refs
 from tg_agent.agent.tools._registry import (
     ToolInputError,
@@ -182,7 +183,7 @@ def register_pipeline_write_tools(db: Any, ctx: Any) -> list[Any]:
 
     @tool(
         "delete_pipeline",
-        "⚠️ DANGEROUS: Delete a content pipeline permanently. Requires confirm=true.",
+        "⚠️ DANGEROUS: Delete a content pipeline permanently. Requires confirm=true and interactive one-time approval.",
         DELETE_PIPELINE_SCHEMA,
         annotations=ToolAnnotations(destructiveHint=True),
     )
@@ -198,6 +199,9 @@ def register_pipeline_write_tools(db: Any, ctx: Any) -> list[Any]:
             gate = require_confirmation(f"безвозвратно удалит пайплайн '{name}'", args)
             if gate:
                 return gate
+            denied = await require_delete_approval("delete_pipeline", pipeline_id)
+            if denied is not None:
+                return denied
             await svc.delete(pipeline_id)
             return _text_response(f"Пайплайн '{name}' удалён.")
         except Exception as exc:

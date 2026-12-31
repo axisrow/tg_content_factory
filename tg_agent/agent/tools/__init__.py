@@ -31,7 +31,7 @@ def _wrap_with_session_gate(tool: SdkMcpTool) -> SdkMcpTool:
 
     @functools.wraps(original_handler)
     async def wrapped_handler(*args, **kwargs):
-        from tg_agent.agent.permission_gate import get_gate, get_request_context
+        from tg_agent.agent.permission_gate import SCOPED_DELETE_IDS, get_gate, get_request_context
         from tg_agent.agent.tools.permissions import PHONE_BINDED_TOOLS, ToolAccessState
 
         if tool_name in PHONE_BINDED_TOOLS:
@@ -44,7 +44,7 @@ def _wrap_with_session_gate(tool: SdkMcpTool) -> SdkMcpTool:
                 state = ctx.tool_access_policy.get(tool_name, ToolAccessState.DENIED)
             elif ctx is not None and ctx.db_permissions is not None:
                 state = ToolAccessState.ALLOWED if ctx.db_permissions.get(tool_name, True) else ToolAccessState.DENIED
-            if state == ToolAccessState.REQUESTABLE:
+            if state == ToolAccessState.REQUESTABLE and tool_name not in SCOPED_DELETE_IDS:
                 result = await gate.check(tool_name, kwargs.get("phone", ""))
                 if result is not None:
                     return result

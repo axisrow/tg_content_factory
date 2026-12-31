@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from tests.agent_tools_helpers import _approve_pipeline_delete, _decide_delete
 from tg_agent.config import AppConfig
 from tg_agent.database import Database
 
@@ -457,7 +458,7 @@ class TestSearchQueryToolErrors:
         handlers, _ = sq_setup
         with patch("tg_agent.services.search_query_service.SearchQueryService.delete",
                     new_callable=AsyncMock, side_effect=RuntimeError("fail")):
-            result = await handlers["delete_search_query"]({"sq_id": 1, "confirm": True})
+            result = await _decide_delete(handlers["delete_search_query"], "delete_search_query", "sq_id", 1, "once")
             assert "ошибка" in _text(result).lower()
 
     async def test_toggle_search_query_exception(self, sq_setup):
@@ -643,9 +644,12 @@ class TestPipelineToolErrors:
 
     async def test_delete_pipeline_exception(self, pipe_setup):
         handlers, _ = pipe_setup
-        with patch("tg_agent.services.pipeline_service.PipelineService.delete",
-                    new_callable=AsyncMock, side_effect=RuntimeError("fail")):
-            result = await handlers["delete_pipeline"]({"pipeline_id": 1, "confirm": True})
+        with (
+            patch("tg_agent.services.pipeline_service.PipelineService.get", return_value=MagicMock()),
+            patch("tg_agent.services.pipeline_service.PipelineService.delete", side_effect=RuntimeError()) as delete,
+        ):
+            result = await _approve_pipeline_delete(handlers["delete_pipeline"], 1)
+            delete.assert_awaited_once_with(1)
             assert "ошибка" in _text(result).lower()
 
     async def test_toggle_pipeline_exception(self, pipe_setup):
@@ -817,15 +821,12 @@ class TestDeepagentsSyncExceptions:
             result = tools["toggle_search_query"](1)
             assert "ошибка" in result.lower()
 
-    def test_delete_search_query_exception(self, sync_tools):
+    def test_delete_search_query_without_approval(self, sync_tools):
         tools, _ = sync_tools
-        assert "delete_search_query" in tools
-        with patch(
-            "tg_agent.services.search_query_service.SearchQueryService.delete",
-            side_effect=RuntimeError("fail"),
-        ):
+        with patch("tg_agent.services.search_query_service.SearchQueryService.delete") as delete:
             result = tools["delete_search_query"](1, confirm=True)
-            assert "ошибка" in result.lower()
+            assert "интерактивное" in result.lower()
+            delete.assert_not_awaited()
 
     def test_run_search_query_exception(self, sync_tools):
         tools, _ = sync_tools
