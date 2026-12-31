@@ -506,19 +506,20 @@ def test_the_window_ends_at_the_arrival_its_stop_accepts():
     assert left == 1
 
 
-def test_the_join_window_ends_at_the_joined_chat_s_first_challenge():
+def test_the_join_window_ends_at_the_joined_chat_s_first_addressed_challenge():
     """(#2297) After a challenge the verdict cannot be `clean`, and the automatic press
-    must not wait the window out: the window ends at the joined chat's first challenge.
+    must not wait the window out: the window ends at the joined chat's first bot mention.
     Another chat's message and a bot's chatter do not end it; what was queued behind
     the challenge is not read."""
 
     async def scenario():
         queue: asyncio.Queue = asyncio.Queue()
         for record in (
-            _push(5, chat_id=_mark(NEWS)),
+            _push(5, chat_id=_mark(NEWS), mentioned=True),
             _push(6, sender_id=CHATTER, sender_name="@levels_bot", has_buttons=False),
             _push(7, sender_id=9301, is_bot=False),
-            _push(501),
+            _push(9, sender_id=CHATTER, sender_name="@welcome_bot"),
+            _push(501, mentioned=True),
             _push(8),
         ):
             queue.put_nowait(record)
@@ -531,7 +532,7 @@ def test_the_join_window_ends_at_the_joined_chat_s_first_challenge():
     elapsed, arrivals, watched, left = asyncio.run(scenario())
 
     assert elapsed < 2.0 and watched < 2.0
-    assert [item.message_id for _, item in arrivals] == [6, 7, 501]
+    assert [item.message_id for _, item in arrivals] == [6, 7, 9, 501]
     assert left == 1
 
 
@@ -567,6 +568,11 @@ def test_a_bot_s_inline_buttons_alone_are_a_challenge():
     confirm = _message(503, "Confirm you are not a bot", sender=_bot(KEEPER, "keeper_bot"), buttons=True)
 
     assert _challenged(_window(confirm)) == 503
+
+
+def test_without_a_mention_the_first_bot_keyboard_remains_the_fallback():
+    bot = _bot(KEEPER, "keeper_bot")
+    assert _challenged(_window(_message(503, sender=bot, buttons=True), _message(504, sender=bot, buttons=True))) == 503
 
 
 def test_another_bot_s_chatter_is_not_a_challenge():
@@ -1059,6 +1065,31 @@ class _PressableTransport(_Transport):
 
     async def press_callback_button(self, entity, message_id, data):
         self.presses.append((entity, message_id, data))
+
+
+@pytest.mark.parametrize("welcome_label", ["Rules", "Not a bot"])
+def test_a_button_greeting_does_not_preempt_the_addressed_check(cli_env, monkeypatch, welcome_label):
+    monkeypatch.setattr("tg_agent.services.telegram_actions._pause_before_press", AsyncMock())
+    welcome = _message(500, "Welcome!", sender=_bot(CHATTER, "welcome_bot"), buttons=True)
+    welcome.message.reply_markup = _inline_markup((welcome_label, b"welcome"))
+    check = _challenge()
+    check.message.reply_markup = _inline_markup(("Я не бот!", b"check"))
+
+    class TwoBots(_PressableTransport):
+        async def iter_messages(self, entity, *, ids):
+            yield {500: welcome.message, 501: check.message}[ids]
+
+    transport = TwoBots()
+    result, _ = _run(
+        cli_env, transport, "@third", "--phone", PHONE, "--yes", "--watch", "0.4",
+        script=((0.0, welcome), (0.05, check)),
+    )
+
+    assert result.exit_code == 0, result.output
+    assert [(mid, data) for _, mid, data in transport.presses] == [(501, b"check")]
+    assert [(r["event"], r["bot_username"], r["message_id"]) for r in _journaled(cli_env)[1:]] == [
+        ("challenge", "@keeper_bot", 501), ("pressed", "@keeper_bot", 501),
+    ]
 
 
 def test_the_challenge_button_is_pressed_automatically(cli_env, monkeypatch):

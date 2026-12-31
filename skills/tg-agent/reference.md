@@ -652,9 +652,12 @@ search-query list | get | add | edit | delete | toggle | run | stats
   check. Its subscription opens **before** the join request leaves, so an
   anti-bot that answers in the same second as the join is caught. `dialogs
   join` then watches the chat for up to `--watch` seconds (default 50, `0` =
-  off) — the window ends at the chat's first challenge (#2297): after one the
-  verdict cannot be `clean` — and asks for the account's standing there (one
-  `channels.getParticipant`; a
+  off). The first bot message that mentions this account ends the window
+  early (#2495). It takes priority over an earlier greeting with inline buttons,
+  even if a greeting button matches a known label. If no bot mentions the account,
+  the first bot message with inline buttons becomes the challenge at timeout.
+  This can still be a greeting. Use `--no-auto-press` when unsure.
+  The join then asks for the account's standing there (one `channels.getParticipant`; a
   basic group has no standing to ask — there the window's verdict is the whole
   of it). The **last line is the
   verdict**, its first word the journal event of the pair: `clean — no
@@ -677,7 +680,7 @@ search-query list | get | add | edit | delete | toggle | run | stats
   The same verdict rides the other two paths: the queued `dialogs.join` ends
   `succeeded` with it as `detail=` (`dialogs queue status` prints it), and the
   `join_channel` tool's answer ends with a `Вердикт:` line — the tool call
-  holds for up to the 50 s of the window, less once challenged, so tell the
+  holds for up to the 50 s of the window, less on a bot mention, so tell the
   user it takes about a minute. A
   join whose request outlasted the subscription's headroom (30 s) gets no
   verdict instead of a false clean: `Joined, but the watch window failed: the
@@ -707,9 +710,9 @@ search-query list | get | add | edit | delete | toggle | run | stats
   false`, leave it to a human). Only an **inline callback button** is pressed:
   the first whose text contains a check word, case-insensitive (`не бот`,
   `проверк`, `not a bot`, …), or a label this account pressed in this chat
-  before; a URL button and a reply keyboard are never pressed. The press goes
-  out 2–5 s after the challenge arrived — the watch window ends at the
-  challenge, so a join is answered in seconds, not at the end of the 50 s.
+  before; a URL button and a reply keyboard are never pressed. The 2–5 s delay
+  starts when the challenge arrives. For a buttons-only fallback, the window
+  must also expire before the press.
   `Auto-pressed '…' on the challenge's button.` comes on stdout before the
   verdict line (the tool's answer carries `Нажато автоматически: '…'.`), and the
   journal gets `pressed` with the bot and the label. Nothing is pressed for a
@@ -727,7 +730,10 @@ search-query list | get | add | edit | delete | toggle | run | stats
   press it in the app. A press by hand of the waiting
   challenge's own message is journaled the same way, so the label is
   recognized at the chat's next join; another button of the chat is pressed
-  without a row. A button that **was** pressed but whose `pressed` row the
+  without a row. If an older journal entry lacks the challenge message ID
+  (#2498), a manual press still goes through, but creates no `pressed` row
+  and teaches no label. Use `dialogs join-status --refresh` to recheck membership.
+  A button that **was** pressed but whose `pressed` row the
   database refused is said as pressed (stderr, exit 1) — do not press it again
   for the record. `dialogs press` exits 1 as well when no button matched (the
   offered ones named) or its journal row was not written.
