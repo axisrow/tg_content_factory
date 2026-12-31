@@ -620,6 +620,7 @@ class CollectionTasksRepository:
         task_id: int,
         *,
         note: str | None = None,
+        expected_claim: CollectionTask | None = None,
     ) -> None:
         """Сбросить задачу в PENDING немедленно, очистив отметки выполнения; CANCELLED не трогается.
 
@@ -645,12 +646,17 @@ class CollectionTasksRepository:
             sets.append("note = ?")
             params.append(note)
         params.append(task_id)
+        if expected_claim is None:
+            where = "id = ? AND status != ?"
+            params.append(CollectionTaskStatus.CANCELLED.value)
+        else:
+            # One atomic check: a delayed retry must never reset a replacement
+            # row, a terminal task, or a later attempt on the same row.
+            where = "id = ? AND status = ? AND generation = ? AND claimed_by = ? AND claimed_at IS NULL"
+            params.extend((CollectionTaskStatus.RUNNING.value, expected_claim.generation, expected_claim.claimed_by))
+            sets.append("claimed_by = NULL")
         await self._database.execute_write(
-            f"UPDATE collection_tasks SET {', '.join(sets)} WHERE id = ? AND status != ?",
-            (
-                *params,
-                CollectionTaskStatus.CANCELLED.value,
-            ),
+            f"UPDATE collection_tasks SET {', '.join(sets)} WHERE {where}", tuple(params)
         )
 
     async def get_collection_task(self, task_id: int) -> CollectionTask | None:
@@ -1314,9 +1320,14 @@ class CollectionTasksRepository:
                 ),
             )
         else:
+            # Stats retries need a distinct owner even if two attempts share
+            # a timestamp. NULL claimed_at keeps these internal claims lease-free.
             cur = await self._database.execute_write(
                 f"UPDATE collection_tasks "
-                f"SET status = 'running', started_at = ?, last_progress_at = ?, completed_at = NULL "
+                f"SET status = 'running', started_at = ?, last_progress_at = ?, completed_at = NULL, "
+                "claimed_by = CASE WHEN task_type IN ('stats_all', 'sq_stats') "
+                "THEN lower(hex(randomblob(16))) ELSE claimed_by END, "
+                "claimed_at = CASE WHEN task_type IN ('stats_all', 'sq_stats') THEN NULL ELSE claimed_at END "
                 f"WHERE id = ("
                 f"    SELECT id FROM collection_tasks "
                 f"    WHERE task_type IN ({placeholders}) "

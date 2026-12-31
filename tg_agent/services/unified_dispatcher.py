@@ -272,7 +272,7 @@ class UnifiedDispatcher:
             except DatabaseBusyError:
                 # Transient lock — back off quietly. Logging a full traceback
                 # here floods the log on every contended write.
-                await self._handle_database_busy_after_claim(task)
+                await self._handle_database_busy_after_claim(task, current_interval)
                 logger.warning("Unified dispatcher: DB busy; backing off %.1fs", current_interval)
                 await asyncio.sleep(current_interval)
                 continue
@@ -291,23 +291,31 @@ class UnifiedDispatcher:
                         logger.exception("Failed to mark broken task as failed")
                 await asyncio.sleep(current_interval)
 
-    async def _handle_database_busy_after_claim(self, task: CollectionTask | None) -> None:
+    async def _handle_database_busy_after_claim(
+        self, task: CollectionTask | None, retry_interval: float
+    ) -> None:
         if task is None or task.id is None:
             return
         if task.task_type in _DB_BUSY_REQUEUE_TASK_TYPES:
-            try:
-                await self._tasks.reset_collection_task_to_pending(
-                    task.id,
-                    note="Retry after transient database lock",
-                )
-            except DatabaseBusyError:
-                logger.warning(
-                    "Unified dispatcher: DB busy while requeueing task %s; "
-                    "it will be recovered on startup",
-                    task.id,
-                )
-            except Exception:
-                logger.exception("Failed to requeue DB-busy task %s", task.id)
+            # Retain this claim while SQLite is locked. Only retry the status
+            # write; the handler may run again only after a fresh queue claim.
+            while not self._stop_event.is_set():
+                try:
+                    await self._tasks.reset_collection_task_to_pending(
+                        task.id,
+                        note="Retry after transient database lock",
+                        expected_claim=task,
+                    )
+                    return
+                except DatabaseBusyError:
+                    logger.warning(
+                        "Unified dispatcher: DB busy requeueing task %s; retrying in %.1fs",
+                        task.id, retry_interval,
+                    )
+                    await asyncio.sleep(retry_interval)
+                except Exception:
+                    logger.exception("Failed to requeue DB-busy task %s", task.id)
+                    return
             return
 
         try:
