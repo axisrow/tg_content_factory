@@ -27,6 +27,7 @@ except ImportError:  # pragma: no cover - defensive fallback, mirrors _CLICK_EXC
 import tg_agent.cli.typer_commands  # noqa: F401  (import attaches commands to ``app``)
 from tg_agent.cli.typer_app import app
 from tg_agent.telegram.backends import TelethonCliRequiredError
+from tg_agent.telegram.session_lock import SessionLockError
 from tg_agent.utils.errors import error_text
 
 # Typer vendors its *own* copy of Click under ``typer._click``, so the exception a
@@ -107,10 +108,9 @@ def main() -> None:
 
         click.echo(f"Refused: {describe_rpc_failure(exc)}", err=True)
         raise SystemExit(1) from None
-    except TelethonCliRequiredError as exc:
-        # telethon-cli is the one way to Telegram (#2285): without it, or with a
-        # client it could not protect, the operation stopped before any request.
-        # The text says what to do — a reason, not a crash.
+    except (TelethonCliRequiredError, SessionLockError) as exc:
+        # A backend refusal or competing session holder stopped the operation
+        # before any request. The exception tells the operator what to do.
         click.echo(f"Error: {error_text(exc)}", err=True)
         raise SystemExit(1) from None
     except (click.exceptions.Abort, TyperAbort):

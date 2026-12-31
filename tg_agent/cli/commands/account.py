@@ -32,9 +32,10 @@ from tg_agent.cli.commands.common import (
 )
 from tg_agent.database.connection import DatabasePathError
 from tg_agent.database.repositories.accounts import AccountSessionDecryptError
-from tg_agent.models import Account
+from tg_agent.models import Account, AccountSessionStatus
 from tg_agent.services.notification_target_service import NotificationTargetService
 from tg_agent.settings_utils import parse_int_setting
+from tg_agent.telegram.session_lock import SessionLockSnapshot
 from tg_agent.utils.errors import error_text
 from tg_shared.auth import TelegramAuth, validate_session_string
 
@@ -443,6 +444,19 @@ async def info_impl(config_path: str, *, phone: str | None = None) -> None:
         await db.close()
 
 
+async def _lock_note(db: Database, phone: str, locks: SessionLockSnapshot) -> str:
+    """Check just this local session. A concurrent key change must not break the listing."""
+    try:
+        session = await db.repos.accounts.get_decrypted_session(phone=phone)
+    except AccountSessionDecryptError:
+        return ""
+    holder = locks.holder(session or "")
+    if holder is None:
+        return ""
+    pid, age = holder
+    return f"  session held by PID {pid}" + (f" (age {age}s)" if age is not None else "")
+
+
 async def list_impl(config_path: str) -> None:
     """List all accounts with primary/active/premium status."""
     config, db = await runtime.init_db(config_path)
@@ -465,8 +479,12 @@ async def list_impl(config_path: str) -> None:
         fmt = "{:<5} {:<16} {:<9} {:<8} {:<8}" + ("  {:<9} {:<6}" if shared else "")
         print(fmt.format(*columns))
         print("-" * (68 if shared else 50))
+        locks = None if shared else SessionLockSnapshot()
         for acc in accounts:
             state = live.get(acc.phone) or {}
+            note = ""
+            if locks and acc.session_status == AccountSessionStatus.OK:
+                note = await _lock_note(db, acc.phone, locks)
             print(fmt.format(
                 acc.id or 0,
                 acc.phone,
@@ -474,7 +492,7 @@ async def list_impl(config_path: str) -> None:
                 "Yes" if acc.is_active else "No",
                 "Yes" if acc.is_premium else "No",
                 *([_switch(state.get("project")), _switch(state.get("shared"))] if shared else []),
-            ))
+            ) + note)
     finally:
         await db.close()
 

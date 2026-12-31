@@ -2,6 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import re
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -14,6 +18,53 @@ from tg_agent.cli.commands.filter import _parse_pks, _print_result
 from tg_agent.gateway.client import TelegramGatewayClient
 
 PHONE = "+10000000001"
+
+
+@pytest.mark.aiosqlite_serial
+@pytest.mark.skipif(sys.platform != "linux", reason="live flock owner comes from Linux procfs")
+@pytest.mark.parametrize("hidden_age", [False, True])
+def test_account_list_reports_only_live_session_lock(cli_env, monkeypatch, tmp_path, capsys, caplog, hidden_age):
+    """#2493: only an actual lock, never stale PID text, identifies the owner."""
+    from tg_agent.cli.main import main
+    from tg_agent.models import Account
+    from tg_agent.telegram.session_lock import SessionLock
+
+    lock_dir = tmp_path / "locks"
+    monkeypatch.setenv("TGCF_SESSION_LOCK_DIR", str(lock_dir))
+    monkeypatch.setattr(sys, "argv", ["tg-agent", "account", "list"])
+    session = "private-test-session"
+    other = "+10000000002"
+    for phone, secret in [(PHONE, session), (other, "stale-test-session")]:
+        asyncio.run(cli_env.add_account(Account(phone=phone, session_string=secret)))
+    stale = SessionLock(other, "string:stale-test-session", lock_dir=lock_dir)
+    stale.path.write_text(str(os.getpid()))
+    holder = SessionLock(PHONE, f"string:{session}", lock_dir=lock_dir)
+    if hidden_age:
+        read_bytes = Path.read_bytes
+
+        def restricted_read(path):
+            if path == Path(f"/proc/{os.getpid()}/stat"):
+                raise PermissionError
+            return read_bytes(path)
+
+        monkeypatch.setattr(Path, "read_bytes", restricted_read)
+    holder.acquire()
+    try:
+        main()
+    finally:
+        holder.release()
+
+    captured = capsys.readouterr()
+    rows = captured.out.splitlines()
+    locked = next(row for row in rows if PHONE in row)
+    expected = f"session held by PID {os.getpid()}"
+    if hidden_age:
+        assert locked.endswith(expected)
+    else:
+        assert re.search(rf"{expected} \(age \d+s\)", locked)
+    assert "held" not in next(row for row in rows if other in row)
+    for secret in (session, "stale-test-session", holder.path.name):
+        assert secret not in captured.out + captured.err + caplog.text
 
 
 def _row(phone=PHONE, *, project_active, shared_active, is_primary=True):

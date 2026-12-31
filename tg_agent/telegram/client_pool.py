@@ -90,6 +90,7 @@ from tg_agent.telegram.pool_dialogs import (
 from tg_agent.telegram.pool_flood import FloodRotationMixin
 from tg_agent.telegram.pool_lifecycle import ClientLifecycleMixin
 from tg_agent.telegram.resolve_guard import ResolveGuardMixin, build_resolve_rate_limiter
+from tg_agent.telegram.session_lock import SessionLockError
 from tg_shared.auth import TelegramAuth
 from tg_shared.session_materializer import SessionMaterializer
 
@@ -227,12 +228,9 @@ class ClientPool(
         self._in_use: set[str] = set()
         self._lease_pool = AccountLeasePool(db, self._in_use, suspended_phones=self._breaker_suspended_phones)
         self._session_overrides: dict[str, str] = {}
-        # phone → the refusal (a TelegramRateLimitedError, incl.
-        # TelegramRpcDeferredError, or a TelethonCliRequiredError, #2285) that stopped
-        # this round's connect before anything was sent (#2138): the CLI whose whole
-        # pool comes back empty raises it instead of advising `account add` for a
-        # gated account.
-        self._connect_deferrals: dict[str, TelegramRateLimitedError | TelethonCliRequiredError] = {}
+        # Per-phone refusals before any request, reset on each initialize.
+        # The CLI raises one for an empty pool or a requested phone that failed.
+        self._connect_deferrals: dict[str, TelegramRateLimitedError | TelethonCliRequiredError | SessionLockError] = {}
         self._active_leases: dict[str, list[BackendClientLease]] = defaultdict(list)
         self._materializer = SessionMaterializer(self._runtime_config.session_cache_dir)
         # MTProto security watchdog (#556): per-phone Telethon loggers let it
