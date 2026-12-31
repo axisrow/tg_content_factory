@@ -306,5 +306,17 @@ class PermissionGate:
         self._session_prompt_locks.clear()
 
 
+# These handlers ask after parsing the ID, instead of a tool-only ACL prompt.
+SCOPED_DELETE_IDS = {"delete_pipeline": "pipeline_id", "delete_search_query": "sq_id"}
+
+
+async def require_delete_approval(tool_name: str, target_id: int) -> dict | None:
+    request = get_request_context()
+    if request is None or request.permission_gate is None:
+        return _text_response("❌ Требуется разовое интерактивное подтверждение пользователя.")
+    label = f"{tool_name}({SCOPED_DELETE_IDS[tool_name]}={target_id})"
+    return await request.permission_gate.check(label, "", once_only=True)
+
+
 def _text_response(text: str) -> dict:
     return {"content": [{"type": "text", "text": text}]}

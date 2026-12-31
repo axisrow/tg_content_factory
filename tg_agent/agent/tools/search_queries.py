@@ -7,8 +7,16 @@ from typing import Annotated
 from claude_agent_sdk import tool
 from mcp.types import ToolAnnotations
 
+from tg_agent.agent.permission_gate import require_delete_approval
 from tg_agent.agent.tools._categories import ToolCategory, ToolMeta
-from tg_agent.agent.tools._registry import _text_response, arg_bool, is_affirmative, require_confirmation
+from tg_agent.agent.tools._registry import (
+    ToolInputError,
+    _text_response,
+    arg_bool,
+    arg_int,
+    is_affirmative,
+    require_confirmation,
+)
 
 # Permission metadata for this module's tools (#245). Single source of
 # truth: permissions.py derives TOOL_CATEGORIES / MODULE_GROUPS /
@@ -246,7 +254,7 @@ def register(db, client_pool, embedding_service, **kwargs):
 
     @tool(
         "delete_search_query",
-        "⚠️ DANGEROUS: Delete a saved search query. Requires confirm=true.",
+        "⚠️ DANGEROUS: Delete a saved search query. Requires confirm=true and interactive one-time approval.",
         {
             "sq_id": Annotated[int, "ID поискового запроса из list_search_queries"],
             "confirm": Annotated[bool, "Установите true для подтверждения действия"],
@@ -254,9 +262,10 @@ def register(db, client_pool, embedding_service, **kwargs):
         annotations=ToolAnnotations(destructiveHint=True),
     )
     async def delete_search_query(args):
-        sq_id = args.get("sq_id")
-        if sq_id is None:
-            return _text_response("Ошибка: sq_id обязателен.")
+        try:
+            sq_id = arg_int(args, "sq_id", required=True)
+        except ToolInputError as exc:
+            return exc.to_response()
         gate = require_confirmation(f"удалит поисковый запрос id={sq_id}", args)
         if gate:
             return gate
@@ -264,7 +273,10 @@ def register(db, client_pool, embedding_service, **kwargs):
             from tg_agent.services.search_query_service import SearchQueryService
 
             svc = SearchQueryService(db)
-            await svc.delete(int(sq_id))
+            denied = await require_delete_approval("delete_search_query", sq_id)
+            if denied is not None:
+                return denied
+            await svc.delete(sq_id)
             return _text_response(f"Поисковый запрос id={sq_id} удалён.")
         except Exception as e:
             return _text_response(f"Ошибка удаления поискового запроса: {e}")

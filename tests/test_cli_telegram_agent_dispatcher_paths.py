@@ -1313,7 +1313,8 @@ class TestDeepagentsSyncTools:
         with patch("tg_agent.services.search_query_service.SearchQueryService") as svc_cls:
             svc_cls.return_value.delete = AsyncMock()
             result = sync_tools["delete_search_query"](1, confirm=True)
-        assert "удалён" in result
+        assert "интерактивное" in result
+        svc_cls.return_value.delete.assert_not_awaited()
 
     def test_list_accounts_empty(self, sync_tools, mock_db):
         mock_db.get_accounts = AsyncMock(return_value=[])

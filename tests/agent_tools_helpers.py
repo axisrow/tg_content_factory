@@ -42,6 +42,10 @@ async def assert_tool_text(handler, payload: dict, expected: str) -> dict:
 
 
 async def _approve_pipeline_delete(handler, pipeline_id):
+    return await _decide_delete(handler, "delete_pipeline", "pipeline_id", pipeline_id, "once")
+
+
+async def _decide_delete(handler, tool, field, target, choice):
     """Drive the one-time decision through the request's permission queue."""
     import asyncio
     import json
@@ -52,17 +56,24 @@ async def _approve_pipeline_delete(handler, pipeline_id):
         reset_request_context,
         set_request_context,
     )
+    from tg_agent.agent.tools.permissions import ToolAccessState
 
     gate = PermissionGate()
+    prompts = []
 
-    class ApproveOnce(asyncio.Queue):
+    class DecisionQueue(asyncio.Queue):
         async def put(self, item):
             event = json.loads(item.removeprefix("data: "))
-            assert event["tool"] == f"delete_pipeline(pipeline_id={pipeline_id})"
-            assert gate.resolve(event["request_id"], "once")
+            prompts.append(event["tool"])
+            assert gate.resolve(event["request_id"], choice)
 
-    token = set_request_context(AgentRequestContext("test", 1, ApproveOnce(), permission_gate=gate))
+    ctx = AgentRequestContext(
+        "test", 1, DecisionQueue(), permission_gate=gate, tool_access_policy={tool: ToolAccessState.REQUESTABLE}
+    )
+    token = set_request_context(ctx)
     try:
-        return await handler({"pipeline_id": pipeline_id, "confirm": True})
+        result = await handler({field: target, "confirm": True})
+        assert prompts == [f"{tool}({field}={target})"]
+        return result
     finally:
         reset_request_context(token)

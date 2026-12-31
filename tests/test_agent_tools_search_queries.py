@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import pytest
 
-from tests.agent_tools_helpers import _get_tool_handlers, _text
+from tests.agent_tools_helpers import _decide_delete, _get_tool_handlers, _text
 
 
 @pytest.fixture
@@ -160,6 +160,14 @@ class TestEditSearchQueryTool:
 
 class TestDeleteSearchQueryTool:
     @pytest.mark.anyio
+    async def test_model_confirmation_preserves_query(self, db, sq_handlers):
+        from tg_agent.services.search_query_service import SearchQueryService
+
+        sq_id = await _add_query(db, "keep this query")
+        await sq_handlers["delete_search_query"]({"sq_id": sq_id, "confirm": True})
+        assert await SearchQueryService(db).get(sq_id) is not None
+
+    @pytest.mark.anyio
     async def test_missing_sq_id_returns_error(self, sq_handlers):
         result = await sq_handlers["delete_search_query"]({})
         assert "sq_id обязателен" in _text(result)
@@ -170,9 +178,18 @@ class TestDeleteSearchQueryTool:
         assert "confirm=true" in _text(result)
 
     @pytest.mark.anyio
-    async def test_with_confirm_deletes(self, db, sq_handlers):
+    async def test_approval_deletes_only_displayed_query(self, db, sq_handlers):
+        from tg_agent.services.search_query_service import SearchQueryService
+
+        svc = SearchQueryService(db)
         sq_id = await _add_query(db, "to delete")
-        result = await sq_handlers["delete_search_query"]({"sq_id": sq_id, "confirm": True})
+        other = await _add_query(db, "keep")
+        delete = sq_handlers["delete_search_query"]
+        result = await _decide_delete(delete, "delete_search_query", "sq_id", sq_id, "once")
+        assert await svc.get(sq_id) is None
+        assert await svc.get(other) is not None
+        await _decide_delete(delete, "delete_search_query", "sq_id", other, "deny")
+        assert await svc.get(other) is not None
         text = _text(result)
         assert "удалён" in text
         assert str(sq_id) in text

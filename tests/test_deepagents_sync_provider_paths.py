@@ -412,14 +412,14 @@ class TestDeepagentsSyncToggleSearchQuery:
 
 
 class TestDeepagentsSyncDeleteSearchQuery:
-    def test_success(self, mock_db):
+    def test_requires_interactive_approval(self, mock_db):
         svc_mock = MagicMock()
         svc_mock.delete = AsyncMock(return_value=None)
         with patch("tg_agent.services.search_query_service.SearchQueryService", return_value=svc_mock):
             tool_map = _build_sync_tools(mock_db)
             result = tool_map["delete_search_query"](sq_id=5, confirm=True)
-        assert "id=5" in result
-        assert "удалён" in result
+        assert "интерактивное" in result
+        svc_mock.delete.assert_not_awaited()
 
     def test_error(self, mock_db):
         with patch(
