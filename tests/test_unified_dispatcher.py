@@ -378,6 +378,7 @@ async def test_run_loop_busy_after_claim_requeues_task(
     mock_tasks_repo.reset_collection_task_to_pending.assert_awaited_once_with(
         77,
         note="Retry after transient database lock",
+        expected_claim=task,
     )
     assert [r for r in caplog.records if "loop failure" in r.message] == []
 
