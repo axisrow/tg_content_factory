@@ -1299,7 +1299,8 @@ class TestDeepagentsSyncTools:
             svc_cls.return_value.get = AsyncMock(return_value=SimpleNamespace(name="Pipe"))
             svc_cls.return_value.delete = AsyncMock()
             result = sync_tools["delete_pipeline"](1, confirm=True)
-        assert "удалён" in result
+        assert "интерактивное" in result
+        svc_cls.return_value.delete.assert_not_awaited()
 
     def test_toggle_search_query(self, sync_tools, mock_db):
         with patch("tg_agent.services.search_query_service.SearchQueryService") as svc_cls:

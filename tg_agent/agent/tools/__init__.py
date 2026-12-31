@@ -44,7 +44,8 @@ def _wrap_with_session_gate(tool: SdkMcpTool) -> SdkMcpTool:
                 state = ctx.tool_access_policy.get(tool_name, ToolAccessState.DENIED)
             elif ctx is not None and ctx.db_permissions is not None:
                 state = ToolAccessState.ALLOWED if ctx.db_permissions.get(tool_name, True) else ToolAccessState.DENIED
-            if state == ToolAccessState.REQUESTABLE:
+            # delete_pipeline prompts once with the validated ID inside its handler.
+            if state == ToolAccessState.REQUESTABLE and tool_name != "delete_pipeline":
                 result = await gate.check(tool_name, kwargs.get("phone", ""))
                 if result is not None:
                     return result

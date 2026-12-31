@@ -157,7 +157,7 @@ class PermissionGate:
             self._session_prompt_locks[key] = lock
         return lock
 
-    async def check(self, tool_name: str, phone: str) -> dict | None:
+    async def check(self, tool_name: str, phone: str, *, once_only: bool = False) -> dict | None:
         """Check if tool/phone is allowed; show permission dialog if not.
 
         Returns None (proceed) or a _text_response dict (deny).
@@ -166,14 +166,16 @@ class PermissionGate:
         Args:
             tool_name: bare tool name (e.g. "refresh_dialogs")
             phone: phone number for phone-level checks, or "" for session-level
+            once_only: require a fresh "once" choice, even with a session grant
         """
         ctx = get_request_context()
         if ctx is None:
-            # No context set (e.g. one-shot CLI mode) — fall through to caller
+            if once_only:
+                return _text_response("❌ Требуется разовое интерактивное подтверждение пользователя.")
             return None
 
         # Already approved for this (session, tool, phone)?
-        if self.is_session_approved(tool_name, ctx.session_id, phone):
+        if not once_only and self.is_session_approved(tool_name, ctx.session_id, phone):
             return None
 
         lock = self._prompt_lock(ctx.session_id)
@@ -183,14 +185,16 @@ class PermissionGate:
         try:
             async with lock:
                 # Another request may have received "session" while we were queued.
-                if self.is_session_approved(tool_name, ctx.session_id, phone):
+                if not once_only and self.is_session_approved(tool_name, ctx.session_id, phone):
                     return None
-                return await self._ask_user(ctx, tool_name, phone)
+                return await self._ask_user(ctx, tool_name, phone, once_only=once_only)
         finally:
             if tracker is not None:
                 tracker.end()
 
-    async def _ask_user(self, ctx: AgentRequestContext, tool_name: str, phone: str) -> dict | None:
+    async def _ask_user(
+        self, ctx: AgentRequestContext, tool_name: str, phone: str, *, once_only: bool
+    ) -> dict | None:
         """Emit one permission prompt and wait indefinitely for the user's choice."""
         request_id = str(uuid.uuid4())
         future: asyncio.Future = asyncio.get_running_loop().create_future()
@@ -232,6 +236,8 @@ class PermissionGate:
             self._pending_sessions.pop(request_id, None)
             self._pending_threads.pop(request_id, None)
 
+        if once_only and choice != "once":
+            return _text_response("❌ Разовое подтверждение пользователя не получено.")
         if choice == "session":
             self._session_overrides.setdefault(ctx.session_id, set()).add((tool_name, phone))
             logger.info(

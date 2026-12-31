@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from tests.agent_tools_helpers import _get_tool_handlers, _text
+from tests.agent_tools_helpers import _approve_pipeline_delete, _get_tool_handlers, _text
 from tg_agent.models import Channel, Message, PipelineEdge, PipelineGraph, PipelineNode, PipelineNodeType
 from tg_agent.services.pipeline_service import PipelineService
 
@@ -351,7 +351,7 @@ class TestPipelinesToolDeletePipeline:
             mock_svc.return_value.get = AsyncMock(return_value=p)
             mock_svc.return_value.delete = AsyncMock()
             handlers = _get_tool_handlers(mock_db)
-            result = await handlers["delete_pipeline"]({"pipeline_id": 1, "confirm": True})
+            result = await _approve_pipeline_delete(handlers["delete_pipeline"], 1)
         text = _text(result)
         assert "PipeToDelete" in text
         assert "удалён" in text

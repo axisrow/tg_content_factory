@@ -67,7 +67,7 @@
 | `add_pipeline` | WRITE | Создать пайплайн |
 | `edit_pipeline` | WRITE | Редактировать |
 | `toggle_pipeline` | WRITE | Вкл/выкл |
-| `delete_pipeline` | DELETE | Удалить |
+| `delete_pipeline` | DELETE | Удалить только после «Разрешить один раз» для указанного `pipeline_id`. Без интерактивного диалога удаление запрещено. |
 | `run_pipeline` | WRITE | Запустить |
 | `generate_draft` | WRITE | Генерировать контент |
 | `list_pipeline_runs` | READ | История запусков |

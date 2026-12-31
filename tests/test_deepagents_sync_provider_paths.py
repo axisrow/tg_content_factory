@@ -243,15 +243,15 @@ class TestDeepagentsSyncTogglePipeline:
 
 
 class TestDeepagentsSyncDeletePipeline:
-    def test_success(self, mock_db):
+    def test_requires_interactive_approval(self, mock_db):
         svc_mock = MagicMock()
         svc_mock.get = AsyncMock(return_value=SimpleNamespace(name="Pipeline 8"))
         svc_mock.delete = AsyncMock(return_value=None)
         with patch("tg_agent.services.pipeline_service.PipelineService", return_value=svc_mock):
             tool_map = _build_sync_tools(mock_db)
             result = tool_map["delete_pipeline"](8, confirm=True)
-        assert "Pipeline 8" in result
-        assert "удалён" in result
+        assert "интерактивное" in result
+        svc_mock.delete.assert_not_awaited()
 
     def test_error(self, mock_db):
         with patch("tg_agent.services.pipeline_service.PipelineService", side_effect=Exception("x")):

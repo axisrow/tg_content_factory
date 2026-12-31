@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from tests.agent_tools_helpers import _approve_pipeline_delete
 from tg_agent.config import AppConfig
 from tg_agent.database import Database
 
@@ -645,7 +646,7 @@ class TestPipelineToolErrors:
         handlers, _ = pipe_setup
         with patch("tg_agent.services.pipeline_service.PipelineService.delete",
                     new_callable=AsyncMock, side_effect=RuntimeError("fail")):
-            result = await handlers["delete_pipeline"]({"pipeline_id": 1, "confirm": True})
+            result = await _approve_pipeline_delete(handlers["delete_pipeline"], 1)
             assert "ошибка" in _text(result).lower()
 
     async def test_toggle_pipeline_exception(self, pipe_setup):

@@ -39,3 +39,30 @@ async def assert_tool_text(handler, payload: dict, expected: str) -> dict:
     result = await handler(payload)
     assert expected in _text(result)
     return result
+
+
+async def _approve_pipeline_delete(handler, pipeline_id):
+    """Drive the one-time decision through the request's permission queue."""
+    import asyncio
+    import json
+
+    from tg_agent.agent.permission_gate import (
+        AgentRequestContext,
+        PermissionGate,
+        reset_request_context,
+        set_request_context,
+    )
+
+    gate = PermissionGate()
+
+    class ApproveOnce(asyncio.Queue):
+        async def put(self, item):
+            event = json.loads(item.removeprefix("data: "))
+            assert event["tool"] == f"delete_pipeline(pipeline_id={pipeline_id})"
+            assert gate.resolve(event["request_id"], "once")
+
+    token = set_request_context(AgentRequestContext("test", 1, ApproveOnce(), permission_gate=gate))
+    try:
+        return await handler({"pipeline_id": pipeline_id, "confirm": True})
+    finally:
+        reset_request_context(token)
