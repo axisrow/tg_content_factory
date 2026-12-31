@@ -1067,6 +1067,47 @@ class _PressableTransport(_Transport):
         self.presses.append((entity, message_id, data))
 
 
+@pytest.mark.parametrize("with_check", [False, True])
+def test_unaddressed_reply_keyboard_greeting_is_not_the_inline_fallback(cli_env, with_check):
+    greeting = _message(500, "Welcome! Read the rules.", sender=_bot(CHATTER, "welcome_bot"))
+    greeting.message.reply_markup = types.ReplyKeyboardMarkup(rows=[
+        types.KeyboardButtonRow(buttons=[types.KeyboardButton("Rules", types.ButtonTypeDefault())]),
+    ])
+    script = [(0.0, greeting)]
+    if with_check:
+        check = _message(501, "Confirm membership", sender=_bot(KEEPER, "keeper_bot"))
+        check.message.reply_markup = _inline_markup(("Not a bot", b"check"))
+        script.append((0.05, check))
+
+    transport = _PressableTransport()
+    result, _ = _run(
+        cli_env, transport, "@third", "--phone", PHONE, "--yes", "--watch", "0.3",
+        "--no-auto-press", script=script,
+    )
+
+    assert result.exit_code == 0, result.output
+    assert transport.presses == []
+    rows = _journaled(cli_env)
+    assert [row["event"] for row in rows] == ["joined", "challenge" if with_check else "clean"]
+    if with_check:
+        assert (rows[-1]["bot_username"], rows[-1]["message_id"]) == ("@keeper_bot", 501)
+        assert "needs a human check" in _last_line(result)
+    else:
+        assert _last_line(result).startswith("clean")
+
+
+def test_unaddressed_inline_link_and_callback_have_the_same_watch_record():
+    """The watch cannot tell a rules link from a check on the same bot's welcome (#2495)."""
+    event = _message(500, "Welcome!", sender=_bot(CHATTER, "welcome_bot"))
+    event.message.reply_markup = _inline_markup(("Rules", None))
+    link = incoming_wait.normalize_incoming(PHONE, event)
+    event.message.reply_markup = _inline_markup(("Not a bot", b"check"))
+    callback = incoming_wait.normalize_incoming(PHONE, event)
+
+    assert link is not None and link.has_buttons and not link.mentioned
+    assert callback == link
+
+
 @pytest.mark.parametrize("welcome_label", ["Rules", "Not a bot"])
 def test_a_button_greeting_does_not_preempt_the_addressed_check(cli_env, monkeypatch, welcome_label):
     monkeypatch.setattr("tg_agent.services.telegram_actions._pause_before_press", AsyncMock())

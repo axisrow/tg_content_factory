@@ -656,7 +656,11 @@ search-query list | get | add | edit | delete | toggle | run | stats
   early (#2495). It takes priority over an earlier greeting with inline buttons,
   even if a greeting button matches a known label. If no bot mentions the account,
   the first bot message with inline buttons becomes the challenge at timeout.
-  This can still be a greeting. Use `--no-auto-press` when unsure.
+  A plain greeting or reply keyboard alone does not qualify. The watch sees
+  only whether an inline keyboard exists, so a rules link and a check button
+  on otherwise identical greetings look the same. In chats with unaddressed
+  inline greetings, use `--no-auto-press` and inspect the message before acting.
+  The journal can still list the greeting as the fallback challenge.
   The join then asks for the account's standing there (one `channels.getParticipant`; a
   basic group has no standing to ask — there the window's verdict is the whole
   of it). The **last line is the
