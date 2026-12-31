@@ -85,6 +85,7 @@ _REQUIRED_ARGS_BY_TOOL: dict[str, frozenset[str]] = {
     "join_channel": frozenset({"target"}),
     "join_chat": frozenset({"target"}),
     "subscribe_channel": frozenset({"target"}),
+    "press_callback_button": frozenset({"chat_id", "message_id"}),
     "create_telegram_channel": frozenset({"title"}),
     "get_forum_topics": frozenset({"channel_id"}),
     "resolve_entity": frozenset({"identifier"}),

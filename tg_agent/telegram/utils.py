@@ -21,10 +21,12 @@ __all__ = [
     "normalize_utc",
 ]
 
-#: Where the message-id range ends for a request (#2319). Telegram carries
-#: message ids as 32-bit signed integers, and Telethon sends a forward cursor
-#: as ``min_id + 1``: an id at or above this value cannot be sent, and nothing
-#: has it — it names no message.
+#: The top of the range a request can carry a message id in (#2319). Telegram
+#: carries message ids as 32-bit signed integers, and Telethon packs them
+#: unchecked: an id above this value cannot be sent. An id that names a message
+#: goes out as it is, so this value itself is still carriable (#2496); a forward
+#: cursor is not — Telethon sends it as ``min_id + 1``, so for a cursor this
+#: value names no message.
 MESSAGE_ID_RANGE_END = 2**31 - 1
 
 
@@ -33,7 +35,9 @@ def message_id_out_of_range(value: int | None) -> bool:
 
     Telethon hands such an id to its serializer unchecked, and the read fails
     there — ``'i' format requires …`` — before any request leaves. ``None``
-    (the option not given) is in range.
+    (the option not given) is in range. A cursor's rule: an id that names a
+    message is carried up to the end itself and is judged at the CLI boundary
+    (``checked_message_id``, #2496).
     """
     return value is not None and value >= MESSAGE_ID_RANGE_END
 

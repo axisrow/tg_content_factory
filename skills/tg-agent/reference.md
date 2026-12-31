@@ -720,8 +720,11 @@ search-query list | get | add | edit | delete | toggle | run | stats
   the reason is on stderr). When a button was there but no inline callback
   button read like a check, **exit 1**: stderr names the offered buttons and
   the check still needs a human — run `dialogs press <chat> <message-id>
-  [--text T]` (asks unless `--yes`; `--text` is the substring to match, alone)
-  or tell the user to press it in the app. A press by hand of the waiting
+  [--text T]` (asks unless `--yes`; `--text` is the substring to match, alone),
+  the same press as the `press_callback_button` agent tool (`chat_id`,
+  `message_id`, an optional `text`, `confirm=true` — its answer names the
+  pressed button, or the offered ones when none matched), or tell the user to
+  press it in the app. A press by hand of the waiting
   challenge's own message is journaled the same way, so the label is
   recognized at the chat's next join; another button of the chat is pressed
   without a row. A button that **was** pressed but whose `pressed` row the
@@ -772,7 +775,14 @@ search-query list | get | add | edit | delete | toggle | run | stats
   is a usage error (exit 2) before the body runs: `--days` of `analytics daily`
   and `analytics authority` (1 up to as far back as a date goes —
   `--days 1000000000` overflowed the window arithmetic) and `--limit` of
-  `messages read` and `debug logs` (1 or more). The #2451 count family — the
+  `messages read` and `debug logs` (1 or more). **A message id a `dialogs` command names is
+  1 up to 2147483647 (#2496)** — the `MESSAGE_ID` of `press`, `react`, `edit-message`,
+  `edit-message-media`, `pin-message`, `download-media` and `transcribe`, the
+  `--message-id` of `unpin-message`, the `--reply-to`/`--comment-to` of `send`, the
+  `--reply-to` of `draft-save`, and every id of `forward` and `delete-message`: outside it
+  (`dialogs press <chat> 2147483648`, `pin-message <chat> 0`) is the same usage error,
+  naming the argument, the range and the id, before any client is taken; an in-range id
+  that names no message is still Telegram's refusal (`message not found`, exit 1). The #2451 count family — the
   `--limit` of `search`, `messages sent`, `dialogs sent-list` and
   `join-status`, `analytics calendar` and `trending-emojis`, `pipeline
   moderation-list`, `photo-loader items`, `image generated` — carries the same

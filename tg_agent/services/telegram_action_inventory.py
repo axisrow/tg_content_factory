@@ -55,6 +55,7 @@ TELEGRAM_ACTION_INVENTORY: tuple[TelegramActionInventoryItem, ...] = (
     TelegramActionInventoryItem(
         action="press_callback_button",
         cli="dialogs press",
+        agent_tool="press_callback_button",
         backend_method="press_callback_button",
     ),
     TelegramActionInventoryItem(

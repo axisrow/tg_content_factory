@@ -27,6 +27,7 @@ from telethon.tl.types.channels import ChannelParticipant
 from telethon_floodgate import TelegramRateLimitGate
 from typer.testing import CliRunner
 
+from tests.agent_tools_helpers import _get_tool_handlers, _text
 from tg_agent.cli.commands import dialogs as dialogs_cmd
 from tg_agent.cli.typer_app import app
 from tg_agent.models import Channel
@@ -1221,6 +1222,48 @@ def test_a_press_by_hand_of_a_challenge_the_chat_muted_is_journaled(cli_env, mon
     assert (rows[-1]["bot_username"], rows[-1]["message_id"], rows[-1]["text"]) == (
         "@keeper_bot", 501, "Открой дверь",
     )
+
+
+def _press_tool(cli_env, transport, **args):
+    """The agent's one-off press (#2497) — the ``press_callback_button`` tool over the
+    store a join left in this test."""
+    handlers = _get_tool_handlers(cli_env, client_pool=_pool(transport, db=cli_env))
+    return asyncio.run(handlers["press_callback_button"]({"phone": PHONE, **args}))
+
+
+def test_the_agent_tool_completes_a_join_the_automatic_press_left_challenged(cli_env, monkeypatch):
+    """(#2497) An agent's one-off press is the service's press over the CLI's own store:
+    a join whose challenge the automatic press missed — the label is not a built-in one
+    — is answered by the ``press_callback_button`` tool with the label named in ``text``;
+    the `pressed` row it journals over the waiting challenge closes the pair `clean` on
+    `join-status --refresh`."""
+    monkeypatch.setattr("tg_agent.services.telegram_actions._pause_before_press", AsyncMock())
+    transport = _PressableTransport(message=SimpleNamespace(reply_markup=_inline_markup(("Открой дверь", b"door"))))
+
+    joined, _ = _run(
+        cli_env, transport, "@third", "--phone", PHONE, "--yes", "--watch", "0.4",
+        script=((0.0, _challenge()),),
+    )
+    assert joined.exit_code == 1, joined.output  # nothing read like a check: no press went out
+    assert transport.presses == []
+
+    result = _press_tool(
+        cli_env, transport, chat_id=str(_mark(CLUB)), message_id=501, text="дверь", confirm=True
+    )
+
+    assert "Нажата кнопка 'Открой дверь' на сообщении #501" in _text(result)
+    assert transport.presses[0][1:] == (501, b"door")
+    rows = _journaled(cli_env)
+    assert [row["event"] for row in rows] == ["joined", "challenge", "pressed"]
+    assert (rows[-1]["bot_username"], rows[-1]["message_id"], rows[-1]["text"]) == (
+        "@keeper_bot", 501, "Открой дверь",
+    )
+
+    refreshed, _ = _status(cli_env, "--refresh", "--format", "json", transport=transport)
+
+    assert refreshed.exit_code == 0, refreshed.output
+    assert {item["chat_id"]: item["event"] for item in json.loads(refreshed.stdout)} == {_mark(CLUB): "clean"}
+    assert [row["event"] for row in _journaled(cli_env)] == ["joined", "challenge", "pressed", "clean"]
 
 
 # mutmut_skip: the pin reads the coroutine's frame locals (cr_frame.f_locals);

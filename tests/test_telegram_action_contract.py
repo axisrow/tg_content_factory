@@ -103,6 +103,17 @@ def test_telegram_action_inventory_agent_tools_are_registered():
     assert missing == []
 
 
+def test_the_one_off_press_is_an_agent_tool():
+    """(#2497) The press reached the CLI and the service in #2297 and no agent tool: a
+    challenge the automatic press missed could be answered from the CLI alone. The
+    agent's one-off press is the same service press, under the action's own name."""
+    (item,) = [item for item in TELEGRAM_ACTION_INVENTORY if item.action == "press_callback_button"]
+
+    assert (item.cli, item.agent_tool, item.backend_method) == (
+        "dialogs press", "press_callback_button", "press_callback_button",
+    )
+
+
 def _is_entrypoint_path(relative: Path) -> bool:
     return relative in ENTRYPOINT_FILES or any(relative.is_relative_to(root) for root in ENTRYPOINT_ROOTS)
 

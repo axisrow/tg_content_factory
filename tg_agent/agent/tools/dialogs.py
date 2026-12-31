@@ -20,12 +20,14 @@ from tg_agent.agent.tools._registry import (
     require_confirmation,
 )
 from tg_agent.agent.tools._telegram_runtime import prepare_telegram_tool
+from tg_agent.agent.tools.messaging_write import _coerce_exact_int
 from tg_agent.parsers import bare_channel_id, marked_channel_id, normalize_identifier
 from tg_agent.services.join_watch import DEFAULT_WATCH_SEC
 from tg_agent.services.telegram_actions import (
     JoinLimitExceededError,
     TelegramActionClientUnavailableError,
     TelegramActionService,
+    press_journal_note,
 )
 from tg_agent.telegram.dialog_removal import DONE, DialogRemoval
 
@@ -115,6 +117,7 @@ TOOL_GROUPS: list[tuple[str, dict[str, ToolMeta]]] = [
         "join_channel": ToolMeta(ToolCategory.WRITE, phone_bound=True, flood_category="channel_lifecycle"),
         "join_chat": ToolMeta(ToolCategory.WRITE, phone_bound=True, flood_category="channel_lifecycle"),
         "subscribe_channel": ToolMeta(ToolCategory.WRITE, phone_bound=True, flood_category="channel_lifecycle"),
+        "press_callback_button": ToolMeta(ToolCategory.WRITE, phone_bound=True, flood_category="send"),
         "create_telegram_channel": ToolMeta(ToolCategory.WRITE, phone_bound=True, flood_category="channel_lifecycle"),
         "get_forum_topics": ToolMeta(ToolCategory.READ),
         "clear_dialog_cache": ToolMeta(ToolCategory.WRITE, phone_bound=True),
@@ -490,6 +493,86 @@ def register(db, client_pool, embedding_service, **kwargs):
         return await _join_channel_execute(args, phone)
 
     tools.append(subscribe_channel)
+
+    @tool(
+        "press_callback_button",
+        "Press an inline callback button of a Telegram message from a connected account — an "
+        "anti-bot's check button by default. Use it for a challenge that is still waiting: the "
+        "join's automatic press missed its label, or the join happened without it. With no text "
+        "the press matches the built-in check words plus what this account pressed in this chat "
+        "before; text is a case-insensitive substring of the intended button's label and matches "
+        "by itself alone. Only inline callback buttons are pressed — never a URL button or a reply "
+        "keyboard. chat_id accepts @username, t.me link, or numeric ID. Ask user for confirmation "
+        "first. The answer names the pressed button, or the offered buttons when none matched — "
+        "then ask the user which one is the check and call again with its text. "
+        "`dialogs join-status --refresh` confirms whether the chat lifted the check.",
+        {
+            "phone": Annotated[str, "Номер телефона аккаунта (например +79001234567)"],
+            "chat_id": Annotated[str, "ID чата (@username, t.me ссылка, числовый ID)"],
+            "message_id": Annotated[int, "ID сообщения с кнопкой в Telegram"],
+            "text": Annotated[
+                str | None,
+                "Подстрока (без учёта регистра) текста кнопки; не задано — кнопка антибота "
+                "распознаётся сама (встроенные слова плюс метки, нажатые в этом чате раньше)",
+            ],
+            "confirm": Annotated[bool, "Установите true для подтверждения действия"],
+        },
+    )
+    async def press_callback_button(args):
+        phone, err = await prepare_telegram_tool(
+            ctx,
+            args,
+            tool_name="press_callback_button",
+            action="Нажатие кнопки",
+        )
+        if err:
+            return err
+        try:
+            chat_id = arg_str(args, "chat_id", required=True)
+        except ToolInputError as exc:
+            return exc.to_response()
+        # A fractional id is refused, never truncated onto another message's button.
+        message_id = _coerce_exact_int(args.get("message_id"))
+        if message_id is None:
+            return _text_response("Ошибка: message_id обязателен и должен быть целым числом.")
+        text = arg_str(args, "text") or None
+        # `dialogs press` asks unless `--yes`: a press goes out in the account's name.
+        gate = require_confirmation(
+            f"нажмёт кнопку, содержащую {text!r}, на сообщении #{message_id} в чате {chat_id}"
+            if text
+            else f"нажмёт кнопку антибота на сообщении #{message_id} в чате {chat_id} (распознаётся сама)",
+            args,
+        )
+        if gate:
+            return gate
+        try:
+            # The store is the press's own too, as for `dialogs press` (#2297): the labels the
+            # chat was pressed with before are read from it, and a press of a waiting
+            # challenge is journaled.
+            result = await TelegramActionService(client_pool, db=db).press_callback_button(
+                phone=phone,
+                chat_id=chat_id,
+                message_id=message_id,
+                text=text,
+                native=True,
+            )
+        except TelegramActionClientUnavailableError:
+            return _text_response(f"Клиент для {phone} не найден или flood-wait активен.")
+        except Exception as e:
+            return _text_response(f"Ошибка нажатия кнопки: {e}")
+        if result.error is not None:
+            return _text_response(f"Кнопка не нажата: {result.error}")
+        answer = (
+            f"Нажата кнопка {result.pressed_text!r} на сообщении #{message_id} "
+            f"в чате {chat_id} (аккаунт {result.phone})."
+        )
+        # The press went out — its line stays — and the record it could not keep is named
+        # (#2173): never a press to make again.
+        if result.journal_error is not None:
+            answer += f"\n⚠️ {press_journal_note(result.journal_error)}"
+        return _text_response(answer)
+
+    tools.append(press_callback_button)
 
     @tool(
         "create_telegram_channel",

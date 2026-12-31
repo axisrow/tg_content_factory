@@ -18,6 +18,7 @@ from tg_agent.database.live_accounts import account_row_exists
 from tg_agent.parsers import bare_channel_id, marked_channel_id
 from tg_agent.services.telegram_command_service import TelegramCommandService
 from tg_agent.telegram.collector_resolve import _channel_peer
+from tg_agent.telegram.utils import MESSAGE_ID_RANGE_END
 from tg_agent.utils.datetime import normalize_utc, parse_date_bound, parse_datetime_bound
 from tg_agent.utils.errors import error_text
 
@@ -620,6 +621,25 @@ def positive_count(value: _Count, option: str) -> _Count:
     """
     if value is not None and value < 1:
         raise typer.BadParameter("Input should be greater than or equal to 1", param_hint=option)
+    return value
+
+
+def checked_message_id(value: int | None, option: str) -> int | None:
+    """A message id outside ``1…MESSAGE_ID_RANGE_END`` is a usage error on every entry point (#2496): exit 2.
+
+    Telegram carries a message id as a 32-bit signed integer and Telethon packs it
+    unchecked, so an id above the range failed in the serializer — ``'i' format
+    requires …`` — after the account's client was leased, and ``pin-message <chat> 0``
+    unpinned every message of the chat (Telethon reads a non-positive id there as
+    "unpin all"). ``positive_count``'s contract for an id, asked first thing — before
+    the store or a pool is opened; ``None`` — an option not given — passes. The top is
+    the #2319 constant itself: an id that names a message goes out as it is, and only a
+    forward cursor, which Telethon sends as ``min_id + 1``, stops one below it.
+    """
+    if value is not None and (type(value) is not int or not 1 <= value <= MESSAGE_ID_RANGE_END):
+        raise typer.BadParameter(
+            f"must be a message id in 1…{MESSAGE_ID_RANGE_END}, not {value!r}", param_hint=option
+        )
     return value
 
 
