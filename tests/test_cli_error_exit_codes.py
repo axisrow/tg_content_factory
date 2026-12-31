@@ -14,7 +14,9 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import re
+import sys
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from types import SimpleNamespace
@@ -160,6 +162,34 @@ class TestMessagesLiveExitCodes:
         with pytest.raises(typer.Exit) as excinfo:
             _run_live_impl(pool)
         _assert_exit(excinfo, capsys, f"Account {PHONE} not connected")
+
+    def test_session_lock_names_holder(self, cli_env, capsys, monkeypatch, tmp_path):
+        """#2493: a live read reaches the real pool and reports the competing lock on stderr."""
+        from tg_agent.cli.main import main
+        from tg_agent.telegram.session_lock import SessionLock
+
+        session = "locked-test-session"
+        asyncio.run(cli_env.add_account(Account(phone=PHONE, session_string=session, is_active=True)))
+        lock_dir = tmp_path / "locks"
+        monkeypatch.setenv("TGCF_SESSION_LOCK_DIR", str(lock_dir))
+        monkeypatch.setenv("TGCF_SESSION_LOCK_GRACE_SECONDS", "0")
+        monkeypatch.setattr(sys, "argv", ["tg-agent", "messages", "read", "me", "--live", "--phone", PHONE])
+        holder = SessionLock(PHONE, f"string:{session}", lock_dir=lock_dir)
+        holder.acquire()
+        try:
+            with pytest.raises(SystemExit) as excinfo:
+                main()
+        finally:
+            holder.release()
+
+        assert excinfo.value.code == 1
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert f"held by PID {os.getpid()}" in captured.err
+        assert "retry" in captured.err
+        assert "not connected" not in captured.err
+        assert "Traceback" not in captured.err
+        assert session not in captured.err
 
     def test_phone_not_connected(self, cli_env, capsys):
         pool = _live_pool(clients={PHONE: object()})
